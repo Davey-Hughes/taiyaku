@@ -18,11 +18,13 @@ import {
   invalidateLibraryViews,
   invalidateLibraryViewsExcept,
   LIBRARY_VIEWS,
+  libraryReads,
   OPEN_PROPOSALS,
   PROPOSALS_PREFIX,
   proposalFilterOf,
   SPLIT_EDITIONS,
   searchRead,
+  seriesPageRead,
   seriesRead,
   workCurationRead,
 } from '../src/pageReads'
@@ -109,11 +111,18 @@ const factories: readonly {
   args: readonly unknown[]
 }[] = [
   {
-    name: 'gridRead(2)',
-    read: () => gridRead(2),
+    name: 'gridRead({ library: 2 })',
+    read: () => gridRead({ library: 2 }),
     address: '/api/library/series?library=2',
     client: 'grid',
-    args: [2],
+    args: [{ library: 2 }],
+  },
+  {
+    name: 'gridRead({ group: 3 })',
+    read: () => gridRead({ group: 3 }),
+    address: '/api/library/series?group=3',
+    client: 'grid',
+    args: [{ group: 3 }],
   },
   {
     name: 'gridRead(undefined)',
@@ -123,11 +132,18 @@ const factories: readonly {
     args: [undefined],
   },
   {
-    name: 'homeRead(2)',
-    read: () => homeRead(2),
+    name: 'homeRead({ library: 2 })',
+    read: () => homeRead({ library: 2 }),
     address: '/api/library/home?library=2',
     client: 'home',
-    args: [2],
+    args: [{ library: 2 }],
+  },
+  {
+    name: 'homeRead({ group: 3 })',
+    read: () => homeRead({ group: 3 }),
+    address: '/api/library/home?group=3',
+    client: 'home',
+    args: [{ group: 3 }],
   },
   {
     name: 'homeRead(undefined)',
@@ -137,11 +153,18 @@ const factories: readonly {
     args: [undefined],
   },
   {
-    name: 'seriesRead(17, 2)',
-    read: () => seriesRead(17, 2),
+    name: 'seriesRead(17, { library: 2 })',
+    read: () => seriesRead(17, { library: 2 }),
     address: '/api/library/series/17?library=2',
     client: 'oneSeries',
-    args: [17, 2],
+    args: [17, { library: 2 }],
+  },
+  {
+    name: 'seriesRead(17, { group: 3 })',
+    read: () => seriesRead(17, { group: 3 }),
+    address: '/api/library/series/17?group=3',
+    client: 'oneSeries',
+    args: [17, { group: 3 }],
   },
   {
     name: 'seriesRead(17)',
@@ -151,11 +174,18 @@ const factories: readonly {
     args: [17, undefined],
   },
   {
-    name: "searchRead('a b&c', 2)",
-    read: () => searchRead('a b&c', 2),
+    name: "searchRead('a b&c', { library: 2 })",
+    read: () => searchRead('a b&c', { library: 2 }),
     address: '/api/library/search?q=a%20b%26c&library=2',
     client: 'search',
-    args: ['a b&c', 2],
+    args: ['a b&c', { library: 2 }],
+  },
+  {
+    name: "searchRead('a b&c', { group: 3 })",
+    read: () => searchRead('a b&c', { group: 3 }),
+    address: '/api/library/search?q=a%20b%26c&group=3',
+    client: 'search',
+    args: ['a b&c', { group: 3 }],
   },
   {
     name: "searchRead('a', undefined)",
@@ -254,9 +284,33 @@ describe('the Library view’s reads', () => {
         ReturnType<typeof library.oneSeries>
       >),
     )
-    await readSet([seriesRead(17, 2), seriesRead(17)])
-    expect(entryOf(seriesRead(17, 2))?.answer).toEqual({ from: 2 })
+    await readSet([seriesRead(17, { library: 2 }), seriesRead(17)])
+    expect(entryOf(seriesRead(17, { library: 2 }))?.answer).toEqual({
+      from: { library: 2 },
+    })
     expect(entryOf(seriesRead(17))?.answer).toEqual({ from: 'every' })
+  })
+
+  it('addresses a group’s grid and home lists, a series opened from it and a search within it', () => {
+    expect(libraryReads({ group: 3 }).map((r) => r.address)).toEqual([
+      '/api/library/series?group=3',
+      '/api/library/home?group=3',
+    ])
+    expect(seriesPageRead('12', new URLSearchParams('group=3'))?.address).toBe(
+      '/api/library/series/12?group=3',
+    )
+    expect(searchRead('x', { group: 3 }).address).toBe(
+      '/api/library/search?q=x&group=3',
+    )
+  })
+
+  it('asks nothing for a series page addressed under a group and a library at once', () => {
+    expect(
+      seriesPageRead('12', new URLSearchParams('group=3&library=4')),
+    ).toBeUndefined()
+    expect(
+      seriesPageRead('12', new URLSearchParams('library=4&group=3')),
+    ).toBeUndefined()
   })
 
   it('names the four views’ prefixes', () => {
@@ -314,7 +368,7 @@ describe('the Library view’s reads', () => {
   ] as const)(
     'applies a drawn grid and the split editions in one step on invalidateLibraryViews, %s answering first',
     async (first, second) => {
-      const grid = address<string>(gridRead(2).address)
+      const grid = address<string>(gridRead({ library: 2 }).address)
       const split: ReturnType<typeof deferred<Response>>[] = []
       vi.stubGlobal(
         'fetch',

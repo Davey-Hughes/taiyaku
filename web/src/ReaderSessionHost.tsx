@@ -32,7 +32,7 @@ import { readsSeriesUnder } from './browseModule'
 import { bottomChromeClearance } from './bars'
 import { ReaderFullscreen, useFullscreen } from './fullscreen'
 import { BOOK_READER_PATH, COMIC_READER_PATH, ReaderDrawn } from './keptPage'
-import { libraryParam, type WorkDetail } from './library'
+import { type Narrow, narrowParam, type WorkDetail } from './library'
 import type { ReaderMediaKind } from './nextVolume'
 import { type LoadFailure, ReaderFailureMessage } from './ReaderFailed'
 import { parseReaderTarget, type VolumeHandoff } from './reading'
@@ -48,7 +48,8 @@ export interface ReaderHostProps {
   onSeries: (series: WorkDetail['series']) => void
   putsSeriesUnder: boolean
   onDrawn: () => void
-  library?: number
+  /** The library or group the page beneath the reader is narrowed to. */
+  narrow?: Narrow
   staged?: boolean
   inputLocked?: boolean
   handoff?: VolumeHandoff
@@ -109,9 +110,10 @@ function ReaderSlots({
     'location' in navigator ? (navigator as { location: Location }) : undefined
   const onDrawn = useContext(ReaderDrawn)
   const address = beneathAddress(location.state)
-  const library = libraryParam(
-    new URLSearchParams(address && parsePath(address).search).get('library'),
+  const beneath = narrowParam(
+    new URLSearchParams(address && parsePath(address).search),
   )
+  const narrow = beneath === 'invalid' ? undefined : beneath
   const nextSlotId = useRef(2)
   const [lastEntryKey, setLastEntryKey] = useState(location.key)
   const [lastSearch, setLastSearch] = useState(location.search)
@@ -330,7 +332,7 @@ function ReaderSlots({
             },
         putsSeriesUnder: active.putsSeriesUnder,
         onDrawn: stage ? ignore : onDrawn,
-        library: library === 'invalid' ? undefined : library,
+        narrow,
         staged: stage !== undefined,
         inputLocked: locked,
         handoff: slot.handoff,

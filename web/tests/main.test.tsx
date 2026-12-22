@@ -73,7 +73,7 @@ it('mounts the ordinary Account error screen when its document preload fails', a
     can_stream: true,
     can_stamp: false,
   }
-  const status = { libraries: [], restricted: true }
+  const status = { libraries: [], arrangement: [], restricted: true }
   const requests = vi.fn(async (url: string) => {
     if (url === '/api/me') return Response.json(account)
     if (url === '/api/about') return Response.json(ABOUT)
@@ -109,6 +109,7 @@ it('mounts the ordinary Account error screen when its document preload fails', a
     catalogOrigin: location.origin,
     keys: [],
     sessions: [],
+    arrangement: { revision: 0, items: [] },
   })
   document.body.append(seed)
   try {

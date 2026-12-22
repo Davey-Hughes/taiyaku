@@ -1,15 +1,15 @@
-import type { Tile } from '../../src/library'
+import type { Narrow, Tile } from '../../src/library'
 import { SeriesGrid } from '../../src/SeriesGrid'
 import { useGridPanel } from '../../src/volumeTile'
 
 /** `SeriesGrid` with its books' panel state held beside it, as Library holds it. */
 export function GridWithPanel({
   tiles,
-  library,
+  narrow,
 }: {
   tiles: readonly Tile[]
-  library?: number
+  narrow?: Narrow
 }) {
-  const state = useGridPanel({ tiles, library })
-  return <SeriesGrid tiles={tiles} library={library} state={state} />
+  const state = useGridPanel({ tiles, narrow })
+  return <SeriesGrid tiles={tiles} narrow={narrow} state={state} />
 }

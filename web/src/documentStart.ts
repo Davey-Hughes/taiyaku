@@ -3,6 +3,7 @@ import { hydrateRoot, type Root } from 'react-dom/client'
 import { BrowserRouter } from 'react-router'
 import type { About } from './about'
 import type { ApiKey, Me, SessionRow } from './api'
+import type { Arrangement } from './arrangement'
 import type { Backup } from './backup'
 import type { Root as LibraryRoot } from './config'
 import type { Inbox } from './curation'
@@ -16,6 +17,7 @@ import type {
   Grid,
   HomeLists,
   LibraryStatus,
+  Narrow,
   SeriesDetail,
   WorkCard,
 } from './library'
@@ -25,6 +27,7 @@ import {
   BACKUPS,
   KEYS,
   LIBRARIES,
+  LIBRARY_ARRANGEMENT,
   LIBRARY_STATUS,
   libraryReads,
   OPEN_PROPOSALS,
@@ -59,6 +62,7 @@ interface DocumentCommon {
 interface LibraryDocument {
   page: 'library'
   library: number | null
+  group: number | null
   grid: Grid
   home: HomeLists
   titleOrder?: string[]
@@ -68,6 +72,7 @@ interface SeriesDocument {
   page: 'series'
   seriesId: number
   library: number | null
+  group: number | null
   series: { series: SeriesDetail; works: WorkCard[] }
 }
 
@@ -86,6 +91,8 @@ interface AccountDocument {
   page: 'account'
   keys: ApiKey[]
   sessions: SessionRow[]
+  /** What the page's Libraries section edits, so it draws with the page. */
+  arrangement: Arrangement
   catalogOrigin: string
 }
 
@@ -165,6 +172,38 @@ function isValidScanFeed(scans: unknown): boolean {
   )
 }
 
+function isId(value: unknown): boolean {
+  return Number.isSafeInteger(value) && (value as number) > 0
+}
+
+/**
+ * Whether a library or series seed names one narrowing at most, each an id
+ * or null: the API refuses `library` and `group` together, so the server
+ * never reads a page under both.
+ */
+function isNarrowing(start: { library: unknown; group: unknown }): boolean {
+  const { library, group } = start
+  return (
+    (library === null || isId(library)) &&
+    (group === null || isId(group)) &&
+    (library === null || group === null)
+  )
+}
+
+/** The narrowing a seed's reads were answered under, for their addresses. */
+function narrowOf(start: LibraryDocument | SeriesDocument): Narrow | undefined {
+  if (start.group !== null) return { group: start.group }
+  return start.library === null ? undefined : { library: start.library }
+}
+
+function isValidArrangement(arrangement: unknown): boolean {
+  return (
+    isRecord(arrangement) &&
+    Number.isSafeInteger(arrangement.revision) &&
+    Array.isArray(arrangement.items)
+  )
+}
+
 function isValidInbox(inbox: unknown): boolean {
   return (
     isRecord(inbox) && Array.isArray(inbox.proposals) && isRecord(inbox.counts)
@@ -188,13 +227,16 @@ export function isDocumentStart(
   }
   switch (start.page) {
     case 'library':
-      return hasPath(start.url, '/') && Boolean(start.grid && start.home)
+      return (
+        hasPath(start.url, '/') &&
+        isNarrowing(start) &&
+        Boolean(start.grid && start.home)
+      )
     case 'series':
       return (
         Number.isSafeInteger(start.seriesId) &&
         start.seriesId > 0 &&
-        (start.library === null ||
-          (Number.isSafeInteger(start.library) && start.library > 0)) &&
+        isNarrowing(start) &&
         hasPath(start.url, `/series/${start.seriesId}`) &&
         isRecord(start.series) &&
         isRecord(start.series.series) &&
@@ -218,6 +260,7 @@ export function isDocumentStart(
         hasPath(start.url, '/account') &&
         Array.isArray(start.keys) &&
         Array.isArray(start.sessions) &&
+        isValidArrangement(start.arrangement) &&
         typeof start.catalogOrigin === 'string'
       )
     case 'about':
@@ -283,20 +326,25 @@ export function documentAnswers(
   }
   switch (start.page) {
     case 'library': {
-      const [grid, home] = libraryReads(start.library ?? undefined)
+      const [grid, home] = libraryReads(narrowOf(start))
       return [...common, [grid, start.grid], [home, start.home]]
     }
     case 'series':
       return [
         ...common,
-        [seriesRead(start.seriesId, start.library ?? undefined), start.series],
+        [seriesRead(start.seriesId, narrowOf(start)), start.series],
       ]
     case 'workCuration':
       return [...common, [workCurationRead(start.slug), start.curation]]
     case 'proposals':
       return [...common, [OPEN_PROPOSALS, start.proposals]]
     case 'account':
-      return [...common, [KEYS, start.keys], [SESSIONS, start.sessions]]
+      return [
+        ...common,
+        [KEYS, start.keys],
+        [SESSIONS, start.sessions],
+        [LIBRARY_ARRANGEMENT, start.arrangement],
+      ]
     case 'about':
       return common
     case 'configLibraries':

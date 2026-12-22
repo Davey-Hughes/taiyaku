@@ -30,6 +30,7 @@ import { seriesCard } from './support/continueRow'
 import { mount } from './support/mount'
 import { serveFeed } from './support/scanFeed'
 import { watchFrames } from './support/steady'
+import { topLevel } from './support/arrangement'
 
 vi.mock('../src/library', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/library')>()),
@@ -43,6 +44,7 @@ vi.mock('../src/library', async (importOriginal) => ({
 /** One library, read. */
 const STATUS: LibraryStatus = {
   libraries: [{ id: 1, name: 'Volumes', scanned: true }],
+  arrangement: topLevel(1),
   restricted: false,
 }
 

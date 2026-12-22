@@ -7,7 +7,7 @@ import type { Me } from '../src/api'
 import { GateContext } from '../src/gate'
 import { connectUri, qrSvg } from '../src/qr'
 import { ABOUT } from './support/about'
-import { deferred, flush } from './support/async'
+import { deferred, flush, land } from './support/async'
 import { clipboardContext } from './support/clipboard'
 import { fields } from './support/fields'
 import { holdOf } from './support/held'
@@ -44,6 +44,15 @@ const server = (routes: Record<string, () => Response>) =>
       answer ? answer() : new Response(null, { status: 404 }),
     )
   })
+
+/**
+ * The Libraries section's reads, which a server answering every other read
+ * with `[]` answers unread: `[]` is no arrangement and no status.
+ */
+const librariesRead = (input: string) =>
+  input === '/api/me/library-arrangement' || input === '/api/library/status'
+
+const unread = () => new Response(null, { status: 404 })
 
 const settle = async () => {
   await act(async () => {
@@ -390,6 +399,7 @@ describe('Account', () => {
       ['SECTION', 'settings-section'],
       ['SECTION', 'settings-section'],
       ['SECTION', 'settings-section'],
+      ['SECTION', 'settings-section'],
     ])
     expect(host.querySelector('[role="dialog"]')).toBeNull()
     expect(buttonSaying(host, 'Close')).toBeUndefined()
@@ -518,6 +528,7 @@ describe('Account', () => {
         )?.textContent,
       ]),
     ).toEqual([
+      ['settings-section', 'Libraries'],
       ['settings-section', 'Password'],
       ['settings-section', 'API keys'],
       ['settings-section', 'Signed in'],
@@ -2197,6 +2208,7 @@ describe('Account', () => {
       ]),
     ).toEqual([
       ['H1', 'Account'],
+      ['H2', 'Libraries'],
       ['H2', 'Password'],
       ['H2', 'API keys'],
       ['H2', 'Signed in'],
@@ -3302,6 +3314,7 @@ describe('Account’s focus after a Revoke', () => {
           return Promise.resolve(new Response(null, { status: 204 }))
         }
         if (input === '/api/sessions') return Promise.resolve(json(listed))
+        if (librariesRead(input)) return Promise.resolve(unread())
         return Promise.resolve(json([]))
       }),
     )
@@ -3423,6 +3436,7 @@ describe('Account’s refusals of Create and Change password', () => {
           )
         if (asked === 'POST /api/keys') return answer(400, NEEDS_A_NAME)
         if (asked === 'PUT /api/password') return answer(403, null)
+        if (librariesRead(input)) return Promise.resolve(unread())
         return Promise.resolve(json([]))
       }),
     )
@@ -4108,11 +4122,18 @@ describe('Account’s reads', () => {
     ].map((title) => title.textContent)
 
   const NOTHING = JSON.stringify({ keys: false, sessions: false, body: [] })
-  const EVERYTHING = JSON.stringify({
-    keys: true,
-    sessions: true,
-    body: ['Password', 'API keys', 'Signed in'],
-  })
+  /** Both lists drawn: the page heads its sections with Libraries, the panel does not. */
+  const everything = (placement: 'page' | 'panel') =>
+    JSON.stringify({
+      keys: true,
+      sessions: true,
+      body: [
+        ...(placement === 'page' ? ['Libraries'] : []),
+        'Password',
+        'API keys',
+        'Signed in',
+      ],
+    })
 
   for (const placement of ['page', 'panel'] as const) {
     for (const first of ['keys', 'sessions'] as const) {
@@ -4129,7 +4150,7 @@ describe('Account’s reads', () => {
           held[first === 'keys' ? 'sessions' : 'keys'].resolve()
         })
         drawn.stop()
-        expect([...drawn.seen]).toEqual([NOTHING, EVERYTHING])
+        expect([...drawn.seen]).toEqual([NOTHING, everything(placement)])
       })
     }
   }
@@ -4154,7 +4175,7 @@ describe('Account’s reads', () => {
       held.keys.resolve()
       held.sessions.resolve()
     })
-    expect(lists(host)).toBe(EVERYTHING)
+    expect(lists(host)).toBe(everything('page'))
     expect(parts()).not.toContain('Loading…')
   })
 
@@ -4200,7 +4221,7 @@ describe('Account’s reads', () => {
     held.fetch.mockImplementation(() => new Promise<Response>(() => {}))
 
     rerender(<Account visible onClose={noop} onSignedOut={noop} />)
-    expect(lists(host)).toBe(EVERYTHING)
+    expect(lists(host)).toBe(everything('panel'))
     await settle()
     expect(
       held.fetch.mock.calls.slice(asked).map(([address]) => address),
@@ -4252,6 +4273,149 @@ describe('Account’s reads', () => {
   /** The catalog's address, the page's first row under API keys. */
   const afterOpdsLine = (host: HTMLElement) =>
     host.querySelector('.account .catalog-address')
+})
+
+/**
+ * **Account → Libraries is every account's**: an administrator's and a
+ * restricted account's alike (the spec's anti-goals: editing kept to
+ * administrators is a failure), and it is the page's alone, since arranging
+ * the sidebar is not a reading action.
+ */
+describe('Account’s Libraries section', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  const ARRANGEMENT = {
+    revision: 2,
+    items: [
+      { kind: 'group', id: 1, name: 'Manga', libraries: [11] },
+      { kind: 'library', id: 12 },
+    ],
+  }
+
+  const answering = (restricted: boolean) =>
+    server({
+      '/api/keys': () => json([]),
+      '/api/sessions': () => json([]),
+      '/api/about': () => json(ABOUT),
+      '/api/me/library-arrangement': () => json(ARRANGEMENT),
+      '/api/library/status': () =>
+        json({
+          libraries: [
+            { id: 11, name: 'Volumes', scanned: true },
+            { id: 12, name: 'Raw', scanned: true },
+          ],
+          arrangement: ARRANGEMENT.items,
+          restricted,
+        }),
+    })
+
+  const who = (admin: boolean): Me => ({
+    user_id: admin ? 1 : 2,
+    admin,
+    can_download: true,
+    can_stream: true,
+    can_stamp: false,
+  })
+
+  /** Each section's heading, in order, under `root`. */
+  const titles = (root: ParentNode) =>
+    [...root.querySelectorAll('.settings-section-title')].map((title) => [
+      title.tagName,
+      title.textContent,
+    ])
+
+  const handles = (root: ParentNode) =>
+    [...root.querySelectorAll('button[aria-label^="Move "]')].map((one) =>
+      one.getAttribute('aria-label'),
+    )
+
+  it.each([
+    ['an administrator', true],
+    ['a restricted account', false],
+  ])(
+    'draws Libraries first on the page, above Password, for %s',
+    async (_, admin) => {
+      vi.stubGlobal('fetch', answering(!admin))
+      const host = mount(
+        <GateContext value={{ who: who(admin), signOut: noop }}>
+          <Account placement="page" onSignedOut={noop} />
+        </GateContext>,
+      )
+      await land()
+      const screen = pageScreen(host)
+      expect(titles(screen)).toEqual([
+        ['H2', 'Libraries'],
+        ['H2', 'Password'],
+        ['H2', 'API keys'],
+        ['H2', 'Signed in'],
+      ])
+      expect(handles(section(screen, 'Libraries'))).toEqual([
+        'Move Manga',
+        'Move Volumes',
+        'Move Raw',
+      ])
+    },
+  )
+
+  it('draws Libraries with the page’s other sections, once its arrangement lands too', async () => {
+    const arrangement = deferred<void>()
+    const fetch = answering(false)
+    const answers = fetch.getMockImplementation()
+    fetch.mockImplementation((input: string, init?: RequestInit) =>
+      input === '/api/me/library-arrangement'
+        ? arrangement.promise.then(() => json(ARRANGEMENT))
+        : (answers?.(input, init) ?? Promise.reject(new Error('no server'))),
+    )
+    vi.stubGlobal('fetch', fetch)
+    const host = mount(<Account placement="page" onSignedOut={noop} />)
+    await land()
+    const screen = pageScreen(host)
+    const drawn = watchDrawn(() => JSON.stringify(titles(screen)))
+    await flush(() => arrangement.resolve())
+    await land()
+    drawn.stop()
+    expect([...drawn.seen].map((seen) => JSON.parse(seen))).toEqual([
+      [],
+      [
+        ['H2', 'Libraries'],
+        ['H2', 'Password'],
+        ['H2', 'API keys'],
+        ['H2', 'Signed in'],
+      ],
+    ])
+    // The page and its section ask for each address once between them.
+    const asked = fetch.mock.calls.map(([address]) => address)
+    for (const address of [
+      '/api/me/library-arrangement',
+      '/api/library/status',
+    ])
+      expect(
+        asked.filter((one) => one === address),
+        address,
+      ).toHaveLength(1)
+  })
+
+  it('draws no Libraries section in the reader’s panel, and reads no arrangement for it', async () => {
+    const fetch = answering(false)
+    vi.stubGlobal('fetch', fetch)
+    const host = mount(
+      <GateContext value={{ who: who(true), signOut: noop }}>
+        <Account visible onClose={noop} onSignedOut={noop} />
+      </GateContext>,
+    )
+    await land()
+    const panel = host.querySelector('[role="dialog"]')
+    if (panel === null) throw new Error('no panel drawn')
+    expect(
+      [...panel.querySelectorAll('h3')].map((heading) => heading.textContent),
+    ).toEqual(['Password', 'API keys', 'Signed in'])
+    expect(handles(panel)).toEqual([])
+    expect(fetch.mock.calls.map(([address]) => address)).not.toContain(
+      '/api/me/library-arrangement',
+    )
+  })
 })
 
 /**

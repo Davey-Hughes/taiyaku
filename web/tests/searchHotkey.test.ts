@@ -13,6 +13,7 @@ import {
   type Rect,
   searchScopeOf,
 } from '../src/searchHotkey'
+import { topLevel } from './support/arrangement'
 
 function keyEvent(
   over: Partial<
@@ -48,6 +49,13 @@ const STATUS: LibraryStatus = {
   libraries: [
     { id: 1, name: 'Manga', scanned: true },
     { id: 2, name: 'Books', scanned: true },
+  ],
+  // Group 8 is empty, and library 9, group 9's only one, is not listed.
+  arrangement: [
+    { kind: 'group', id: 7, name: 'Shelves', libraries: [2] },
+    { kind: 'group', id: 8, name: 'Empty', libraries: [] },
+    { kind: 'group', id: 9, name: 'Hidden', libraries: [9] },
+    ...topLevel(1),
   ],
   restricted: false,
 }
@@ -359,26 +367,49 @@ describe('searchScopeOf', () => {
   it('is unoffered when status is missing, empty, invalid, or unknown', () => {
     expect(searchScopeOf('', undefined).offered).toBe(false)
     expect(
-      searchScopeOf('', { libraries: [], restricted: false }).offered,
+      searchScopeOf('', { libraries: [], arrangement: [], restricted: false })
+        .offered,
     ).toBe(false)
     expect(searchScopeOf('?library=999', STATUS).offered).toBe(false)
     expect(searchScopeOf('?library=abc', STATUS).offered).toBe(false)
   })
 
+  it.each([
+    ['is not listed', '?group=999'],
+    ['is no id', '?group=abc'],
+    ['is empty', '?group=8'],
+    ['holds no library the account sees', '?group=9'],
+    ['comes with a library', '?group=7&library=2'],
+  ])('is unoffered for a group that %s', (_why, search) => {
+    expect(searchScopeOf(search, STATUS)).toEqual({
+      offered: false,
+      narrow: undefined,
+      placeholder: 'Search every library',
+    })
+  })
+
+  it('scopes to the named group', () => {
+    expect(searchScopeOf('?group=7&q=yotsuba', STATUS)).toEqual({
+      offered: true,
+      narrow: { group: 7 },
+      placeholder: 'Search Shelves',
+    })
+  })
+
   it('scopes to every library or the named library when valid', () => {
     expect(searchScopeOf('', STATUS)).toEqual({
       offered: true,
-      library: undefined,
+      narrow: undefined,
       placeholder: 'Search every library',
     })
     expect(searchScopeOf('?library=1&q=yotsuba', STATUS)).toEqual({
       offered: true,
-      library: 1,
+      narrow: { library: 1 },
       placeholder: 'Search Manga',
     })
     expect(searchScopeOf('?library=2', STATUS)).toEqual({
       offered: true,
-      library: 2,
+      narrow: { library: 2 },
       placeholder: 'Search Books',
     })
   })
@@ -387,8 +418,13 @@ describe('searchScopeOf', () => {
 describe('librarySearchUrl', () => {
   it('builds /?q= preserving library scope when present', () => {
     expect(librarySearchUrl('foo bar', undefined)).toBe('/?q=foo+bar')
-    expect(librarySearchUrl('foo', 2)).toBe('/?library=2&q=foo')
-    expect(librarySearchUrl('', 2)).toBe('/?library=2')
+    expect(librarySearchUrl('foo', { library: 2 })).toBe('/?library=2&q=foo')
+    expect(librarySearchUrl('', { library: 2 })).toBe('/?library=2')
     expect(librarySearchUrl('', undefined)).toBe('/')
+  })
+
+  it('preserves a group scope when present', () => {
+    expect(librarySearchUrl('a&b c', { group: 7 })).toBe('/?group=7&q=a%26b+c')
+    expect(librarySearchUrl('', { group: 7 })).toBe('/?group=7')
   })
 })

@@ -264,7 +264,7 @@ interface ProbeProps {
   activeEditionKey?: string
   staged?: boolean
   disabled?: boolean
-  library?: number
+  narrow?: library.Narrow
   kind?: ReaderMediaKind
   onConfirm: (
     direction: VolumeBoundaryDirection,
@@ -283,7 +283,7 @@ function Probe(props: ProbeProps) {
     activeEditionKey: props.activeEditionKey ?? 'raw',
     staged: props.staged ?? false,
     disabled: props.disabled ?? false,
-    library: props.library,
+    narrow: props.narrow,
     onConfirm: props.onConfirm,
   })
   return null
@@ -421,8 +421,24 @@ describe('useVolumeBoundary', () => {
   })
 
   it('asks for the series under the library it was opened from', async () => {
-    await ready({ library: 3 })
-    expect(library.oneSeries).toHaveBeenCalledWith(7, 3)
+    await ready({ narrow: { library: 3 } })
+    expect(library.oneSeries).toHaveBeenCalledWith(7, { library: 3 })
+  })
+
+  it('asks once, and stays armed, when the same narrowing comes again as a new object', async () => {
+    vi.mocked(library.oneSeries).mockResolvedValue(answer([V1, V2]))
+    const detail = detailOf(V1)
+    const onConfirm = vi.fn()
+    mount(<Probe detail={detail} narrow={{ group: 3 }} onConfirm={onConfirm} />)
+    await flush()
+    act(() => live().attempt('next', 'click'))
+    expect(live().bannerState.kind).toBe('armed-next')
+    rerender(
+      <Probe detail={detail} narrow={{ group: 3 }} onConfirm={onConfirm} />,
+    )
+    await flush()
+    expect(live().bannerState.kind).toBe('armed-next')
+    expect(vi.mocked(library.oneSeries).mock.calls).toEqual([[7, { group: 3 }]])
   })
 
   it('reads no series while staged', async () => {
@@ -462,8 +478,12 @@ describe('useVolumeBoundary', () => {
       .mockResolvedValueOnce(answer([V1]))
     const detail = detailOf(V1)
     const onConfirm = vi.fn()
-    mount(<Probe detail={detail} library={3} onConfirm={onConfirm} />)
-    rerender(<Probe detail={detail} library={4} onConfirm={onConfirm} />)
+    mount(
+      <Probe detail={detail} narrow={{ library: 3 }} onConfirm={onConfirm} />,
+    )
+    rerender(
+      <Probe detail={detail} narrow={{ library: 4 }} onConfirm={onConfirm} />,
+    )
     await flush(() => old.resolve(answer([V1, V2])))
     act(() => live().attempt('next', 'click'))
     expect(live().bannerState).toEqual({

@@ -48,6 +48,7 @@ import { forgetPositionSaves } from './positionSaves'
 import { emptyReads } from './reads'
 import { resetScanFeed } from './scanFeed'
 import { forgetScroll } from './scrollKeeper'
+import { forgetArrangementSaves } from './useArrangementSaves'
 import { forgetNotesWrites } from './useBookNotes'
 
 export interface GateProps {
@@ -99,7 +100,8 @@ export function Gate({ children, initialAccount }: GateProps) {
 
   // The one sign-out path, a 401's included: emptied here, so an answer still
   // in flight for the account signing out is dropped when it lands, and a
-  // book's notes write it left queued never goes under the next account.
+  // book's notes write or an arrangement's save it left queued never goes
+  // under the next account.
   const signOut = useCallback(() => {
     cancelBookHover()
     leaveBookPreload()
@@ -108,6 +110,7 @@ export function Gate({ children, initialAccount }: GateProps) {
     forgetScroll()
     forgetBack()
     forgetNotesWrites()
+    forgetArrangementSaves()
     forgetPositionSaves()
     setWho(null)
   }, [])

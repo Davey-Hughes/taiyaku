@@ -57,6 +57,7 @@ import {
   WAIT_DRAWN_AFTER_MS,
   watchDrawn,
 } from './support/wait'
+import { topLevel } from './support/arrangement'
 
 vi.mock('../src/library', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/library')>()),
@@ -129,6 +130,7 @@ const work = (over: Partial<library.WorkCard> = {}): library.WorkCard => ({
 
 const defaultStatus: LibraryStatus = {
   libraries: [{ id: 1, name: 'Manga', scanned: true }],
+  arrangement: topLevel(1),
   restricted: false,
 }
 
@@ -138,8 +140,34 @@ const twoLibraries: LibraryStatus = {
     { id: 1, name: 'Manga', scanned: true },
     { id: 2, name: 'Comics', scanned: true },
   ],
+  arrangement: topLevel(1, 2),
   restricted: false,
 }
+
+/**
+ * Libraries 1 to 3, the first two in group 7, Manga, and group 8, whose one
+ * library the status does not list: the status keeps such a group, which the
+ * sidebar leaves out. `scanned` is each library's in turn, read where unsaid.
+ */
+const grouped = (...scanned: boolean[]): LibraryStatus => ({
+  libraries: ['Weekly', 'Monthly', 'Comics'].map((name, i) => ({
+    id: i + 1,
+    name,
+    scanned: scanned[i] ?? true,
+  })),
+  arrangement: [
+    { kind: 'group', id: 7, name: 'Manga', libraries: [1, 2] },
+    { kind: 'group', id: 8, name: 'Hidden', libraries: [4] },
+    { kind: 'library', id: 3 },
+  ],
+  restricted: false,
+})
+
+/** What "No such group" says, its heading and its line. */
+const noSuchGroup = [
+  'No such group',
+  'There is no group here to show: it may have been deleted, or this account may not see any of its libraries.',
+]
 
 /**
  * Mount at `path` and let the two reads settle. A library's page is
@@ -461,6 +489,41 @@ describe('the library screen', () => {
     ])
   })
 
+  it('reads a group’s grid and home lists at its page, and links each tile to its series as the group holds it', async () => {
+    vi.mocked(library.grid).mockClear()
+    vi.mocked(library.home).mockClear()
+    vi.mocked(library.grid).mockResolvedValue({
+      series: [
+        series({ id: 1, title: 'One' }),
+        series({ id: 2, title: 'Two' }),
+      ],
+      unfiled: [],
+    })
+    const host = await showAt('/?group=7', grouped())
+    expect(vi.mocked(library.grid).mock.calls).toEqual([
+      [{ group: 7 }, expect.any(Function)],
+    ])
+    expect(vi.mocked(library.home).mock.calls).toEqual([
+      [{ group: 7 }, expect.any(Function)],
+    ])
+    const links = [...host.querySelectorAll('a[href^="/series/"]')]
+    expect(links.map((a) => a.getAttribute('href'))).toEqual([
+      '/series/1?group=7',
+      '/series/2?group=7',
+    ])
+  })
+
+  it.each(['/?group=7&library=4', '/?library=4&group=7'])(
+    'asks nothing at %s, which names a group and a library at once',
+    async (path) => {
+      vi.mocked(library.grid).mockClear()
+      vi.mocked(library.home).mockClear()
+      await showAt(path, twoLibraries)
+      expect(vi.mocked(library.grid)).not.toHaveBeenCalled()
+      expect(vi.mocked(library.home)).not.toHaveBeenCalled()
+    },
+  )
+
   it('marks how many volumes of a series are aligned', async () => {
     // `aligned` distinct from `works`, `editions` and `unread` — the default
     // fixture's `works: 3, editions: 3, unread: 3` would all equal `aligned`
@@ -740,14 +803,22 @@ describe('the library screen', () => {
   })
 
   it('a server with no library is told so, rather than shown an empty grid', async () => {
-    const host = await show(undefined, { libraries: [], restricted: false })
+    const host = await show(undefined, {
+      libraries: [],
+      arrangement: [],
+      restricted: false,
+    })
     expect(host.textContent).toContain('No library yet')
     expect(host.textContent).toContain('Configuration → Libraries')
     expect(host.textContent).not.toContain('No library shared')
   })
 
   it('an account granted no library is told none is shared, not that the server has none', async () => {
-    const host = await show(undefined, { libraries: [], restricted: true })
+    const host = await show(undefined, {
+      libraries: [],
+      arrangement: [],
+      restricted: true,
+    })
     expect(host.querySelector('.empty h2')?.textContent).toBe(
       'No library shared',
     )
@@ -758,6 +829,7 @@ describe('the library screen', () => {
   it('an account granted a library not yet read is told it is not read yet', async () => {
     const host = await show(undefined, {
       libraries: [{ id: 1, name: 'Manga', scanned: false }],
+      arrangement: topLevel(1),
       restricted: true,
     })
     expect(host.querySelector('.empty h2')?.textContent).toBe('Not read yet')
@@ -769,6 +841,7 @@ describe('the library screen', () => {
         { id: 1, name: 'Manga', scanned: true },
         { id: 2, name: 'Comics', scanned: false },
       ],
+      arrangement: topLevel(1, 2),
       restricted: false,
     }
     const comics = await showAt('/?library=2', status)
@@ -783,11 +856,13 @@ describe('the library screen', () => {
         { id: 1, name: 'Manga', scanned: false },
         { id: 2, name: 'Comics', scanned: true },
       ],
+      arrangement: topLevel(1, 2),
       restricted: false,
     })
     expect(said(one)).toEqual(nothingToRead)
     const none = await show(undefined, {
       libraries: [{ id: 1, name: 'Manga', scanned: false }],
+      arrangement: topLevel(1),
       restricted: false,
     })
     expect(said(none)[0]).toBe('Not read yet')
@@ -796,14 +871,63 @@ describe('the library screen', () => {
   it('a library the status does not list is said to be no library here', async () => {
     const host = await showAt('/?library=7', {
       libraries: [{ id: 1, name: 'Manga', scanned: true }],
+      arrangement: topLevel(1),
       restricted: false,
     })
     expect(host.textContent).toContain('No such library')
   })
 
+  it.each<[string, LibraryStatus]>([
+    ['/?group=99', grouped()],
+    ['/?group=8', grouped()],
+    ['/?group=abc', grouped()],
+    [
+      '/?group=7',
+      { libraries: [], arrangement: grouped().arrangement, restricted: false },
+    ],
+  ])(
+    'a group’s page at %s, which the sidebar draws no group for, says there is no such group and offers no search',
+    async (path, status) => {
+      vi.mocked(library.grid).mockResolvedValue({ series: [], unfiled: [] })
+      const host = await showAt(path, status)
+      expect(said(host)).toEqual(noSuchGroup)
+      expect(host.querySelector('input[type="search"]')).toBeNull()
+    },
+  )
+
+  // The API refuses the two keys together, and the page says what it says of
+  // any address that names no library.
+  it.each(['/?group=7&library=1', '/?library=1&group=7'])(
+    'names a group and a library at once at %s, and says there is no such library',
+    async (path) => {
+      const host = await showAt(path, grouped())
+      expect(said(host)[0]).toBe('No such library')
+      expect(host.querySelector('input[type="search"]')).toBeNull()
+    },
+  )
+
+  it('a group’s page for an account granted no library says none is shared', async () => {
+    const host = await showAt('/?group=7', {
+      libraries: [],
+      arrangement: grouped().arrangement,
+      restricted: true,
+    })
+    expect(said(host)[0]).toBe('No library shared')
+  })
+
+  it('a group’s page asks whether any of its own libraries has been read', async () => {
+    // Library 1 unread and 2 read: the group is read, whichever comes first.
+    const read = await showAt('/?group=7', grouped(false, true, false))
+    expect(said(read)).toEqual(nothingToRead)
+    // Library 3 read, outside the group: the group is still unread.
+    const unread = await showAt('/?group=7', grouped(false, false, true))
+    expect(said(unread)[0]).toBe('Not read yet')
+  })
+
   it('a library page for an account granted no library says none is shared', async () => {
     const host = await showAt('/?library=7', {
       libraries: [],
+      arrangement: [],
       restricted: true,
     })
     expect(host.querySelector('.empty h2')?.textContent).toBe(
@@ -815,11 +939,13 @@ describe('the library screen', () => {
   it('a library page is no library here on a server with none, or for an account granted another', async () => {
     const none = await showAt('/?library=7', {
       libraries: [],
+      arrangement: [],
       restricted: false,
     })
     expect(none.querySelector('.empty h2')?.textContent).toBe('No such library')
     const another = await showAt('/?library=7', {
       libraries: [{ id: 1, name: 'Manga', scanned: true }],
+      arrangement: topLevel(1),
       restricted: true,
     })
     expect(another.querySelector('.empty h2')?.textContent).toBe(
@@ -830,11 +956,13 @@ describe('the library screen', () => {
   it('a library page for an account granted that library asks whether it has been read', async () => {
     const read = await showAt('/?library=1', {
       libraries: [{ id: 1, name: 'Manga', scanned: true }],
+      arrangement: topLevel(1),
       restricted: true,
     })
     expect(said(read)).toEqual(nothingToRead)
     const unread = await showAt('/?library=1', {
       libraries: [{ id: 1, name: 'Manga', scanned: false }],
+      arrangement: topLevel(1),
       restricted: true,
     })
     expect(said(unread)[0]).toBe('Not read yet')
@@ -853,6 +981,7 @@ describe('the library screen', () => {
         { id: 2, name: 'Comics', scanned: false },
         { id: 1, name: 'Manga', scanned: true },
       ],
+      arrangement: topLevel(2, 1),
       restricted: false,
     }
     expect(said(await showAt('/?library=1', status))).toEqual(nothingToRead)
@@ -881,6 +1010,7 @@ describe('the library screen', () => {
     /** Manga, library 1, read or not. */
     const manga = (scanned: boolean): LibraryStatus => ({
       libraries: [{ id: 1, name: 'Manga', scanned }],
+      arrangement: topLevel(1),
       restricted: false,
     })
 
@@ -959,6 +1089,18 @@ describe('the library screen', () => {
       expect(said(host)).toEqual([
         'Scanning',
         'Reading files · 120 of 2,097 · directory 1 of 1',
+      ])
+    })
+
+    it('a group’s empty view says Scanning only while a scan holds one of the group’s libraries', async () => {
+      const feed = serveFeed(adminFeed(3))
+      const host = await shownAt('/?group=7', grouped())
+      const outside = said(host)
+      feed.answer(adminFeed(2))
+      await clock(5000)
+      expect([outside, said(host)]).toEqual([
+        nothingToRead,
+        ['Scanning', 'Reading files · 120 of 2,097 · directory 1 of 1'],
       ])
     })
 
@@ -1059,6 +1201,7 @@ describe('the library screen', () => {
           { id: 1, name: 'Manga', scanned: false },
           { id: 2, name: 'Comics', scanned: true },
         ],
+        arrangement: topLevel(1, 2),
         restricted: false,
       }
       const own = await shownAt('/?library=1', status)
@@ -1394,6 +1537,18 @@ describe('the library screen', () => {
         expect(lineOf(own)).not.toMatch(/\d/)
       })
 
+      it('the scan line on a group’s page shows only for a library the group holds', async () => {
+        const feed = serveFeed(adminFeed(3))
+        const host = await shownAt('/?group=7', grouped())
+        expect(cards(host)).toEqual(['/series/1?group=7'])
+        expect(lineOf(host)).toBeUndefined()
+        feed.answer({ ended: 0, libraries: [{ id: 2, step: 'hashing' }] })
+        await clock(1000)
+        expect(lineOf(host)).toBe(
+          'A scan is running: Hashing. More series appear as they are read.',
+        )
+      })
+
       it('a search drawing hits says a scan is running too', async () => {
         vi.mocked(library.search).mockResolvedValue({
           series: [beta],
@@ -1504,13 +1659,18 @@ describe('the library screen', () => {
     ])(
       'the view at $path, saying $before before library 7 was made, says Scanning within one poll of the feed listing it (O322)',
       async ({ path, restricted, before, scanning, step }) => {
-        const status = serveStatus({ libraries: [], restricted })
+        const status = serveStatus({
+          libraries: [],
+          arrangement: [],
+          restricted,
+        })
         const feed = serveFeed({ ended: 0, libraries: [] })
         const host = await shownFromStore(path)
         expect(said(host)[0]).toBe(before)
 
         status.answer({
           libraries: [{ id: 7, name: 'Manga', scanned: false }],
+          arrangement: topLevel(7),
           restricted,
         })
         feed.answer(scanning)
@@ -1555,6 +1715,7 @@ describe('the library screen', () => {
           { id: 1, name: 'Manga', scanned: false },
           { id: 11, name: 'Magazines', scanned: false },
         ],
+        arrangement: topLevel(1, 11),
         restricted: false,
       })
       feed.answer({
@@ -1582,14 +1743,15 @@ describe('the library screen', () => {
   it('asks the server for the library in the URL, for the grid and for home', async () => {
     await showAt('/?library=4', {
       libraries: [{ id: 4, name: 'Manga', scanned: true }],
+      arrangement: topLevel(4),
       restricted: false,
     })
     expect(vi.mocked(library.grid)).toHaveBeenLastCalledWith(
-      4,
+      { library: 4 },
       expect.any(Function),
     )
     expect(vi.mocked(library.home)).toHaveBeenLastCalledWith(
-      4,
+      { library: 4 },
       expect.any(Function),
     )
   })
@@ -1598,9 +1760,17 @@ describe('the library screen', () => {
     document.title = 'stale'
     const host = await showAt('/?library=4', {
       libraries: [{ id: 4, name: 'Manga', scanned: true }],
+      arrangement: topLevel(4),
       restricted: false,
     })
     expect(document.title).toContain('Manga')
+    expect(host.querySelector('h1')?.textContent).toBe('Manga')
+  })
+
+  it('titles a group’s page with the group', async () => {
+    document.title = 'stale'
+    const host = await showAt('/?group=7', grouped())
+    expect(document.title).toBe('Manga — taiyaku')
     expect(host.querySelector('h1')?.textContent).toBe('Manga')
   })
 
@@ -1955,13 +2125,15 @@ describe('the library screen', () => {
     })
 
     it('draws a library kept in this tab at once on a switch back to it, and reads it again', async () => {
-      vi.mocked(library.grid).mockImplementation(async (id) =>
-        id === 1
+      vi.mocked(library.grid).mockImplementation(async (narrow) =>
+        library.sameNarrow(narrow, { library: 1 })
           ? oneGrid
           : { series: [series({ id: 3, title: 'Three' })], unfiled: [] },
       )
-      vi.mocked(library.home).mockImplementation(async (id) =>
-        id === 1 ? oneHome : { continuing: [], added: [], read: [] },
+      vi.mocked(library.home).mockImplementation(async (narrow) =>
+        library.sameNarrow(narrow, { library: 1 })
+          ? oneHome
+          : { continuing: [], added: [], read: [] },
       )
       let host!: HTMLElement
       await act(async () => {
@@ -1997,10 +2169,10 @@ describe('the library screen', () => {
       await flush()
       expect(drawn(host)).toBe(oneDrawn)
       expect(vi.mocked(library.grid).mock.calls).toEqual([
-        [1, expect.any(Function)],
+        [{ library: 1 }, expect.any(Function)],
       ])
       expect(vi.mocked(library.home).mock.calls).toEqual([
-        [1, expect.any(Function)],
+        [{ library: 1 }, expect.any(Function)],
       ])
     })
 
@@ -2308,11 +2480,11 @@ describe('the library screen', () => {
       const host = await at('/?library=1')
       expect(host.querySelector('h1')?.textContent).toBe('Manga')
       expect(vi.mocked(library.grid)).toHaveBeenLastCalledWith(
-        1,
+        { library: 1 },
         expect.any(Function),
       )
       expect(vi.mocked(library.home)).toHaveBeenLastCalledWith(
-        1,
+        { library: 1 },
         expect.any(Function),
       )
       expect(marked(host)).toEqual(['/?library=1'])
@@ -3378,6 +3550,13 @@ describe('the Continue row’s panel — O417', () => {
     vi.mocked(metadata.patchWork).mockReset()
   })
 
+  /** The address the page is drawn at, and the status it is drawn under. */
+  interface Place {
+    path: string
+    status: LibraryStatus
+  }
+  const everyLibrary: Place = { path: '/', status: defaultStatus }
+
   /**
    * The home page with `panel` set, under a router that draws the reader's
    * address as a page of its own, so a link followed leaves the row. In
@@ -3389,13 +3568,14 @@ describe('the Continue row’s panel — O417', () => {
     panel: BrowsePrefs['panel'],
     me?: Me,
     after?: React.ReactNode,
+    { path, status }: Place = everyLibrary,
   ) => (
     <GateContext
       value={me === undefined ? undefined : { who: me, signOut: () => {} }}
     >
       <BrowsePrefsContext value={{ ...browseModule.defaults, panel }}>
-        <MemoryRouter initialEntries={['/']}>
-          <StatusContext.Provider value={defaultStatus}>
+        <MemoryRouter initialEntries={[path]}>
+          <StatusContext.Provider value={status}>
             <div className="library">
               <main>
                 <Routes>
@@ -3418,10 +3598,11 @@ describe('the Continue row’s panel — O417', () => {
     panel: BrowsePrefs['panel'],
     me?: Me,
     after?: React.ReactNode,
+    place?: Place,
   ) => {
     let host!: HTMLElement
     await act(async () => {
-      host = mount(rowTree(panel, me, after))
+      host = mount(rowTree(panel, me, after, place))
     })
     await land()
     if (host.querySelector('section.continue') === null) {
@@ -4309,6 +4490,31 @@ describe('the Continue row’s panel — O417', () => {
         expect(host.querySelector('.select-row')).toBeNull()
         await hoverOn(need(lampTile(host).querySelector('a'), 'book link'))
         expect(panelsDrawn(host)).toContain('Lamp Alone')
+      },
+    )
+
+    // The panels' `page` is the page's address: a narrowing is a new object at
+    // each render, which compared by identity is a move to another page at
+    // every render.
+    it.each(['Continue', 'Lamp Alone'])(
+      'keeps the %s panel open on a group’s page across a render of the page',
+      async (open) => {
+        const place = { path: '/?group=7', status: grouped() }
+        const host = await row('button', undefined, undefined, place)
+        const i = open === 'Continue' ? iOf(cards(host)[2]) : lampI(host)
+        await flush(() => {
+          i.click()
+        })
+        await land()
+        const before = panelsDrawn(host)
+        rerender(
+          rowTree('button', undefined, undefined, {
+            ...place,
+            status: grouped(),
+          }),
+        )
+        await land()
+        expect([before, panelsDrawn(host)]).toEqual([[open], [open]])
       },
     )
 
@@ -5651,11 +5857,21 @@ describe('the search bar — spec §2', () => {
     expect(box?.value).toBe('')
   })
 
+  it('searches within the group a typed search is made at', async () => {
+    const host = await viewAt('/?group=7', grouped())
+    await type(host, '花嫁')
+    expect(vi.mocked(library.search).mock.calls).toEqual([
+      ['花嫁', { group: 7 }],
+    ])
+  })
+
   it('searches the library in the URL on arrival', async () => {
     await viewAt('/?q=Series&library=2')
     // Every call, not the last: one search, narrowed, and none before it of
     // another scope.
-    expect(vi.mocked(library.search).mock.calls).toEqual([['Series', 2]])
+    expect(vi.mocked(library.search).mock.calls).toEqual([
+      ['Series', { library: 2 }],
+    ])
   })
 
   it('links a hit to its series as the library searched holds it, and a hit of every library to the whole series — spec §3.6', async () => {
@@ -5671,12 +5887,16 @@ describe('the search bar — spec §2', () => {
 
   it('searches a link’s library once, when the status lands after the search has gone', async () => {
     const host = await viewAt('/?q=Series&library=2', 'in flight')
-    expect(vi.mocked(library.search).mock.calls).toEqual([['Series', 2]])
+    expect(vi.mocked(library.search).mock.calls).toEqual([
+      ['Series', { library: 2 }],
+    ])
     await act(async () => {
       rerender(tree('/?q=Series&library=2', twoLibraries))
     })
     await settle()
-    expect(vi.mocked(library.search).mock.calls).toEqual([['Series', 2]])
+    expect(vi.mocked(library.search).mock.calls).toEqual([
+      ['Series', { library: 2 }],
+    ])
     expect(urlOf(host)).toEqual({ q: 'Series', library: '2' })
   })
 
@@ -5684,7 +5904,9 @@ describe('the search bar — spec §2', () => {
     const host = await viewAt('/?q=Ser&library=2')
     await type(host, 'Series')
     expect(urlOf(host)).toEqual({ q: 'Series', library: '2' })
-    expect(vi.mocked(library.search)).toHaveBeenLastCalledWith('Series', 2)
+    expect(vi.mocked(library.search)).toHaveBeenLastCalledWith('Series', {
+      library: 2,
+    })
   })
 
   it('keeps its tab’s name while the box is typed in — O173', async () => {
@@ -5725,8 +5947,10 @@ describe('the search bar — spec §2', () => {
 
   for (const [path, status, placeholder, scope] of [
     ['/', twoLibraries, 'Search every library', undefined],
-    ['/?library=2', twoLibraries, 'Search Comics', 2],
-    ['/?library=2', 'in flight', 'Search this library', 2],
+    ['/?library=2', twoLibraries, 'Search Comics', { library: 2 }],
+    ['/?library=2', 'in flight', 'Search this library', { library: 2 }],
+    ['/?group=7', grouped(), 'Search Manga', { group: 7 }],
+    ['/?group=7', 'in flight', 'Search this group', { group: 7 }],
   ] as const) {
     it(`searches the library ${path} shows, and its placeholder says “${placeholder}”`, async () => {
       const host = await viewAt(path, status)
@@ -5765,6 +5989,30 @@ describe('the search bar — spec §2', () => {
     })
   }
 
+  // The same of a group: one the sidebar draws no group for, or a value that
+  // is no id, has no scope to search.
+  for (const [path, status] of [
+    ['/?group=99', grouped()],
+    ['/?q=Series&group=99', grouped()],
+    ['/?q=Series&group=8', grouped()],
+    ['/?q=Series&group=abc', grouped()],
+    ['/?q=Series&group=abc', 'in flight'],
+  ] as const) {
+    const when = status === 'in flight' ? ', the status in flight' : ''
+    it(`offers no box at ${path}${when}, and says there is no such group`, async () => {
+      vi.mocked(library.grid).mockResolvedValue({ series: [], unfiled: [] })
+      vi.mocked(library.home).mockResolvedValue({
+        continuing: [],
+        added: [],
+        read: [],
+      })
+      const host = await viewAt(path, status)
+      expect(boxOf(host)).toBeNull()
+      expect(host.querySelector('.empty h2')?.textContent).toBe('No such group')
+      expect(vi.mocked(library.search)).not.toHaveBeenCalled()
+    })
+  }
+
   // While the status is loading the grid names no empty state and draws
   // only the rows it has, so the box comes with the rows or with the
   // status: never drawn and then taken away.
@@ -5779,7 +6027,7 @@ describe('the search bar — spec §2', () => {
     [
       'every library, for an account that sees none',
       '/',
-      { libraries: [], restricted: true },
+      { libraries: [], arrangement: [], restricted: true },
       [],
       false,
     ],
@@ -5823,7 +6071,11 @@ describe('the search bar — spec §2', () => {
       added: [],
       read: [],
     })
-    const host = await viewAt('/?q=Series', { libraries: [], restricted: true })
+    const host = await viewAt('/?q=Series', {
+      libraries: [],
+      arrangement: [],
+      restricted: true,
+    })
     expect(boxOf(host)).toBeNull()
     expect(host.querySelector('.empty h2')?.textContent).toBe(
       'No library shared',
@@ -5840,6 +6092,7 @@ describe('the search bar — spec §2', () => {
     })
     const host = await viewAt('/?q=Series', {
       libraries: [],
+      arrangement: [],
       restricted: false,
     })
     expect(boxOf(host)).toBeNull()
@@ -5859,7 +6112,7 @@ describe('the search bar — spec §2', () => {
     [
       'an account that sees no library',
       '/?q=Series',
-      { libraries: [], restricted: true },
+      { libraries: [], arrangement: [], restricted: true },
       'No library shared',
     ],
   ] as [string, string, LibraryStatus, string][]) {
@@ -6263,7 +6516,9 @@ describe('the search bar — spec §2', () => {
         )
       }
       vi.mocked(library.search).mockImplementation(async (q, scope) =>
-        answer(`${q} in ${scope ?? 'every library'}`),
+        answer(
+          `${q} in ${scope !== undefined && 'library' in scope ? scope.library : 'every library'}`,
+        ),
       )
       let host!: HTMLElement
       await act(async () => {
@@ -6294,7 +6549,7 @@ describe('the search bar — spec §2', () => {
       })
       await land()
       expect(vi.mocked(library.search).mock.calls).toEqual([
-        ['foo', 2],
+        ['foo', { library: 2 }],
         ['foo', undefined],
       ])
       expect(hitsDrawn(host)).toBe(showing('foo in every library'))

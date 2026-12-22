@@ -9,7 +9,7 @@ import { mount } from './support/mount'
 
 function drawSelection() {
   function Page() {
-    const selection = useCoverSelection('library', 3)
+    const selection = useCoverSelection('library', { library: 3 })
     return (
       <>
         <SelectRow selection={selection} />

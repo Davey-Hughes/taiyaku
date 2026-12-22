@@ -44919,3 +44919,206 @@ the block it was left on, and on `main` all 12 were undone.
 For `App`, `reseat` and `RuleEditor`, the race was then forced, with a page
 that lands late, 250 ms added before the press and a key sent late: the old tests
 failed and the new ones pass.
+
+## Library groups PR 2: the seal's glyph advance and the headings' pixel rows (2026-12-20)
+
+The prototype settled the sidebar's look (O932, the library groups design's
+"Sidebar"): the column's wordmark 2pt larger, its seal in proportion, and
+every heading's rule lowered about 0.2em, to the middle of the lower-case
+letters. The Continue heading's rule stays level with the Libraries heading's
+by a margin worked out from the sidebar's sizes (O288), so each of those
+sizes has to be what the stylesheet says it is. Two were not.
+
+### The seal's length
+
+The margin takes the seal's height as two glyphs, 対 and 訳, each its font
+size and 0.1em of tracking, and the padding: 37.853px at the seal's 13.6px.
+Left to its glyphs, the seal was 38.656px tall in Chromium, and the Continue
+rule lay 0.809px above the Libraries rule. A probe in the browser project's
+three engines, all on Linux, read what one vertical glyph of the title face,
+Shippori Mincho B1, advances, its tracking taken off:
+
+| font size | Chromium | Firefox | WebKit |
+|---|---|---|---|
+| 12px | 12.003 | 12 | 12.003 |
+| 13.4px | 13.004 | 13.993 | 13.394 |
+| 13.5px | 14.002 | 14 | 13.502 |
+| 13.6px | 14.007 | 14.007 | 13.601 |
+| 16.6px | 17.004 | 17.007 | 16.598 |
+
+Chromium and Firefox advance a glyph by whole pixels, and differ on which
+(13.4px is 13 in one and 14 in the other); WebKit does not. So no sum over
+the font size is right in all three, and the column's seal has a set length
+instead, two glyphs and their tracking (`inline-size`, `shell.css`), with
+`nowrap` to keep 訳 from a second column. The box is then 37.828px in
+Chromium. Where a glyph advances 14px, the two run about 0.8px into the 3.4px
+of padding under them. The phone bar's seal and the sign-in screen's, at
+12px, keep the length their glyphs give.
+
+### The rules' pixel rows
+
+Lowered by a plain `translateY(0.2em)`, 3.2px on the Libraries heading and
+2.8px on a group's and Theme's, a 1px rule painted across two pixel rows. The
+Continue heading's 4px is whole, so its rule painted on one, and the two
+were level in layout and not on the screen. Read from Chromium's screenshots
+at a device pixel ratio of 1, as the mean gray of each row across the rule
+(ground 238, a whole line 205; each entry is the row and its gray):
+
+| | Libraries | Manga, a group | Ebooks, a group | Theme | Continue |
+|---|---|---|---|---|---|
+| centred, the wordmark smaller | 74: 205 | 132: 221, 133: 221 | 223: 221, 224: 221 | 736: 205 | 74: 205 |
+| lowered 0.2em | 82: 212, 83: 231 | 141: 215, 142: 228 | 233: 215, 234: 228 | 738: 231, 739: 212 | 83: 205 |
+| lowered `round(0.2em, 1px)` | 82: 205 | 142: 205 | 233: 205 | 739: 205 | 82: 205 |
+
+The first line was read before the wordmark grew and the Libraries heading
+went up a size. The wordmark pushes the headings down and a taller heading has
+a lower middle, so the step from 74 to 82 is more than the lowering, which is
+about 3px.
+
+In the dark theme (ground 19, a whole line 58) the last two lines of the table
+fall on the same rows. At a ratio of 2 each rounded rule takes two rows, the
+Libraries and Continue rules both 164 and 165. A group's rule was split
+before it was lowered, since `translateY(-50%)` centred a 1px line by half a
+pixel; its `top` centres it now, and its transform is the lowering alone.
+
+The lowering is `--rule-low` (`shell.css`): 3px on the sidebar's headings
+and 4px on Continue at a 16px root. Chromium before 125 has no `round()`
+and keeps the plain 0.2em, in the margin too, so there the rules are level in
+layout and soft.
+
+The owner's try on 2026-12-21 changed one of those lowerings (the library
+groups design's "Sidebar"): the Libraries heading went up to `--text-h3`, so
+its rule lowers 4px. A group's heading went to 18px, whose rule rounds its
+0.2em down, so it still lowers 3px.
+
+## Library groups PR 2: the web against a copy of a real library (2026-12-20)
+
+PR 2 of library groups (O932) changes what the server draws first: `/` and
+`/series/{id}` take `?group=`, the seed of every library and series page
+gains `group`, the Account page's seed carries the arrangement, and the
+display cookie can name collapsed groups. A merge to `main` deploys to the
+live server, so before the PR opened, release builds of `main` at
+`0095de656` and of the branch served their own copies of one store side by
+side, as PR 1's did ("Library groups PR 1: an account with no arrangement
+against a copy of a real library (2026-12-18)"): first for accounts that
+have saved no arrangement, then with one saved on the branch.
+
+### The source
+
+- A `taiyaku library backup` of the live store, taken on 2026-12-20 at
+  22:38 UTC: schema version 54, 59,838,464 bytes, `PRAGMA integrity_check`
+  `ok`. It holds 11 libraries in 14 directories and 3 accounts, one
+  administrator and two readers, each seeing every library. Migration 053's
+  three tables were there and empty: no account had saved an arrangement.
+- The every-library grid lists 1,076 series and 409 books in no series, for
+  the administrator and the reader alike.
+- Every directory was paused in both copies, and neither server scanned: the
+  latest scan in each copy is the backup's. Neither build migrated its copy:
+  all three files record schema version 54. The archives' paths are the
+  container's, under a directory this machine does not have, so what was
+  compared is seeds, markup and API bodies.
+- The copy has no `local` account, so the checks signed in as the
+  administrator and as one reader, with passwords set in the copies only.
+- Both builds have the image's features. Each web was built with
+  `buildRenderer` (`web/scripts/build-renderer.mjs`), which writes the
+  first-page renderer `vite build` leaves out. The branch's server was
+  built before its last web commits, which change no crate or contract, and
+  its web after them, before the branch was rebased over #526, whose only
+  change to the web's source, in `Shell.tsx`, runs only in the browser.
+
+### What was compared
+
+For each account, from both servers: 39 API bodies, namely
+`GET /api/library/status`, `/api/me/library-arrangement`,
+`/api/library/series` and `/api/library/home`, the last two also with
+`?library=N` for each of the 11 libraries, `/api/library/search` for a
+word from a series title, alone and with each `?library=N`, and
+`/opds/v1.2/libraries`; and 1,089 first pages: `/`, `/?library=N` for
+each library, `/account`, and `/series/{id}` for each of the 1,076
+series, each asked for as a browser asks (`Accept: text/html`, the session
+and a `taiyaku_display` v2 cookie). Every page was seeded on its first
+request on both servers. From each page the `document-start` seed, the
+server-drawn sidebar and the rest of the markup were compared.
+
+### What differed
+
+- **No API body.** All 39 were identical byte for byte for both accounts.
+  The status's `arrangement` was the 11 libraries at the top level in name
+  order, and `GET /api/me/library-arrangement` answered revision 0 with the
+  same items, on both servers.
+- **The seeds of `/`, the library pages and the series pages differed in
+  two places**: the commit in `about`, and the branch's `group`, `null`
+  on every one (`document.rs`, `PageStart`'s `Library` and `Series`).
+  The status, grid, home, series, presentation, scans, open proposals and
+  `titleOrder` were identical.
+- **The sidebar markup was identical** on all 1,089 pages for both
+  accounts: with no group, the branch draws the flat list `main` draws. The
+  rest of the markup differed only by the build label, on the 1,088 pages
+  other than `/account`.
+- **The Account page** has the new Libraries section. Its seed carries
+  `arrangement`, equal to `GET /api/me/library-arrangement`'s answer, and
+  its markup draws the 11 libraries in name order and the new group form;
+  the `useId` ids after the section moved, since more components come
+  before them. The other differences belong to the servers rather than the
+  builds: each catalog address names its own port, and each session list its
+  own sessions (`main`'s administrator had one more, a sign-in the script
+  repeated).
+
+### Arranging on the branch
+
+The administrator saved two groups at base 0, Group A with 5 of the
+libraries and Group B with the other 6, neither group's libraries in name
+order. The save answered revision 1 and numbered the groups 1 and 2; the
+same body sent again answered 409 with the stored arrangement. The status
+then listed the libraries in the saved order, with `arrangement` equal to
+the saved items, and `/opds/v1.2/libraries` stayed identical to `main`'s.
+
+- **`/?group=G` seeds the group's reads.** For both groups the seed held
+  `group` G, `library` null, the grid equal to
+  `/api/library/series?group=G` and the home to
+  `/api/library/home?group=G`. Group 1 holds 1,051 series and 364 books in
+  no series, group 2 29 and 45. Each group's series and books are the union
+  of its libraries' `?library=` grids, the series in the every-library
+  grid's order. The two grids share 4 series, so they list 1,080 between
+  them.
+- **`/series/{id}?group=G`**, for every series in each group's grid, was
+  seeded with `group` G and a series equal to
+  `/api/library/series/{id}?group=G`. In each group 4 of those bodies
+  differ from the series' unnarrowed one.
+- **Search.** The every-library search for the word found 201 hits, group
+  1's 199 and group 2's 2. Each group's `order` was the every-library
+  `order` kept to the hits its libraries' `?library=` searches return,
+  and held exactly those.
+- **The sidebar** drew both groups in the saved order, each open with its
+  libraries in the saved order. A cookie collapsing one group drew it closed
+  (`aria-expanded="false"`, no list) and the other open, either way round;
+  a cookie naming the groups under another account's id drew both open.
+- **The plain page.** `/?group=1&library=N`,
+  `/series/{id}?group=1&library=N` and `/?group=999` were answered
+  unseeded, and the API refuses the two narrowings together (400). `main`
+  answered a cookie naming collapsed groups with its plain page too: its
+  `DocumentPresentation` refuses an unknown field, so after a rollback such
+  a browser loses only the server-drawn first page.
+
+Before saving, the reader got the plain page for `?group=1` and
+`?group=2`, the administrator's ids. It then saved two groups of its own,
+5 and 6 of the libraries split another way, which also came back as 1 and 2,
+and every check above passed for it too: 45 series and 213 books in no
+series in one group, 1,035 and 196 in the other, 4 narrowed series bodies
+differing in each, and 5 and 196 of the 201 hits. Afterwards the branch's
+copy held each account's arrangement at revision 1, with its own groups 1
+and 2 of 5 and 6 libraries, so the reader's save left the administrator's
+as it was.
+
+With both servers stopped, the copies' row counts matched the backup's in
+every table counted (all but the full-text indexes) except `session` and
+the arrangement's three, which only the branch's copy wrote: 2 arrangements,
+4 groups and 22 placed libraries.
+
+### In Chromium
+
+The administrator's library page and Account → Libraries, at 1280×800 and at
+390×844 with touch. The sidebar drew both groups, and a click on Group B's
+rule closed it. The Account page listed both groups with their libraries in
+the saved order. Nothing looked wrong. At 390 the tapped rule keeps its 2px
+hover weight, as a tapped sidebar link keeps its underline: `shell.css`'s hover rules have no `(hover: hover)` guard.

@@ -101,7 +101,7 @@ describe.each([
     vi.stubGlobal('fetch', fetchGet)
     const signedOut = vi.fn()
     whenSignedOut(signedOut)
-    const read: Read<unknown> = makeRead(7)
+    const read: Read<unknown> = makeRead({ library: 7 })
     const arrival = prepareReads([read], () => true)
     return { response, fetchGet, signedOut, read, arrival }
   }

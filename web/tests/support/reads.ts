@@ -28,7 +28,9 @@ export function address<T>(path: string) {
  * the one that kept it included.
  */
 export async function keptGrid(library?: number) {
-  const grid = address<Grid>(gridRead(library).address)
+  const grid = address<Grid>(
+    gridRead(library === undefined ? undefined : { library }).address,
+  )
   const kept = readSet([grid.read])
   grid.requests[0].resolve({ series: [], unfiled: [] })
   await kept

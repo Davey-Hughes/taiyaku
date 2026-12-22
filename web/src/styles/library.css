@@ -57,12 +57,16 @@
   font-size: var(--text-h3);
 }
 
+/* The hairline `--rule-low` under the row's middle, at the middle of the
+ * lower-case letters, by a transform, as the sidebar's headings draw theirs
+ * (`shell.css`). */
 .continue h2::after,
 .grid-section > h2::after {
   content: "";
   flex: 1;
   height: 1px;
   background: var(--line);
+  transform: translateY(var(--rule-low));
 }
 
 /* The heading's hairline again under the row, setting it apart from the
@@ -84,23 +88,32 @@
 }
 
 /* Where the sidebar stands beside the column (`SIDEBAR_LAYOUT`), this
- * heading's hairline is drawn level with the Libraries heading's. Each sits
- * mid-heading, so the margin is what lies above that one less what lies
- * above this one: the wordmark, as tall as its seal, between two
- * `--space-4`s, against `main`'s 1rem padding and the heading row. A change
- * to any of these moves one hairline and not the other. A coarse pointer
- * makes the Libraries link and the row taller, so `--side-half` and
- * `--row-block` are set again below. */
+ * heading's hairline is drawn level with the Libraries heading's. Each lies
+ * `--rule-low` of its own heading under its middle, so the margin is
+ * what lies above that one less what lies above this one: the wordmark, as
+ * tall as its seal, two `--space-4`s and half the Libraries heading, against
+ * `main`'s 1rem padding, the head row and half this heading, each side with
+ * its lowering. A coarse pointer makes the Libraries link and the row
+ * taller, so `--side-half` and `--row-block` are set again below. */
 @media (width >= 900px) and (height >= 500px) {
   .continue h2 {
-    /* The seal (`shell.css`'s `.wordmark .seal`): two glyphs at
-     * `--text-badge`, each tracked 0.1em, in 4px and 3px of padding. */
-    --seal: calc(2 * 1.1 * var(--text-badge) + 7px);
-    --side-half: calc(1.25 * var(--text-ui) / 2);
+    /* The column's seal (`shell.css`): two glyphs at 0.6 of `--text-h3` and
+     * 2pt, each tracked 0.1em, in a third and a quarter of an em of padding. */
+    --seal: calc(0.6 * (var(--text-h3) + 2pt) * (2 * 1.1 + 1 / 3 + 1 / 4));
+    --side-half: calc(1.25 * var(--side-heading) / 2);
     --row-block: var(--head-row);
     --side-rule: calc(2 * var(--space-4) + var(--seal) + var(--side-half));
     --main-rule: calc(1rem + var(--row-block) + 1.25 * var(--text-h3) / 2);
-    margin-top: calc(var(--side-rule) - var(--main-rule));
+    /* The Libraries hairline's `--rule-low` less this one's, rounded as
+     * `shell.css` rounds them where it can. */
+    --lowered: calc(0.2 * var(--side-heading) - var(--rule-low));
+    margin-top: calc(var(--side-rule) - var(--main-rule) + var(--lowered));
+  }
+
+  @supports (width: round(1px, 1px)) {
+    .continue h2 {
+      --lowered: calc(round(0.2 * var(--side-heading), 1px) - var(--rule-low));
+    }
   }
 }
 
@@ -2953,7 +2966,7 @@
   /* The Libraries heading's link and View are 44px tall here (`shell.css`),
    * and the Continue heading's margin above is set from both. */
   .continue h2 {
-    --side-half: calc(max(1.25 * var(--text-ui), 44px) / 2);
+    --side-half: calc(max(1.25 * var(--side-heading), 44px) / 2);
     --row-block: max(var(--head-row), 44px);
   }
 

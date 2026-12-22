@@ -6,7 +6,13 @@ import {
   useRef,
   useState,
 } from 'react'
-import { oneSeries, type WorkCard, type WorkDetail } from './library'
+import {
+  type Narrow,
+  oneSeries,
+  sameNarrow,
+  type WorkCard,
+  type WorkDetail,
+} from './library'
 import {
   type AdjacentVolumeHint,
   type AdjacentVolumes,
@@ -37,7 +43,7 @@ export interface VolumeTransitionRequest {
 
 interface SeriesRequest {
   id: number
-  library: number | undefined
+  narrow: Narrow | undefined
 }
 
 type SeriesAnswer = { request: SeriesRequest } & (
@@ -62,7 +68,7 @@ export function useVolumeBoundary({
   activeEditionKey,
   staged,
   disabled,
-  library,
+  narrow,
   onConfirm,
   canConfirmArmed,
 }: {
@@ -73,7 +79,7 @@ export function useVolumeBoundary({
   activeEditionKey: string | undefined
   staged: boolean
   disabled: boolean
-  library?: number
+  narrow?: Narrow
   onConfirm: (
     direction: VolumeBoundaryDirection,
     hint: AdjacentVolumeHint,
@@ -96,16 +102,24 @@ export function useVolumeBoundary({
 } {
   const current = detail?.slug === work ? detail : undefined
   const seriesId = current?.series?.id
+  // Kept by value: a caller can hand the same narrowing as a new object at
+  // each render, and the read and the disarm below would take each for a
+  // move to another library.
+  const [kept, keep] = useState(narrow)
+  if (!sameNarrow(kept, narrow)) keep(narrow)
+  const scope = sameNarrow(kept, narrow) ? kept : narrow
   const request = useMemo(
     () =>
-      staged || seriesId === undefined ? undefined : { id: seriesId, library },
-    [staged, seriesId, library],
+      staged || seriesId === undefined
+        ? undefined
+        : { id: seriesId, narrow: scope },
+    [staged, seriesId, scope],
   )
   const [answer, setAnswer] = useState<SeriesAnswer>()
   useEffect(() => {
     if (!request) return
     let relevant = true
-    void oneSeries(request.id, request.library).then(
+    void oneSeries(request.id, request.narrow).then(
       ({ works }) => {
         if (relevant) setAnswer({ request, status: 'ready', works })
       },
@@ -158,7 +172,7 @@ export function useVolumeBoundary({
     work,
     kind,
     seriesId,
-    library,
+    scope,
     activeEditionKey,
     staged,
     disabled,

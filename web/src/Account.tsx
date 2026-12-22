@@ -20,6 +20,7 @@ import {
   type ApiKey,
   type SessionRow,
 } from './api'
+import type { Arrangement } from './arrangement'
 import { CatalogAddress, CopyWords } from './CatalogAddress'
 import { Callout } from './Callout'
 import { useConfirmPassword } from './confirmPassword'
@@ -28,8 +29,17 @@ import { usePanelFocus } from './focus'
 import { HeldButton } from './HeldButton'
 import { focusLeaves } from './focusLeaves'
 import { useDrawnWait } from './hooks'
+import type { LibraryStatus } from './library'
+import { LibraryArrangementSection } from './LibraryArrangement'
 import { reasonOf, refusalOf } from './message'
-import { ABOUT, KEYS, SESSIONS, USERS } from './pageReads'
+import {
+  ABOUT,
+  KEYS,
+  LIBRARY_ARRANGEMENT,
+  LIBRARY_STATUS,
+  SESSIONS,
+  USERS,
+} from './pageReads'
 import { DifferRoom, PasswordsDiffer } from './PasswordsDiffer'
 import { entryOf, invalidate, type Read, subscribe } from './reads'
 import { connectUri, qrSvg } from './qr'
@@ -213,6 +223,9 @@ const NONE: never[] = []
 /** What the screen draws from. */
 const SCREEN_READS = [KEYS, SESSIONS, ABOUT] as const
 
+/** What the page's Libraries section draws from, which the page waits for. */
+const LIBRARIES_READS = [LIBRARY_ARRANGEMENT, LIBRARY_STATUS] as const
+
 export type AccountProps = {
   /** Called after signing out, so the gate can show the login screen. */
   onSignedOut: () => void
@@ -257,6 +270,11 @@ export function Account(props: AccountProps) {
     answers: [keysRead, sessionsRead, aboutRead],
     loadingDrawn,
   } = usePage<[ApiKey[], SessionRow[], About]>(visible ? SCREEN_READS : [])
+  const libraries = usePage<[Arrangement, LibraryStatus]>(
+    props.placement === 'page' ? LIBRARIES_READS : [],
+  )
+  /** Every section of the page drawn in one step, Libraries' included. */
+  const pageReady = ready && libraries.ready
   const keys = keysRead ?? NONE
   const sessions = sessionsRead ?? NONE
   /**
@@ -875,8 +893,12 @@ export function Account(props: AccountProps) {
         <PageHeader level={1} title="Account" />
         {failureAlert}
 
-        {!ready ? (
-          <PageLoading drawn={loadingDrawn} />
+        {/* The page's alone: arranging the sidebar is not a reading
+            action, so the reader's panel leaves it out. */}
+        <LibraryArrangementSection held={!pageReady} />
+
+        {!pageReady ? (
+          <PageLoading drawn={loadingDrawn || libraries.loadingDrawn} />
         ) : (
           <>
             <Section level={2} title="Password">

@@ -44,7 +44,7 @@
       "entry": "src/Account.tsx",
       "adminOnly": false,
       "titleFonts": false,
-      "reads": ["status", "about", "keys", "sessions"]
+      "reads": ["status", "about", "keys", "sessions", "arrangement"]
     },
     {
       "id": "about",

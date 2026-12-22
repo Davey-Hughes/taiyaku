@@ -289,7 +289,7 @@ import { beginsWord, headAt, isKorean, wordAt } from './wordAt'
 interface Props
   extends Pick<
     ReaderHostProps,
-    | 'library'
+    | 'narrow'
     | 'staged'
     | 'inputLocked'
     | 'handoff'
@@ -740,7 +740,7 @@ export function BookReader({
   onSeries,
   putsSeriesUnder = true,
   onDrawn,
-  library,
+  narrow,
   staged = false,
   inputLocked = false,
   handoff,
@@ -2165,7 +2165,7 @@ export function BookReader({
     activeEditionKey: place?.edition,
     staged,
     disabled: boundaryDisabled,
-    library,
+    narrow,
     onConfirm: confirmVolume,
     canConfirmArmed: (direction, armedBy) => {
       const host = text.current

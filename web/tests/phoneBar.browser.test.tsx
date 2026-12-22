@@ -29,6 +29,7 @@ import { mount } from './support/mount'
 import { mouse } from './support/mouse'
 import { barRested, clickAt, clickShown } from './support/phoneBar'
 import { landRouteChunks } from './support/routeChunks'
+import { topLevel } from './support/arrangement'
 
 await landRouteChunks()
 
@@ -149,6 +150,7 @@ beforeEach(() => {
   vi.mocked(usersApi.listUsers).mockResolvedValue({ users: [] })
   vi.mocked(library.status).mockResolvedValue({
     libraries: [{ id: 1, name: 'Volumes', scanned: true }],
+    arrangement: topLevel(1),
     restricted: false,
   })
   vi.mocked(library.home).mockResolvedValue({

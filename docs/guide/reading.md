@@ -79,16 +79,17 @@ If a cover cannot load, its tile shows a jacket with the title and, when
 available, the author. This also works when the cover fails before the web
 app starts.
 
-A search runs over the library the page shows, every library on `/`, and
-replaces the grid with its hits while the box holds a query; an old
+A search runs over the library or group the page shows, every library on `/`,
+and replaces the grid with its hits while the box holds a query; an old
 `/search?q=` link lands there with its query. Pressing `/` focuses the search
 field when it is visible, or floats that same search bar at the top of the page
 when scrolled past it or on another library screen without scrolling (`Enter`
-opens `/?q=` from another screen, clearing the query restores where you were
-scrolled). While the search field is focused or a search is active, scrolling
-past the top of the page also floats the search bar; pressing `Escape` removes
-focus from the search field (without clearing the text) and hides the floating
-bar until you press `/` again or scroll back to the top. Search includes alternate titles
+opens `/?q=` from another screen, in the library or group that screen's address
+names, and clearing the query restores where you were scrolled). While the
+search field is focused or a search is active, scrolling past the top of the
+page also floats the search bar; pressing `Escape` removes focus from the
+search field (without clearing the text) and hides the floating bar until you
+press `/` again or scroll back to the top. Search includes alternate titles
 and authors. A volume’s title or author can bring up its series only where
 that volume is visible to your account in the current library view. Results
 are ranked by match quality: exact, prefix, and word-boundary matches appear
@@ -114,6 +115,17 @@ address and each format taiyaku writes, with its version and a line saying
 what it is, and links on to `/about/licence`, which gives taiyaku's licence,
 the fonts', hayro's and the two works it carries, dav1d's, and libarchive's,
 each above its full text, under a list of contents linking to each.
+
+The libraries stand in the order your account gives them, and can be put in
+named groups, such as Manga and Ebooks (see
+[Arranging your libraries](#arranging-your-libraries)). A group has a heading
+of its own in the sidebar, and its name opens `/?group=G`, one page for all of
+its libraries together: the grid, the Continue strip and search cover the
+group alone, and a series in two of its libraries is drawn once. The rule
+after the name hides the group's libraries and shows them again. Which groups
+are hidden this way is remembered on this device, for each account. The name
+of one that holds the library on the page is drawn in the accent color. A group
+holding no library you can see is left out of the sidebar.
 
 For administrators, **More** counts open proposals and always excludes weak
 ones, regardless of the inbox filters. After an
@@ -179,10 +191,10 @@ finished works leave Continue and a series' next unread volume can show there.
 **Mark as unread** clears your saved positions across every edition of each
 selected work. Selecting a series tile applies the action to every work in that
 series visible in the current library scope, respecting your account's
-library grants and any `?library=` filter. Neither action touches notes or
-another reader's positions. A next-volume suggestion in Continue has no saved
-position of its own yet — it appears only because the previous volume is
-finished — so marking it unread has nothing to clear and leaves it visible;
+library grants and any `?library=` or `?group=` filter. Neither action touches
+notes or another reader's positions. A next-volume suggestion in Continue has
+no saved position of its own yet — it appears only because the previous volume
+is finished — so marking it unread has nothing to clear and leaves it visible;
 marking it read finishes it so the volume after it, if any, can appear instead.
 
 In vertical text, the reader keeps the selected Latin typeface and uses
@@ -222,8 +234,8 @@ dropped when it reconnects.
 In the series header, an administrator can open **Cover** and choose
 **Upload cover** or **Replace cover** to set artwork for the series.
 Choose **Reset to volume cover** to return to automatic series artwork.
-When the series is filtered to one library, the fallback comes from that
-library's volumes.
+When the series is filtered to one library or group, the fallback comes from
+that library's or group's volumes.
 
 In a volume's details, an administrator can use **Cover** to edit the whole
 work's cover or choose an edition when the volume has multiple editions.
@@ -250,6 +262,45 @@ other page's was, unless
 through the pages** are drawn as they are. **Settings**, **Page matching**,
 turns it off. Page matching needs **Prefetch**, which decodes each page before
 showing it: with **Prefetch** off, both editions are drawn as they are.
+
+### Arranging your libraries
+
+**Libraries**, the first section of the account screen at `/account`, holds the
+order and groups of the libraries in your sidebar. Each account arranges its
+own, and each change is saved as you make it.
+
+- **Move** a library or a group by its handle: a library's ⠿, or anywhere
+  along the strip down the left side of a group's box. Drag it with a mouse or
+  a finger, or focus it and press **Space** or **Enter** to lift the row, the up
+  and down arrows to step it from place to place, and **Space** or **Enter** to
+  drop it. **Escape** puts it back. A screen reader's press on the handle does
+  as **Space** does. A library can stand in a group or at the top level, a group
+  at the top level alone. The page does not scroll by itself while a row is
+  dragged near the window's edge.
+- **New group** adds an empty group at the end, under the name in the box
+  beside it.
+- **Rename** a group by editing its name where it stands, then pressing
+  **Enter** or leaving the box. **Escape** brings the old name back.
+- **Delete** removes a group without asking, and leaves its libraries at the
+  top level where it stood. A bookmark to the group's page then opens on "No
+  such group".
+
+A group needs a name of at most 100 characters that no other group has, and
+`Manga` and `manga` count as the same name. A name that breaks this is not
+saved, and the line under the list says why. After **Enter** the text stays in
+the box to be mended; leaving a group's own box brings its old name back.
+
+A line under the list says what became of the last change. If the arrangement
+was changed on another device first, or an administrator has taken one of the
+libraries away, yours is not saved: the list shows the arrangement as it is
+now, the line says "These libraries were changed elsewhere, so this shows them
+as they are now.", and you make the change again. After "This change was not
+saved", the list is back at what was last saved. If the server had stored the
+change and only its answer was lost, the list then shows the change after all
+and the line says "Saved."
+
+The iOS app takes the same order at its next refresh. It does not show the
+groups yet, and has no editor for them.
 
 ### Moving between volumes
 

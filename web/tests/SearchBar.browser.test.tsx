@@ -18,6 +18,7 @@ import { Shell } from '../src/Shell.tsx'
 import { withoutAct } from './support/act'
 import { mount } from './support/mount'
 import { mouse } from './support/mouse'
+import { topLevel } from './support/arrangement'
 
 /**
  * The Library view's search box in a browser, with real keys and a real
@@ -195,6 +196,7 @@ beforeEach(() => {
   localStorage.clear()
   vi.mocked(library.status).mockResolvedValue({
     libraries: [{ id: 1, name: 'Volumes', scanned: true }],
+    arrangement: topLevel(1),
     restricted: false,
   })
   vi.mocked(library.home).mockResolvedValue({

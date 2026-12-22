@@ -133,6 +133,17 @@ describe('the way back', () => {
     ])
   })
 
+  it('names a series opened from a group’s page for the library, and goes back to that page', async () => {
+    const drawn = at(['/?group=7'], 1)
+    await go(() => drawn().navigate('/series/12?group=7'))
+    const name = named(drawn())
+    await go(() => drawn().back.go())
+    expect([name, where(drawn())]).toEqual([
+      ['Library', 'the library'],
+      ['/?group=7', 'POP'],
+    ])
+  })
+
   it('is called Back, with no phrase, where an entry comes before and no record says which', () => {
     const drawn = at(['/series/7', '/read/work-1'], 1)
     expect(named(drawn())).toEqual(['Back', ''])

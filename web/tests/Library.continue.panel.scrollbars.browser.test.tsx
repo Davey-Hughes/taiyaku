@@ -15,6 +15,7 @@ import { homePage } from './support/homePage'
 import { afterMotion } from './support/motion'
 import { mouse } from './support/mouse'
 import { pointerRulesAs } from './support/pointer'
+import { topLevel } from './support/arrangement'
 
 /**
  * The Continue row's panel (O417) beside `main`'s scrollbar where a
@@ -61,6 +62,7 @@ beforeEach(() => {
   vi.mocked(aboutApi.about).mockResolvedValue(ABOUT)
   vi.mocked(library.status).mockResolvedValue({
     libraries: [{ id: 1, name: 'Volumes', scanned: true }],
+    arrangement: topLevel(1),
     restricted: false,
   })
   vi.mocked(library.home).mockResolvedValue({

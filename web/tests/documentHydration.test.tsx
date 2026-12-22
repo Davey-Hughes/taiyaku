@@ -35,6 +35,7 @@ import { FEED_IDLE_MS, type ScanFeed } from '../src/scanFeed'
 import { ABOUT } from './support/about'
 import { deferred, flush, land } from './support/async'
 import { waitingLibrary, waitingLibraryScan } from './support/libraries'
+import { topLevel } from './support/arrangement'
 
 const SCANS = '/api/library/scans'
 const STATUS = '/api/library/status'
@@ -46,6 +47,7 @@ const start: Extract<DocumentStart, { page: 'library' }> = {
   page: 'library',
   url: '/?library=7',
   library: 7,
+  group: null,
   presentation: {
     coverSize: 144,
     continueStrip: 'progress',
@@ -68,6 +70,7 @@ const start: Extract<DocumentStart, { page: 'library' }> = {
   },
   status: {
     libraries: [{ id: 7, name: 'Manga', scanned: true }],
+    arrangement: topLevel(7),
     restricted: true,
   },
   about: ABOUT,
@@ -126,6 +129,7 @@ const seriesSeed: Extract<DocumentStart, { page: 'series' }> = {
   url: '/series/1?library=7&edition=en',
   seriesId: 1,
   library: 7,
+  group: null,
   account: start.account,
   status: start.status,
   about: start.about,
@@ -447,10 +451,121 @@ it('hydrates_the_existing_grid_without_repeating_seeded_reads', async () => {
   await expireSession(root)
   expect([
     entryOf(LIBRARY_STATUS),
-    entryOf(gridRead(7)),
-    entryOf(homeRead(7)),
+    entryOf(gridRead({ library: 7 })),
+    entryOf(homeRead({ library: 7 })),
     entryOf(aboutRead),
   ]).toEqual([undefined, undefined, undefined, undefined])
+})
+
+it('hydrates_a_groups_grid_without_fetching_its_seeded_reads', async () => {
+  const seed: Extract<DocumentStart, { page: 'library' }> = {
+    ...start,
+    url: '/?group=3',
+    library: null,
+    group: 3,
+  }
+  const requests = vi.fn((url: string) =>
+    Promise.resolve(
+      url === SCANS
+        ? Response.json({ ended: 0, libraries: [] })
+        : new Response(null, { status: 401 }),
+    ),
+  )
+  vi.stubGlobal('fetch', requests)
+  const errors = vi.spyOn(console, 'error')
+  const root = await documentAt(seed)
+  const grid = root.querySelector('.grid')
+  expect(grid?.textContent).toContain('Second series')
+  const taken = mountSeed(seed)
+  const client = await act(() => hydrateDocument(root, taken))
+  try {
+    await land()
+    expect(root.querySelector('.grid')).toBe(grid)
+    expect(
+      requests.mock.calls.map(([url]) => url).filter((url) => url !== SCANS),
+    ).toEqual([])
+    expect(errors).not.toHaveBeenCalled()
+    await expireSession(root)
+    expect([
+      entryOf(gridRead({ group: 3 })),
+      entryOf(homeRead({ group: 3 })),
+    ]).toEqual([undefined, undefined])
+  } finally {
+    await act(() => client.unmount())
+  }
+})
+
+it('hydrates_a_collapsed_group_as_the_first_page_drew_it, then the store takes over', async () => {
+  const KEY = 'taiyaku.prefs.sidebar-groups'
+  const seed: Extract<DocumentStart, { page: 'library' }> = {
+    ...start,
+    presentation: { ...start.presentation, collapsedGroups: { 1: [5] } },
+    status: {
+      ...start.status,
+      libraries: [
+        { id: 7, name: 'Manga', scanned: true },
+        { id: 8, name: 'Raw', scanned: true },
+        { id: 9, name: 'Comics', scanned: true },
+      ],
+      arrangement: [
+        { kind: 'library', id: 7 },
+        { kind: 'group', id: 5, name: 'Shelf', libraries: [8] },
+        { kind: 'group', id: 6, name: 'Bin', libraries: [9] },
+      ],
+    },
+  }
+  vi.stubGlobal(
+    'fetch',
+    vi.fn((url: string) =>
+      Promise.resolve(
+        url === SCANS
+          ? Response.json({ ended: 0, libraries: [] })
+          : new Response(null, { status: 401 }),
+      ),
+    ),
+  )
+  // React reports an attribute that differs through `console.error`, and
+  // a tree it has to draw again through `reportError`, which reaches the
+  // window as an error event.
+  const errors = vi.spyOn(console, 'error')
+  const uncaught: unknown[] = []
+  const hear = (event: ErrorEvent) => uncaught.push(event.error)
+  window.addEventListener('error', hear)
+  onTestFinished(() => window.removeEventListener('error', hear))
+  // The server has no store, so the first page is drawn from the
+  // presentation alone. The browser's store holds a group the cookie's slice
+  // left out, which draws open until hydration.
+  const root = await documentAt(seed)
+  const shelf = root.querySelector('button[aria-label="Shelf libraries"]')
+  const bin = () => root.querySelector('button[aria-label="Bin libraries"]')
+  expect(shelf?.getAttribute('aria-expanded')).toBe('false')
+  expect(bin()?.getAttribute('aria-expanded')).toBe('true')
+  expect(root.querySelector('a[href^="/?library=9"]')).not.toBeNull()
+  localStorage.setItem(KEY, '{"1":[5,6]}')
+  const taken = mountSeed(seed)
+  const client = await act(() => hydrateDocument(root, taken))
+  try {
+    await land()
+    expect(errors).not.toHaveBeenCalled()
+    expect(uncaught).toEqual([])
+    expect(root.querySelector('button[aria-label="Shelf libraries"]')).toBe(
+      shelf,
+    )
+    expect(shelf?.getAttribute('aria-expanded')).toBe('false')
+    expect(root.querySelector('a[href^="/?library=8"]')).toBeNull()
+    expect(bin()?.getAttribute('aria-expanded')).toBe('false')
+    expect(root.querySelector('a[href^="/?library=9"]')).toBeNull()
+    // A press on the hydrated page draws from the store it writes.
+    await act(async () => {
+      ;(shelf as HTMLButtonElement | null)?.click()
+    })
+    expect(shelf?.getAttribute('aria-expanded')).toBe('true')
+    expect(root.querySelector('a[href^="/?library=8"]')).not.toBeNull()
+    expect(localStorage.getItem(KEY)).toBe('{"1":[6]}')
+  } finally {
+    await act(() => client.unmount())
+    localStorage.removeItem(KEY)
+  }
 })
 
 it.each([
@@ -576,6 +691,7 @@ it('hydrates_account_without_repeating_initial_reads', async () => {
     presentation: start.presentation,
     catalogOrigin: location.origin,
     keys: [{ id: 8, name: 'Tablet', created: '2026-12-07', last_used: null }],
+    arrangement: { revision: 1, items: start.status.arrangement },
     sessions: [
       {
         id: `document-${'a'.repeat(64)}`,
@@ -611,6 +727,9 @@ it('hydrates_account_without_repeating_initial_reads', async () => {
   const root = await documentAt(seed)
   const account = root.querySelector('.account')
   const address = root.querySelector('.catalog-address-text')
+  // Libraries is drawn on the first page, from the arrangement it carries.
+  const handle = root.querySelector('button[aria-label="Move Manga"]')
+  expect(handle).not.toBeNull()
   expect(account?.textContent).toContain('Tablet')
   expect(account?.textContent).toContain('First browser (this one)')
   expect(address?.textContent).toBe(`${location.origin}/opds/v1.2/catalog`)
@@ -627,6 +746,7 @@ it('hydrates_account_without_repeating_initial_reads', async () => {
     await land()
     expect(root.querySelector('.account')).toBe(account)
     expect(root.querySelector('.catalog-address-text')).toBe(address)
+    expect(root.querySelector('button[aria-label="Move Manga"]')).toBe(handle)
     expect(requests).not.toHaveBeenCalled()
     expect(errors).not.toHaveBeenCalled()
     const spare = [...root.querySelectorAll('button')].find(
@@ -741,6 +861,7 @@ async function invalidatesFromScanSeed(empty: boolean) {
     status: empty
       ? {
           libraries: [{ id: 7, name: 'Manga', scanned: false }],
+          arrangement: topLevel(7),
           restricted: true,
         }
       : start.status,
@@ -809,6 +930,14 @@ it.each([true, false])(
 
 it('discards_an_unusable_document_seed', () => {
   expect(takeDocumentStart()).toBeUndefined()
+  const accountSeed = {
+    ...aboutSeed,
+    page: 'account',
+    url: '/account',
+    keys: [],
+    sessions: [],
+    arrangement: { revision: 0, items: [] },
+  }
   const cases: readonly [string, string][] = [
     [start.url, '{'],
     [start.url, 'null'],
@@ -840,6 +969,24 @@ it('discards_an_unusable_document_seed', () => {
       }),
     ],
     [aboutSeed.url, JSON.stringify({ ...aboutSeed, catalogOrigin: 42 })],
+    [
+      accountSeed.url,
+      JSON.stringify({ ...accountSeed, arrangement: undefined }),
+    ],
+    [
+      accountSeed.url,
+      JSON.stringify({
+        ...accountSeed,
+        arrangement: { revision: '0', items: [] },
+      }),
+    ],
+    [
+      accountSeed.url,
+      JSON.stringify({
+        ...accountSeed,
+        arrangement: { revision: 0, items: null },
+      }),
+    ],
     [
       configRulesSeed.url,
       JSON.stringify({
@@ -880,6 +1027,15 @@ it('discards_an_unusable_document_seed', () => {
     expect(takeDocumentStart(), `${url}: ${text}`).toBeUndefined()
     expect(seed.isConnected).toBe(false)
   }
+
+  // The account seed whose arrangement the cases above break is usable.
+  window.history.replaceState(null, '', accountSeed.url)
+  const usable = document.createElement('script')
+  usable.id = 'document-start'
+  usable.type = 'application/json'
+  usable.textContent = JSON.stringify(accountSeed)
+  document.body.append(usable)
+  expect(takeDocumentStart()).toEqual(accountSeed)
 
   window.history.replaceState(null, '', '/series/12')
   const badSeries = document.createElement('script')
@@ -1101,7 +1257,9 @@ it.each([
       expect(requests).not.toHaveBeenCalled()
       expect(errors).not.toHaveBeenCalled()
       await expireSession(root)
-      expect(entryOf(seriesRead(1, library ?? undefined))).toBeUndefined()
+      expect(
+        entryOf(seriesRead(1, library == null ? undefined : { library })),
+      ).toBeUndefined()
     } finally {
       await act(() => client.unmount())
     }

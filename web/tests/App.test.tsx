@@ -731,8 +731,11 @@ describe('comic volume handoffs', () => {
         { edition: 'raw', slot: start, updated: 'now' },
       ])
       const request = vi.fn<(result: VolumeTransitionRequest) => void>()
-      const host = await open({ library: 13, onVolumeTransition: request })
-      expect(ports.oneSeries).toHaveBeenCalledWith(7, 13)
+      const host = await open({
+        narrow: { library: 13 },
+        onVolumeTransition: request,
+      })
+      expect(ports.oneSeries).toHaveBeenCalledWith(7, { library: 13 })
       press(key)
       await settle()
       expect(pill(host)).toBeNull()

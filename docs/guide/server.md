@@ -188,9 +188,9 @@ The image enables server-rendered first paint for all eleven signed-in shell
 routes listed in `docs/contracts/document-routes.json` (Library, series, work
 curation at `/works/<slug>` for administrators, Proposals, Account, About and
 the five Configuration tab routes) when it has the browser's presentation
-preferences (`taiyaku_display` version 2). Rust still serves HTTP and starts a
-private Node worker from
-`/app/web-renderer` alongside the matching assets in `/app/web`. Set
+preferences (`taiyaku_display` version 2), the sidebar groups you have
+collapsed among them. Rust still serves HTTP and starts a private Node worker
+from `/app/web-renderer` alongside the matching assets in `/app/web`. Set
 `TAIYAKU_SSR: "0"` in Compose's `environment` to serve the static app entry
 instead. The app also falls back to that entry if the renderer is missing,
 incompatible or unavailable, and on the first visit if the browser needs to
@@ -308,10 +308,12 @@ listed once. Sent with `?library=`, it answers `400` with
 `` a list is narrowed by `library` or by `group`, not both ``. An id the
 caller has no group under, whether or not another account has one, or a group
 holding no library it sees, narrows to nothing: the lists come back empty, a
-series page answers `404`, and a mark answers `409`. The server-rendered first
-page does not read `?group=` yet, so a group's address gets every library's
-first page. See the [shared JSON examples](../contracts/library-arrangement.json)
-for the reads, saves and refusals.
+series page answers `404`, and a mark answers `409`. `/?group=G` and
+`/series/{id}?group=G` are rendered on the server from the same narrowed
+reads. With `?library=` too, with a group that narrows to nothing, or for a
+series the group does not hold, the static app entry is served instead. See
+the [shared JSON examples](../contracts/library-arrangement.json) for the
+reads, saves and refusals.
 
 ## Behind a reverse proxy
 

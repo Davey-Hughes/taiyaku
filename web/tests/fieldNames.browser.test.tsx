@@ -1043,6 +1043,7 @@ describe('the headings of /account, About and the licence page, in Chromium’s 
         }),
       [
         ['Account', 1],
+        ['Libraries', 2],
         ['Password', 2],
         ['API keys', 2],
         ['Signed in', 2],

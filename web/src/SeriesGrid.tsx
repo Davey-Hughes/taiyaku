@@ -8,6 +8,7 @@ import { CoverToggle } from './CoverSelect'
 import {
   coverKeyOfTile,
   firstScreenCovers,
+  type Narrow,
   narrowedTo,
   type Tile,
 } from './library'
@@ -29,7 +30,7 @@ import { SeveralEditions, VolumeTile } from './VolumeTile.tsx'
  */
 export function SeriesGrid({
   tiles,
-  library,
+  narrow,
   state,
   firstScreen,
   selection,
@@ -37,11 +38,11 @@ export function SeriesGrid({
   /** In the order drawn, in one list or, kept apart, in two. */
   tiles: readonly Tile[]
   /**
-   * The library the tiles are drawn for. A series can hold works under
-   * several libraries' directories, so its page is opened with `?library=`
-   * to count what the tile counted (spec §3.6).
+   * The library or group the tiles are drawn for. A series can hold works
+   * under several libraries' directories, so its page is opened with the
+   * same `?library=` or `?group=` to count what the tile counted (spec §3.6).
    */
-  library?: number
+  narrow?: Narrow
   /**
    * The books' panel state, `useGridPanel`'s for these tiles: its caller's,
    * as Library draws this grid anew at a search and a load.
@@ -66,7 +67,7 @@ export function SeriesGrid({
   const id = useId()
   const drawn = {
     firstScreen: grid,
-    library,
+    narrow,
     state,
     selection,
     order: parts.flatMap((part) => part.tiles.map(coverKeyOfTile)),
@@ -102,7 +103,7 @@ function TileList({
   tiles,
   from,
   firstScreen,
-  library,
+  narrow,
   state,
   selection,
   order,
@@ -110,7 +111,7 @@ function TileList({
   tiles: readonly Tile[]
   from: number
   firstScreen: number
-  library: number | undefined
+  narrow: Narrow | undefined
   state: PanelState
   selection?: CoverSelection
   order: readonly CoverKey[]
@@ -178,7 +179,7 @@ function TileList({
               {selection?.on ? (
                 <span className="cover-static">{content}</span>
               ) : (
-                <Link to={narrowedTo(`/series/${s.id}`, library)}>
+                <Link to={narrowedTo(`/series/${s.id}`, narrow)}>
                   {content}
                 </Link>
               )}

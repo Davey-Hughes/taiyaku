@@ -12,6 +12,7 @@ import { BROWSE_KEY, homePage } from './support/homePage'
 import { waitingLibrary, waitingLibraryScan } from './support/libraries'
 import { servedImages } from './support/servedImages'
 import { expectNoLayoutShift, whileSettling } from './support/steady'
+import { topLevel } from './support/arrangement'
 
 const presentation = {
   coverSize: 104,
@@ -32,6 +33,7 @@ const start = {
   url: '/',
   page: 'library',
   library: null,
+  group: null,
   account: {
     user_id: 1,
     admin: false,
@@ -41,6 +43,7 @@ const start = {
   },
   status: {
     libraries: [{ id: 1, name: 'Manga', scanned: true }],
+    arrangement: topLevel(1),
     restricted: false,
   },
   about: ABOUT,
@@ -83,6 +86,7 @@ const seriesSeed: Extract<DocumentStart, { page: 'series' }> = {
   url: '/series/1',
   seriesId: 1,
   library: null,
+  group: null,
   account: start.account,
   status: start.status,
   about: start.about,
@@ -647,6 +651,7 @@ it('keeps_the_first_paint_catalog_address_and_copies_the_live_origin', async () 
     catalogOrigin: 'https://public.example:8443',
     keys: [],
     sessions: [],
+    arrangement: { revision: 0, items: start.status.arrangement },
   }
   const root = document.createElement('div')
   root.innerHTML = await renderDocument(seed)
@@ -688,13 +693,27 @@ it('holds_account_forms_until_their_submit_handlers_are_attached', async () => {
     catalogOrigin: location.origin,
     keys: [],
     sessions: [],
+    arrangement: {
+      revision: 3,
+      items: [{ kind: 'group' as const, id: 1, name: 'Shelf', libraries: [1] }],
+    },
   }
+  const ARRANGEMENT = '/api/me/library-arrangement'
   const writes: [string, string | undefined, BodyInit | null | undefined][] = []
   vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
     if (init?.method === 'POST' || init?.method === 'PUT') {
       writes.push([url, init.method, init.body])
+      if (url === ARRANGEMENT)
+        return Response.json({
+          revision: 4,
+          items: [
+            ...seed.arrangement.items,
+            { kind: 'group', id: 2, name: 'Later', libraries: [] },
+          ],
+        })
       return Response.json({ secret: 'synthetic-key' })
     }
+    if (url === '/api/library/status') return Response.json(seed.status)
     if (url === '/api/about') return Response.json(seed.about)
     return Response.json([])
   })
@@ -706,10 +725,19 @@ it('holds_account_forms_until_their_submit_handlers_are_attached', async () => {
     '[aria-label="Current password"]',
   )!
   const key = root.querySelector<HTMLInputElement>('[aria-label="New key"]')!
+  const group = root.querySelector<HTMLInputElement>(
+    '[aria-label="New group name"]',
+  )!
+  const rename = root.querySelector<HTMLInputElement>(
+    '[aria-label="Rename Shelf"]',
+  )!
   const passwordSubmit = password.form!.querySelector<HTMLButtonElement>(
     'button[type="submit"]',
   )!
   const keySubmit = key.form!.querySelector<HTMLButtonElement>(
+    'button[type="submit"]',
+  )!
+  const groupSubmit = group.form!.querySelector<HTMLButtonElement>(
     'button[type="submit"]',
   )!
   let nativeSubmits = 0
@@ -720,20 +748,28 @@ it('holds_account_forms_until_their_submit_handlers_are_attached', async () => {
   root.addEventListener('submit', intercept)
   password.focus()
   await userEvent.keyboard('before hydration{Enter}')
-  key.focus()
-  await userEvent.keyboard('before hydration{Enter}')
+  for (const box of [key, group, rename]) {
+    box.focus()
+    await userEvent.keyboard('before hydration{Enter}')
+  }
   passwordSubmit.click()
   keySubmit.click()
+  groupSubmit.click()
   root.removeEventListener('submit', intercept)
   expect(nativeSubmits).toBe(0)
   expect(password.value).toBe('')
   expect(key.value).toBe('')
+  expect(group.value).toBe('')
+  expect(rename.value).toBe('Shelf')
 
   const client = await act(() => hydrateDocument(root, seed))
   try {
     await land()
     expect(root.querySelector('[aria-label="New key"]')).toBe(key)
     expect(root.querySelector('[aria-label="Current password"]')).toBe(password)
+    expect(root.querySelector('[aria-label="New group name"]')).toBe(group)
+    expect(root.querySelector('[aria-label="Rename Shelf"]')).toBe(rename)
+    expect(rename.readOnly).toBe(false)
     await act(async () => {
       await page.getByRole('textbox', { name: 'New key' }).fill('Test device')
       await userEvent.keyboard('{Enter}')
@@ -749,12 +785,30 @@ it('holds_account_forms_until_their_submit_handlers_are_attached', async () => {
         page.getByRole('button', { name: 'Change password' }),
       )
     })
+    await act(async () => {
+      await page.getByRole('textbox', { name: 'New group name' }).fill('Later')
+      await userEvent.keyboard('{Enter}')
+    })
+    await expect
+      .element(page.getByRole('textbox', { name: 'Rename Later' }))
+      .toBeVisible()
     expect(writes).toEqual([
       ['/api/keys', 'POST', JSON.stringify({ name: 'Test device' })],
       [
         '/api/password',
         'PUT',
         JSON.stringify({ current: 'old password', next: 'new password' }),
+      ],
+      [
+        ARRANGEMENT,
+        'PUT',
+        JSON.stringify({
+          base: 3,
+          items: [
+            ...seed.arrangement.items,
+            { kind: 'group', name: 'Later', libraries: [] },
+          ],
+        }),
       ],
     ])
   } finally {

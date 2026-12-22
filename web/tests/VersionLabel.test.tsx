@@ -11,6 +11,7 @@ import { ABOUT, DIRTY_BUILD, UNKNOWN_BUILD } from './support/about'
 import { deferred, flush } from './support/async'
 import { mount } from './support/mount'
 import { fakeStorage } from './support/storage'
+import { topLevel } from './support/arrangement'
 
 /**
  * The label as the shell draws it, at the sidebar's foot above More. Mounted
@@ -92,6 +93,7 @@ beforeEach(() => {
   vi.mocked(aboutApi.about).mockResolvedValue(ABOUT)
   vi.mocked(library.status).mockResolvedValue({
     libraries: [{ id: 1, name: 'Manga', scanned: true }],
+    arrangement: topLevel(1),
     restricted: false,
   })
   vi.mocked(curation.listProposals).mockResolvedValue({

@@ -248,6 +248,13 @@
   --forced-held: GrayText;
 }
 
+/* Drawn under forced colours only: a group's grip in the account editor
+ * (`admin.css`), a pattern the browser would drop, in a button's words'
+ * system colour, as the handle it is drawn over is a button. */
+:root {
+  --forced-grip: ButtonText;
+}
+
 /* One-time API key QR code: fixed white ground and black ink so cameras scan
  * it reliably in both Paper and Ink, and inside the dark reader panel. */
 :root {

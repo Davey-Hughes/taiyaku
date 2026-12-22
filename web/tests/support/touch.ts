@@ -41,6 +41,29 @@ export async function touchUp(at?: number) {
   })
 }
 
+/** The finger `touchDown` pressed carried to a point, still down. */
+export async function touchMove(x: number, y: number) {
+  const point = inWindow(x, y)
+  await withoutAct(async () => {
+    await cdp().send('Input.dispatchTouchEvent', {
+      type: 'touchMove',
+      touchPoints: [point],
+    })
+    await nextFrame()
+  })
+}
+
+/** The press of `touchDown` taken away by the system, as for a call. */
+export async function touchCancel() {
+  await withoutAct(async () => {
+    await cdp().send('Input.dispatchTouchEvent', {
+      type: 'touchCancel',
+      touchPoints: [],
+    })
+    await nextFrame()
+  })
+}
+
 /**
  * A real finger's swipe, level at `y`, from `from` px past `x` to `to` px
  * past it, outside `act` as `tapAt` is: a touch pressed at the start, moved

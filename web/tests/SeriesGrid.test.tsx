@@ -462,7 +462,7 @@ describe('SeriesGrid, together and apart', () => {
     function Grid() {
       const state = useGridPanel({
         tiles: mixed,
-        library: undefined,
+        narrow: undefined,
       })
       const selection = useCoverSelection('grid', undefined)
       return <SeriesGrid tiles={mixed} state={state} selection={selection} />
@@ -888,7 +888,7 @@ describe('SeriesGrid and VolumeTile, missing-cover author wiring', () => {
     function Volumes() {
       const state = useGridPanel({
         tiles: [],
-        library: undefined,
+        narrow: undefined,
       })
       return (
         <ul className="volumes">

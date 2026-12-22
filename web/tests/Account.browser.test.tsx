@@ -349,9 +349,16 @@ async function makeKey(screen: HTMLElement) {
  * they are with the line taken out of the layout.
  */
 async function madeWithoutMoving(screen: HTMLElement) {
-  const [password, apiKeys, signedIn] = screen.querySelectorAll<HTMLElement>(
-    'h3, .settings-section-title',
-  )
+  // By their words: the page heads its sections with Libraries, the panel
+  // does not.
+  const headings = [
+    ...screen.querySelectorAll<HTMLElement>('h3, .settings-section-title'),
+  ]
+  const [password, apiKeys, signedIn] = [
+    'Password',
+    'API keys',
+    'Signed in',
+  ].map((title) => headings.find((heading) => heading.textContent === title))
   const form = screen.querySelector<HTMLElement>(KEY_FORM)
   if (!password || !apiKeys || !signedIn || !form) {
     throw new Error('a section or the key form is missing')

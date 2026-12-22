@@ -1,6 +1,7 @@
 //! Authorized first paint at the web fallback. The worker only renders the
 //! same display answers that Rust permits the signed-in browser to read.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,18 +11,24 @@ use axum::http::{Extensions, HeaderMap, HeaderValue, Method, Uri, header};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use taiyaku_library::arrangement;
+use taiyaku_library::browse::{self, Scope};
 use tokio::sync::oneshot;
 use tokio::time::{Instant, timeout_at};
 
 use crate::web_renderer::WebRenderer;
 use crate::{
     ServeState, about, auth, backup_api, config_api, curation, libraries_api, library_api,
-    scan_feed, scan_jobs, session, users_api,
+    library_arrangement, scan_feed, scan_jobs, session, users_api,
 };
 
 pub(crate) const BUDGET: Duration = Duration::from_millis(150);
 const MAX_LIBRARY_ID: i64 = (1 << 53) - 1;
 const DISPLAY_COOKIE: &str = "taiyaku_display";
+/// The most collapsed sidebar groups, over every account, the cookie may
+/// name; the browser's store keeps any more, which open on the first page and
+/// close on hydration (`web/src/documentPreferences.ts`).
+const MAX_COLLAPSED_GROUPS: usize = 64;
 
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -47,6 +54,10 @@ pub(crate) struct DocumentPresentation {
     edition_selector: bool,
     theme: Theme,
     locale: String,
+    /// Each account's collapsed sidebar groups, by account id. Only drawn:
+    /// an id no group of the account holds collapses nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    collapsed_groups: Option<BTreeMap<i64, Vec<i64>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -134,7 +145,10 @@ impl DocumentPresentation {
         (prefs.version == 2
             && (96..=240).contains(&prefs.cover_size)
             && (prefs.cover_size <= 144 || prefs.cover_size.is_multiple_of(2))
-            && valid_locale(&prefs.locale))
+            && valid_locale(&prefs.locale)
+            && prefs.collapsed_groups.as_ref().is_none_or(|groups| {
+                groups.values().map(Vec::len).sum::<usize>() <= MAX_COLLAPSED_GROUPS
+            }))
         .then_some(prefs)
     }
 }
@@ -162,11 +176,13 @@ fn valid_locale(locale: &str) -> bool {
 pub(crate) enum DocumentRoute {
     Library {
         library: Option<i64>,
+        group: Option<i64>,
         chip: LibraryChip,
     },
     Series {
         id: i64,
         library: Option<i64>,
+        group: Option<i64>,
     },
     WorkCuration {
         slug: String,
@@ -233,12 +249,37 @@ fn first_param<'a>(params: &'a [(String, String)], key: &str) -> Option<&'a str>
 
 #[expect(
     clippy::option_option,
-    reason = "outer None rejects an invalid library query; inner None means no filter"
+    reason = "outer None rejects an invalid id query; inner None means no filter"
 )]
-fn parse_library_query(params: &[(String, String)]) -> Option<Option<i64>> {
-    match first_param(params, "library") {
+fn parse_id_query(params: &[(String, String)], key: &str) -> Option<Option<i64>> {
+    match first_param(params, key) {
         Some(value) => parse_positive_id(value).map(Some),
         None => Some(None),
+    }
+}
+
+/// The `library` and `group` a library or series address narrows by. The
+/// API refuses the two together (`library_api::scope_of`), so such an
+/// address is refused here as an invalid id is.
+fn parse_narrow_query(params: &[(String, String)]) -> Option<(Option<i64>, Option<i64>)> {
+    match (
+        parse_id_query(params, "library")?,
+        parse_id_query(params, "group")?,
+    ) {
+        (Some(_), Some(_)) => None,
+        narrow => Some(narrow),
+    }
+}
+
+/// The scope an address's narrowing reads, as `library_api::scope_of` builds
+/// it; `parse_narrow_query` has refused an address carrying both keys.
+fn scope_of(principal: &auth::Principal, library: Option<i64>, group: Option<i64>) -> Scope {
+    match group {
+        Some(id) => Scope::Group {
+            owner: principal.user_id,
+            id,
+        },
+        None => library.into(),
     }
 }
 
@@ -250,13 +291,17 @@ impl DocumentRoute {
                 if first_param(&params, "q").is_some_and(|q| !q.is_empty()) {
                     return None;
                 }
-                let library = parse_library_query(&params)?;
+                let (library, group) = parse_narrow_query(&params)?;
                 let chip = match first_param(&params, "show") {
                     Some("multi") => LibraryChip::Multi,
                     Some("unread") => LibraryChip::Unread,
                     _ => LibraryChip::All,
                 };
-                Some(Self::Library { library, chip })
+                Some(Self::Library {
+                    library,
+                    group,
+                    chip,
+                })
             }
             "/proposals" => Some(Self::Proposals),
             "/account" => Some(Self::Account),
@@ -270,8 +315,8 @@ impl DocumentRoute {
                 if let Some(raw_id) = path.strip_prefix("/series/") {
                     let id = parse_positive_id(raw_id)?;
                     let params = parse_query(uri)?;
-                    let library = parse_library_query(&params)?;
-                    return Some(Self::Series { id, library });
+                    let (library, group) = parse_narrow_query(&params)?;
+                    return Some(Self::Series { id, library, group });
                 }
                 let raw_slug = path.strip_prefix("/works/")?;
                 if raw_slug.is_empty() || raw_slug.contains('/') {
@@ -367,12 +412,14 @@ struct DocumentStart {
 enum PageStart {
     Library {
         library: Option<i64>,
+        group: Option<i64>,
         grid: Value,
         home: Value,
     },
     Series {
         series_id: i64,
         library: Option<i64>,
+        group: Option<i64>,
         series: Value,
     },
     WorkCuration {
@@ -385,6 +432,7 @@ enum PageStart {
     Account {
         keys: Vec<Value>,
         sessions: Vec<Value>,
+        arrangement: Value,
         catalog_origin: String,
     },
     About {
@@ -590,11 +638,29 @@ fn snapshot(
     let _snapshot = taiyaku_library::one_snapshot(&conn).ok()?;
     let is_proposals = matches!(route, DocumentRoute::Proposals);
     let page = match route {
-        DocumentRoute::Library { library, chip } => {
-            if let Some(id) = library {
-                taiyaku_library::browse::library_scope(&conn, &principal.access, id).ok()??;
+        DocumentRoute::Library {
+            library,
+            group,
+            chip,
+        } => {
+            let scope = scope_of(principal, library, group);
+            // A library or group this caller has no scope in gets the plain
+            // page, not a seed of the empty lists the API answers for it.
+            let seen = match scope {
+                Scope::All => true,
+                Scope::Library(id) => browse::library_scope(&conn, &principal.access, id)
+                    .ok()?
+                    .is_some(),
+                Scope::Group { owner, id } => {
+                    browse::group_scope(&conn, &principal.access, owner, id)
+                        .ok()?
+                        .is_some()
+                }
+            };
+            if !seen {
+                return None;
             }
-            let grid = library_api::grid_body(&conn, principal, library.into()).ok()?;
+            let grid = library_api::grid_body(&conn, principal, scope).ok()?;
             let pre = scans.as_mut()?;
             if grid_titles(&grid, chip).next().is_none() {
                 // Draw the current activity, but let the next poll detect any
@@ -606,17 +672,19 @@ fn snapshot(
             }
             PageStart::Library {
                 library,
+                group,
                 grid,
-                home: library_api::home_body(&conn, principal, library.into()).ok()?,
+                home: library_api::home_body(&conn, principal, scope).ok()?,
             }
         }
-        DocumentRoute::Series { id, library } => {
+        DocumentRoute::Series { id, library, group } => {
+            let scope = scope_of(principal, library, group);
             let series =
-                library_api::one_series_body(&conn, principal, administers, id, library.into())
-                    .ok()??;
+                library_api::one_series_body(&conn, principal, administers, id, scope).ok()??;
             PageStart::Series {
                 series_id: id,
                 library,
+                group,
                 series,
             }
         }
@@ -630,6 +698,9 @@ fn snapshot(
         DocumentRoute::Account => PageStart::Account {
             keys: session::keys_body(&conn, principal.user_id).ok()?,
             sessions: session::document_sessions_body(&conn, principal.user_id, token).ok()?,
+            arrangement: library_arrangement::body(
+                &arrangement::current(&conn, &principal.access, principal.user_id).ok()?,
+            ),
             catalog_origin: origin,
         },
         DocumentRoute::About => PageStart::About {

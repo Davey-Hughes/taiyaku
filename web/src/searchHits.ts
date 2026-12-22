@@ -4,7 +4,7 @@
  * `Library.tsx`); this is the request half.
  *
  * **Read through the store** (`searchRead`, `usePage`), one address per
- * query and library: a return to a search draws the hits kept for it in its
+ * query and narrowing: a return to a search draws the hits kept for it in its
  * first render and reads them again, and only the answer for the query read
  * now is drawn, whatever order the answers land in.
  *
@@ -27,7 +27,7 @@
  * So 花嫁 finds 五等分の花嫁.
  */
 import { useEffect, useRef, useState } from 'react'
-import type { SearchHits } from './library'
+import { type Narrow, type SearchHits, sameNarrow } from './library'
 import { messageOf } from './message'
 import { searchRead } from './pageReads'
 import { usePage } from './usePage'
@@ -51,10 +51,10 @@ export function boxStateOf(state: unknown): { searchBox: string } | null {
  */
 const TYPING_DELAY_MS = 250
 
-/** A search: its words, and the library it is narrowed to. */
+/** A search: its words, and the library or group it is narrowed to. */
 interface Query {
   readonly q: string
-  readonly library: number | undefined
+  readonly narrow: Narrow | undefined
 }
 
 /** What one search read to the end gave the view to draw. */
@@ -66,18 +66,18 @@ interface Shown {
 /** Whether `a` and `b` are the same search; `undefined` is none. */
 function same(a: Query | undefined, b: Query | undefined): boolean {
   if (a === undefined || b === undefined) return a === b
-  return a.q === b.q && a.library === b.library
+  return a.q === b.q && sameNarrow(a.narrow, b.narrow)
 }
 
 /**
- * The hits for `q` within `library` (`undefined`: every library the account
+ * The hits for `q` within `narrow` (`undefined`: every library the account
  * may read). An empty `q` is no search: no hits, no failure, nothing sent,
  * and nothing kept to draw under the next query. `typed` says `q` is the
  * box's own change, which waits out the delay; any other is an arrival.
  */
 export function useSearchHits(
   q: string,
-  library: number | undefined,
+  narrow: Narrow | undefined,
   typed: boolean,
 ): {
   hits: SearchHits | undefined
@@ -90,7 +90,12 @@ export function useSearchHits(
    */
   waiting: boolean
 } {
-  const wanted: Query | undefined = q === '' ? undefined : { q, library }
+  // Kept by value: the view hands the same narrowing as a new object at each
+  // render, and the typing wait below would start again at each.
+  const [kept, keep] = useState(narrow)
+  if (!sameNarrow(kept, narrow)) keep(narrow)
+  const scope = sameNarrow(kept, narrow) ? kept : narrow
+  const wanted: Query | undefined = q === '' ? undefined : { q, narrow: scope }
   /** The search read now: the one wanted, once a typed one has waited. */
   const [asked, setAsked] = useState(wanted)
   /** What was drawn as the typed search `asked` was sent, until it lands. */
@@ -112,7 +117,7 @@ export function useSearchHits(
   const holding = arriving ? undefined : held
 
   const page = usePage<[SearchHits]>(
-    reading === undefined ? [] : [searchRead(reading.q, reading.library)],
+    reading === undefined ? [] : [searchRead(reading.q, reading.narrow)],
   )
   const failed = page.failures[0]
   const shown: Shown | undefined =
@@ -138,10 +143,10 @@ export function useSearchHits(
     if (!pending) return
     const timer = setTimeout(() => {
       setHeld(drawn.current)
-      setAsked({ q, library })
+      setAsked({ q, narrow: scope })
     }, TYPING_DELAY_MS)
     return () => clearTimeout(timer)
-  }, [pending, q, library])
+  }, [pending, q, scope])
 
   return {
     hits: shown?.hits,

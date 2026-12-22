@@ -40,6 +40,7 @@ import {
 import { helpOf, row, section } from './support/settingsRows'
 import { lowered, SIDEBAR_HEIGHT } from './support/shortWindow'
 import * as usersApi from '../src/users'
+import { topLevel } from './support/arrangement'
 
 /**
  * The Libraries screen inside the real `Shell`, and the Users screen's line
@@ -240,6 +241,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   vi.mocked(library.status).mockResolvedValue({
     libraries: [{ id: 1, name: 'Volumes', scanned: true }],
+    arrangement: topLevel(1),
     restricted: false,
   })
   vi.mocked(curation.listProposals).mockResolvedValue({
@@ -878,6 +880,7 @@ describe('the Libraries screen in the real Shell', () => {
     }))
     vi.mocked(library.status).mockImplementation(async () => ({
       libraries: made ? [{ id: 3, name: 'Manga', scanned: false }] : [],
+      arrangement: topLevel(...(made ? [3] : [])),
       restricted: false,
     }))
     const host = await shell(1280, 800, NEW_LIBRARY)
@@ -927,6 +930,7 @@ describe('the Libraries screen in the real Shell', () => {
         { id: 2, name: 'Light novels', scanned: true },
         { id: 1, name: renamed() ? 'Manga 2' : 'Manga', scanned: true },
       ],
+      arrangement: topLevel(2, 1),
       restricted: false,
     }))
     const host = await shell(1280, 800, MANGA_PAGE)
@@ -1020,6 +1024,7 @@ describe('the Libraries screen in the real Shell', () => {
         { id: 2, name: 'Light novels', scanned: true },
         ...(removed() ? [] : [{ id: 1, name: 'Manga', scanned: true }]),
       ],
+      arrangement: topLevel(2, ...(removed() ? [] : [1])),
       restricted: false,
     }))
     const host = await shell(1280, 800, MANGA_PAGE)
@@ -1047,6 +1052,7 @@ describe('the Libraries screen in the real Shell', () => {
         { id: 2, name: 'Light novels', scanned: true },
         ...(removed() ? [] : [{ id: 1, name: 'Manga', scanned: true }]),
       ],
+      arrangement: topLevel(2, ...(removed() ? [] : [1])),
       restricted: false,
     }))
     const host = await shell(1280, 800, MANGA_PAGE)
@@ -1095,6 +1101,7 @@ describe('the Libraries screen in the real Shell', () => {
           : { id: 2, name: 'Light novels', scanned: true },
         { id: 1, name: 'Manga', scanned: true },
       ],
+      arrangement: topLevel(moved() ? 3 : 2, 1),
       restricted: false,
     }))
     const host = await shell(1280, 800, NOVELS_DIR_PAGE)

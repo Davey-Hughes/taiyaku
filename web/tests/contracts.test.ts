@@ -615,7 +615,7 @@ describe('cross-client parity contracts', () => {
       vi.unstubAllGlobals()
     })
     for (const { query } of cases) {
-      const request = searchRead(query, 7)
+      const request = searchRead(query, { library: 7 })
       await request.fetch(() => true)
       const address = fetchMock.mock.lastCall?.[0]
       expect(address).toBe(request.address)

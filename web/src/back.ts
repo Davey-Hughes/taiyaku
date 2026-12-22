@@ -59,8 +59,9 @@ export const BENEATH = 'seriesBeneath'
 /**
  * The navigation-state key of a reader's marked entry that holds the whole
  * address of the series page under it, query included. `BENEATH` holds the
- * path, which the way back compares; `?edition=` and `?library=` pick what
- * the page shows, so the page kept under the reader is drawn from this.
+ * path, which the way back compares; `?edition=`, `?library=` and `?group=`
+ * pick what the page shows, so the page kept under the reader is drawn from
+ * this.
  */
 export const BENEATH_ADDRESS = 'seriesBeneathAddress'
 
@@ -377,8 +378,8 @@ export function useBack(
     navigate,
   ])
   // Whether the series page is the entry under the reader, by the mark or the
-  // record. A series page's address is its path: `?edition=` and `?library=`
-  // pick what it shows, and the step back keeps them.
+  // record. A series page's address is its path: `?edition=`, `?library=`
+  // and `?group=` pick what it shows, and the step back keeps them.
   const under = () =>
     seriesPage !== undefined &&
     (stateText(state, BENEATH) === seriesPage ||

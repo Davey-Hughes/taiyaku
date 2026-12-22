@@ -31,6 +31,7 @@ import { deferred, flush, land } from './support/async'
 import { mount } from './support/mount'
 import { fakeStorage } from './support/storage'
 import { landRouteChunks } from './support/routeChunks'
+import { topLevel } from './support/arrangement'
 
 await landRouteChunks()
 
@@ -262,6 +263,7 @@ beforeEach(() => {
   vi.mocked(aboutApi.about).mockResolvedValue(ABOUT_ANSWER)
   vi.mocked(library.status).mockResolvedValue({
     libraries: [{ id: 1, name: 'Volumes', scanned: true }],
+    arrangement: topLevel(1),
     restricted: false,
   })
   vi.mocked(library.home).mockResolvedValue({
@@ -357,7 +359,7 @@ describe('the series page a tab never drew, under a reader', () => {
       drawn.map((img, i) =>
         img.getAttribute('src')?.startsWith(`${thumb(i + 1)}0`),
       ),
-    ]).toEqual([[[], null], [[7, 2]], 'none', [true, true, true]])
+    ]).toEqual([[[], null], [[7, { library: 2 }]], 'none', [true, true, true]])
     await back()
     const after = images(host)
     expect([

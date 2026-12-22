@@ -123,7 +123,7 @@ beforeEach(() => {
       const path = String(input)
       if (path === '/api/about') return json(ABOUT)
       if (path === '/api/library/status')
-        return json({ libraries: [], restricted: false })
+        return json({ libraries: [], arrangement: [], restricted: false })
       if (path.startsWith('/api/library/proposals?'))
         return json({ proposals: [], counts: {} })
       return new Response(null, { status: 404 })

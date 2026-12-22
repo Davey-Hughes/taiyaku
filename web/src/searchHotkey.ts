@@ -3,8 +3,14 @@
  * search shortcut (`/`). Kept free of DOM globals and React so every rule is
  * tested in the `node` project.
  */
+import { narrowedIn } from './arrangement'
 import { controlKind } from './keys'
-import { type LibraryStatus, libraryParam } from './library'
+import {
+  type LibraryStatus,
+  type Narrow,
+  narrowedTo,
+  narrowParam,
+} from './library'
 
 export type Rect = {
   readonly top: number
@@ -20,7 +26,7 @@ export type ViewBounds = {
 
 export interface SearchScope {
   readonly offered: boolean
-  readonly library: number | undefined
+  readonly narrow: Narrow | undefined
   readonly placeholder: string
 }
 
@@ -186,14 +192,14 @@ export function isHeadPinnedAtTop(
 
 const UNOFFERED_SCOPE: SearchScope = {
   offered: false,
-  library: undefined,
+  narrow: undefined,
   placeholder: 'Search every library',
 }
 
 /**
- * Search availability, library narrowing, and placeholder text for the current
- * location and account library status, matching `Library.tsx`'s unsearchable
- * states.
+ * Search availability, library or group narrowing, and placeholder text for
+ * the current location and account library status, matching `Library.tsx`'s
+ * unsearchable states.
  */
 export function searchScopeOf(
   search: string,
@@ -202,34 +208,32 @@ export function searchScopeOf(
   if (status === undefined || status.libraries.length === 0) {
     return UNOFFERED_SCOPE
   }
-  const params = new URLSearchParams(search)
-  const library = libraryParam(params.get('library'))
-  if (library === 'invalid') return UNOFFERED_SCOPE
+  const narrow = narrowParam(new URLSearchParams(search))
+  if (narrow === 'invalid') return UNOFFERED_SCOPE
 
-  if (library !== undefined) {
-    const entry = status.libraries.find((l) => l.id === library)
-    if (entry === undefined) return UNOFFERED_SCOPE
+  if (narrow !== undefined) {
+    const named = narrowedIn(status, narrow)
+    if (named === undefined) return UNOFFERED_SCOPE
     return {
       offered: true,
-      library,
-      placeholder: `Search ${entry.name}`,
+      narrow,
+      placeholder: `Search ${named.name}`,
     }
   }
   return {
     offered: true,
-    library: undefined,
+    narrow: undefined,
     placeholder: 'Search every library',
   }
 }
 
-/** Library search route for `query`, keeping `library` when scoped. */
+/** Library search route for `query`, keeping the library or group when scoped. */
 export function librarySearchUrl(
   query: string,
-  library: number | undefined,
+  narrow: Narrow | undefined,
 ): string {
-  const params = new URLSearchParams()
-  if (library !== undefined) params.set('library', String(library))
-  if (query !== '') params.set('q', query)
-  const search = params.toString()
-  return search ? `/?${search}` : '/'
+  const page = narrowedTo('/', narrow)
+  if (query === '') return page
+  const search = new URLSearchParams({ q: query }).toString()
+  return `${page}${page.includes('?') ? '&' : '?'}${search}`
 }

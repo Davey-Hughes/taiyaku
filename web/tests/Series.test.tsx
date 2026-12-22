@@ -371,7 +371,16 @@ describe('Series, grid layout', () => {
 
   it('asks for what the library the URL names holds of the series — spec §3.6', async () => {
     await settleWith({}, undefined, '/series/7?library=3')
-    expect(vi.mocked(library.oneSeries).mock.calls).toEqual([[7, 3]])
+    expect(vi.mocked(library.oneSeries).mock.calls).toEqual([
+      [7, { library: 3 }],
+    ])
+  })
+
+  it('asks for what the group the URL names holds of the series', async () => {
+    await settleWith({}, undefined, '/series/12?group=7')
+    expect(vi.mocked(library.oneSeries).mock.calls).toEqual([
+      [12, { group: 7 }],
+    ])
   })
 
   it('asks nothing for a library the URL names that is no library id, and says the series is not there', async () => {
@@ -4033,13 +4042,21 @@ describe('Series, header cover popover', () => {
     expect(anonHost.querySelector('.page-head .series-cover-button')).toBeNull()
   })
 
+  // A group narrows the series as a library does, so its reset is scoped too.
   it.each([
-    ['draws the library-scoped volume cover after a reset', false],
+    ['draws the library-scoped volume cover after a reset', false, 'library'],
     [
       'draws a concurrently restored cover after an identical scoped refresh',
       true,
+      'library',
     ],
-  ])('%s', async (_name, restored) => {
+    ['draws the group-scoped volume cover after a reset', false, 'group'],
+    [
+      'draws a concurrently restored cover after an identical group-scoped refresh',
+      true,
+      'group',
+    ],
+  ] as const)('%s', async (_name, restored, key) => {
     const customCover = '/api/library/series/7/cover?v=custom'
     const globalCover = '/api/works/other-library/raw/pages/0/thumb?v=global'
     const scopedCover = '/api/works/this-library/raw/pages/0/thumb?v=scoped'
@@ -4060,7 +4077,7 @@ describe('Series, header cover popover', () => {
       )
     vi.stubGlobal('fetch', fetchMock)
 
-    const host = await mountHeader(who({ admin: true }), '/series/7?library=3')
+    const host = await mountHeader(who({ admin: true }), `/series/7?${key}=3`)
     const coverButton = host.querySelector<HTMLButtonElement>(
       '.series-cover-button',
     )!
@@ -4087,9 +4104,10 @@ describe('Series, header cover popover', () => {
       '/api/library/series/7/cover',
       expect.objectContaining({ method: 'DELETE' }),
     )
+    const narrow = key === 'library' ? { library: 3 } : { group: 3 }
     expect(vi.mocked(library.oneSeries).mock.calls).toEqual([
-      [7, 3],
-      [7, 3],
+      [7, narrow],
+      [7, narrow],
     ])
     expect(preview()).toBeUndefined()
     expect(actions()).toEqual(['Upload cover'])

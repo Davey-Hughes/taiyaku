@@ -34,6 +34,7 @@ import {
 import { beforeUnmount, mount, rerender } from './support/mount'
 import { mouse } from './support/mouse'
 import { seriesPage } from './support/seriesPage'
+import { topLevel } from './support/arrangement'
 
 /**
  * Where a cover's glide starts (spec O304: "each cover moves from where it
@@ -102,6 +103,7 @@ beforeEach(() => {
   vi.mocked(aboutApi.about).mockResolvedValue(ABOUT)
   vi.mocked(library.status).mockResolvedValue({
     libraries: [{ id: 1, name: 'Volumes', scanned: true }],
+    arrangement: topLevel(1),
     restricted: false,
   })
   vi.mocked(library.home).mockResolvedValue({

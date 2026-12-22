@@ -13,7 +13,7 @@ import {
   useLocation,
   useNavigate,
 } from 'react-router'
-import { libraryParam } from './library'
+import { narrowParam, sameNarrow } from './library'
 import { libraryReads } from './pageReads'
 import { useOnReveal } from './pageSlot'
 import { entryOf, type PreparedReads, prepareReads } from './reads'
@@ -108,17 +108,16 @@ export function useLibraryLinks() {
       return
     }
     stopPending()
-    const id = libraryParam(
-      new URLSearchParams(to.split('?')[1]).get('library'),
-    )
-    const current = libraryParam(
-      new URLSearchParams(location.search).get('library'),
-    )
-    if (id === 'invalid' || id === current) {
+    const narrow = narrowParam(new URLSearchParams(to.split('?')[1]))
+    const current = narrowParam(new URLSearchParams(location.search))
+    if (
+      narrow === 'invalid' ||
+      (current !== 'invalid' && sameNarrow(narrow, current))
+    ) {
       setWaiting(undefined)
       return
     }
-    const reads = libraryReads(id)
+    const reads = libraryReads(narrow)
     if (
       reads.every((read) => {
         const entry = entryOf<unknown>(read)

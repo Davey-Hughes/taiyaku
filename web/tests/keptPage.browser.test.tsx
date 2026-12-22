@@ -13,6 +13,7 @@ import { ABOUT } from './support/about'
 import { withoutAct } from './support/act'
 import { mount, rerender } from './support/mount'
 import { landRouteChunks } from './support/routeChunks'
+import { topLevel } from './support/arrangement'
 
 await landRouteChunks()
 
@@ -205,6 +206,7 @@ beforeEach(() => {
   vi.mocked(aboutApi.about).mockResolvedValue(ABOUT)
   vi.mocked(library.status).mockResolvedValue({
     libraries: [{ id: 1, name: 'Volumes', scanned: true }],
+    arrangement: topLevel(1),
     restricted: false,
   })
   vi.mocked(library.home).mockResolvedValue({

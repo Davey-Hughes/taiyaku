@@ -12,6 +12,7 @@ import { columnsOf, rowsOf } from './support/columns'
 import { homePage } from './support/homePage'
 import { mount } from './support/mount'
 import { seriesPage } from './support/seriesPage'
+import { topLevel } from './support/arrangement'
 
 /**
  * The cover lists' two layouts (spec O285 item 9), on the home page's grid
@@ -84,6 +85,7 @@ beforeEach(() => {
   vi.mocked(aboutApi.about).mockResolvedValue(ABOUT)
   vi.mocked(library.status).mockResolvedValue({
     libraries: [{ id: 1, name: 'Volumes', scanned: true }],
+    arrangement: topLevel(1),
     restricted: false,
   })
   vi.mocked(library.home).mockResolvedValue({

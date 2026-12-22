@@ -18,6 +18,7 @@ import { licenceTextsLanded } from './support/licence'
 import { mount } from './support/mount'
 import { landRouteChunks } from './support/routeChunks'
 import { fakeStorage } from './support/storage'
+import { topLevel } from './support/arrangement'
 
 await landRouteChunks()
 
@@ -129,10 +130,15 @@ vi.mock('../src/BookReader', () => ({
   ),
 }))
 vi.mock('../src/library', async (importOriginal) => ({
-  // The real parser of `?library=`: it is a pure function over the URL, and
-  // the library page and the sidebar both read the parameter through it.
+  // The real parsers of `?library=` and `?group=`, and the comparison of
+  // what they read: pure functions over the URL, and the library page, the
+  // sidebar and the reader all read the parameters through them.
   libraryParam: (await importOriginal<typeof import('../src/library')>())
     .libraryParam,
+  narrowParam: (await importOriginal<typeof import('../src/library')>())
+    .narrowParam,
+  sameNarrow: (await importOriginal<typeof import('../src/library')>())
+    .sameNarrow,
   // The real cover URLs, their `sizes` and how many load at once, pure
   // functions too, for the tile a search's hit draws (`a link to /search`,
   // below).
@@ -327,7 +333,9 @@ describe('the routes', () => {
     await act(async () => {
       await Promise.resolve()
     })
-    expect(vi.mocked(library.oneSeries)).toHaveBeenLastCalledWith(1, 2)
+    expect(vi.mocked(library.oneSeries)).toHaveBeenLastCalledWith(1, {
+      library: 2,
+    })
   })
 
   /**
@@ -390,6 +398,7 @@ describe('the routes', () => {
       // grid can show.
       vi.mocked(library.status).mockResolvedValueOnce({
         libraries: [{ id: 2, name: 'Comics', scanned: true }],
+        arrangement: topLevel(2),
         restricted: false,
       })
       const host = await settledAt('/search?q=hello&library=2')
@@ -399,7 +408,9 @@ describe('the routes', () => {
       expect(
         host.querySelector<HTMLInputElement>('input[type="search"]')?.value,
       ).toBe('hello')
-      expect(vi.mocked(library.search).mock.calls).toEqual([['hello', 2]])
+      expect(vi.mocked(library.search).mock.calls).toEqual([
+        ['hello', { library: 2 }],
+      ])
       expect(host.querySelector('.search-hits .grid .title')?.textContent).toBe(
         'Hello Series',
       )
@@ -412,6 +423,7 @@ describe('the routes', () => {
       // A server with a library: on one with none the view runs no query.
       vi.mocked(library.status).mockResolvedValueOnce({
         libraries: [{ id: 1, name: 'Manga', scanned: true }],
+        arrangement: topLevel(1),
         restricted: false,
       })
       const host = await settledAt('/search?q=hello&library=')
@@ -419,6 +431,24 @@ describe('the routes', () => {
       expect(vi.mocked(library.search).mock.calls).toEqual([
         ['hello', undefined],
       ])
+    })
+
+    it('leaves an empty group behind, so the search is of every library', async () => {
+      vi.mocked(library.status).mockResolvedValueOnce({
+        libraries: [{ id: 1, name: 'Manga', scanned: true }],
+        arrangement: topLevel(1),
+        restricted: false,
+      })
+      const host = await settledAt('/search?q=hello&group=')
+      expect(locationOf(host)).toBe('/?q=hello')
+      expect(vi.mocked(library.search).mock.calls).toEqual([
+        ['hello', undefined],
+      ])
+    })
+
+    it('lands on the Library view with its query and its group', async () => {
+      const host = await settledAt('/search?q=x&group=7')
+      expect(locationOf(host)).toBe('/?q=x&group=7')
     })
 
     it('lands a link with no library on every library', async () => {

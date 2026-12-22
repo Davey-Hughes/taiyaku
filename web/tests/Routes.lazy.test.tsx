@@ -332,6 +332,7 @@ beforeEach(() => {
   ports.work.mockResolvedValue(DETAIL)
   ports.status.mockResolvedValue({
     libraries: [{ id: 1, name: 'Volumes', scanned: true }],
+    arrangement: [{ kind: 'library', id: 1 }],
     restricted: false,
   })
   ports.home.mockResolvedValue({
