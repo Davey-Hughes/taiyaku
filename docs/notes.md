@@ -44810,3 +44810,112 @@ Read on 2026-12-20 about 07:20Z from the live store, read-only (`sqlite3 -readon
 - **Other titles (O944).** Titletree's `Cuvra (EN)/Witch Hat Atelier` (c96 to c99, files `K Manga_Chapter 96.cbz` on, whose `ComicInfo.xml` gives `<Series>Witch Hat Atelier</Series>` and no other title) is its own series; `Tongari Boushi no Atelier` holds 15 volumes and one stored title, its own. Its best C against any volume was 0.32. `The Apothecary Diaries_ Maomao's Notes from the Inner Palace` (c54 to c80, 21 files) has no `chapter_match` row against a `Kusuriya no Hitorigoto` volume (best C anywhere 0.38), which suggests a different adaptation; not filed.
 - **Empty chapter entries (O945).** Ten chapter-entry works hold no edition: those of the series `Kobayashi-san cno Meidoragon - Alt Translated`, `One Punch Man`, `Sono Bisque Doll wa Koi wo Suru - Alt Translated`, `Akane Banashi`, `Demon Slayer_ Kimetsu no Yaiba`, `Goblin Slayer_ Side Story Year One`, `Miss Kobayashi's Dragon Maid` ("Chapters 142–197") and `Spy X Family` ("Chapters 0.1–136"), and one each in `Goblin Slayer` and `Kimetsu no Yaiba`. On 2026-12-22 the same ten stood, and no table with a `work_id` held a row for any of them.
 - **Not filed.** Raw still excludes Kaguya-sama, Oshi no Ko, Kobayashi-san and Zelda Twilight Princess, the owner's setting of 2026-11-16 (60, 21 and 26 directories on disk inside the first three).
+
+## Browser tests that failed now and then (O225, 2026-12-22)
+
+Eight tests failed in some runs of the browser project and passed on a rerun.
+Each had a cause that load only made likelier, and one was a defect in the
+book reader.
+
+### A turn made as a font or image lands was undone
+
+`bookVertical.browser.test.tsx`'s "turned in lines, as Firefox sends it"
+failed once, in a whole-project run, its scroll 86.39 px from where three
+lines of wheel should have taken it. A line there is 28.797 px, so the text had
+not moved at all.
+
+When a face of the book's font lands, or an image with no size of its own, the
+reader lays the text out again and goes back to its anchor. The handler took
+the anchor at once and left the place to React's next render. A wheel or a
+page turn between the two moved the text, and the render then put it back to
+the anchor from before the move. With the face reported just before the wheel
+and no `act` around either, the text went from -32 to -118 and back to -32 in
+about 8 ms. An image did the same to a page turned by key.
+
+Both handlers now draw the place inside the event that asks for it
+(`flushSync` in `BookReader.tsx`'s `putBack`), so no input can come between.
+`bookPlace.browser.test.tsx` has the order for a key, scrolled and paged, and
+for a wheel, scrolled, and `bookPages.browser.test.tsx` for an image; with `flushSync` taken
+out, all four fail. The whole-project failure was not caught in the act: the
+order gives its distance exactly, and nothing else tried did.
+
+In horizontal text the turn could still be undone from the other side. The
+reader took a turned page as its anchor at once in vertical text only; in
+horizontal text the anchor waited for the turn's scroll event, so a font or an
+image told before that event put the page back. A book opened with its fonts
+still loading hears them twice, from `loadingdone` and from
+`document.fonts.ready`, so a page turned between the two was undone by the
+second. `turnReading` now takes the anchor at the turn in both directions.
+
+Keeping the page was not enough: putting the place back cancels the turn's
+pending save, and only in vertical text did the font handler ask for it again,
+so a reader who left then came back to the page before. It now asks in both.
+Horizontal text had lost that save before these fixes too, when the font landed
+just after the scroll event. `bookPlace.browser.test.tsx` has four orders for
+horizontal paged text, each of the page shown and the place saved: before the
+turn, before and after its scroll event, and on both sides of it.
+
+Two cases are left open. With the Slide transition the text has not moved at the
+key, so a font landing before the slide ends still undoes a turn in horizontal
+text (O957). Interlinear, a page that opens with a translation goes back a page
+as a font lands (O958).
+
+Paged, a wheel that sets the text larger or smaller had the same gap: a
+`PageDown` right after it turned the page, and the new size then took it back.
+It draws at once now too, and `bookPages.browser.test.tsx` has that order. The
+same step by key, and a window resize, are drawn by React before the browser's
+next event, so neither had the gap: with a `PageDown` sent after either, the
+page stayed turned.
+
+Three EPUBs from a real library, copied to a scratch server and read paged in
+Chromium, on `main`'s web build and on this one:
+
+| | `main` | with the fixes |
+| --- | --- | --- |
+| `PageDown` as the fonts land, page undone | 9 of 9 | 0 of 9 |
+| `PageDown` right after a wheel sizes the text, page undone | 36 of 72 | 0 of 72 |
+| fonts land with no input, page kept | 9 of 9 | 9 of 9 |
+
+The keys were sent by script in the same task as the event they raced, so the
+figures say what the order does and not how often a reader meets it. A second
+run closed each book after a page turned as its fonts landed and opened it again,
+four times a book: with the fixes all 12 turns were kept and each book opened on
+the block it was left on, and on `main` all 12 were undone.
+
+### Five causes in the tests
+
+- **`bookLayoutPasses`, "two pages switched by key"**, counted a commit that
+  was not the switch's. The book's font could land after the count began, and
+  the reader placing itself again is a `nested-update` too. In eleven logged
+  runs the three failures were the three in which the font landed after the
+  count began, 28 to 49 ms after. The test now waits for the fonts first.
+- **`Filmstrip`, "stops when Tab brings focus to the rail" (O225)**, pressed
+  `Tab` as the tile being read was leaving the rail. With the rail at rest and
+  the 111 px tile 111 px or more past the edge, Chromium centres it on focus;
+  at 110 px it scrolls nothing. In a run that passed, with no throttling, the
+  press came with the tile only 9 px clear of the edge. Under Chromium's CPU
+  throttling, at 1, 4, 8 and 16 times, 7 of 48 runs failed, all with the tile
+  partly on show. The test now waits until the tile is wholly off, and 64 of 64
+  pass under the same throttling.
+- **`App`, "discards a pending end after a backward wheel and reflow"**, sent
+  one wheel of 20,000 px to reach the end. After a scroller's content grows,
+  Chromium stops the next wheel at the end it had before, a second and a half
+  later as much as at once, and the wheel after that goes on. A `div` with no
+  app code does the same: 6600 of 8400, then on. The screenshots of two failed
+  runs show the page a wheel stopped there would show. The test now wheels
+  again when it falls short.
+- **`reseat`, "after a chip filter changes the list mid-glide", "follows a
+  click on a cover mid-glide, and Back" and "snaps when the number of covers
+  changes: a chip filter alone, pressed while the covers glide"**, pressed
+  through the test runner and expected the covers to be gliding still. The
+  click took 213 ms in a failed run and a glide lasts 180, the race O348 fixed
+  in another case of the file. All three now hold the glides for the trip and
+  let them run on as the press lands.
+- **`RuleEditor`, "keeps focus on Import through the drawn wait of the file it
+  picked"**, sends a key inside the 200 ms before a wait is drawn, through the
+  test runner. In the run that failed the key took 388 ms. The test now holds
+  the clock for it.
+
+For `App`, `reseat` and `RuleEditor`, the race was then forced, with a page
+that lands late, 250 ms added before the press and a key sent late: the old tests
+failed and the new ones pass.

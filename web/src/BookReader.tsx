@@ -31,6 +31,7 @@ import {
   useRef,
   useState,
 } from 'react'
+import { flushSync } from 'react-dom'
 import { UNSAFE_NavigationContext } from 'react-router'
 import {
   BookImageLoading,
@@ -2293,9 +2294,9 @@ export function BookReader({
         clearConflictBanner()
         disarm()
         beginReadingMove()
-        // A font can restore the place before the scroll event reports the turn
-        // to the lookup's sight check.
-        if (host && vertical && !scrolledTo(host, from)) {
+        // A font or an image can restore the place before the scroll event
+        // reports the turn, to the anchor and to the lookup's sight check.
+        if (host && !scrolledTo(host, from)) {
           heldMatch.current = undefined
           movedOn.current = true
           if (!pagedPref || !shows(host, anchor.current)) {
@@ -2557,7 +2558,9 @@ export function BookReader({
       const steps = Math.trunc(notches)
       if (steps === 0) return false
       notches -= steps
-      resizeText((p) => stepped(p, steps))
+      // Drawn at once, as `putBack` is: a page turned before React's next
+      // render would be undone, the text put back to the anchor taken here.
+      flushSync(() => resizeText((p) => stepped(p, steps)))
       return true
     }
     const waitAFrame = () => {
@@ -2712,6 +2715,16 @@ export function BookReader({
       const { entries, top } = counted.current
       setPages(pagesOf(host, entries, top))
     }
+    // Drawn within the event that asks for it. Left for React's next render,
+    // a wheel or a page turn that came first would be undone, the text put
+    // back to the anchor as it stood before that move.
+    const putBack = (settleAgain?: ReadingMove, temporary?: boolean) => {
+      const committed = placedBefore.current
+      const held = anchor.current
+      flushSync(() =>
+        setPlace((p) => backTo(p, committed, held, settleAgain, temporary)),
+      )
+    }
     const keep = (event: Event) => {
       const image = event.target
       if (!(image instanceof HTMLImageElement)) return
@@ -2724,8 +2737,6 @@ export function BookReader({
       // The flow the image is in can now run on to another page.
       sizeFlows(host)
       const move = readingMove.current
-      const committed = placedBefore.current
-      const held = anchor.current
       // A figure `/book` sizes, the only one `Figures` gives both dimensions,
       // keeps its box as it loads, so its load moves nothing, and placing the
       // reader again would only race their next turn. Not its `error`:
@@ -2739,8 +2750,7 @@ export function BookReader({
         (!boxed && movesAnchor(host, anchor.current, image))
       ) {
         cancelAnimationFrame(observationFrame.current)
-        const retry = move && awaitsEnd(move) ? move : undefined
-        setPlace((p) => backTo(p, committed, held, retry))
+        putBack(move && awaitsEnd(move) ? move : undefined)
       } else {
         revalidatePagedBoundary(host)
         if (move && (!move.end || move.end === 'pending')) observe(move)
@@ -2793,16 +2803,13 @@ export function BookReader({
         // still matches the wheel's baseline.
         if (followsWheel(host, range, wheelScroll.current)) return
       }
-      const held = anchor.current
       const move = readingMove.current
-      const retry =
-        host.dataset.vertical !== undefined && move && awaitsEnd(move)
-          ? move
-          : undefined
+      // The turn's save goes with the place, or the page kept is not the one a
+      // reader who leaves now comes back to.
+      const retry = move && awaitsEnd(move) ? move : undefined
       // A passive font reflow still belongs to the lookup's narrower layout.
       // A reading move can leave the committed place in state after it scrolls.
-      const temporary = committed?.temporary && !move
-      setPlace((p) => backTo(p, committed, held, retry, temporary))
+      putBack(retry, committed?.temporary && !move)
     }
     document.fonts?.addEventListener('loadingdone', fonts)
     if (document.fonts?.status === 'loading') {

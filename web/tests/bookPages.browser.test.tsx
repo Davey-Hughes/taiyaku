@@ -2,6 +2,7 @@ import pendingFontUrl from '@fontsource/shippori-mincho-b1/files/shippori-mincho
 import { act, type CSSProperties } from 'react'
 import {
   afterAll,
+  afterEach,
   beforeAll,
   describe,
   expect,
@@ -35,6 +36,7 @@ import {
 } from '../src/bookPages'
 import { blocksNear } from '../src/bookMentions'
 import '../src/index.css'
+import { fontsLanded } from './support/fonts'
 import { typeInto } from './support/input'
 import { mount } from './support/mount'
 import { mouse } from './support/mouse'
@@ -1056,7 +1058,7 @@ async function reader(paged: boolean): Promise<HTMLElement> {
   for (let i = 0; i < 100 && !host.querySelector('[data-block="5"]'); i++) {
     await act(() => new Promise((done) => setTimeout(done, 10)))
   }
-  await settled()
+  await fontsLanded()
   return host.querySelector('.book-text') as HTMLElement
 }
 
@@ -1200,6 +1202,8 @@ describe('an image loading after the page is drawn', () => {
     localStorage.removeItem('taiyaku.prefs.book-layout')
     vi.unstubAllGlobals()
   })
+  // The size a wheel sets is stored, and the next test opens at it.
+  afterEach(() => localStorage.removeItem('taiyaku.prefs.book-text'))
 
   it('leaves a scrolled reader where they scrolled to, not on the place they opened at', async () => {
     const text = await reader(false)
@@ -1227,6 +1231,71 @@ describe('an image loading after the page is drawn', () => {
     // Within a line's worth of characters of where the reader was.
     expect(Math.abs(now.at - scrolled.at)).toBeLessThan(50)
     URL.revokeObjectURL(src)
+  })
+
+  it('keeps a page turned as the image lands, before the text laid out again is drawn', async () => {
+    const text = await reader(true)
+    const first = { block: 5, at: 0 }
+    expect(shows(text, first)).toBe(true)
+    const image = text.querySelector('.book-figure img') as HTMLImageElement
+    const src = await plate()
+    let turned = first
+    await act(async () => {
+      const loaded = new Promise<void>((done) =>
+        image.addEventListener(
+          'load',
+          () => {
+            // Heard after the reader's own listener and in the same task, so
+            // before React would draw an update that listener left it.
+            window.dispatchEvent(
+              new KeyboardEvent('keydown', {
+                key: 'PageDown',
+                cancelable: true,
+              }),
+            )
+            turned = topOf(text)
+            done()
+          },
+          { once: true },
+        ),
+      )
+      image.src = src
+      await loaded
+    })
+    expect(turned).not.toEqual(first)
+    await settled()
+    expect(topOf(text)).toEqual(turned)
+    expect(shows(text, first)).toBe(false)
+    URL.revokeObjectURL(src)
+  })
+
+  it('keeps a page turned right after a wheel sets the text larger', async () => {
+    const text = await reader(true)
+    const first = { block: 5, at: 0 }
+    expect(shows(text, first)).toBe(true)
+    const size = () => Number.parseFloat(getComputedStyle(text).fontSize)
+    const before = size()
+    let turned = first
+    // One `act`, which draws an update the wheel leaves waiting only as it
+    // ends, after the turn.
+    await act(async () => {
+      text.dispatchEvent(
+        new WheelEvent('wheel', {
+          deltaY: -100,
+          bubbles: true,
+          cancelable: true,
+        }),
+      )
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'PageDown', cancelable: true }),
+      )
+      turned = topOf(text)
+    })
+    await settled()
+    expect(size()).toBeGreaterThan(before)
+    expect(turned).not.toEqual(first)
+    expect(topOf(text)).toEqual(turned)
+    expect(shows(text, first)).toBe(false)
   })
 
   for (const paged of [false, true]) {

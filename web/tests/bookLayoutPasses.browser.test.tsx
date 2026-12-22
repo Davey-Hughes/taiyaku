@@ -3,6 +3,7 @@ import { afterAll, describe, expect, it, vi } from 'vitest'
 import { page } from 'vitest/browser'
 import { BookReader } from '../src/BookReader'
 import '../src/index.css'
+import { fontsLanded } from './support/fonts'
 import { mount } from './support/mount'
 
 vi.mock('../src/Account', () => ({ Account: () => null }))
@@ -83,7 +84,8 @@ async function pagedOpen(): Promise<string[]> {
   for (let i = 0; i < 100 && !host.querySelector('[data-block="5"]'); i++) {
     await act(() => new Promise((done) => setTimeout(done, 10)))
   }
-  await settled()
+  // A late font's placing is a `nested-update` too, and none a switch asks for.
+  await fontsLanded()
   commits.length = 0
   return commits
 }

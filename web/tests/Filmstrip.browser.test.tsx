@@ -1741,6 +1741,9 @@ describe('a mouse dragging the rail', () => {
       // next frame would write the rail back to where the glide had it
       // going, and the tile out of sight again. Focus starts on the button
       // after the strip, so it is `Tab` with Shift that goes to the rail.
+      //
+      // Pressed only once the tile is wholly off the rail's box: Chromium
+      // scrolls nothing for a tile with even a pixel of it on show.
       it(`stops when Tab brings focus to the rail, and leaves the rail where the browser scrolled it, ${reading}`, async () => {
         await page.viewport(1440, 900)
         const { rail, current, elsewhere } = strip(reading, true)
@@ -1749,10 +1752,19 @@ describe('a mouse dragging the rail', () => {
 
         // Toward later pages, at 4 px a millisecond.
         await flick(x, y, -laterSide(rail) * 60, 6)
-        await frames(4)
+        const offTheRail = () => {
+          const tile = current.getBoundingClientRect()
+          const box = rail.getBoundingClientRect()
+          return tile.right <= box.left || tile.left >= box.right
+        }
+        for (let frame = 0; frame < 60 && !offTheRail(); frame++) {
+          await frames(1)
+        }
         // THE STATE THIS TEST NAMES: a glide carrying the rail, by the rail's
-        // own movement; and focus outside the strip, on the button after it.
+        // own movement; the tile off it; and focus outside the strip, on the
+        // button after it.
         expect(await speedOfTheRail(rail, 2)).toBeGreaterThan(0.3)
+        expect(offTheRail()).toBe(true)
         expect(document.activeElement).toBe(elsewhere)
 
         await act(async () => {
