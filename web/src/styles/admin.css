@@ -3129,7 +3129,8 @@
 /* Its grip, drawn by the group's line so that it stands level with the
    name, laid over the handle and centred in its column: the margins give
    back its width and the line's gap, so the name does not move. Presses go
-   through it to the handle. */
+   through it to the handle. In `--line-strong`, 3:1 on the box's ground:
+   at rest the hairline is too faint to say that the side can be held. */
 .account .arrangement-group > .arrangement-row::before {
   --dot: 5px;
   content: "";
@@ -3138,7 +3139,7 @@
   block-size: calc(3 * var(--dot));
   margin-inline: calc(-1 * var(--space-2) - var(--group-bar) / 2 - var(--dot))
     calc(var(--group-bar) / 2 - var(--dot));
-  color: var(--line);
+  color: var(--line-strong);
   background:
     radial-gradient(circle, currentColor 1.2px, transparent 1.7px) 0 0 /
     var(--dot) var(--dot);
