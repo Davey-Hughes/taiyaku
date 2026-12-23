@@ -34,6 +34,7 @@ import {
 import { mouse } from './support/mouse'
 import { pointerRulesAs } from './support/pointer'
 import { topLevel } from './support/arrangement'
+import { TO_TEXT_END } from './support/platform'
 
 /**
  * The Continue row's panel (O417) under a row that moves: the row scrolled
@@ -256,7 +257,7 @@ describe('the Continue row’s panel across a sideways scroll (O417)', () => {
       )
       await byHand(async () => {
         await clickAt(field)
-        await userEvent.keyboard('{Control>}{End}{/Control} (2)')
+        await userEvent.keyboard(`${TO_TEXT_END} (2)`)
       })
       // The fixture tells: the title typed and unsaved, focus in its field.
       expect({
@@ -334,7 +335,7 @@ describe('the Continue row’s panel across a sideways scroll (O417)', () => {
     const field = need<HTMLTextAreaElement>(panel, "textarea[name='title']")
     await byHand(async () => {
       await clickAt(field)
-      await userEvent.keyboard('{Control>}{End}{/Control} (2)')
+      await userEvent.keyboard(`${TO_TEXT_END} (2)`)
     })
     const view = viewOf(row)
     let failed = false

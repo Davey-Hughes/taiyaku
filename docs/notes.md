@@ -45502,3 +45502,69 @@ tests that take over 10 s now have 30 s each. No other test's limit changed.
 `bookLookup` and `bookPlace` each had a test stopped at it, both in one run on
 2026-12-20, but those take about 2 s, so a longer limit would only hide what
 held them up. That was not looked into.
+
+## The browser tests on macOS (2026-12-22)
+
+On a MacBook, main at 69f913056 failed 113 of the 824 tests in 16 browser test
+files that had failed there before. The causes, two of them defects in the app:
+
+- **Text widths.** Headless Chromium on Linux rounds each glyph to a whole
+  pixel, and Chromium on macOS doesn't: "100 selected" at 14 px is 80 px wide
+  on Linux and 74.8 on macOS, and `1ch` is 8 px and 7.05. With
+  `--font-render-hinting=none` Linux gives the Mac's widths, and main then
+  failed 38 tests here as well, in 8 files. The flag is now on for every
+  Chromium run (`web/vite.config.ts`).
+  - **Defect: the Select bar's count wrapped,** "100" over "selected", and in
+    the narrow bar "selected" ran past its room. Its width was given in `ch`,
+    which shrinks by more than the words do. It is in `em` now. At a larger
+    root font a width in `em` alone would run the words under Select or Mark as
+    read, so there they take two lines, or run on towards the title. In the
+    narrowest bars Mark as read can take three lines, where the old rule kept it
+    to two by hiding part of "selected" behind Select.
+  - **Defect: "See what this would do" in the Move dialog began 3.2 px left of
+    the boxes over it.** The words of its wait need 259.2 px and the column was
+    256. The boxes in that dialog are 260 px wide now, and both their edges
+    meet the button's to within a pixel.
+  - The rest were fixtures: button positions read at rounded widths, two wrap
+    points, a hit area Chromium tests at whole pixels, a screenshot a pixel
+    wider than the box in it, and a capital's height that a canvas gives as 13
+    or 14 px where it is 13.2.
+- **Reduce Motion.** Playwright asks for no reduced motion. Once a test has set
+  motion over the DevTools session and cleared it, the page follows the system
+  instead, for every later file that shares it. That Mac has Reduce Motion on,
+  so nothing glided. On Linux with `--force-prefers-reduced-motion`, 20 of
+  `reseat`'s 34 tests failed the same way. The browser setup now asks for no
+  reduced motion before each test, and a test that sets another feature sends
+  both (`support/media.ts`), since a send replaces all the last one set.
+- **Scrollbars drawn over the page,** the macOS default with no mouse attached.
+  `scrollbar-gutter: stable` then keeps 0 px, against 15 on Linux. The setup
+  gives every scroller 15 px there with `::-webkit-scrollbar`. No style makes
+  the document itself keep any, which was tried on `html`, on `body` and on
+  everything, so the tests in the phone layout, where the document scrolls,
+  allow for it (`support/gutter.ts`), and 15 cases about that very room are
+  skipped on such a Mac.
+- **Keys.** `Control` with `End` does nothing in a text field, and an arrow key
+  on a closed `<select>` opens its menu and changes nothing. The tests use
+  `Command` with the down arrow, and the option's first letter
+  (`support/platform.ts`).
+- **A drag of selected text** starts only once the press has been held: not at
+  100 ms, and at 200 it does.
+
+The tests of the Select bar and the Move dialog failed on the defects
+themselves. Those of the hit areas, the capital's height, the rename box's
+focus mark, the held `<select>` and the drag were each watched failing with
+their defect put back, the last two on the Mac too.
+
+**Still failing on that Mac:** `bookLazyFigures.browser.test.tsx` in WebKit,
+"leave the cover, the opening page's, a full-page plate and one without a size
+eager, compared", which found no figure on the opening page in both whole runs.
+It passed in a run of 13 files. The cause is not known.
+
+**`Library.continue`, "keeps a card near the row's end at its start edge over a
+window drag out past the row's reach and back",** which had failed gates on
+Linux by 0.64 or 0.78 px since 2026-12-12, was read too early. It waited until
+the cards stepped as the grid's columns do, to half a pixel, which is true a few
+frames before the row's slide ends; nine steps along, the card is then still
+0.78 px out. The row itself came to rest in place every time. With the CPU
+slowed six times the old test failed 6 runs of 60 and the new one, which waits
+for the slide to end as its neighbours do, none.

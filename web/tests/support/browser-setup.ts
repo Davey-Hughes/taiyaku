@@ -79,6 +79,26 @@ async function freshHistory(reset: () => Promise<unknown>) {
   throw new Error(`the session history was not reset within 5 s: ${last}`)
 }
 
+/**
+ * Gives scrollbars the 15 px Chromium's take on Linux, where the system draws
+ * them over the page instead: macOS does by default with no mouse attached,
+ * and a gutter reserved for one is then 0 wide, so a box measured beside it
+ * would change with what is plugged in. `--hide-scrollbars` still hides the
+ * bar itself, and leaves the gutter.
+ */
+function scrollbarsTakeWidth() {
+  const box = document.createElement('div')
+  box.style.cssText =
+    'position: absolute; width: 100px; overflow: auto; scrollbar-gutter: stable'
+  document.body.append(box)
+  const gutter = box.offsetWidth - box.clientWidth
+  box.remove()
+  if (gutter > 0) return
+  const style = document.createElement('style')
+  style.textContent = '::-webkit-scrollbar { width: 15px; height: 15px }'
+  document.head.append(style)
+}
+
 // A test can end with the document scrolled, and `page.viewport` at the
 // size it set last waits for no frame, so nothing lays out the emptied
 // document before the next test mounts a page long enough to keep that
@@ -88,9 +108,19 @@ async function freshHistory(reset: () => Promise<unknown>) {
 if (!navigator.userAgent.includes('jsdom')) {
   // Imported here: outside a browser, `vitest/browser` throws on import.
   const { cdp, server } = await import('vitest/browser')
+  if (server.browser === 'chromium') scrollbarsTakeWidth()
   beforeEach(async () => {
-    if (server.browser === 'chromium')
+    if (server.browser === 'chromium') {
       await freshHistory(() => cdp().send('Page.resetNavigationHistory'))
+      // Playwright asks for no reduced motion, until a test sets motion over
+      // the DevTools session and clears it again: from then on the page,
+      // which many files share, follows the system, and on one set to reduce
+      // motion nothing would glide. A test that sets another feature keeps
+      // this one through `support/media.ts`.
+      await cdp().send('Emulation.setEmulatedMedia', {
+        features: [{ name: 'prefers-reduced-motion', value: 'no-preference' }],
+      })
+    }
     scrollTo(0, 0)
     await new Promise(requestAnimationFrame)
   })

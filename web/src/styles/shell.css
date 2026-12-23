@@ -325,12 +325,20 @@ a.account-button {
 }
 
 .select-count {
-  /* Reserve room for the digits so counting never moves the buttons. */
-  inline-size: 10ch;
+  /* Reserve room for the digits so counting never moves the buttons. In em,
+     not ch: where glyphs are drawn at whole pixels a `ch` grows by more than
+     the words do, so a width in it that holds them there wraps them
+     elsewhere. It may run past the slot into the margin beside Select, short
+     of Select itself: where that is too little, as at a larger root font, the
+     words take two lines. */
+  inline-size: min(5.75em, 100% + var(--space-2));
   color: var(--muted);
   font-variant-numeric: tabular-nums;
   text-align: center;
-  line-height: 1.2;
+  /* Two lines stay within the 2rem that Mark as read and Mark as unread are
+     at least, so taking the second as the digits grow never makes the head
+     taller. */
+  line-height: 1.125;
 }
 
 :is(.select-read, .select-unread) {
@@ -364,7 +372,8 @@ a.account-button {
 
   .select-row .select-count-slot {
     grid-area: 1 / 2;
-    inline-size: 6.25ch;
+    /* "selected", the longer of the two lines the count takes here. */
+    inline-size: 3.7em;
     contain: none;
     font-size: var(--text-badge);
   }
@@ -452,14 +461,16 @@ a.account-button {
     inline-size: auto;
     contain: inline-size;
     align-self: start;
-    justify-items: center;
     font-size: var(--text-ui);
   }
 
   :where(.page-head[data-series-grid]:not([data-series-cover-edit]))
     .series-head-actions
     .select-count {
-    inline-size: 10ch;
+    inline-size: 5.75em;
+    /* Over Select's middle, and where the words are wider than the slot, past
+       its start: at its end they would run over Mark as read. */
+    margin-inline-end: max(0px, (100% - 5.75em) / 2);
   }
 
   :where(.page-head[data-series-grid]:not([data-series-cover-edit]))

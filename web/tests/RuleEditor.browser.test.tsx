@@ -856,7 +856,7 @@ describe('the Rules screen’s width', () => {
    * At 1024 the two panes are still side by side, and neither the list, the
    * pane's sentence nor its form takes more than `main` has. Picked, the
    * list is at its floor there, its longest unbreakable piece, and the form
-   * narrower than its own width, so the boxes under Sets go two to a line,
+   * narrower than its own width, so the boxes under Sets take two lines,
    * each field as wide as its box.
    */
   it('draws the list and the rule’s pane side by side within main, with a rule picked and without, the rules inside the list and no name broken inside a word, and the boxes under Sets each its field’s width, at 1024px', async () => {
@@ -888,10 +888,8 @@ describe('the Rules screen’s width', () => {
       ...host.querySelectorAll<HTMLInputElement>('.rule-sets input'),
     ]
     expect(sets).toHaveLength(4)
-    expect(
-      sets[2].getBoundingClientRect().top,
-      'two to a line',
-    ).toBeGreaterThan(sets[1].getBoundingClientRect().top)
+    const lines = new Set(sets.map((set) => set.getBoundingClientRect().top))
+    expect(lines.size, 'lines the boxes take').toBe(2)
     for (const input of sets) {
       expect
         .soft(input.parentElement?.getBoundingClientRect().width, input.name)

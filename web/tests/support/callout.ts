@@ -287,7 +287,7 @@ export async function expectRowDrawnAt(
   const inForm = (part: Element) => {
     const { left, top, width, height } = part.getBoundingClientRect()
     return [left - corner.left, top - corner.top, width, height].map(
-      (at) => Math.round(at * 100) / 100,
+      (at) => Math.round(at * 10) / 10,
     )
   }
   const boxes = [...form.querySelectorAll('input')]

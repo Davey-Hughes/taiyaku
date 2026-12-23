@@ -17,7 +17,7 @@ describe('the Title field, where a scrollbar takes width (O283)', () => {
     'The Complete Digital Edition of Kagami no Kuni no Harisugawa, Volume 01'
 
   /** The holder's width: there, a scrollbar's width less takes a line more. */
-  const WIDTH = '18rem'
+  const WIDTH = '18.75rem'
 
   it('is as tall as its title’s lines at its width, beside a scrollbar’s width', async () => {
     const host = mount(

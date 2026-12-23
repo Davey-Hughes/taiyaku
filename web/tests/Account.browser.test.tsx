@@ -8,7 +8,7 @@ import {
   onTestFinished,
   vi,
 } from 'vitest'
-import { cdp, page, userEvent } from 'vitest/browser'
+import { page, userEvent } from 'vitest/browser'
 import { Account } from '../src/Account'
 import { RESULT_SHOWN_MS } from '../src/copy'
 import '../src/index.css'
@@ -31,7 +31,9 @@ import {
 import { clipboardContext } from './support/clipboard'
 import { tokenColour } from './support/colour'
 import { press, typeInto } from './support/input'
+import { emulateMedia } from './support/media'
 import { mount, rerender } from './support/mount'
+import { TO_TEXT_END } from './support/platform'
 import { whileSettling } from './support/steady'
 import {
   holdTheClock,
@@ -1357,7 +1359,7 @@ async function differLaidUnderConfirm(screen: HTMLElement) {
 const DRAWN_WIDE = {
   page: {
     row: [0, 167, 606, 59],
-    button: [455, 180, 151, 34],
+    button: [456, 180, 150, 34],
     boxes: [
       [350, 12, 256, 31],
       [350, 68, 256, 31],
@@ -1413,7 +1415,7 @@ async function differsWithoutMoving(screen: HTMLElement) {
     await changesOf(line, () => userEvent.keyboard('{Shift>}{Tab}{/Shift}')),
   ).toBe(0)
   expect([document.activeElement, line.textContent]).toEqual([next, DIFFER])
-  await keys('{Tab}{End}')
+  await keys(`{Tab}${TO_TEXT_END}`)
 
   await keys('{Backspace}{Backspace}er22')
   expect(line.textContent).toBe('')
@@ -1870,10 +1872,7 @@ describe('the account panel', () => {
   // Set over the DevTools session, as a system set to them has the browser
   // draw, and cleared after: the setting is the page's, not this frame's.
   it('draws Change password and Create held as disabled buttons under forced colours, their words and edge in GrayText', async () => {
-    const force = (value: string) =>
-      cdp().send('Emulation.setEmulatedMedia', {
-        features: [{ name: 'forced-colors', value }],
-      })
+    const force = (value: string) => emulateMedia('forced-colors', value)
     onTestFinished(async () => {
       await force('')
     })

@@ -1519,8 +1519,17 @@ outside the gate: it has no layout engine, so `getBoundingClientRect` returns
 zeroes, and no real `HTMLImageElement.decode()` — the seam the whole page-turn
 mechanism is built on. `check-all.sh` runs those tests locally and names them
 as unmeasured when no Playwright browsers are installed. It looks for
-Playwright's cache directory alone, so a cache holding Chromium without WebKit
-and Firefox is not passed over: the run fails at their launch.
+Playwright's default cache directory alone (`~/Library/Caches/ms-playwright` on
+macOS, `~/.cache/ms-playwright` elsewhere), so a cache holding Chromium without
+WebKit and Firefox is not passed over: the run fails at their launch.
+
+The `browser` project runs on macOS as well as on Linux. Chromium runs with
+`--font-render-hinting=none` in both, so that Linux draws text at the widths
+macOS does, and a box that only just holds its words there fails here too. Keys
+and widths that differ between the two come from `web/tests/support/platform.ts`
+and `gutter.ts`. On a Mac that draws scrollbars over the page, the cases about
+the room the document keeps for its scrollbar are skipped, since it keeps none
+(docs/notes.md, "The browser tests on macOS (2026-12-22)").
 
 The three projects find their files in `web/tests/`, which mirrors `web/src/`,
 and a file's suffix picks its project: `node` runs `*.test.ts`, `jsdom` runs

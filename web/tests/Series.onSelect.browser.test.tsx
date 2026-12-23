@@ -8,6 +8,7 @@ import * as metadata from '../src/metadata'
 import { deferred, settleUntil } from './support/async'
 import { byHand, clickAt } from './support/byHand'
 import { mouse } from './support/mouse'
+import { TO_TEXT_END } from './support/platform'
 import { pointerRulesAs } from './support/pointer'
 import { seriesPage } from './support/seriesPage'
 
@@ -162,7 +163,7 @@ describe('the Series page’s on-select panel while its Title field is edited (O
     onTestFinished(pointerRulesAs('mouse'))
     const { tiles, box, under } = await firstPanelOpen()
     await real(() => userEvent.click(box))
-    await real(() => userEvent.keyboard('{Control>}{End}{/Control} (2)'))
+    await real(() => userEvent.keyboard(`${TO_TEXT_END} (2)`))
     expect(box.value).toBe(`${LONG_TITLE} (2)`)
 
     // The pointer onto the middle of where the panel and the lower tile
@@ -201,7 +202,7 @@ describe('the Series page’s on-select panel while its Title field is edited (O
     vi.mocked(metadata.patchWork).mockReturnValueOnce(save.promise)
     const { tiles, box } = await firstPanelOpen()
     await real(() => userEvent.click(box))
-    await real(() => userEvent.keyboard('{Control>}{End}{/Control} (2)'))
+    await real(() => userEvent.keyboard(`${TO_TEXT_END} (2)`))
     // Off every tile, so that only focus chooses the panel.
     await real(() => mouse.moveTo(0, 0))
 
@@ -264,7 +265,7 @@ describe('the Series page’s on-select panel while its Title field is edited (O
     vi.mocked(metadata.patchWork).mockReturnValueOnce(save.promise)
     const { host, tiles, box } = await firstPanelOpen()
     await real(() => userEvent.click(box))
-    await real(() => userEvent.keyboard('{Control>}{End}{/Control} (2)'))
+    await real(() => userEvent.keyboard(`${TO_TEXT_END} (2)`))
 
     const select = host.querySelector('.select-entry') as HTMLButtonElement
     await byHand(() => clickAt(select))
@@ -300,7 +301,7 @@ describe('the Series page’s on-select panel while its Title field is edited (O
     vi.mocked(metadata.patchWork).mockReturnValueOnce(save.promise)
     const { host, tiles, box } = await firstPanelOpen()
     await real(() => userEvent.click(box))
-    await real(() => userEvent.keyboard('{Control>}{End}{/Control} (2)'))
+    await real(() => userEvent.keyboard(`${TO_TEXT_END} (2)`))
 
     const select = host.querySelector('.select-entry') as HTMLButtonElement
     await byHand(() => clickAt(select))

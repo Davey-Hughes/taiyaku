@@ -203,10 +203,18 @@ export async function screenTurns() {
   ) => as(to, to === 'portrait-primary' ? 0 : 90, size)
 }
 
-/** Asks for reduced motion where `on`, and for no preference where not. */
+/**
+ * Asks for reduced motion where `on`, and for no preference where not: an
+ * empty value would ask the system, which can be set to reduce motion.
+ */
 export const reducedMotion = (on: boolean) =>
   cdp().send('Emulation.setEmulatedMedia', {
-    features: [{ name: 'prefers-reduced-motion', value: on ? 'reduce' : '' }],
+    features: [
+      {
+        name: 'prefers-reduced-motion',
+        value: on ? 'reduce' : 'no-preference',
+      },
+    ],
   })
 
 function mainOf(host: HTMLElement): HTMLElement {

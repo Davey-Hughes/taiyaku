@@ -8,6 +8,7 @@ import type { BrowsePrefs } from '../src/browseModule'
 import * as library from '../src/library'
 import { SIDEBAR_LAYOUT } from '../src/phoneLayout'
 import { land, settleUntil } from './support/async'
+import { DOCUMENT_BAR_LIES_OVER, LIES_OVER } from './support/gutter'
 import { mouse } from './support/mouse'
 import { pointerRulesAs } from './support/pointer'
 import { seriesPage } from './support/seriesPage'
@@ -342,12 +343,13 @@ describe('a volume’s panel run past the end of the page (O283)', () => {
     },
   )
 
-  it.each([
+  it.for([
     ['one volume', 1, 1],
     ['the last row’s first tile of three', 6, 3],
   ] as const)(
     'keeps every tile in place as a panel runs past the end of a document that did not scroll, at 390 px (%s)',
-    async (_, count, rows) => {
+    async ([, count, rows], { skip }) => {
+      skip(DOCUMENT_BAR_LIES_OVER, LIES_OVER)
       onTestFinished(pointerRulesAs('mouse'))
       serve(count)
       const { main, tiles } = await drawn({ width: 390, height: 1600 })

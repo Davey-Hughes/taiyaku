@@ -230,19 +230,24 @@ export function fingerArea(el: Element): PressArea {
 }
 
 /**
- * A matcher for an area whose every edge is within 0.05 px of `area`'s.
- * That covers, with room to spare, the 1/128 px by which a box centred on
- * an odd number of Chromium's 1/64 px layout units is placed, and is far
- * less than any cover a press could find.
+ * A matcher for an area whose every edge is within 0.05 px of `area`'s, or
+ * of the whole pixel that edge rounds to. The 0.05 covers, with room to
+ * spare, the 1/128 px by which a box centred on an odd number of Chromium's
+ * 1/64 px layout units is placed. The whole pixel is where Chromium hit-tests
+ * some boxes that text of a fractional width leaves between two, a
+ * positioned `::after` on an inline link among them. Both are less than any
+ * cover a press could find. The width and height follow from the edges.
  */
 export function near(area: PressArea) {
+  const edge = (at: number) =>
+    expect.toBeOneOf([expect.closeTo(at, 1), expect.closeTo(Math.round(at), 1)])
   return {
-    top: expect.closeTo(area.top, 1),
-    bottom: expect.closeTo(area.bottom, 1),
-    left: expect.closeTo(area.left, 1),
-    right: expect.closeTo(area.right, 1),
-    width: expect.closeTo(area.width, 1),
-    height: expect.closeTo(area.height, 1),
+    top: edge(area.top),
+    bottom: edge(area.bottom),
+    left: edge(area.left),
+    right: edge(area.right),
+    width: expect.any(Number),
+    height: expect.any(Number),
   }
 }
 

@@ -1,10 +1,10 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { cdp } from 'vitest/browser'
 // Required: the weight rule, the faces and the tokens all reach the page
 // through `index.css`.
 import '../src/index.css'
 import { Chrome, type ChromeProps } from '../src/Chrome'
 import { PAGE_LAYOUTS } from '../src/layouts'
+import { emulateMedia } from './support/media'
 import { mount } from './support/mount'
 
 /**
@@ -29,9 +29,7 @@ type Theme = 'ink' | 'paper' | 'system'
 type Preference = 'dark' | 'light'
 
 async function prefer(preference: Preference | '') {
-  await cdp().send('Emulation.setEmulatedMedia', {
-    features: [{ name: 'prefers-color-scheme', value: preference }],
-  })
+  await emulateMedia('prefers-color-scheme', preference)
 }
 
 afterEach(async () => {

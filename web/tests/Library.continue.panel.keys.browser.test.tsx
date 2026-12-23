@@ -26,6 +26,7 @@ import { homePage } from './support/homePage'
 import { mouse } from './support/mouse'
 import { pointerRulesAs } from './support/pointer'
 import { topLevel } from './support/arrangement'
+import { TO_TEXT_END } from './support/platform'
 
 /**
  * The Continue row's panel by keyboard (O417). The panel lies after the
@@ -337,7 +338,7 @@ describe('Tab between a Continue card and its panel (O417)', () => {
     // last stop; the Title field's save goes as focus leaves it, and is held
     // out.
     const typed = `${TITLES[1]} (2)`
-    await keys('{Tab}{Control>}{End}{/Control} (2){Tab}{Tab}{Tab}')
+    await keys(`{Tab}${TO_TEXT_END} (2){Tab}{Tab}{Tab}`)
     // The fixture tells: focus on the panel's last stop, a save out.
     expect({
       focus: focusIn(host),
@@ -389,7 +390,7 @@ describe('Tab between a Continue card and its panel (O417)', () => {
     await waitFor('card 2’s panel', () => openFor(host, cards[1]))
     // A title typed, then on past the panel's end: the save sent as focus
     // leaves the field fails, and the panel stays open to say so.
-    await keys('{Tab}{Control>}{End}{/Control} (2){Tab}{Tab}{Tab}{Tab}')
+    await keys(`{Tab}${TO_TEXT_END} (2){Tab}{Tab}{Tab}{Tab}`)
     await waitFor(
       'the failure',
       () => panelIn(host)?.querySelector('p.failure') != null,
@@ -427,7 +428,7 @@ describe('Tab between a Continue card and its panel (O417)', () => {
     await fromView(host)
     await keys('{Tab}{Tab}{Tab}{Tab}{Enter}')
     await waitFor('card 2’s panel', () => openFor(host, cards[1]))
-    await keys('{Tab}{Control>}{End}{/Control} (2){Tab}{Tab}{Tab}{Tab}')
+    await keys(`{Tab}${TO_TEXT_END} (2){Tab}{Tab}{Tab}{Tab}`)
     await waitFor(
       'the failure',
       () => panelIn(host)?.querySelector('p.failure') != null,

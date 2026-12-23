@@ -11,6 +11,7 @@ import { byHand, pointAt } from './support/byHand'
 import { channels } from './support/colour'
 import { inProgress, seriesCard } from './support/continueRow'
 import { apart, drawn as pixelsOf, pixelAt } from './support/drawn'
+import { besideGutter } from './support/gutter'
 import { homePage } from './support/homePage'
 import {
   eachFrame,
@@ -23,6 +24,7 @@ import {
 import { mouse } from './support/mouse'
 import { areaOf, pointerRulesAs, pressArea } from './support/pointer'
 import { serveFeed } from './support/scanFeed'
+import { rootFontAt } from './support/rootFont'
 import { seriesPage } from './support/seriesPage'
 import { tapAt } from './support/touch'
 import { topLevel } from './support/arrangement'
@@ -394,7 +396,7 @@ it.each([
   'Series gives the idle title room with $available px for the heading and controls',
   async ({ width, available, stacked }) => {
     onTestFinished(pointerRulesAs('mouse'))
-    const host = await drawn('Series', width)
+    const host = await drawn('Series', besideGutter(width))
     const head = need(host, '.page-head')
     const title = need(head, 'h1')
     const select = button('Select').element()
@@ -451,6 +453,73 @@ it.each([
   },
 )
 
+/** A hundred books, on the Library page and on a series page, and which. */
+function serveHundred() {
+  const books = inProgress(100).map((book, i) => ({
+    ...book,
+    id: 1000 + i,
+    slug: `collected-${i + 1}`,
+    title: `The collected works ${String(i + 1).padStart(3, '0')}`,
+  }))
+  vi.mocked(library.grid).mockResolvedValue({
+    series: SERIES,
+    unfiled: books.map((book) => ({ ...book, volume: null })),
+  })
+  vi.mocked(library.oneSeries).mockResolvedValue({
+    series: { ...SERIES[0], works: books.length, titles: [] },
+    works: books,
+  })
+  return books
+}
+
+it.each(
+  (['Library', 'Series'] as const).flatMap((kind) =>
+    [390, 1280].flatMap((width) =>
+      ['16px', '20px', '24px'].map((root) => ({ kind, width, root })),
+    ),
+  ),
+)(
+  '$kind draws the count over none of the Select buttons, in the room the head has, at $width px and a $root root',
+  async ({ kind, width, root }) => {
+    onTestFinished(pointerRulesAs(width < 600 ? 'phone' : 'mouse'))
+    rootFontAt(root)
+    const books = serveHundred()
+    const host = await drawn(kind, width, READER, books)
+    const head = need(host, '.page-head')
+    const idle = head.getBoundingClientRect().height
+    await click('Select')
+    await byHand(() => button(books[0].title).click())
+    await byHand(() => button(books[99].title).click({ modifiers: ['Shift'] }))
+    document.scrollingElement?.scrollTo(0, 0)
+    need(host, 'main').scrollTo(0, 0)
+    await frames(2)
+    const row = need(host, '.select-row')
+    const status = need(row, '[role="status"]')
+    expect(status.textContent).toBe('100 selected')
+    const words = [...textRange(status).getClientRects()]
+    const covered = [
+      ...row.querySelectorAll('.select-entry, .select-read, .select-unread'),
+    ].flatMap((el) => {
+      const box = el.getBoundingClientRect()
+      return words
+        .filter(
+          (line) =>
+            Math.min(line.right, box.right) - Math.max(line.left, box.left) >
+              0.5 &&
+            Math.min(line.bottom, box.bottom) - Math.max(line.top, box.top) >
+              0.5,
+        )
+        .map((line) => `${el.className} by ${line.width} px of words`)
+    })
+    expect(covered).toEqual([])
+    // On a phone's width the actions' own labels wrap further at a larger
+    // root font, and make the head taller by themselves.
+    if (width >= 600) {
+      expect(head.getBoundingClientRect().height, 'the head').toBe(idle)
+    }
+  },
+)
+
 it.each([
   { kind: 'Library', width: 320, pointer: 'phone' },
   { kind: 'Library', width: 320, pointer: 'mouse' },
@@ -466,20 +535,7 @@ it.each([
   '$kind keeps the Select buttons still across digit changes at $width px ($pointer)',
   async ({ kind, width, pointer }) => {
     onTestFinished(pointerRulesAs(pointer))
-    const books = inProgress(100).map((book, i) => ({
-      ...book,
-      id: 1000 + i,
-      slug: `collected-${i + 1}`,
-      title: `The collected works ${String(i + 1).padStart(3, '0')}`,
-    }))
-    vi.mocked(library.grid).mockResolvedValue({
-      series: SERIES,
-      unfiled: books.map((book) => ({ ...book, volume: null })),
-    })
-    vi.mocked(library.oneSeries).mockResolvedValue({
-      series: { ...SERIES[0], works: books.length, titles: [] },
-      works: books,
-    })
+    const books = serveHundred()
     const host = await drawn(kind, width, READER, books)
     const scroller = scrollerOf(host)
     const head = need(host, '.page-head')

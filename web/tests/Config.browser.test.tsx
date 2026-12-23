@@ -1,7 +1,7 @@
 import { act } from 'react'
 import { MemoryRouter, Route, Routes } from 'react-router'
 import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
-import { cdp, type Locator, page, userEvent } from 'vitest/browser'
+import { type Locator, page, userEvent } from 'vitest/browser'
 // **Required**, the same reason `PreviewTabs.browser.test.tsx` gives: every
 // rule under test lives in `styles/admin.css`, which reaches the app through
 // `index.css`. Without this the boxes below are unstyled and the assertions
@@ -22,6 +22,7 @@ import { DeriveSection, ScanReport } from '../src/ScanReport'
 import { Row, Section } from '../src/settingsLayout'
 import { withoutAct } from './support/act'
 import { deferred, flush, settleUntil } from './support/async'
+import { besideGutter } from './support/gutter'
 import { holdOf } from './support/held'
 import { channels, contrast, tokenColour } from './support/colour'
 import {
@@ -44,7 +45,9 @@ import { apart, drawn, pixelAt } from './support/drawn'
 import { press, submit, typeInto } from './support/input'
 import { boxOf, expectKept } from './support/kept'
 import { buttonSaying, byRole } from './support/located'
+import { emulateMedia } from './support/media'
 import { mount, rerender } from './support/mount'
+import { pickKeys, TO_TEXT_END } from './support/platform'
 import { feedJob, serveFeed } from './support/scanFeed'
 import { cellValue } from './support/table'
 import {
@@ -1255,7 +1258,7 @@ describe('the Libraries screen, with real keys and a real pointer', () => {
         if (method === 'pointer') {
           await act(() => userEvent.selectOptions(unit, 'hours'))
         } else {
-          await act(() => userEvent.keyboard('{ArrowDown}'))
+          await act(() => userEvent.keyboard(pickKeys('hours', '{ArrowDown}')))
         }
         expect(store.writes).toEqual([7200])
         await landed('two hours answered and read', 'every')
@@ -1490,7 +1493,7 @@ describe('a library’s Directories table, with its Overlaps column', () => {
 
   /** The library page at `width`, its Directories table and that table's box. */
   async function drawn(width: number) {
-    await sized(width, 900)
+    await sized(besideGutter(width), 900)
     vi.mocked(librariesApi.listLibraries).mockResolvedValue(OVERLAPPING)
     const host = await opened(LIBRARY)
     await document.fonts.ready
@@ -1800,7 +1803,7 @@ describe('the Libraries pages at a phone’s width', () => {
   ] as const)(
     'keeps Cancel beside Browse…, and Add directory on their line where the three fit, at %ipx, whose %ipx line has them %s',
     async (width, line, where, entry) => {
-      await sized(width, 844)
+      await sized(besideGutter(width), 844)
       vi.mocked(librariesApi.listLibraries).mockResolvedValue(
         holding(longPathRoot),
       )
@@ -4639,7 +4642,7 @@ describe('the Configuration screens at desktop width', () => {
         ),
       ).toBe(0)
       expect(document.activeElement).toBe(password)
-      await keys('{Tab}{End}')
+      await keys(`{Tab}${TO_TEXT_END}`)
 
       await keys('{Backspace}{Backspace}er22{Enter}')
       expect(line.textContent).toBe('')
@@ -6037,7 +6040,7 @@ describe('the Users pages’ own lines', () => {
         host.querySelector('form.reset button[name="reset"]') as HTMLElement,
         {
           row: [0, 171, 606, 59],
-          button: [483, 184, 123, 34],
+          button: [485.2, 184, 120.8, 34],
           boxes: [
             [350, 42, 256, 31],
             [350, 128, 256, 31],
@@ -7366,10 +7369,7 @@ describe('a checkbox and a radio', () => {
   // them has the browser draw, and cleared after: the setting is the page's,
   // not this frame's, and would outlive the file.
   it('leaves it to the browser under forced colours, with no tick or dot of its own drawn over the browser’s', async () => {
-    const force = (value: string) =>
-      cdp().send('Emulation.setEmulatedMedia', {
-        features: [{ name: 'forced-colors', value }],
-      })
+    const force = (value: string) => emulateMedia('forced-colors', value)
     onTestFinished(async () => {
       await force('')
     })
@@ -7487,10 +7487,7 @@ describe('a library’s rename box', () => {
   // Forced colours over the DevTools session, cleared after, as `a checkbox
   // and a radio` sets them.
   it('marks its focus under forced colours, where the line under it is drawn in one colour whether it has focus or not', async () => {
-    const force = (value: string) =>
-      cdp().send('Emulation.setEmulatedMedia', {
-        features: [{ name: 'forced-colors', value }],
-      })
+    const force = (value: string) => emulateMedia('forced-colors', value)
     onTestFinished(async () => {
       await force('')
     })
@@ -7514,12 +7511,16 @@ describe('a library’s rename box', () => {
      */
     const markedAtItsEnd = async () => {
       const image = await drawn(box)
-      const scale = image.width / box.getBoundingClientRect().width
+      // The screenshot takes in every pixel the box touches, and the box is
+      // drawn to the pixel its end rounds to, which can be one less.
+      const { left, right } = box.getBoundingClientRect()
+      const scale = image.width / (Math.ceil(right) - Math.floor(left))
+      const end = Math.round((Math.round(right) - Math.floor(left)) * scale)
       const columns = Math.round(2 * scale)
       const rows = image.height - Math.round(2 * scale)
       let count = 0
       for (let y = 0; y < rows; y++) {
-        for (let x = image.width - columns; x < image.width; x++) {
+        for (let x = end - columns; x < end; x++) {
           if (apart(pixelAt(image, x, y), ground) > 192) count++
         }
       }

@@ -158,7 +158,10 @@ corpus_checks() {
 # this reader has shipped in the page area was visual. See
 # `web/tests/PageView.browser.test.tsx`.
 browser_tests() {
-  if [ ! -d "${HOME}/.cache/ms-playwright" ]; then
+  # Where Playwright keeps its browsers by default.
+  local browsers="${HOME}/.cache/ms-playwright"
+  if [ "$(uname -s)" = Darwin ]; then browsers="${HOME}/Library/Caches/ms-playwright"; fi
+  if [ ! -d "$browsers" ]; then
     note_skip "the browser tests (no Playwright browsers — run \`pnpm -C web exec playwright install chromium webkit firefox\`)"
   else
     run pnpm -C web run test:browser

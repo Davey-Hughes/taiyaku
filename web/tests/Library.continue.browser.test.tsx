@@ -1,7 +1,7 @@
 import { act } from 'react'
 import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { Link, MemoryRouter, Route, Routes, useParams } from 'react-router'
-import { cdp, page, userEvent } from 'vitest/browser'
+import { page, userEvent } from 'vitest/browser'
 import * as aboutApi from '../src/about'
 import { COVER_TALL, pxOf } from '../src/continueRow'
 import { SIDEBAR_LAYOUT } from '../src/phoneLayout'
@@ -24,7 +24,9 @@ import {
   offGrid,
   seriesCard,
 } from './support/continueRow'
+import { documentGutter } from './support/gutter'
 import { BROWSE_KEY, homePage } from './support/homePage'
+import { emulateMedia } from './support/media'
 import {
   afterMotion,
   dragged,
@@ -85,6 +87,9 @@ const GUTTER = (() => {
   probe.remove()
   return width
 })()
+
+/** The same in the phone layout, where the document scrolls. */
+const DOCUMENT_GUTTER = documentGutter()
 
 beforeEach(() => {
   vi.clearAllMocks()
@@ -780,6 +785,9 @@ describe('the Continue row over the grid (O288 item 2)', () => {
     const back = ramp(844, 390, 20)
     const seenBack = await widthsDrawn(back)
     await expect.poll(stepped, POLL).toBe(true)
+    // Near a slide's end the step already reads as the grid's, while nine
+    // of them still leave the card most of a pixel out.
+    await afterMotion()
     // The fixture tells: each frame drew the next width, and at the widest
     // the row stood at its end with the card still short of its start edge.
     expect({
@@ -1154,7 +1162,7 @@ describe('the Continue row through a glide (O304)', () => {
   // fewer, the row at its start.
   it.each([
     ['beside the sidebar', 1280, 1200],
-    ['in the phone layout', 824 + GUTTER, 808 + GUTTER],
+    ['in the phone layout', 824 + DOCUMENT_GUTTER, 808 + DOCUMENT_GUTTER],
   ] as const)(
     'keeps card k over the grid’s cover k through a glide, %s',
     async (_, from, to) => {
@@ -1175,7 +1183,7 @@ describe('the Continue row through a glide (O304)', () => {
   // glide starts in.
   it.each([
     ['beside the sidebar', 1280 + GUTTER, 131],
-    ['in the phone layout', 824 + GUTTER, 144],
+    ['in the phone layout', 824 + DOCUMENT_GUTTER, 144],
   ] as const)(
     'keeps card k over the grid’s cover k through a Cover size step’s glide, %s',
     async (_, width, size) => {
@@ -1260,7 +1268,11 @@ describe('the Continue row through a glide (O304)', () => {
   })
 
   it('moves the page only as the reduced-motion drive does, and rests where it rests, in the phone layout', async () => {
-    const drive = { from: 820 + GUTTER, to: [812 + GUTTER], down: 1600 }
+    const drive = {
+      from: 820 + DOCUMENT_GUTTER,
+      to: [812 + DOCUMENT_GUTTER],
+      down: 1600,
+    }
     const glide = await scrolledThrough({ ...drive, still: false })
     const still = await scrolledThrough({ ...drive, still: true })
     const count = Math.min(glide.scrolls.length, still.scrolls.length)
@@ -1294,9 +1306,9 @@ describe('the Continue row through a glide (O304)', () => {
     'moves the page only as the reduced-motion drive does with the row %s, in the phone layout',
     async (where, down) => {
       const drive = {
-        from: 820 + GUTTER,
-        to: [812 + GUTTER],
-        back: [820 + GUTTER],
+        from: 820 + DOCUMENT_GUTTER,
+        to: [812 + DOCUMENT_GUTTER],
+        back: [820 + DOCUMENT_GUTTER],
         down,
       }
       const glide = await scrolledThrough({ ...drive, still: false })
@@ -1336,9 +1348,9 @@ describe('the Continue row through a glide (O304)', () => {
 
   it('moves the page only as the reduced-motion drive does with a card’s placeholder text across the top of the view, in the phone layout', async () => {
     const drive = {
-      from: 820 + GUTTER,
-      to: [812 + GUTTER],
-      back: [820 + GUTTER],
+      from: 820 + DOCUMENT_GUTTER,
+      to: [812 + DOCUMENT_GUTTER],
+      back: [820 + DOCUMENT_GUTTER],
       down: 150,
     }
     const glide = await scrolledThrough({ ...drive, still: false })
@@ -1376,7 +1388,7 @@ describe('the Continue row through a glide (O304)', () => {
 
   it('starts the covers where they were drawn with the row across the view’s top edge and its covers in view, in the phone layout', async () => {
     const { host, row } = await drawn({
-      width: 820 + GUTTER,
+      width: 820 + DOCUMENT_GUTTER,
       size: 144,
       entries: 12,
       series: 60,
@@ -1401,10 +1413,10 @@ describe('the Continue row through a glide (O304)', () => {
       ).getBoundingClientRect().bottom,
     }
     await act(async () => {
-      await dragged([{ width: 812 + GUTTER }])
+      await dragged([{ width: 812 + DOCUMENT_GUTTER }])
     })
     await afterMotion()
-    const at = seen.findIndex(({ width }) => width === 812 + GUTTER)
+    const at = seen.findIndex(({ width }) => width === 812 + DOCUMENT_GUTTER)
     const shown = (box: DOMRect) => box.bottom > 0 && box.top < innerHeight
     // Each cover in view, in the frame the columns change against the frame
     // before: a glide starts where the cover was drawn.
@@ -1769,9 +1781,7 @@ function above(host: HTMLElement) {
 
 /** The OS's colour-scheme preference, over the DevTools session. */
 async function prefer(preference: 'light' | 'dark' | '') {
-  await cdp().send('Emulation.setEmulatedMedia', {
-    features: [{ name: 'prefers-color-scheme', value: preference }],
-  })
+  await emulateMedia('prefers-color-scheme', preference)
 }
 
 /**

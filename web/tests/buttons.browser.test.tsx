@@ -1,7 +1,6 @@
 import { act } from 'react'
 import { MemoryRouter } from 'react-router'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
-import { cdp } from 'vitest/browser'
 import { AccountPage } from '../src/AccountPage'
 import * as config from '../src/config'
 import * as curation from '../src/curation'
@@ -13,6 +12,7 @@ import { RuleEditor } from '../src/RuleEditor'
 import * as rulesApi from '../src/rules'
 import { holdOf } from './support/held'
 import { typeInto } from './support/input'
+import { emulateMedia } from './support/media'
 import { mount } from './support/mount'
 import * as usersApi from '../src/users'
 
@@ -481,10 +481,7 @@ describe('a control held by aria-disabled', () => {
   }
 
   it('is drawn as one held by disabled on the Rules screen under forced colours, its words and edge in GrayText', async () => {
-    const force = (value: string) =>
-      cdp().send('Emulation.setEmulatedMedia', {
-        features: [{ name: 'forced-colors', value }],
-      })
+    const force = (value: string) => emulateMedia('forced-colors', value)
     onTestFinished(async () => {
       await force('')
     })
@@ -525,10 +522,7 @@ describe('a control held by aria-disabled', () => {
   // Set over the DevTools session, as a system set to them has the browser
   // draw, and cleared after: the setting is the page's, not this frame's.
   it('is drawn as one held by disabled under forced colours, its words and edge in GrayText', async () => {
-    const force = (value: string) =>
-      cdp().send('Emulation.setEmulatedMedia', {
-        features: [{ name: 'forced-colors', value }],
-      })
+    const force = (value: string) => emulateMedia('forced-colors', value)
     onTestFinished(async () => {
       await force('')
     })
@@ -547,10 +541,7 @@ describe('a control held by aria-disabled', () => {
   })
 
   it('is drawn as one held by disabled on an account’s page under forced colours, its words and edge in GrayText', async () => {
-    const force = (value: string) =>
-      cdp().send('Emulation.setEmulatedMedia', {
-        features: [{ name: 'forced-colors', value }],
-      })
+    const force = (value: string) => emulateMedia('forced-colors', value)
     onTestFinished(async () => {
       await force('')
     })
