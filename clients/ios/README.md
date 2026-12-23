@@ -2,7 +2,7 @@
 
 Native iOS (iPhone and iPad) manga reader client for `taiyaku serve`, OPDS 2.0 / 1.2 servers (Komga, Stump), and local CBZ archives.
 
-The app isn't on the App Store yet. To use it now, build it on a Mac with Xcode (see [Prerequisites](#prerequisites)) and [install it on your own iPhone or iPad](#sideloading-to-a-personal-iphone-or-ipad-free-apple-id); a free Apple ID is enough.
+The app isn't on the App Store yet. To use it now, build it on a Mac with Xcode (see [Prerequisites](#prerequisites)) and [install it on your own iPhone or iPad](#install-your-own-build-on-an-iphone-or-ipad-free-apple-id); a free Apple ID is enough.
 
 ## Search the library
 
@@ -67,6 +67,8 @@ A refresh reads the whole catalog, list by list, because OPDS has no way to ask 
 
 ## Sign-in details and linked files
 
+The first time the app connects to a server on your own network, iOS asks whether it may. That first connection can fail even if you allow it; try again. If you chose not to allow it, turn **Taiyaku** on in the iOS Settings app under **Privacy & Security → Local Network**.
+
 A source's password, API key and session cookies go only to that source's own server: the scheme, host and port of its address. Feeds and manifests can link anywhere.
 
 - A link to another server, such as covers on a CDN, is fetched without them. If that server refuses, the message names it; a cover is simply missing, and a refresh treats the list as one that failed and reads the rest. Your own server counts as another one when it writes its links under a name that is not in the source's address: use the name from the message in the address.
@@ -75,6 +77,8 @@ A source's password, API key and session cookies go only to that source's own se
 - A redirect to another server, or from https to http, drops them. A sign-in or download that fails for that reason asks you to check the source's address.
 - When you change a source's server, user name or password, its running downloads stop before the change is saved. After a change of user name or password they start again with the new one; after a change of server they stay paused, and its waiting downloads are paused too. The refresh that follows gives each download whose book it finds the new address. Resume it after that; it starts over there. A refresh can also find a file at another path of the same server: a running download still finishes at the old path, and one that is paused starts over at the new path when you resume it.
 - Cookies are kept in memory only, and dropped when you edit or delete the source. Standard downloads continue indefinitely in the background. Behind a gate that needs cookies, downloads run in the source's in-memory session so they can finish brief switches away from the app, pause with resume data if iOS reclaims background time, and automatically resume from where they left off when you return to the app.
+
+Settings → About links to the app's privacy policy.
 
 ## What an EPUB can do
 
@@ -155,7 +159,7 @@ List available simulator destinations on your machine with `xcrun simctl list de
 
 Xcode builds run `scripts/inject-build-info.sh` to embed the current git commit (or `TAIYAKU_COMMIT`, when set) into the built app's `Info.plist` for Settings → About without modifying tracked files.
 
-## Sideloading to a Personal iPhone or iPad (Free Apple ID)
+## Install your own build on an iPhone or iPad (Free Apple ID)
 
 The app intentionally uses no paid-account entitlements (no iCloud Keychain sync, App Groups, or Push Notifications). Credentials are stored locally in the device Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`) and downloads use a standard background `URLSession`.
 
@@ -198,7 +202,7 @@ Reading direction controls apply to comics only (navigation, spreads, and the fi
 - **Taiyaku account sync:** Settings → Reading Direction lists each Taiyaku server by source name with its global default and per-library choices. Edits persist locally first and sync per verified server account via `/api/me/reading-direction`. Background refreshes take effect on the next reader open or volume handoff and never flip pages mid-session.
 - **Offline and older servers:** Edits made offline queue durably and reconcile on reconnect or source refresh. Downloads store their direction identity and library memberships for offline resolution; legacy downloads without recoverable identity remain *This session only* until the catalog identifies them. Older Taiyaku servers without `/api/me/reading-direction` stay usable in local-only mode (indicated in Settings → Reading Direction) and are rechecked on source refresh.
 - **Editing a Taiyaku source:** After a change of address, choices that were not sent yet are dropped, because the new address can be another server. After a change of user name or password they are sent once the server confirms the same account. Choices made in local-only mode, and those made before the server had answered to the sign-in that is being replaced, are dropped. For a source without a sign-in, a new name drops these too.
-- **OPDS and local imports:** Non-Taiyaku sources live under *On This Device* in Settings → Reading Direction, share the device default, and never send reading-direction network requests. OPDS sources with 2 or more discovered libraries (or a single library that already has a saved library override) show a drill-down row (summarizing the effective default or library override count) leading to the source default picker (*Use global (RTL/LTR)*) and one picker per OPDS library (*Use source (RTL/LTR)*). Resolution follows four levels: series/title override → OPDS library agreement → source default → device default. Single-library OPDS sources without a saved library override and local imports keep a flat inline picker row. Downloaded OPDS volumes refresh their stored library memberships after each catalog crawl so offline resolution stays aligned once libraries are discovered.
+- **OPDS and local imports:** Non-Taiyaku sources live under *On This Device* in Settings → Reading Direction, share the device default, and never send reading-direction network requests. OPDS sources with 2 or more discovered libraries (or a single library that already has a saved library override) show a drill-down row (summarizing the effective default or library override count) leading to the source default picker (*Use global (RTL/LTR)*) and one picker per OPDS library (*Use source (RTL/LTR)*). Resolution follows four levels: series/title override → OPDS library agreement → source default → device default. Single-library OPDS sources without a saved library override and local imports keep a flat inline picker row. Downloaded OPDS volumes refresh their stored library memberships after each catalog refresh so offline resolution stays aligned once libraries are discovered.
 - **When an OPDS catalog changes:** The choice for a series, or for a book in no series, stays with it through every refresh, complete or not, and when you change the source's address after its server has moved (see [Refreshing an OPDS source](#refreshing-an-opds-source)). A series, or a book in no series, that shows up as new there starts without a choice (a new book in a series that already has a choice follows the series). When you change a source's server, the app waits until a refresh recognises a book of the library there or a complete refresh finishes; until then, a series on the new server with the same title or identifier as one you have shows the old choice, while a choice you make for a new series or title is kept. If that first complete refresh recognises none of the library's books, the app takes the new address for another server and drops the stored choices for series it lists that the library already had, so a series there starts without a choice even if it shares a title or identifier with one of yours; changing the address back does not bring those dropped choices back (choices for series the other server did not list stay). That same unrecognized complete refresh also drops all stored library choices from before the move (even when the new server uses matching library keys), except choices still referenced by orphaned downloads. A book that comes into a series follows the choice for that series, and its own is dropped. When a refresh removes the last volume of a series, the choice for it goes as well. When a complete refresh removes an OPDS library with no kept volumes, its library choice is deleted as well (unless still referenced by an orphaned download). The choice for the source stays until you delete the source.
 
 ## Compare editions (Manga)
