@@ -31,6 +31,10 @@ targets:
     postBuildScripts:
       - name: Inject Build Commit Metadata
         script: ./scripts/inject-build-info.sh
+        # Without this input Xcode may write Info.plist after the script has
+        # run, which drops the commit it added.
+        inputFiles:
+          - $(TARGET_BUILD_DIR)/$(INFOPLIST_PATH)
         basedOnDependencyAnalysis: false
     dependencies:
       - package: TaiyakuKit

@@ -95,14 +95,27 @@ jobs:
           trap 'rm -rf "${DERIVED_DATA:?}"' EXIT
           # Disable nested sandboxes for package manifests, plugins, and Swift
           # macros (such as @Observable) since the host runner is already sandboxed.
-          xcodebuild \
-            -project clients/ios/Taiyaku.xcodeproj \
-            -scheme Taiyaku \
-            -derivedDataPath "${DERIVED_DATA}" \
-            -packageCachePath "${DERIVED_DATA}/package-cache" \
-            -destination 'generic/platform=iOS Simulator' \
-            -IDEPackageSupportDisableManifestSandbox=YES \
-            -IDEPackageSupportDisablePluginExecutionSandbox=YES \
-            'OTHER_SWIFT_FLAGS=$(inherited) -disable-sandbox' \
-            CODE_SIGNING_ALLOWED=NO \
-            build
+          build_app() {
+            xcodebuild \
+              -project clients/ios/Taiyaku.xcodeproj \
+              -scheme Taiyaku \
+              -derivedDataPath "${DERIVED_DATA}" \
+              -packageCachePath "${DERIVED_DATA}/package-cache" \
+              -destination 'generic/platform=iOS Simulator' \
+              -IDEPackageSupportDisableManifestSandbox=YES \
+              -IDEPackageSupportDisablePluginExecutionSandbox=YES \
+              'OTHER_SWIFT_FLAGS=$(inherited) -disable-sandbox' \
+              CODE_SIGNING_ALLOWED=NO \
+              build
+          }
+          build_app
+          # Build again into the same directory: a build from empty has named the
+          # commit even without the script's `inputFiles` entry (docs/ci.md), so one
+          # build would not show that entry missing.
+          build_app
+          PLIST="${DERIVED_DATA}/Build/Products/Debug-iphonesimulator/Taiyaku.app/Info.plist"
+          BUILT_COMMIT="$(/usr/libexec/PlistBuddy -c 'Print :TaiyakuGitCommit' "${PLIST}" || true)"
+          if [[ "${BUILT_COMMIT}" != "${TAIYAKU_COMMIT}" ]]; then
+            echo "error: the rebuilt app names commit '${BUILT_COMMIT}', not ${TAIYAKU_COMMIT}" >&2
+            exit 1
+          fi
