@@ -156,6 +156,34 @@ struct AppAboutTests {
         #expect(whitespaceAndNonString.commit == nil)
         #expect(whitespaceAndNonString.isDirty == false)
     }
+
+    @Test("The privacy policy's address, and how About shows it")
+    func privacyPolicyAddress() {
+        #expect(AppBuildInfo.privacyPolicyURL == URL(string: "https://taiyaku.app/privacy"))
+        #expect(AppBuildInfo.privacyPolicyDisplayHostPath == "taiyaku.app/privacy")
+    }
+}
+
+@Suite("App Info.plist")
+struct AppInfoPlistTests {
+    @Test("Names a reason for local network access and lists no Bonjour services")
+    func localNetworkPurpose() throws {
+        let iosRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // AppUITests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // TaiyakuKit
+            .deletingLastPathComponent() // Packages
+            .deletingLastPathComponent() // ios
+        let plistURL = iosRoot.appending(path: "App/Info.plist", directoryHint: .notDirectory)
+        let plist = try PropertyListSerialization.propertyList(from: Data(contentsOf: plistURL), options: [], format: nil)
+        let info = try #require(plist as? [String: Any])
+
+        #expect(
+            info["NSLocalNetworkUsageDescription"] as? String
+                == "Taiyaku connects to the server you add on your own network."
+        )
+        #expect(info["NSBonjourServices"] == nil)
+    }
 }
 
 @Suite("LicensedWork")

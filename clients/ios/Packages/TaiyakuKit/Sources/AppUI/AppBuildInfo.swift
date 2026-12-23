@@ -1,8 +1,9 @@
 import Foundation
 
-/// Build version, git commit, and repository metadata displayed in Settings -> About.
+/// Build version, git commit, repository and privacy policy metadata displayed in Settings -> About.
 public struct AppBuildInfo: Sendable, Equatable {
     public static let defaultRepositoryURL = URL(string: "https://github.com/Davey-Hughes/taiyaku")!
+    public static let privacyPolicyURL = URL(string: "https://taiyaku.app/privacy")!
     public static let commitInfoKey = "TaiyakuGitCommit"
     public static let dirtyInfoKey = "TaiyakuGitDirty"
 
@@ -96,10 +97,18 @@ public struct AppBuildInfo: Sendable, Equatable {
     }
 
     public var repositoryDisplayHostPath: String {
-        guard let host = repositoryURL.host() else {
-            return repositoryURL.absoluteString
+        Self.displayHostPath(of: repositoryURL)
+    }
+
+    public static var privacyPolicyDisplayHostPath: String {
+        displayHostPath(of: privacyPolicyURL)
+    }
+
+    private static func displayHostPath(of url: URL) -> String {
+        guard let host = url.host() else {
+            return url.absoluteString
         }
-        let trimmedPath = repositoryURL.path().trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let trimmedPath = url.path().trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         return trimmedPath.isEmpty ? host : "\(host)/\(trimmedPath)"
     }
 

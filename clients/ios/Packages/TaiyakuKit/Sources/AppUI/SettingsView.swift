@@ -217,24 +217,12 @@ public struct SettingsView: View {
                     LabeledContent("Commit", value: buildInfo.commitDisplay)
                 }
 
-                Link(destination: buildInfo.repositoryURL) {
-                    LabeledContent {
-                        HStack(spacing: 4) {
-                            Text(buildInfo.repositoryDisplayHostPath)
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.trailing)
-                            Image(systemName: "arrow.up.right")
-                                .font(.footnote.weight(.semibold))
-                                .foregroundStyle(.tertiary)
-                                .accessibilityHidden(true)
-                        }
-                    } label: {
-                        Text("Source")
-                            .foregroundStyle(.primary)
-                            .layoutPriority(1)
-                    }
-                }
-                .accessibilityLabel("Source, \(buildInfo.repositoryDisplayHostPath)")
+                aboutLink("Source", to: buildInfo.repositoryURL, showing: buildInfo.repositoryDisplayHostPath)
+                aboutLink(
+                    "Privacy Policy",
+                    to: AppBuildInfo.privacyPolicyURL,
+                    showing: AppBuildInfo.privacyPolicyDisplayHostPath
+                )
 
                 LabeledContent("Sources Connected", value: "\(environment.sources.count)")
                     .monospacedDigit()
@@ -250,6 +238,27 @@ public struct SettingsView: View {
         .onAppear {
             iconModel.refresh()
         }
+    }
+
+    private func aboutLink(_ title: String, to destination: URL, showing hostPath: String) -> some View {
+        Link(destination: destination) {
+            LabeledContent {
+                HStack(spacing: 4) {
+                    Text(hostPath)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.trailing)
+                    Image(systemName: "arrow.up.right")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                        .accessibilityHidden(true)
+                }
+            } label: {
+                Text(title)
+                    .foregroundStyle(.primary)
+                    .layoutPriority(1)
+            }
+        }
+        .accessibilityLabel("\(title), \(hostPath)")
     }
 
     private func policyDescription(for policy: MultiEditionDownloadPolicy) -> String {
