@@ -1,90 +1,134 @@
 # Running it on a server
 
-The repository builds one image: the server, with the web app it serves. CI
-pushes it as `forge.daveynet.xyz/davey/taiyaku:sha-<first 7 of the commit>` on
-every merge to `main` whose pipeline passes, and as `:latest` when that commit
-is main's tip. Every Sunday, and on a manual dispatch on `main`, it rebuilds
-main's tip with a fresh `runtime` stage and re-pushes its `sha-` tag and
-`:latest`, so patched Debian packages ship in a week with no merge; a dispatch
-on another branch runs the checks and skips the image job. It listens on 8484
-and runs as uid 99, gid 100 (Unraid's `nobody:users`).
-
-## What to map
-
-The container needs three mappings:
-
-| Container | What | Back it up? |
-| --- | --- | --- |
-| `/config` | `taiyaku/library.db` and `taiyaku/backups/`: accounts, reading positions, notes, corrections | yes — it is the only copy |
-| `/cache` | covers, tiles and reading-size pages, swept daily to a 10 GiB cap by default | no — all of it regenerates |
-| `/media` | the share your libraries' directories are in | it is your library |
-
-## A compose file
-
-A compose file in the shape this repository is meant to be deployed with:
-
-```yaml
-services:
-  taiyaku:
-    image: forge.daveynet.xyz/davey/taiyaku:latest
-    container_name: taiyaku
-    restart: unless-stopped
-    ports:
-      - 55006:8484
-    environment:
-      TAIYAKU_TRUSTED_PROXY: ""   # empty trusts nobody; fill it in as described below
-    volumes:
-      - /mnt/user/appdata/taiyaku/config:/config
-      - /mnt/user/appdata/taiyaku-cache:/cache
-      - "/mnt/user/media 1:/media"
-    labels:
-      - wud.watch=true
-      - wud.watch.digest=true
-      - wud.trigger.include=docker.redeploy
-```
-
-`/config` and `/cache` must be writable by 99:100. Create them before the
-first start, because a directory Docker creates for you is `root:root`. A
-root-owned `/config` makes the container exit with a permission error; a
-root-owned `/cache` only warns and keeps serving, regenerating every page each
-time:
-
-```sh
-mkdir -p /mnt/user/appdata/taiyaku/config /mnt/user/appdata/taiyaku-cache
-chown 99:100 /mnt/user/appdata/taiyaku/config /mnt/user/appdata/taiyaku-cache
-```
+`ghcr.io/davey-hughes/taiyaku` is the server and the web app it serves, in one
+image. It runs on x86-64 (amd64) machines only. The server listens on port 8484
+and runs as uid 99, gid 100, Unraid's `nobody:users`; [Running as another
+account](#running-as-another-account) changes that. To build the image yourself,
+see [Building the image from a clone](#building-the-image-from-a-clone).
 
 ## First start
 
-Give the first account a password from the host:
+You need Docker with Compose v2.
 
-```sh
-docker exec -it taiyaku taiyaku library user promote davey
+1. In a new directory, save this as `compose.yaml`, with
+   `/path/to/your/library` replaced by the directory your files are under:
+
+   ```yaml
+   services:
+     taiyaku:
+       image: ghcr.io/davey-hughes/taiyaku:latest
+       container_name: taiyaku
+       restart: unless-stopped
+       ports:
+         - "8484:8484"
+       environment:
+         TAIYAKU_TRUSTED_PROXY: ""   # empty trusts nobody; see "Behind a reverse proxy"
+       volumes:
+         - ./config:/config
+         - ./cache:/cache
+         - /path/to/your/library:/media
+   ```
+
+2. Beside it, make the two directories the server writes to, and give them to
+   the account it runs as:
+
+   ```sh
+   mkdir config cache
+   sudo chown 99:100 config cache
+   ```
+
+   Docker makes a missing directory itself, owned by root, and the server cannot
+   write to that. With such a `config` the container exits with a permission
+   error and restarts in a loop. With such a `cache` it warns and keeps serving,
+   but draws every cover and page again each time.
+
+   The same account needs to read your library. It need not write there: see [What
+   it writes to your library](#what-it-writes-to-your-library).
+
+3. Start it:
+
+   ```sh
+   docker compose up -d
+   ```
+
+   If there is no release yet, or the pull is refused, [build the image from a
+   clone](#building-the-image-from-a-clone) instead.
+
+4. Give the first account a password, with the name you want to sign in as in
+   place of `<name>`. It asks for the password twice:
+
+   ```sh
+   docker exec -it taiyaku taiyaku library user promote <name>
+   ```
+
+   Nobody can sign in before this. The account is an administrator, and
+   [Accounts and access](accounts.md) covers adding others.
+
+5. Open `http://<host>:8484`, where `<host>` is the server's name or address,
+   and sign in.
+
+6. Make your libraries on Configuration → Libraries. Each is made from a name and
+   one directory, picked in a browser that starts at `/media`. More directories
+   are added on the library's page with Add directory…. How directories combine,
+   and when each is scanned, are in [Libraries and scanning](libraries.md):
+   [copies and spares](libraries.md#copies-and-spares) and [scan
+   schedules](libraries.md#scan-schedules).
+
+If the page does not open, `docker logs taiyaku` says why. To reach the server
+from outside your network, put it [behind a reverse
+proxy](#behind-a-reverse-proxy) with TLS: port 8484 is plain HTTP.
+
+## What each mapping holds
+
+| Container | What | Back it up? |
+| --- | --- | --- |
+| `/config` | `taiyaku/library.db`, `taiyaku/library.db.custom-covers/` and `taiyaku/backups/`: accounts, reading positions, notes, corrections and uploaded covers; and `taiyaku/dictionaries/`, which can be made again | yes: it is the only copy ([Backups and restoring](backups.md)) |
+| `/cache` | covers, tiles and reading-size pages, swept daily to a 10 GiB cap by default | no: all of it is made again when needed |
+| `/media` | the directory your libraries' directories are in | it is your library |
+
+Looking up words in books needs a dictionary for each language, which the image
+does not include: see [Dictionaries](dictionaries.md).
+
+## Running as another account
+
+To run as the account that owns your library, add `user:` to the service, with
+the numbers `id -u` and `id -g` print for it:
+
+```yaml
+    user: "1000:1000"
 ```
 
-Then sign in and make the libraries on Configuration → Libraries. Each is made
-from a name and one directory, picked in a browser that starts at `/media`:
-the image sets `TAIYAKU_DIRS=/media`, and the browser lists nothing outside
-it. More directories are added on the library's page with Add directory…. How
-directories combine, and when each is scanned, are in [Libraries and
-scanning](libraries.md): [copies and spares](libraries.md#copies-and-spares)
-and [scan schedules](libraries.md#scan-schedules).
+Give that account `config` and `cache` with everything in them, then recreate
+the container:
+
+```sh
+docker compose down
+sudo chown -R 1000:1000 config cache
+docker compose up -d
+```
+
+A database left to the old account makes the server start read-only: sign-ins
+fail, and `docker logs taiyaku` says `attempt to write a readonly database`.
+Where this page says the account the container runs as, it is the one you set
+here.
+
+## Choosing and scanning directories
 
 ### Which directories the browser lists
 
-`TAIYAKU_DIRS` is a `:`-separated list, because a directory's path can hold a
-space or a comma. `taiyaku serve --dirs DIR`, repeatable, sets the same list
-on the command line and wins over the variable. `serve` refuses to start while
-`TAIYAKU_FOLDERS`, the variable's old name, is set.
+The browser lists what is under the directories in `TAIYAKU_DIRS`, which the
+image sets to `/media`, and nothing outside them. It is a `:`-separated list,
+because a directory's path can hold a space or a comma. `taiyaku serve --dirs
+DIR`, repeatable, sets the same list on the command line and wins over the
+variable.
 
 The image does not create `/media`, so a container that maps nothing there
 browses nothing, and `serve` prints each path it was given that is not a
 directory. A `TAIYAKU_DIRS` that is set and empty replaces the image's default
-and lists nothing. A deployment that mapped its share at `/library` before
-sees an empty browser until it maps `/media` or sets `TAIYAKU_DIRS` to where
-the share is. A relative directory is taken from the one the server runs in.
+and lists nothing. A relative directory is taken from the one the server runs
+in.
 
-## Scanning from the host
+### Scanning from the host
 
 To scan from the host, for a script:
 
@@ -99,19 +143,41 @@ that scan was refused, and the directory reads `refused`. Inside the server,
 scans and the other library jobs run one at a time, so a scan pressed or
 scheduled while one runs reads `waiting` until its turn, then what its last
 scan left until its walk records. The command must run on the same host as the
-store, inside the server's container with `docker exec` or on the NAS itself:
+store, inside the server's container with `docker exec` or on the host itself:
 the store is a SQLite database in WAL mode, which cannot be shared across
 hosts.
 
 What `--library` does, with and without it, is in [Scanning a
 directory](libraries.md#scanning-a-directory).
 
+## What it writes to your library
+
+The server writes in your library's directories only for these:
+
+- **A small file that it removes at once**, `.taiyaku-watch-probe-` and a number,
+  when you add a directory and at each scan from the host. It shows whether the
+  directory reports changes to the server. Where the account may not write there,
+  or the mapping is read-only, the directory's page says `probe failed` beside
+  `watch`, and a scan from the host prints `watch probe failed`. Neither is a
+  fault: the directory is scanned all the same, on the same
+  [schedule](libraries.md#scan-schedules).
+- **Hand corrections**, for a directory that keeps them [beside the
+  files](#hand-corrections-beside-the-files), and for a work you imported from a
+  `taiyaku.json`, whose corrections go into that file.
+- **ComicInfo.xml in archives**, for an account allowed to write it, once it
+  confirms the work's files.
+
+So a library mapped read-only, as `/path/to/your/library:/media:ro`, scans and
+reads like any other. It loses the last two: a hand correction stays in the
+database alone, or, for a work imported from a `taiyaku.json`, cannot be saved,
+and no ComicInfo.xml is written.
+
 ## Hand corrections beside the files
 
 A root with `keeps_documents` turned on (it is off by default) writes hand
 corrections beside it, in `.taiyaku/`, and for that its directory must be
-writable by 99:100; when it is not, they stay in the database and the save
-answers `persisted: false`.
+writable by the account the container runs as; when it is not, they stay in the
+database and the save answers `persisted: false`.
 
 ## The cache
 
@@ -136,11 +202,6 @@ from the listing are outside that sweep's tally. Changed files, unrecognised
 files, young staging files and files that could not be checked or deleted
 can leave the result above the cap. Each sweep prints one line saying what
 it deleted and what its tally leaves, or why it could not sweep.
-
-On upgrading to the split book cache versions, browsers revalidate book
-documents once with new ETags, and the server recomputes each alignment the
-first time its pair is opened. Kept read books still use version 6, as do
-book image URLs and validators.
 
 Each library database needs a cache root of its own. Every server started
 without `--cache` uses the default, `$XDG_CACHE_HOME/taiyaku`, and every one
@@ -239,10 +300,8 @@ accepted edit, ignored seed or duplicate, and `404` for a missing or
 inaccessible target. Fetch GET after the queue drains to learn the canonical
 values and revisions.
 
-On older servers without this GET route, direction preferences stay on the
-device. A network or authentication failure does not establish that the API
-is unsupported. These preferences leave the catalog's reading direction and
-reading progress untouched. See the [shared JSON examples](../contracts/reading-direction.json)
+These preferences leave the catalog's reading direction and reading progress
+untouched. See the [shared JSON examples](../contracts/reading-direction.json)
 for the snapshot, writes and rejected inputs.
 
 ## Account library arrangement
@@ -317,47 +376,95 @@ reads, saves and refusals.
 
 ## Behind a reverse proxy
 
-```sh
-taiyaku serve taiyaku.json --addr 127.0.0.1:8484 --trusted-proxy 10.0.0.0/8
-```
+Any reverse proxy will do, set up in two steps:
 
-Behind a reverse proxy, name the proxy so `X-Forwarded-For` is believed from
-it and only from it — and so the session cookie carries `Secure`.
+1. **The proxy sends on what the browser asked for.** It passes on the host name
+   and port, which taiyaku compares with the page a request came from: where
+   they differ, every sign-in answers 403. And it sets `X-Forwarded-For`,
+   `X-Forwarded-Proto` and `X-Forwarded-Host` itself, rather than passing on
+   what a visitor sent under those names.
+2. **You tell taiyaku the proxy's address**, as [Trusting the
+   proxy](#trusting-the-proxy) shows. Taiyaku believes those headers from that
+   address alone. They tell it each visitor's address, and that the session
+   cookie should be marked `Secure`.
 
-**The proxy must set both forwarded headers itself.** Naming it with
-`--trusted-proxy` tells taiyaku to believe them, and a proxy that does not
-write them forwards whatever the *client* sent under the same names:
+In nginx, these lines go in the `location` whose `proxy_pass` leads to taiyaku:
 
 ```nginx
 proxy_set_header Host              $http_host;
 proxy_set_header X-Forwarded-Host  $http_host;
 proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
 proxy_set_header X-Forwarded-Proto $scheme;
+client_max_body_size 16m;
 ```
 
-Without the first two, nginx's default rewrites `Host` to the upstream and
-taiyaku's CSRF check compares two different authorities — every login 403s.
-They take `$http_host` because it keeps the port, as [Behind Nginx Proxy
-Manager](#behind-nginx-proxy-manager) explains. With `--trusted-proxy` but no
-`X-Forwarded-Host` of the proxy's own, a client can supply one. If TLS
-terminates at the proxy and nothing is forwarded, use `--secure-cookies`
-alone. The paired web renderer also needs the public scheme from the trusted
-proxy. Without an unambiguous `X-Forwarded-Proto` it serves the static app.
+Without the first two, nginx's default rewrites `Host` to the upstream and every
+sign-in answers 403. They take `$http_host`, not `$host`, because it keeps the
+port: with `$host`, a proxy on a port other than 443 has the same result, since
+the browser's `Origin` carries the port and `Host` would not. If you name the
+proxy to taiyaku and it sets no `X-Forwarded-Host` of its own, a visitor can
+supply one. The last line lets through a custom cover of up to 16 MiB, the largest
+upload taiyaku takes: nginx's own limit is 1 MiB, and it answers 413 above that.
 
-### Behind Nginx Proxy Manager
+In Caddy, `reverse_proxy <host>:8484` is enough: it passes the host on and sets
+the three headers by default.
 
-**Behind Nginx Proxy Manager**, turn "Cache Assets" and "Block Common
-Exploits" off. The first caches script and font files in a shared cache while
-ignoring `Cache-Control`; the second refuses any query parameter whose value
-starts with `/`. Put this in the host's Advanced tab, with `<nas>` replaced by
-the host name or address Nginx Proxy Manager reaches the server by, and `55006`
-by the first of the two port numbers under `ports` in your compose file:
+If the proxy ends TLS and forwards none of the `X-Forwarded` headers,
+`--secure-cookies` marks the cookie `Secure` without a proxy being named. It has no
+variable, so add it to the service as a `command:`. That replaces the image's own
+arguments, so it repeats them:
+
+```yaml
+    command: ["serve", "--addr", "0.0.0.0:8484", "--web", "/app/web", "--secure-cookies"]
+```
+
+### Trusting the proxy
+
+`TAIYAKU_TRUSTED_PROXY` names the address the proxy's connections arrive from,
+as taiyaku sees it. That is often not the address you know the proxy by: one
+that reaches the container through its published port usually arrives from the
+Docker network's gateway. So start with it empty, as in the compose file, which
+trusts nobody (session cookies are not marked `Secure` until it is set). Then:
+
+1. Load the site once through the proxy, and read `docker logs taiyaku`. It
+   prints a warning that a request carried `X-Forwarded-For` from an address,
+   and that address is the proxy as taiyaku sees it.
+2. Put that address in `TAIYAKU_TRUSTED_PROXY` and run `docker compose up -d`,
+   which recreates the container.
+3. Load the site again. The warning must not appear for the new requests. If a
+   warning still names an address, that address is not covered by the value you
+   set.
+
+Taiyaku prints each of the two proxy warnings once per start, so after step 2
+look for new lines, not old ones.
+
+From then on, sign in at the proxy's `https` address. A browser does not keep a
+`Secure` cookie from plain `http://<host>:8484`, so signing in there no longer
+works.
+
+The value can also be a range, such as `10.0.0.0/8`, or several of either
+separated by commas. On the command line, `--trusted-proxy`, repeatable, sets
+the same and wins over the variable:
+
+```sh
+taiyaku serve --addr 127.0.0.1:8484 --trusted-proxy 127.0.0.1
+```
+
+### Nginx Proxy Manager
+
+Turn "Cache Assets" and "Block Common Exploits" off for the host. The first
+caches script and font files in a shared cache while ignoring `Cache-Control`;
+the second refuses any query parameter whose value starts with `/`. Put this in
+the host's Advanced tab, with `<host>` replaced by the name or address Nginx
+Proxy Manager reaches the server by, and `8484` by the first of the two port
+numbers under `ports` in your compose file if you changed it:
 
 ```nginx
-real_ip_header CF-Connecting-IP;
+# For a name proxied through Cloudflare, and no other, uncomment the next line.
+# real_ip_header CF-Connecting-IP;
 
 location / {
-    proxy_pass http://<nas>:55006;
+    proxy_pass http://<host>:8484;
     proxy_http_version 1.1;
     proxy_set_header Host              $http_host;
     proxy_set_header X-Forwarded-Host  $http_host;
@@ -370,50 +477,31 @@ location / {
 }
 ```
 
-Why the whole `location`, and not just the one header taiyaku needs:
-- A `location /` in the Advanced tab replaces NPM's own, and that is the only
-  way in. NPM's own location sets headers of its own, and nginx then ignores
-  any `proxy_set_header` written at server level.
-- `$http_host`, not `$host`, keeps the port. With `$host`, a proxy on a port
-  other than 443 makes every login answer 403, because the browser's `Origin`
-  carries the port and `Host` would not.
-- `real_ip_header CF-Connecting-IP;` is for a name proxied through Cloudflare.
-  NPM's default reads `X-Real-IP`, which Cloudflare does not send, so without
-  the line taiyaku sees a Cloudflare address for every visitor and its login
-  rate limiter keys them all together. With no Cloudflare in front, the line is
-  harmless. It must sit **outside** the `location` block, as above: nginx
-  applies its real-IP module once per request, at server level first, and NPM
-  already sets `real_ip_header X-Real-IP` at http level, which the server
-  inherits, so a line inside the location loses to an `X-Real-IP` header the
-  visitor supplies. Run `docker exec <NPM's container> nginx -t` after saving
-  (`NginxProxyManager` on this NAS; `docker ps` shows yours).
+- **It is the whole `location`**, and not just the headers, because a
+  `location /` in the Advanced tab replaces Nginx Proxy Manager's own, and that is
+  the only way in. Its own location sets headers of its own, and nginx then
+  ignores any `proxy_set_header` written at server level.
+- **The Cloudflare line** takes the visitor's address from the header Cloudflare
+  sends it in. Nginx Proxy Manager reads `X-Real-IP`, which Cloudflare does not
+  send, so without the line taiyaku sees a Cloudflare address for every visitor,
+  and its sign-in rate limit counts them all together. Leave it commented out
+  for any other name: nothing there sets `CF-Connecting-IP`, so a visitor
+  arriving from an address Nginx Proxy Manager trusts, as it does every private
+  one, could send it and choose the address taiyaku sees.
+- **That line must sit outside the `location`**, as above. Nginx settles the
+  visitor's address once per request, at server level first, and the server
+  inherits `real_ip_header X-Real-IP` from Nginx Proxy Manager's own
+  configuration, so a line inside the `location` comes too late.
 
-### Trusting the proxy
-
-`TAIYAKU_TRUSTED_PROXY` names the address the proxy's connections arrive from,
-as taiyaku sees it, so there is no value to copy from here. Start with it
-empty, as in the compose block, which starts and trusts nobody (session
-cookies are not marked `Secure` until it is set). Then:
-
-1. Load the site once through the proxy, and read `docker logs taiyaku`. It
-   prints a warning that a request carried `X-Forwarded-For` from an address,
-   and that address is the proxy as taiyaku sees it (usually the Docker
-   network's gateway, not NPM's own address).
-2. Put that address in `TAIYAKU_TRUSTED_PROXY` and recreate the container.
-3. Load the site again. The warning must not appear for the new requests. If a
-   warning still names an address, that address is not covered by the value you
-   set.
-
-Taiyaku prints each of the two proxy warnings once per start, so after step 2
-look for new lines, not old ones.
+After saving, `docker exec <its container> nginx -t` checks the configuration.
 
 ### First paint over TLS
 
-For first paint over TLS, trust the immediate proxy as above (or use
-`--trusted-proxy`). Have it set a single `X-Forwarded-Proto` to the verified
-public scheme and preserve the verified public host and port under the
-existing `Host`/`X-Forwarded-Host` policy, overwriting client-supplied
-forwarded values. `--secure-cookies` alone still supports secure sessions
+For [first paint](#server-rendered-first-paint) over TLS, trust the immediate
+proxy as above. Have it set a single `X-Forwarded-Proto` to the public scheme and
+pass on the public host and port in `Host` and `X-Forwarded-Host`, overwriting
+what a visitor sent. Without an unambiguous `X-Forwarded-Proto`, taiyaku serves
+the static app entry. `--secure-cookies` alone still supports secure sessions
 behind TLS termination and serves the static app entry: the cookie setting
 does not tell the server the public scheme.
 
@@ -430,15 +518,33 @@ own address, and for some features, such as Zaraz, Cloudflare rewrites the
 policy itself. So leave features that add or rewrite scripts, such as Rocket
 Loader and Zaraz, off for this host.
 
-## Updates and roll-back
+## Updating and rolling back
 
-Updates arrive through WUD watching `:latest` (labels `wud.watch=true`,
-`wud.watch.digest=true`, `wud.trigger.include=docker.redeploy`). To roll back,
-pin a `:sha-…` tag and remove the labels while it is pinned. A `:sha-…` pin
-names the code, not one image: a refresh re-pushes the `sha-` tag of the
-commit it built (main's tip when it started) with patched packages, so a pin
-to the current tip can change under you. To freeze an image, pin its digest
-instead (`image: forge.daveynet.xyz/davey/taiyaku@sha256:…`).
+```sh
+docker compose pull
+docker compose up -d
+```
+
+`:latest` is the newest release. To choose a version yourself, name it in the
+compose file's `image:` instead, and change it when you want another:
+
+| Tag | What it follows |
+| --- | --- |
+| `:latest` | the newest release |
+| `:X.Y`, such as `:1.2` | the newest patch of that version |
+| `:X.Y.Z`, such as `:1.2.3` | that release alone |
+
+A release put out for trying before it is final, such as `:1.2.3-rc1`, has that
+tag alone. The releases are the repository's
+[tags](https://github.com/Davey-Hughes/taiyaku/tags), without the `v`.
+
+Each release is built with Debian's packages as they are that day, and nothing
+rebuilds it afterwards, so Debian's security patches reach you with the next
+release and not between two.
+
+To roll back, name the version you had and run `docker compose up -d`. Across a
+database migration there is [more to
+do](#rolling-back-across-a-migration).
 
 If a page opened during an update cannot load the web app, it shows
 “taiyaku could not start”. Choose **Reload** to request the current page
@@ -454,24 +560,32 @@ migrates first writes `backups/library-<stamp>-before-v<N>.db` beside the
 database, where `N` is the version it migrated to, and refuses to migrate if
 that backup fails. The file holds the database as it stood, so an image whose
 schema version is below `N`, and at least the version the file holds, can open
-it. An open that makes or migrates haiyaku's character tables while taiyaku's
-own schema has nothing to migrate (a new library file takes none) writes
+it.
+
+The database also holds the tables behind character cards, which tell a reader
+who a name in a book is. They belong to
+[haiyaku](https://crates.io/crates/haiyaku), which reads characters out of books,
+and have a schema version of their own. Taiyaku fills in none of them itself, so
+in a new library they are empty and no card shows. An open that makes or
+migrates those tables while taiyaku's own schema has nothing to migrate (a new
+library file takes none) writes
 `backups/library-<stamp>-before-haiyaku-v<N>.db` instead, `N` being haiyaku's
 schema version, and if that backup fails it opens with character cards off
-rather than refusing. `--keep` never deletes either kind; delete them by hand.
-To restore one of either kind:
+rather than refusing.
+
+`library backup --keep` never deletes either kind; delete them by hand. To
+restore one of either kind:
 
 1. Pin an image that can open it, as above, and stop the container.
-2. In `/mnt/user/appdata/taiyaku/config/taiyaku/`, where the compose block's
-   `/config` mapping puts `library.db` and `backups/`, move `library.db`, and
-   any `library.db-wal` and `library.db-shm`, aside. The `-wal` goes because
-   one left beside a restored file can be applied over it.
+2. In `config/taiyaku/` beside your compose file, where its `/config` mapping
+   puts `library.db` and `backups/`, move `library.db`, and any
+   `library.db-wal` and `library.db-shm`, aside. The `-wal` goes because one
+   left beside a restored file can be applied over it.
 3. Move the chosen `backups/library-<stamp>-before-v<N>.db` (or
-   `-before-haiyaku-v<N>.db`) in as `library.db`, and run
-   `chown 99:100 library.db`, the account the container runs as.
-4. Recreate the container on the pinned image (Compose Up, or
-   `docker compose up -d`): a plain `docker start` runs the image it was
-   created from.
+   `-before-haiyaku-v<N>.db`) in as `library.db`, and give it to the account the
+   container runs as: `sudo chown 99:100 library.db`, unless you set `user:`.
+4. Run `docker compose up -d`, which recreates the container on the pinned
+   image: a plain `docker start` runs the image it was created from.
 
 A migration that fails also restarts the container in a loop, and each start
 tries it again; a start takes no new backup while the database file and its
@@ -481,15 +595,17 @@ copies of one database. Unchanged is judged by the later of each file's
 modification and change times: a write or a `chmod` after the backup makes the
 next start back up again, and so does a restore by `mv` where the filesystem
 sets the change time on a rename, since a move keeps the modification time. A
-haiyaku migration that fails restarts nothing, since the server opens with
-character cards off; each start tries it again, and takes its
+migration of the character-card tables that fails restarts nothing, since the
+server opens with character cards off; each start tries it again, and takes its
 `-before-haiyaku-v<N>` backup by the same rule.
 
 ## Which build is running
 
-The label at the sidebar's foot names the build that is running: the first
-seven characters of its commit, the same seven CI tags the image with as
-`:sha-<7>`. A `cargo build` in a clone asks git for HEAD itself, and marks it
+`docker exec taiyaku taiyaku --help` prints the release's version on its first
+line, or `0.0.0` for a build that is no release. The label at the sidebar's foot
+names the build that is running by the first seven characters of its commit.
+
+A `cargo build` in a clone asks git for HEAD itself, and marks it
 with a `*` (`abc1234*`, which About spells out as "with uncommitted changes")
 when tracked files differ from it; untracked files do not count. It asks again
 when HEAD moves or git's index changes (a commit, a checkout, a stage), or
@@ -502,18 +618,25 @@ can answer, the label reads "unknown build" until one of those Rust files
 changes.
 
 `TAIYAKU_COMMIT`, as the full 40-character lowercase hash, wins over git and
-is never marked; anything else in it is ignored. Where neither gives a commit,
-the label reads "unknown build". An image build needs `TAIYAKU_COMMIT`,
-because `.git` is not in the image's build context, and CI builds the image
-with the commit passed in. These commands pass the commit explicitly; the
-`cargo build` form names HEAD as a plain build does, but a commit passed in is
-never marked, so it drops the `*` from a changed tree:
+is never marked; anything else in it is ignored. So this names HEAD as a plain
+build does, but drops the `*` from a changed tree:
 
 ```sh
-docker buildx build --build-arg TAIYAKU_COMMIT=$(git rev-parse HEAD) -t taiyaku .
 TAIYAKU_COMMIT=$(git rev-parse HEAD) cargo build --release -p taiyaku-cli
 ```
 
-On a buildx builder with the `docker-container` driver, give the first command
-`--load` too, or its result stays in the builder's cache and never reaches the
-local image store.
+Where neither gives a commit, the label reads "unknown build".
+
+## Building the image from a clone
+
+```sh
+git clone https://github.com/Davey-Hughes/taiyaku.git
+cd taiyaku
+docker buildx build --load --build-arg TAIYAKU_COMMIT=$(git rev-parse HEAD) -t taiyaku .
+```
+
+Then put `image: taiyaku` in the compose file and run `docker compose up -d`. It
+builds on x86-64 only. The build argument names the commit in the label above,
+because the image's build cannot see `.git`. `--load` puts the image in the local
+store on a builder that would otherwise leave it in its own cache, one with the
+`docker-container` driver, and changes nothing on the default one.

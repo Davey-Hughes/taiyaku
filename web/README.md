@@ -95,7 +95,7 @@ Every route needs a credential since spec A2, so `serve` needs an account before
 the reader can load anything:
 
 ```sh
-taiyaku library user promote davey --db /tmp/dev.db   # prompts twice
+taiyaku library user promote <name> --db /tmp/dev.db  # prompts twice
 taiyaku serve some/taiyaku.json --addr 127.0.0.1:8080 --db /tmp/dev.db
 pnpm run dev                                          # then sign in at :5173
 ```

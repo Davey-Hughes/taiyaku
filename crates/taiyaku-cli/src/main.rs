@@ -206,10 +206,20 @@ fn run(args: &[String]) -> Result<(), String> {
     }
 }
 
+/// The version the usage names: `given`, which a release build passes in from
+/// its tag, or the workspace's for any other build, where `given` is `None` or
+/// empty.
+const fn version(given: Option<&'static str>) -> &'static str {
+    match given {
+        Some(given) if !given.is_empty() => given,
+        _ => env!("CARGO_PKG_VERSION"),
+    }
+}
+
 /// The whole-binary usage: every command's shape, one line each, printed for
 /// no arguments and for `--help` anywhere on the line.
 fn print_usage() {
-    println!("taiyaku {}", env!("CARGO_PKG_VERSION"));
+    println!("taiyaku {}", version(option_env!("TAIYAKU_VERSION")));
     println!("usage: taiyaku align  <a-member>... -- <b-member>...");
     println!("       taiyaku verify <a-member>... -- <b-member>... [--out FILE] [--sidecar FILE]");
     println!("       taiyaku topology <hub>... -- <spoke>... -- <spoke>...");
@@ -1519,6 +1529,13 @@ fn serve_options(
         },
     };
     let pdf_memory = pdf_memory(option_value(args, "--pdf-memory", "a size")?, environment)?;
+    // The flag wins, as `--cache-max` does. Set and empty means none, not the
+    // working directory. Whether the directory exists is asked at each look-up
+    // and never here: the image names one that no import has made yet.
+    let dictionaries = option_value(args, "--dictionaries", "a directory")?
+        .map(str::to_string)
+        .or_else(|| environment("TAIYAKU_DICTIONARIES").filter(|dir| !dir.is_empty()))
+        .map(PathBuf::from);
     // Throws away every work's remembered Stump resolutions before this start
     // resolves them again. The escape hatch for a book added to Stump after a
     // work first resolved, which nothing here notices on its own.
@@ -1537,7 +1554,7 @@ fn serve_options(
         dirs,
         cache_max,
         pdf_memory,
-        dictionaries: option_value(args, "--dictionaries", "a directory")?.map(PathBuf::from),
+        dictionaries,
     })
 }
 

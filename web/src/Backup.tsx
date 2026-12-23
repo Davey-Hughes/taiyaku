@@ -210,8 +210,8 @@ export function Backup() {
               <code>--keep N</code> to prune old ones. Before each migration the
               server takes one of its own, whose name ends in{' '}
               <code>-before-v</code> and the schema version it migrates to, or,
-              when only haiyaku’s character tables migrate, in{' '}
-              <code>-before-haiyaku-v</code> and haiyaku’s schema version;{' '}
+              when only the tables behind character cards migrate, in{' '}
+              <code>-before-haiyaku-v</code> and those tables’ schema version;{' '}
               <code>--keep</code> leaves those alone, so delete them by hand.
             </p>
           </details>

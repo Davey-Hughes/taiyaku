@@ -299,7 +299,7 @@ session cannot be what authorises reading a work.
            entry "raw-mono"  pse:count=195
            entry "en-mono"   pse:count=187
            entry "en-fan"    pse:count=235
-           link rel="https://taiyaku.dev/rel/sidecar" ─▶ /api/works/:work
+           link rel="https://taiyaku.app/rel/sidecar" ─▶ /api/works/:work
 ```
 
 The work → edition grouping is the entire justification, given Stump already

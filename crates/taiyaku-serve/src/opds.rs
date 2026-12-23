@@ -48,7 +48,7 @@ pub(crate) fn catalog_path() -> String {
 
 const ATOM: &str = "application/atom+xml;profile=opds-catalog";
 const PSE_NS: &str = "http://vaemendis.net/opds-pse/ns";
-const SIDECAR_REL: &str = "https://taiyaku.dev/rel/sidecar";
+const SIDECAR_REL: &str = "https://taiyaku.app/rel/sidecar";
 
 /// RFC 4287 requires `atom:author` on a feed unless every entry carries its
 /// own, and none of taiyaku's do — so it goes on the feed instead, the same

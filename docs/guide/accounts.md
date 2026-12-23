@@ -7,7 +7,7 @@ host's own shell before starting a server — there is no window in which an
 unclaimed server sits on the network waiting to be claimed:
 
 ```sh
-taiyaku library user promote davey        # prompts for a password, twice
+taiyaku library user promote <name>       # prompts for a password, twice
 ```
 
 `promote` promotes the account the library already has rather than adding one,
@@ -16,7 +16,7 @@ container, run it through `docker exec`, as [First
 start](server.md#first-start) shows. Then, with the server running:
 
 ```sh
-curl -u davey:… http://127.0.0.1:8484/api/works
+curl -u <name>:… http://127.0.0.1:8484/api/works
 ```
 
 ## API keys and OPDS
@@ -36,7 +36,14 @@ Use your account name as the username and an API key as the password — a key
 is shown once, because only its hash is stored:
 
 ```sh
-taiyaku library key create davey --name ipad
+taiyaku library key create <name> --name ipad
+```
+
+In the container, this and the other commands on this page run through `docker
+exec`:
+
+```sh
+docker exec taiyaku taiyaku library key create <name> --name ipad
 ```
 
 ## Sharing some libraries
@@ -58,11 +65,10 @@ show, and cannot read their pages either. An edition some of whose files its
 libraries do not show is narrowed: the account is shown only the files its
 libraries show, its pages numbered from 1, and Configuration → Split editions
 lists each edition a library shows some of and not all for an administrator. A
-work imported from a `taiyaku.json` sits under no root at all, so it is
-visible only to an unrestricted account. Members scanned before this feature
-existed carry no root until the schema migration recovers it from their paths;
-anything it cannot recover stays unrooted and invisible to a restricted
-account, and `grant-library` says so when it finds any.
+work imported from a `taiyaku.json` sits under no library's directory, so it is
+visible only to an unrestricted account. So is any other file recorded under
+none: `grant-library` says how many there are, and `taiyaku library scan` puts
+those it finds back under theirs.
 
 ## The Users screen
 

@@ -1,13 +1,16 @@
 # Continuous integration
 
-Workflows live in `.forgejo/workflows/`. Forgejo looks there first and falls back
-to `.github/workflows/`; using the Forgejo path keeps the intent unambiguous.
+Workflows live in `.forgejo/workflows/`, all but one. Forgejo reads
+`.github/workflows/` only where a repository has no `.forgejo/workflows/`
+([its documentation](https://forgejo.org/docs/latest/user/actions/overview/)), so
+`.github/workflows/release.yml` never runs on the forge. It runs on GitHub, on the
+repository's mirror there, and publishes the public image: see "The public image".
 
 ## Jobs
 
 | Job | Runs |
 | --- | ---- |
-| `changes` | picks the jobs below that a pull request's changes need, with `scripts/ci-changes.mjs` after that script's own tests, then runs the comment guard, `scripts/check-comments.mjs` — see "What a pull request runs" and "The comment guard" |
+| `changes` | picks the jobs below that a pull request's changes need, with `scripts/ci-changes.mjs` after that script's own tests, then runs the comment guard, `scripts/check-comments.mjs`, and the tests of the release workflow's parts, `scripts/release-tags.test.mjs` — see "What a pull request runs", "The comment guard" and "The public image" |
 | `lint` | `cargo fmt --check`, then installs `libarchive-dev` and `libdav1d-dev` by apt for `cargo clippy -D warnings` and `cargo doc --document-private-items -D rustdoc::broken_intra_doc_links`, both `--all-features`, then `cargo check --workspace --all-targets --all-features --locked` at the `rust-version` the root `Cargo.toml` declares — see "Toolchain note" — and last `cargo clippy --lib --bins` with `-W clippy::pedantic -A clippy::too_many_lines -D warnings` — see "The pedantic lints, and why they block" |
 | `test` | installs `strace`, `libarchive-dev` and `libdav1d-dev` by apt, then `cargo llvm-cov nextest --workspace --all-features` — runs the tests under nextest's per-test timeout *and* gates their aggregate coverage — then installs node and runs `scripts/coverage-floor.mjs` over a re-rendered JSON report for the per-file half, `scripts/status-test-count.mjs`, and last the tests of the commit-message script and of the try server and its proxy |
 | `default-features` | the build a plain `cargo build` makes, with no libarchive or libdav1d installed: fails if the default dependency graph reaches `compress-tools`, any `hayro` crate or any `dav1d` crate, then `cargo clippy -D warnings`, `cargo clippy --lib --bins` with `-W clippy::pedantic -A clippy::too_many_lines -D warnings`, the doc-link check and `cargo nextest run --workspace`, all without features — see "The default-features job, and why RAR and PDF are features" and "The pedantic lints, and why they block" |
@@ -53,6 +56,7 @@ judged. The `changes` job gives the paths to `scripts/ci-changes.mjs`:
 | the rest of `docs/`, and Markdown at the root | none |
 | `docs/status.md` | the Rust jobs, only when a test count it states moved, since `test` checks that count |
 | `names-and-paths.yml`, its scripts and their tests | none, since `names-and-paths.yml` runs those tests itself |
+| `.github/workflows/release.yml`, `scripts/release-tags.sh` and its tests | none, since `changes` runs those tests itself |
 | anything else | all five |
 
 A moved file counts under both its paths. `ios.yml` and `advisories.yml` pick
@@ -223,6 +227,15 @@ It is a workflow of its own because `ci.yml` also fires on pull requests, the we
 schedule and dispatch, where no commit landed on `main`; a job there would run on those
 triggers too. It carries no `paths:` filter because the check is on the commit message,
 not on the files the commit touches — every push to `main` must be checked.
+
+**The scripts behind these three ask the forge that runs them.** They take its
+address from `FORGE_URL`, or else from the runner's `FORGEJO_SERVER_URL`, and the
+repository from `FORGEJO_REPOSITORY`, and stop with exit 2 where one is missing.
+Neither has a default, because the job's token is sent to that address: with one, a
+fork's run on another forge would send its token to the default. The wrapper is a
+file in the forge's own `custom/public/assets/js/`, which Forgejo serves under
+`/assets/` at every address that reaches it, the runner's included. A forge without
+that file fails `pr-title.yml` with `wrapper download failed: HTTP 404`.
 
 `mutants.yml` is dispatched by hand and **gates nothing**. It is not in the table above,
 it is not in `check-all.sh`, and no pull request waits on it. See "Mutation
@@ -1971,7 +1984,7 @@ The files the list is built from stay outside the repository. After a change to 
 ```bash
 node scripts/name-list.mjs build --table <table> --allowed <allowed> --extras <extras> --out <list>
 TAIYAKU_NAME_LIST=<list> node scripts/check-names-and-paths.mjs   # in an up-to-date checkout of main
-node scripts/name-list.mjs push <list>                            # with FORGEJO_TOKEN set
+node scripts/name-list.mjs push <list>                            # with FORGE_URL, FORGEJO_REPOSITORY and FORGEJO_TOKEN set
 ```
 
 The scan comes before the upload because a new name that `main` already holds would
@@ -2386,7 +2399,8 @@ unavailable.
 ## Why there are no actions at all
 
 Every job clones with `git` in a `run:` step. No `uses:` anywhere, which is
-unusual enough to explain.
+unusual enough to explain. What follows is about the forge's runner;
+`release.yml` runs elsewhere and has a reason of its own ("The public image").
 
 `actions/checkout` is a JavaScript action, and a JS action needs a node inside
 the job's container to execute it. `rust:1-trixie` carries no node —
@@ -2853,6 +2867,72 @@ is slower per core than the workstation and carries other load. A first run
 also pulls three base images and installs the toolchain twice. Re-size the
 figure from the first real runs.
 
+## The public image
+
+`.github/workflows/release.yml` publishes `ghcr.io/davey-hughes/taiyaku`, the image
+[docs/guide/server.md](guide/server.md) tells people to run. The forge's own image,
+above, is another one: it follows `main`, and its registry asks for a sign-in.
+
+**A tag is the release.** It reads `vX.Y.Z`, or `vX.Y.Z-<pre-release>` such as
+`v1.0.0-rc1`; any other that starts with `v` fails before the build. Push the one
+tag by its name, never with `git push --tags`: GitHub starts nothing when more than
+three tags arrive at once.
+
+    git push origin v1.2.3
+
+The forge's push mirror carries the tag to GitHub, where it starts the workflow.
+That asks two things of the mirror ([Forgejo's
+guide](https://forgejo.org/docs/latest/user/repo-mirror/)):
+
+- It may write to the GitHub repository. This one signs in over SSH with a deploy key
+  that has write access. A mirror that signs in with a token needs one that may push
+  workflow files too (the Workflows permission, or a classic token's `workflow`
+  scope): without it GitHub refuses every push that brings `release.yml`, `main`
+  included.
+- It has no branch filter, which would leave tags behind.
+
+**The first release needs one step by hand.** GitHub makes a new package private,
+even where the repository is public, so nobody can pull the image yet. Once the
+workflow has passed, the maintainer opens the package's settings on GitHub and,
+under Danger Zone, changes its visibility to public. Later releases stay public,
+and GitHub does not let a public package go back to private.
+
+The workflow builds the Dockerfile for linux/amd64, starts the image, probes it with
+the same script as the `docker` job, checks that it prints the tag's version, and
+pushes that same image rather than a second build of it. It does not run the test
+suites, so tag a commit of `main` whose CI is green.
+
+**`scripts/release-tags.sh` picks the image's tags** from the repository's own:
+
+| Release | Image tags |
+| --- | --- |
+| the newest of all | `:X.Y.Z`, `:X.Y` and `:latest` |
+| the newest of its `X.Y`, with a later series out | `:X.Y.Z` and `:X.Y` |
+| an older one, built again | `:X.Y.Z` |
+| a pre-release | `:X.Y.Z-<pre-release>` |
+
+The order in which builds finish plays no part, so two releases tagged together
+cannot leave `:latest` on the older one.
+
+**The tag is the only place a version is written.** The workflow passes it to the
+Dockerfile as `TAIYAKU_VERSION`, and `taiyaku --help` prints it on its first line.
+Every other build prints the workspace's version, which stays `0.0.0`, so a release
+needs no commit of its own. `/api/about` and the label in the sidebar go by the
+commit, which the workflow passes as the `docker` job does.
+
+**It uses the job's own token and no secret**, with `contents: read` and
+`packages: write` and nothing else. **It uses no actions**: an action's tag can be
+moved to other code by whoever owns it, and that code would run beside a token that
+can replace the image. GitHub's runner has git, Docker and buildx already. The image
+is named after the repository that runs the workflow, so a fork publishes its own.
+
+**Nothing rebuilds it between releases.** The forge's image gets patched Debian
+packages every Sunday; the public one keeps those of the day it was built.
+
+`scripts/release-tags.test.mjs` holds the table above and compares the two probe
+scripts. The `changes` job and `scripts/check-all.sh` run it, since the workflow
+itself runs only once a tag is out.
+
 ## The advisory check
 
 `.forgejo/workflows/advisories.yml` checks the workspace's `Cargo.lock` against
@@ -2895,9 +2975,12 @@ unchanged, and once under `FORGEJO_*`. Both were measured working on this
 instance, and the values are identical — `GITHUB_SERVER_URL` here is
 `http://forgejo:3000`, not anything on github.com.
 
-The `FORGEJO_*` set is used because nothing in this project is hosted on or
-fetched from GitHub, and a workflow that reads as though it were invites the
-question every time someone opens it.
+The `FORGEJO_*` set is used because these workflows run on the forge and nowhere
+else, and one that read as though it ran on GitHub would invite the question
+every time someone opened it. GitHub is not out of the picture: the jobs download
+most of their tools from release pages there, `Cargo.toml` and `taiyaku-serve`'s
+manifest take two crates from forks there, and the repository has a public mirror
+there. `release.yml` runs on that mirror, so it alone uses the `GITHUB_*` names.
 
 ## Toolchain note
 

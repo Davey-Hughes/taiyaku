@@ -482,8 +482,9 @@ pub struct ServeOptions {
     /// `TAIYAKU_PDF_MEMORY` and never passes 0; 0, as `Default` gives it, leaves
     /// the process's budget as it stands.
     pub pdf_memory: u64,
-    /// `--dictionaries`: where `taiyaku dictionary import` wrote each
-    /// language's dictionary; none and no word is looked up.
+    /// `--dictionaries`, or `TAIYAKU_DICTIONARIES`: where `taiyaku dictionary
+    /// import` wrote each language's dictionary; none, or a directory that does
+    /// not exist, and no word is looked up.
     pub dictionaries: Option<std::path::PathBuf>,
     /// The fingerprint pass to run, which a test hands in to wait on before
     /// its store goes; `None` runs one of the server's own.

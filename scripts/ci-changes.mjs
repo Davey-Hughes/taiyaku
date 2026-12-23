@@ -24,6 +24,9 @@ const RULES = [
   // The `names-and-paths` workflow runs these scripts' tests itself, on every pull request.
   { pattern: /^\.forgejo\/workflows\/names-and-paths\.yml$/, rust: false, web: false },
   { pattern: /^scripts\/(check-names-and-paths|name-(entities|list|match))(\.test)?\.mjs$/, rust: false, web: false },
+  // GitHub runs this workflow, not the forge, and the `changes` job tests its parts on every pull request.
+  { pattern: /^\.github\/workflows\/release\.yml$/, rust: false, web: false },
+  { pattern: /^scripts\/release-tags(\.test\.mjs|\.sh)$/, rust: false, web: false },
   { pattern: /^web\/public\/theme\.js$/, rust: true, web: true },
   { pattern: /^web\//, rust: false, web: true },
   { pattern: /^(crates|\.cargo)\//, rust: true, web: false },

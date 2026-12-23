@@ -491,6 +491,14 @@ else
   run node --test scripts/ci-changes.test.mjs
 fi
 
+# --- the release workflow's parts ---
+# A step of CI's `changes` job, mirrored here. Node and a shell alone, and it reaches no network.
+if ! command -v node >/dev/null 2>&1; then
+  note_skip "the tests of the release workflow's parts (node not on PATH)"
+else
+  run node --test scripts/release-tags.test.mjs
+fi
+
 comment_guard
 names_and_paths
 

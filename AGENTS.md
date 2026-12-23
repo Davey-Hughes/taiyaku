@@ -101,9 +101,11 @@ comes next. This file adds the conventions and traps they leave out.
 - Before merging, check each claim the PR adds to `status.md`, the notes or
   the description (a figure, a cause, a test name) against the code or the
   measurement it cites. A green gate says nothing about prose.
-- A green push to `main` publishes the image as `:latest` (the `docker`
-  job; docs/guide/server.md), so run the change against a real library before
-  merging.
+- A green push to `main` publishes the forge's image as `:latest` (the
+  `docker` job; docs/ci.md, "The image job"), so run the change against a real
+  library before merging.
+- A `vX.Y.Z` tag publishes the public image, for good: anyone may have pulled it
+  (docs/ci.md, "The public image"). Tag only when the maintainer asks.
 
 ## Conventions
 

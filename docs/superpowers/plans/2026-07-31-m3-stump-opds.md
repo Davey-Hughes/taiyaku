@@ -1930,7 +1930,7 @@ use crate::ServeState;
 
 const ATOM: &str = "application/atom+xml;profile=opds-catalog";
 const PSE_NS: &str = "http://vaemendis.net/opds-pse/ns";
-const SIDECAR_REL: &str = "https://taiyaku.dev/rel/sidecar";
+const SIDECAR_REL: &str = "https://taiyaku.app/rel/sidecar";
 
 #[cfg(test)]
 mod tests {
