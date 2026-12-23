@@ -3764,6 +3764,29 @@ fn serve_says_cache_max_has_no_effect_with_sidecar_paths() {
     assert_eq!(said(&variable), 0, "the variable: {:?}", variable.seen);
 }
 
+/// The image names a dictionaries' directory that nothing has made until the
+/// first import, so a server whose directory is missing starts as any other
+/// does, and does not make it.
+#[cfg(unix)]
+#[test]
+fn serve_starts_where_the_dictionaries_directory_does_not_exist() {
+    let tree = TempDir::new("cli-serve-no-dictionaries");
+    let missing = tree.join("dictionaries");
+    let serving = serve_listening_with(
+        "no-dictionaries",
+        true,
+        true,
+        &[],
+        &[(
+            "TAIYAKU_DICTIONARIES",
+            missing.to_str().expect("a utf-8 temp path"),
+        )],
+    );
+
+    std::net::TcpStream::connect(&serving.addr).expect("the server accepts connections");
+    assert!(!missing.exists(), "{:?}", serving.seen);
+}
+
 /// A spawned `taiyaku serve`, killed and reaped when it goes out of scope.
 ///
 /// A test that panics between the spawn and its own cleanup (a `kill` that did

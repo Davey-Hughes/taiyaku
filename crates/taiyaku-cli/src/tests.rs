@@ -3669,6 +3669,49 @@ fn the_pdf_budget_outside_serve_is_the_variables_or_the_default() {
     assert!(super::pdf_memory(None, &an_environment(&[("TAIYAKU_PDF_MEMORY", "x")])).is_err());
 }
 
+/// The dictionaries' directory reaches `ServeOptions` from `--dictionaries`, or
+/// else from `TAIYAKU_DICTIONARIES`, where set and empty is none, as unset is.
+#[test]
+fn serve_options_carries_the_dictionaries_from_the_flag_or_the_variable() {
+    let dictionaries = |args: &[&str], pairs: &[(&str, &str)]| {
+        super::serve_options(&argv(args), &an_environment(pairs))
+            .expect("options")
+            .dictionaries
+    };
+
+    assert_eq!(dictionaries(&[], &[]), None);
+    assert_eq!(
+        dictionaries(&["--dictionaries", "/flag"], &[]),
+        Some(PathBuf::from("/flag"))
+    );
+    assert_eq!(
+        dictionaries(&[], &[("TAIYAKU_DICTIONARIES", "/variable")]),
+        Some(PathBuf::from("/variable"))
+    );
+    assert_eq!(
+        dictionaries(
+            &["--dictionaries", "/flag"],
+            &[("TAIYAKU_DICTIONARIES", "/variable")]
+        ),
+        Some(PathBuf::from("/flag")),
+        "the flag wins"
+    );
+    assert_eq!(
+        dictionaries(&[], &[("TAIYAKU_DICTIONARIES", "")]),
+        None,
+        "set and empty is no directory, not the working directory"
+    );
+}
+
+/// The usage names the version a build was given, and the workspace's where it
+/// was given none: a build argument left out can arrive as an empty string.
+#[test]
+fn the_version_is_the_one_given_or_the_workspaces() {
+    assert_eq!(super::version(Some("1.2.3-rc1")), "1.2.3-rc1");
+    assert_eq!(super::version(None), env!("CARGO_PKG_VERSION"));
+    assert_eq!(super::version(Some("")), env!("CARGO_PKG_VERSION"));
+}
+
 /// `TAIYAKU_FOLDERS` has no alias, and a setting that had an effect must not
 /// be dropped silently: whenever the old name holds a value, empty included,
 /// `serve_options` refuses it, naming both variables. Neither a `--dirs` nor

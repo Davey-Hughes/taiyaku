@@ -403,6 +403,9 @@ describe('Backup', () => {
     expect(told).toContain(
       'Before each migration the server takes one of its own',
     )
+    expect(told).toContain(
+      'when only the tables behind character cards migrate, in -before-haiyaku-v and those tables’ schema version',
+    )
     expect(told).toContain('--keep leaves those alone')
     expect(told).not.toContain('only when asked')
   })

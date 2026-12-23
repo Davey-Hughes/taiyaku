@@ -475,7 +475,7 @@ describe('the base of a branch', () => {
 describe('a pull request', () => {
   const check = (dir, env = {}) => {
     pullHead = head(dir)
-    const set = { NAME_LIST: TEXT, FORGE_URL: forge, FORGEJO_TOKEN: TOKEN, ...env }
+    const set = { NAME_LIST: TEXT, FORGE_URL: forge, FORGEJO_REPOSITORY: 'some/library', FORGEJO_TOKEN: TOKEN, ...env }
     // Shorter than the script's own limit on an answer, which would hide one that it waits for.
     return run(dir, ['--pr', '7', '--base', 'origin/main'], set, 20_000)
   }
@@ -483,7 +483,7 @@ describe('a pull request', () => {
   test('its title is searched, and it may have no description', async () => {
     gives({ title: 'Beside Zorb', body: null })
     reports(await check(repository()), [`PR title: ${GROUP}`], summary(0, 1, 1, 1))
-    assert.deepEqual(requests, [['GET', '/api/v1/repos/davey/taiyaku/pulls/7', `token ${TOKEN}`]])
+    assert.deepEqual(requests, [['GET', '/api/v1/repos/some/library/pulls/7', `token ${TOKEN}`]])
   })
 
   test('its repository is the one the runner names', async () => {
@@ -550,6 +550,9 @@ describe('a pull request', () => {
   test('that cannot be read is an error', async () => {
     const dir = repository()
     refuses(await check(dir, { FORGEJO_TOKEN: '' }), /FORGEJO_TOKEN is not set/)
+    refuses(await check(dir, { FORGE_URL: '' }), /no forge to ask: set FORGE_URL/)
+    refuses(await check(dir, { FORGEJO_REPOSITORY: '' }), /no repository to ask about: set FORGEJO_REPOSITORY/)
+    assert.deepEqual(requests, [])
     refuses(await check(dir, { FORGEJO_TOKEN: 'beside\nZorb' }), /the forge gave no usable answer/)
     refuses(await check(dir, { FORGE_URL: 'http://127.0.0.1:1' }), /the forge gave no usable answer/)
     // A body with no end.
@@ -572,7 +575,7 @@ test('a name in a path of the tree hides the path in a pull request and a push',
   const hidden = `the file with object ${objectOf(dir, 'zorb.md')}`
   const hits = [`the path of ${hidden}: ${GROUP}${ANY_CASE}`, `${hidden}, line 1: ${SITE}`]
   pullHead = sha
-  const env = { NAME_LIST: TEXT, FORGE_URL: forge, FORGEJO_TOKEN: TOKEN }
+  const env = { NAME_LIST: TEXT, FORGE_URL: forge, FORGEJO_REPOSITORY: 'some/library', FORGEJO_TOKEN: TOKEN }
   reports(await run(dir, ['--pr', '7', '--base', 'main'], env), hits, summary(0, 1, 1, 2))
   reports(await run(dir, ['--push', sha, sha]), hits, summary(0, 1, 1, 2))
 })

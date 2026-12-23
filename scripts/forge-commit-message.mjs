@@ -18,18 +18,33 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-// The public address, not the runner's FORGEJO_SERVER_URL: the wrapper is the one the merge box
-// serves to a browser. FORGE_URL exists so the tests can stand a forge up on localhost.
-const FORGE = process.env.FORGE_URL || 'https://forge.daveynet.xyz'
-// The runner sets FORGEJO_REPOSITORY; the fallback keeps local runs working.
-const REPO = process.env.FORGEJO_REPOSITORY || 'davey/taiyaku'
 const ZEROS = /^0+$/
 
 const dir = mkdtempSync(join(tmpdir(), 'forge-commit-message-'))
 process.on('exit', () => rmSync(dir, { recursive: true, force: true }))
 
+// A runner sets FORGEJO_SERVER_URL and FORGEJO_REPOSITORY; FORGE_URL names the forge for a run by hand
+// and for the tests. Neither has a default, because the token is sent to what they name: with one, a
+// run on another forge would send its own token to the default.
+function forgeUrl() {
+  const { FORGE_URL, FORGEJO_SERVER_URL } = process.env
+  const forge = FORGE_URL || FORGEJO_SERVER_URL
+  if (!forge) {
+    throw new Error('no forge to ask: set FORGE_URL to its address, or FORGEJO_SERVER_URL as a runner does')
+  }
+  return forge.replace(/\/+$/, '')
+}
+
+function repository() {
+  const { FORGEJO_REPOSITORY } = process.env
+  if (!FORGEJO_REPOSITORY) {
+    throw new Error('no repository to ask about: set FORGEJO_REPOSITORY to its owner/name')
+  }
+  return FORGEJO_REPOSITORY
+}
+
 async function loadWrapper() {
-  const res = await fetch(`${FORGE}/assets/js/wrap-commit.js`)
+  const res = await fetch(`${forgeUrl()}/assets/js/wrap-commit.js`)
   if (!res.ok) throw new Error(`wrapper download failed: HTTP ${res.status}`)
   const file = join(dir, 'wrap-commit.mjs')
   writeFileSync(file, await res.text())
@@ -50,10 +65,11 @@ function commitMessage(sha) {
 async function fetchPull(number) {
   const token = process.env.FORGEJO_TOKEN
   if (!token) throw new Error('FORGEJO_TOKEN is not set')
-  const res = await fetch(`${FORGE}/api/v1/repos/${REPO}/pulls/${number}`, {
+  const repo = repository()
+  const res = await fetch(`${forgeUrl()}/api/v1/repos/${repo}/pulls/${number}`, {
     headers: { Authorization: `token ${token}` },
   })
-  if (!res.ok) throw new Error(`${REPO} PR #${number}: HTTP ${res.status}`)
+  if (!res.ok) throw new Error(`${repo} PR #${number}: HTTP ${res.status}`)
   return res.json()
 }
 

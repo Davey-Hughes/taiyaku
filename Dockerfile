@@ -81,6 +81,9 @@ COPY crates/ crates/
 # anything but a full 40-character lowercase hash, and the server reports no
 # commit.
 ARG TAIYAKU_COMMIT
+# The version `taiyaku --help` prints, given by the release workflow from its
+# tag. Left out, it is the workspace's.
+ARG TAIYAKU_VERSION
 # `rusqlite` compiles SQLite into the binary (its `bundled` feature). The
 # binary still links this image's glibc and, through `rar-libarchive` and
 # `avif-dav1d`, the system libarchive and libdav1d (installed above), so this
@@ -120,10 +123,13 @@ COPY --chmod=0755 deploy/probe.sh /usr/local/bin/taiyaku-probe
 # covers and tiles under /cache/taiyaku. Map /config somewhere backed up and
 # /cache somewhere that is not: everything in it is regenerable. /media is
 # where the Libraries screen's directory browser starts: map the share that
-# holds every library's directories there.
+# holds every library's directories there. No dictionary comes with the image:
+# the server looks words up in what `taiyaku dictionary import` puts under
+# /config, and starts without it.
 ENV XDG_DATA_HOME=/config \
     XDG_CACHE_HOME=/cache \
-    TAIYAKU_DIRS=/media
+    TAIYAKU_DIRS=/media \
+    TAIYAKU_DICTIONARIES=/config/taiyaku/dictionaries
 # Unraid's `nobody:users`, which owns its shares.
 USER 99:100
 EXPOSE 8484

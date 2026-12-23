@@ -69,8 +69,11 @@ shell.
 
 ## Getting started
 
-The container image is the quickest way to run it: [Running it on a
-server](docs/guide/server.md) gives a compose file and the first-start steps.
+On an x86-64 machine with Docker, the container image,
+`ghcr.io/davey-hughes/taiyaku`, is the quickest way to run it: [Running it on a
+server](docs/guide/server.md) gives a compose file and the first-start steps. If
+there is no release yet, or the pull is refused, [build the image from a
+clone](docs/guide/server.md#building-the-image-from-a-clone).
 
 From a clone, with rustup, wasm-pack, Node and pnpm installed (the image
 builds with Node 26 and pnpm 11.3.0), build the reader's WebAssembly module,
@@ -100,6 +103,7 @@ explains.
 | [Libraries and scanning](docs/guide/libraries.md) | turning directories into libraries, the Libraries screen, scan schedules, matching editions by page content, rules and proposals |
 | [Serving and reading](docs/guide/reading.md) | `taiyaku serve`, importing and exporting sidecars, the web app |
 | [Aligning editions](docs/guide/aligning.md) | `align`, `verify`, `lookup` and the other commands that make and check an alignment |
+| [Dictionaries](docs/guide/dictionaries.md) | looking up words in books: where the entries come from, importing them, seeing it work |
 | [Accounts and access](docs/guide/accounts.md) | the first account, API keys and OPDS, sharing some libraries, the Users screen |
 | [Backups and restoring](docs/guide/backups.md) | `library backup`, the backups taken before a migration, restoring |
 | [Supported files](docs/guide/files.md) | archives, RAR, PDF and page image formats |

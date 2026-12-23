@@ -371,12 +371,29 @@ const upload = (repo) => ({
   body: JSON.stringify({ data: TEXT }),
 })
 
-test('the forge and the repository have defaults, for an empty variable too', () => {
-  const defaults = { forge: 'https://forge.daveynet.xyz', repo: 'davey/taiyaku' }
-  assert.deepEqual(forgeRepository({}), defaults)
-  assert.deepEqual(forgeRepository({ FORGE_URL: '', FORGEJO_REPOSITORY: '' }), defaults)
-  const set = { FORGE_URL: 'https://e.test', FORGEJO_REPOSITORY: 'someone/else' }
-  assert.deepEqual(forgeRepository(set), { forge: 'https://e.test', repo: 'someone/else' })
+describe('the forge and the repository', () => {
+  const RUNNER = { FORGEJO_SERVER_URL: 'http://runner.test:3000', FORGEJO_REPOSITORY: 'someone/else' }
+
+  test('are the ones the runner names, unless FORGE_URL names another forge', () => {
+    assert.deepEqual(forgeRepository(RUNNER), { forge: 'http://runner.test:3000', repo: 'someone/else' })
+    assert.deepEqual(forgeRepository({ ...RUNNER, FORGE_URL: '' }), forgeRepository(RUNNER))
+    const set = { ...RUNNER, FORGE_URL: 'https://e.test' }
+    assert.deepEqual(forgeRepository(set), { forge: 'https://e.test', repo: 'someone/else' })
+  })
+
+  test('take an address with a slash at its end', () => {
+    assert.equal(forgeRepository({ ...RUNNER, FORGE_URL: 'https://e.test/' }).forge, 'https://e.test')
+  })
+
+  // The token goes to the address, so a default would send one forge's token to another.
+  test('are never guessed, for an empty variable neither', () => {
+    const noForge = says('no forge to ask: set FORGE_URL to its address, or FORGEJO_SERVER_URL as a runner does')
+    const noRepository = says('no repository to ask about: set FORGEJO_REPOSITORY to its owner/name')
+    for (const none of [undefined, '']) {
+      assert.throws(() => forgeRepository({ ...RUNNER, FORGE_URL: none, FORGEJO_SERVER_URL: none }), noForge)
+      assert.throws(() => forgeRepository({ ...RUNNER, FORGEJO_REPOSITORY: none }), noRepository)
+    }
+  })
 })
 
 describe('uploading a list', () => {
@@ -431,9 +448,8 @@ describe('the command', () => {
   const inherited = Object.fromEntries(Object.entries(process.env).filter(([name]) => !OURS.test(name)))
 
   function run(args, { env = {}, node = [] } = {}) {
-    // Always the stand-in, so that no case can reach the default forge.
     // A command still running after the timeout is killed, and then has no exit code.
-    const options = { cwd: scratch, env: { ...inherited, FORGE_URL: forge, ...env }, timeout: 15_000 }
+    const options = { cwd: scratch, env: { ...inherited, FORGE_URL: forge, FORGEJO_REPOSITORY: 'someone/else', ...env }, timeout: 15_000 }
     return new Promise((resolve) => {
       execFile(process.execPath, [...node, SCRIPT, ...args], options, (error, stdout, stderr) => {
         resolve({ code: error === null ? 0 : error.code, stdout, stderr })
@@ -486,10 +502,19 @@ describe('the command', () => {
 
   test('uploads a list and prints its digest line', async () => {
     const file = put('list.txt', TEXT)
-    const result = await run(['push', file], { env: { FORGEJO_TOKEN: TOKEN, FORGEJO_REPOSITORY: 'someone/else' } })
+    const result = await run(['push', file], { env: { FORGEJO_TOKEN: TOKEN } })
     assert.deepEqual(result, { code: 0, stdout: digestLine(TEXT) + '\n', stderr: '' })
-    await run(['push', file], { env: { FORGEJO_TOKEN: TOKEN } })
-    assert.deepEqual(requests, [upload('someone/else'), upload('davey/taiyaku')])
+    assert.deepEqual(requests, [upload('someone/else')])
+  })
+
+  test('uploads nothing when it is not told the forge or the repository', async () => {
+    const file = put('list.txt', TEXT)
+    const env = { FORGEJO_TOKEN: TOKEN }
+    const noForge = 'no forge to ask: set FORGE_URL to its address, or FORGEJO_SERVER_URL as a runner does'
+    refused(await run(['push', file], { env: { ...env, FORGE_URL: '' } }), noForge)
+    const noRepository = 'no repository to ask about: set FORGEJO_REPOSITORY to its owner/name'
+    refused(await run(['push', file], { env: { ...env, FORGEJO_REPOSITORY: '' } }), noRepository)
+    assert.deepEqual(requests, [])
   })
 
   test('refuses to upload without a token, or a malformed list', async () => {

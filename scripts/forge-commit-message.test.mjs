@@ -13,7 +13,7 @@ import { after, before, beforeEach, describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 const SCRIPT = fileURLToPath(new URL('./forge-commit-message.mjs', import.meta.url))
-const REPO = 'davey/taiyaku'
+const REPO = 'some/library'
 const TOKEN = 'test-token'
 
 const WRAPPER = `
@@ -69,10 +69,6 @@ before(async () => {
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify(pulls[pull[1]]))
     }
-  })
-  server.on('connect', (req, socket) => {
-    requests.push(req.url)
-    socket.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
   })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
   forge = `http://127.0.0.1:${server.address().port}`
@@ -144,17 +140,25 @@ describe('title', () => {
     assert.match(r.stderr, /wrapper download failed: HTTP 500/)
   })
 
-  test('tries the default forge when FORGE_URL is empty', {
-    skip: !process.allowedNodeEnvironmentFlags.has('--use-env-proxy') && 'requires --use-env-proxy to avoid contacting the live forge',
-  }, async () => {
-    const r = await title('Short', '5', {
-      FORGE_URL: '',
-      NODE_USE_ENV_PROXY: '1',
-      HTTPS_PROXY: forge,
-      HTTP_PROXY: forge,
+  for (const [state, value] of [['unset', undefined], ['empty', '']]) {
+    test(`asks the forge the runner names when FORGE_URL is ${state}`, async () => {
+      for (const address of [forge, `${forge}/`]) {
+        const r = await title('Short', '5', { FORGE_URL: value, FORGEJO_SERVER_URL: address })
+        assert.equal(r.code, 0, r.stderr)
+      }
+      assert.deepEqual(requests, ['/assets/js/wrap-commit.js', '/assets/js/wrap-commit.js'])
     })
-    assert.equal(r.code, 2)
-    assert.deepEqual(requests, ['forge.daveynet.xyz:443'])
+
+    test(`is an error when no forge is named, FORGEJO_SERVER_URL being ${state}`, async () => {
+      const r = await title('Short', '5', { FORGE_URL: value, FORGEJO_SERVER_URL: value })
+      assert.equal(r.code, 2)
+      assert.match(r.stderr, /^no forge to ask: set FORGE_URL to its address, or FORGEJO_SERVER_URL as a runner does$/m)
+    })
+  }
+
+  test('asks the forge that FORGE_URL names before the runner\'s', async () => {
+    const r = await title('Short', '5', { FORGEJO_SERVER_URL: 'http://127.0.0.1:1' })
+    assert.equal(r.code, 0, r.stderr)
   })
 
   test('needs no token or checkout', async () => {
@@ -213,14 +217,16 @@ describe('commits', () => {
   })
 
   for (const [state, value] of [['unset', undefined], ['empty', '']]) {
-    test(`asks about davey/taiyaku when FORGEJO_REPOSITORY is ${state}`, async () => {
+    // The token goes with the question, so a default would ask one forge's token of another's repository.
+    test(`is an error, asking nothing, when FORGEJO_REPOSITORY is ${state}`, async () => {
       pulls = { 7: { title: 'Add a thing', body: '' } }
       const dir = await repo()
       const base = await git(dir, 'rev-parse', 'HEAD')
       const head = await commit(dir, 'Add a thing (#7)')
       const r = await run(['commits', base, head], { cwd: dir, env: { FORGEJO_REPOSITORY: value } })
-      assert.deepEqual(requests.filter((u) => u.startsWith('/api/')), ['/api/v1/repos/davey/taiyaku/pulls/7'])
-      assert.equal(r.code, 0, r.stderr)
+      assert.equal(r.code, 2)
+      assert.match(r.stderr, /^no repository to ask about: set FORGEJO_REPOSITORY to its owner\/name$/m)
+      assert.deepEqual(requests.filter((u) => u.startsWith('/api/')), [])
     })
   }
 

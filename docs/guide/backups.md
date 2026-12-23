@@ -11,6 +11,12 @@ taiyaku library backup                    # -> <db parent>/backups/library-<stam
 taiyaku library backup --keep 7           # ...and delete all but the seven newest, leaving those taken before a migration
 ```
 
+In the container, the same commands run through `docker exec`:
+
+```sh
+docker exec taiyaku taiyaku library backup --keep 7
+```
+
 It is SQLite's own `VACUUM INTO`, so the server does not have to stop.
 
 There is no schedule inside the server. A cron entry runs this. `--out DIR`
@@ -33,11 +39,16 @@ backup the server takes by itself is the one before a migration.
 
 An open that migrates the database backs it up first, to `<db
 parent>/backups/library-<stamp>-before-v<N>.db`, `N` being the version it
-migrates to, and refuses to migrate if that backup fails. An open that makes
-or migrates haiyaku's character tables while taiyaku's own schema has nothing
-to migrate (a new library file takes none) takes
-`library-<stamp>-before-haiyaku-v<N>.db` there instead, `N` being haiyaku's
-schema version, and if that backup fails it opens with character cards off
+migrates to, and refuses to migrate if that backup fails.
+
+The database also holds the tables behind character cards, which tell a reader
+who a name in a book is. They belong to
+[haiyaku](https://crates.io/crates/haiyaku), which reads characters out of books,
+and have a schema version of their own. Taiyaku fills in none of them itself, so
+in a new library they are empty and no card shows. An open that makes or
+migrates those tables while taiyaku's own schema has nothing to migrate (a new
+library file takes none) takes `library-<stamp>-before-haiyaku-v<N>.db` there
+instead, `N` being haiyaku's schema version, and if that backup fails it opens with character cards off
 rather than refusing. `--keep` never deletes either kind; delete them by hand.
 
 A migration that fails is tried again at the next open, which takes no new
@@ -76,8 +87,3 @@ On restore, move the existing cover directory aside along with the database
 files, then restore the matching snapshot and cover directory. If you rename
 the database on restore, rename its cover directory to match: `reading.db`
 uses `reading.db.custom-covers/`.
-
-If you tested the unpublished shared `custom-covers/` layout, copy its
-originals into each corresponding `<db>.custom-covers/` directory before
-starting the server. Taiyaku does not move or delete files from the old
-directory automatically.

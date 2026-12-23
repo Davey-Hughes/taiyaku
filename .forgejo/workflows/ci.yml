@@ -33,9 +33,9 @@ env:
 # than the public hostname.
 #
 # These are Forgejo's own names. The runner also exports the same values under
-# GITHUB_*, for compatibility with actions written against GitHub. Nothing in
-# this repository is hosted on or fetched from GitHub, so the names that say
-# Forgejo are the ones used.
+# GITHUB_*, for compatibility with actions written against GitHub. This workflow
+# runs on the forge alone, so the names that say Forgejo are the ones used. The
+# one that runs on GitHub is .github/workflows/release.yml.
 #
 # The block is repeated per job rather than factored out. Extracting it would
 # need either a composite action, which reintroduces the node problem, or a
@@ -138,6 +138,10 @@ jobs:
         run: |
           node scripts/check-comments.mjs --self-test
           node scripts/check-comments.mjs --base "$BASE"
+      # The release workflow runs on GitHub, and only for a tag, so its parts are
+      # tested here before one is pushed. Mirrored in scripts/check-all.sh.
+      - name: Test the release workflow's parts
+        run: node --test scripts/release-tags.test.mjs
 
   lint:
     needs: changes

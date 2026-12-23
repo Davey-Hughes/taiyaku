@@ -5,7 +5,7 @@
 //
 //   node scripts/name-list.mjs build --table <tsv> --allowed <tsv>... [--extras <tsv>] --out <file>
 //   node scripts/name-list.mjs digest <file>
-//   FORGEJO_TOKEN=... node scripts/name-list.mjs push <file>
+//   FORGE_URL=... FORGEJO_REPOSITORY=<owner>/<name> FORGEJO_TOKEN=... node scripts/name-list.mjs push <file>
 //   node --test scripts/name-list.test.mjs
 //
 // Each allowed file has an --allowed of its own. Exits 2 on any error.
@@ -247,9 +247,17 @@ export function buildList({ table, allowed, extras }) {
 
 // --- the upload --------------------------------------------------------------
 
-// The forge's address and this repository's name on it, as scripts/forge-commit-message.mjs reads them.
-export function forgeRepository({ FORGE_URL, FORGEJO_REPOSITORY } = process.env) {
-  return { forge: FORGE_URL || 'https://forge.daveynet.xyz', repo: FORGEJO_REPOSITORY || 'davey/taiyaku' }
+// The forge's address and this repository's name on it, as scripts/forge-commit-message.mjs reads them,
+// which says why neither has a default.
+export function forgeRepository({ FORGE_URL, FORGEJO_SERVER_URL, FORGEJO_REPOSITORY } = process.env) {
+  const forge = FORGE_URL || FORGEJO_SERVER_URL
+  if (!forge) {
+    throw new ListError('no forge to ask: set FORGE_URL to its address, or FORGEJO_SERVER_URL as a runner does')
+  }
+  if (!FORGEJO_REPOSITORY) {
+    throw new ListError('no repository to ask about: set FORGEJO_REPOSITORY to its owner/name')
+  }
+  return { forge: forge.replace(/\/+$/, ''), repo: FORGEJO_REPOSITORY }
 }
 
 export async function pushList(text, { forge, repo, token }) {

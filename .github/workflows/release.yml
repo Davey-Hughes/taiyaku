@@ -1,0 +1,101 @@
+# Publishes the public image. A `v*` tag builds the Dockerfile for linux/amd64, and the image is run and
+# probed before it is pushed to GitHub's registry under its version. See docs/ci.md, "The public image".
+#
+# IT RUNS ON GITHUB, on the repository's mirror there. The forge reads `.forgejo/workflows/` and no other
+# directory while that one exists, so it never runs this file.
+#
+# NO ACTIONS: whoever owns an action can move its tag to other code, and that code would run beside a
+# token that can replace the image. The runner has git, Docker and buildx already.
+
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+# Nothing by default, so that a job added here has to say what it needs.
+permissions: {}
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    # The build starts from nothing each time, on four cores.
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          git init -q .
+          git remote add origin "https://x-access-token:${TOKEN}@${GITHUB_SERVER_URL#https://}/${GITHUB_REPOSITORY}.git"
+          git fetch -q --depth 1 origin "$GITHUB_REF"
+          git checkout -q FETCH_HEAD
+      # The commit is asked of git, since an annotated tag has a hash of its own. A tag that is no version
+      # stops here, before the build.
+      - name: Name the build
+        id: t
+        run: |
+          scripts/release-tags.sh "$GITHUB_REF_NAME" </dev/null
+          sha=$(git rev-parse HEAD)
+          {
+            echo "sha=$sha"
+            echo "short=$(echo "$sha" | cut -c1-7)"
+            echo "version=${GITHUB_REF_NAME#v}"
+          } >> "$GITHUB_OUTPUT"
+      - name: Build, and load it under a throwaway tag
+        env:
+          SHORT: ${{ steps.t.outputs.short }}
+          SHA: ${{ steps.t.outputs.sha }}
+          VERSION: ${{ steps.t.outputs.version }}
+        run: |
+          docker buildx build --load --platform linux/amd64 --provenance=false --sbom=false \
+            --build-arg "TAIYAKU_COMMIT=$SHA" --build-arg "TAIYAKU_VERSION=$VERSION" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            -t "taiyaku-ci:$SHORT" .
+      # The same script as in `.forgejo/workflows/ci.yml`, which says what each line is for;
+      # scripts/release-tags.test.mjs fails when the two differ.
+      - name: Run it until it is healthy, and probe it
+        env:
+          SHORT: ${{ steps.t.outputs.short }}
+          SHA: ${{ steps.t.outputs.sha }}
+        run: |
+          name="taiyaku-ci-$SHORT"
+          docker run -d --name "$name" "taiyaku-ci:$SHORT"
+          status=starting
+          for _ in $(seq 1 30); do
+            status=$(docker inspect -f '{{.State.Health.Status}}' "$name")
+            [ "$status" = healthy ] && break
+            [ "$(docker inspect -f '{{.State.Running}}' "$name")" = true ] || break
+            sleep 2
+          done
+          docker logs "$name"
+          [ "$status" = healthy ]
+          timeout 10 docker exec "$name" taiyaku-probe /read/anything 200
+          timeout 10 docker exec "$name" taiyaku-probe /api/me 401
+          timeout 10 docker exec "$name" taiyaku-probe /api/nothing-here 404
+          docker run --rm --entrypoint grep "taiyaku-ci:$SHORT" -qaF "${SHA:?}" /usr/local/bin/taiyaku
+      - name: Check the version it prints
+        env:
+          SHORT: ${{ steps.t.outputs.short }}
+          VERSION: ${{ steps.t.outputs.version }}
+        run: |
+          usage=$(docker run --rm "taiyaku-ci:$SHORT" --help)
+          [ "$(echo "$usage" | sed -n 1p)" = "taiyaku $VERSION" ]
+      # The image that was probed, not a second build. The tags are read now rather than before the
+      # build, so a release pushed meanwhile keeps `latest`.
+      - name: Push
+        env:
+          TOKEN: ${{ github.token }}
+          SHORT: ${{ steps.t.outputs.short }}
+        run: |
+          image="ghcr.io/$(echo "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          tags=$(git ls-remote --tags --refs origin 'v*')
+          names=$(echo "$tags" | sed 's|.*refs/tags/||' | scripts/release-tags.sh "$GITHUB_REF_NAME")
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for name in $names; do
+            docker tag "taiyaku-ci:$SHORT" "$image:$name"
+            docker push "$image:$name"
+          done

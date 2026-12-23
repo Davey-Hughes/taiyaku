@@ -39,6 +39,13 @@ is shown once, because only its hash is stored:
 taiyaku library key create <name> --name ipad
 ```
 
+In the container, this and the other commands on this page run through `docker
+exec`:
+
+```sh
+docker exec taiyaku taiyaku library key create <name> --name ipad
+```
+
 ## Sharing some libraries
 
 Share some libraries rather than all of them with a grant. **A grant is a
@@ -58,11 +65,10 @@ show, and cannot read their pages either. An edition some of whose files its
 libraries do not show is narrowed: the account is shown only the files its
 libraries show, its pages numbered from 1, and Configuration → Split editions
 lists each edition a library shows some of and not all for an administrator. A
-work imported from a `taiyaku.json` sits under no root at all, so it is
-visible only to an unrestricted account. Members scanned before this feature
-existed carry no root until the schema migration recovers it from their paths;
-anything it cannot recover stays unrooted and invisible to a restricted
-account, and `grant-library` says so when it finds any.
+work imported from a `taiyaku.json` sits under no library's directory, so it is
+visible only to an unrestricted account. So is any other file recorded under
+none: `grant-library` says how many there are, and `taiyaku library scan` puts
+those it finds back under theirs.
 
 ## The Users screen
 
