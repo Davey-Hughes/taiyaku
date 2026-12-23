@@ -14,6 +14,7 @@ import { withoutAct } from './support/act'
 import { deferred } from './support/async'
 import { serveComicArtwork } from './support/comicArtwork'
 import { focused } from './support/focused'
+import { intercept } from './support/intercept'
 import { mount } from './support/mount'
 import { mouse } from './support/mouse'
 import { coarseRulesOn } from './support/pointer'
@@ -2735,14 +2736,9 @@ describe('compare-mode prefetch and cohort deferral', () => {
         .catch(() => {})
     }
     await session.send('Network.clearBrowserCache')
-    await session.send('Fetch.disable')
-    session.on('Fetch.requestPaused', answer)
-    await session.send('Fetch.enable', {
-      patterns: [{ urlPattern: '*/api/works/*/pages/*' }],
-    })
+    const stop = await intercept(['*/api/works/*/pages/*'], answer)
     onTestFinished(async () => {
-      session.off('Fetch.requestPaused', answer)
-      await session.send('Fetch.disable')
+      await stop()
       await session.send('Network.clearBrowserCache')
     })
     return requested

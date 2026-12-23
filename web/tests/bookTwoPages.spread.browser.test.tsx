@@ -137,13 +137,13 @@ function translated(): Book {
 }
 
 /**
- * The lines shown that lie inside neither page of the spread showing, each
- * written out. Across the lines, a page reaches the text's own top and
- * bottom edges, where it clips: a column breaks between lines, so none is
- * cut there, and a heading's letters can rise past its line box into the
- * padding above a page it opens.
+ * The lines of `shown`, or else of those the text shows now, that lie inside
+ * neither page of the spread showing, each written out. Across the lines, a
+ * page reaches the text's own top and bottom edges, where it clips: a column
+ * breaks between lines, so none is cut there, and a heading's letters can
+ * rise past its line box into the padding above a page it opens.
  */
-function linesAstray(text: HTMLElement): string[] {
+function linesAstray(text: HTMLElement, shown = linesShown(text)): string[] {
   const box = text.getBoundingClientRect()
   const reach = (page: DOMRect) =>
     new DOMRect(page.x, box.top, page.width, box.height)
@@ -151,7 +151,7 @@ function linesAstray(text: HTMLElement): string[] {
   const first = reach(pages.first)
   const second = reach(pages.second)
   const hair = 0.5 + snap(text)
-  return linesShown(text)
+  return shown
     .filter(
       (line) =>
         !inside(line.rect, first, hair) && !inside(line.rect, second, hair),
@@ -277,8 +277,8 @@ describe('horizontal spreads', () => {
       }
       const all = everyLine(text)
       const astray: string[] = []
-      const spreads = await everySpread(text, async () => {
-        astray.push(...linesAstray(text))
+      const spreads = await everySpread(text, async (shown) => {
+        astray.push(...linesAstray(text, shown))
         await pressed('PageDown')
       })
       expect(spreads.length, 'more than one spread').toBeGreaterThan(1)
@@ -834,9 +834,8 @@ describe('the readout and the place on a spread', () => {
       const wrong: string[] = []
       let firstOpens = 0
       let secondOnly = 0
-      await everySpread(text, async () => {
+      await everySpread(text, async (shown) => {
         const { first, second } = pageBoxes(text)
-        const shown = linesShown(text)
         const onFirst = shown.filter((line) => meets(line.rect, first))
         const opening = onFirst.find((line) => openers.has(line.id))
         if (opening) firstOpens++

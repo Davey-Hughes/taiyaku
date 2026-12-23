@@ -142,19 +142,21 @@ function lines(text: HTMLElement): Line[] {
 
 /**
  * The ids of the lines shown on each spread, from the one showing to the
- * last: `step` turns until the scroll stops moving. Capped, so a turn that
- * never stops fails here rather than turning on past the test's end.
+ * last: `step` turns until the scroll stops moving. It is given the lines
+ * shown, since finding them measures every line of the book. Capped, so a turn
+ * that never stops fails here rather than turning on past the test's end.
  */
 export async function everySpread(
   text: HTMLElement,
-  step: () => Promise<void>,
+  step: (shown: Line[]) => Promise<void>,
 ): Promise<string[][]> {
   const spreads: string[][] = []
   for (let turns = 0; turns < 1000; turns++) {
-    spreads.push(linesShown(text).map((line) => line.id))
+    const shown = linesShown(text)
+    spreads.push(shown.map((line) => line.id))
     const left = text.scrollLeft
     const top = text.scrollTop
-    await step()
+    await step(shown)
     if (text.scrollLeft === left && text.scrollTop === top) return spreads
   }
   throw new Error('the scroll moved on every one of 1000 turns')

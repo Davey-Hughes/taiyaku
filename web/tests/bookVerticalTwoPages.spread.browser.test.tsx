@@ -33,6 +33,7 @@ import {
   firstShown,
   inside,
   itemsOf,
+  type Line,
   linesShown,
   meets,
   pageBoxes,
@@ -102,23 +103,23 @@ function widePicture(): Book {
 }
 
 /**
- * The lines shown that lie astray, written out. A line lies astray outside
- * both pages of the spread showing, each reached to the text's top and
- * bottom edges, where it clips, and on its right, where the page starts, to
- * the text's right edge or the spine: a column breaks between lines, so only
- * a page's left edge, where it ends, cuts one, and a heading's letters stand
- * past its line box into the room before a page it opens. A reading, set on
- * its line's right, may stand into the padding or the gutter, so it lies
- * astray only outside the text's box or across the spine.
+ * The lines of `shown`, a spread's, that lie astray, written out: outside
+ * both its pages, each reached to the text's top and bottom edges, where it
+ * clips, and on its right, where the page starts, to the text's right edge or
+ * the spine: a column breaks between lines, so only a page's left edge, where
+ * it ends, cuts one, and a heading's letters stand past its line box into the
+ * room before a page it opens. A reading, set on its line's right, may stand
+ * into the padding or the gutter, so only outside the text's box or across
+ * the spine is it astray.
  */
-function linesAstray(text: HTMLElement): string[] {
+function linesAstray(text: HTMLElement, shown = linesShown(text)): string[] {
   const box = text.getBoundingClientRect()
   const { first, second, spine } = pageBoxes(text)
   const reach = (left: number, right: number) =>
     new DOMRect(left, box.top, right - left, box.height)
   const pages = [reach(first.left, box.right), reach(second.left, spine)]
   const hair = 0.5 + snap(text)
-  return linesShown(text)
+  return shown
     .filter((line) =>
       line.reading
         ? !inside(line.rect, box, hair) ||
@@ -132,13 +133,17 @@ function linesAstray(text: HTMLElement): string[] {
 }
 
 /**
- * The lines of the book's words on the spread showing that are read before
+ * The lines of the book's words in `shown`, a spread's, that are read before
  * a line on the right page, though they are on the left: the right page is
  * read first, so every line on it comes before every line on the left one.
  */
-function readOutOfOrder(text: HTMLElement, order: string[]): string[] {
+function readOutOfOrder(
+  text: HTMLElement,
+  shown: Line[],
+  order: string[],
+): string[] {
   const { first, second } = pageBoxes(text)
-  const words = linesShown(text).filter((line) => !line.reading)
+  const words = shown.filter((line) => !line.reading)
   const right = words.filter((line) => meets(line.rect, first))
   const left = words.filter((line) => meets(line.rect, second))
   const lastRight = Math.max(...right.map((line) => order.indexOf(line.id)))
@@ -153,16 +158,18 @@ describe.runIf(canSpreadVertically())('vertical spreads', () => {
       name: view.name,
       view,
       typeset: VERTICAL,
+      short: false,
     })),
     {
       name: `${LANDSCAPE.name}, at 40 px text, where the side padding is 1em`,
       view: LANDSCAPE,
       typeset: { ...VERTICAL, textSize: 40 },
+      short: true,
     },
   ]
-  for (const { name, view, typeset } of sizes) {
+  for (const { name, view, typeset, short } of sizes) {
     it(`lays every line of every spread inside one of its pages, the right page first, its readings within the box and short of the spine, and each line on one spread only, ${name}`, async () => {
-      const text = await opened(view, botchan(), SPREAD, typeset)
+      const text = await opened(view, botchan({ short }), SPREAD, typeset)
       expect(text.matches('[data-spread][data-vertical]')).toBe(true)
       // A page's padding is its flow's, and so is the engine's setting its
       // columns run on by.
@@ -193,9 +200,9 @@ describe.runIf(canSpreadVertically())('vertical spreads', () => {
       const all = everyLine(text)
       const astray: string[] = []
       const disordered: string[] = []
-      const spreads = await everySpread(text, async () => {
-        astray.push(...linesAstray(text))
-        disordered.push(...readOutOfOrder(text, all))
+      const spreads = await everySpread(text, async (shown) => {
+        astray.push(...linesAstray(text, shown))
+        disordered.push(...readOutOfOrder(text, shown, all))
         await pressed('PageDown')
       })
       expect(spreads.length, 'more than one spread').toBeGreaterThan(1)
@@ -333,9 +340,9 @@ describe.runIf(canSpreadVertically())('vertical spreads', () => {
       let firstOpens = 0
       let secondOnly = 0
       let secondShown = false
-      const spreads = await everySpread(text, async () => {
+      const spreads = await everySpread(text, async (lines) => {
         const { first, second } = pageBoxes(text)
-        const shown = linesShown(text).filter((line) => !line.reading)
+        const shown = lines.filter((line) => !line.reading)
         const onFirst = shown.filter((line) => meets(line.rect, first))
         const opening = onFirst.find((line) => openers.has(line.id))
         if (opening) firstOpens++

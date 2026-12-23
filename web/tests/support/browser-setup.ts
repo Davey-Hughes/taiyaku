@@ -3,6 +3,7 @@
  * store (`reads.ts`), the scan feed (`scanFeed.ts`) and the scroll keeper
  * (`scrollKeeper.ts`) after each test, and before each test in a real browser
  * scrolls the document to its top and cuts Chromium's history to one entry.
+ * There it also empties the browser's storage as each test file starts.
  *
  * **The flag changes what React reports, not what `act` does.** Without it,
  * `act` still flushes the updates and effects it wraps before it returns; the
@@ -109,6 +110,12 @@ if (!navigator.userAgent.includes('jsdom')) {
   // Imported here: outside a browser, `vitest/browser` throws on import.
   const { cdp, server } = await import('vitest/browser')
   if (server.browser === 'chromium') scrollbarsTakeWidth()
+  // Vitest runs a page's files one after another in one browser context, so
+  // a file finds what the files before it stored, and which those are changes
+  // from run to run. The readers save every setting as they open, so a file
+  // that never writes one still leaves it.
+  localStorage.clear()
+  sessionStorage.clear()
   beforeEach(async () => {
     if (server.browser === 'chromium') {
       await freshHistory(() => cdp().send('Page.resetNavigationHistory'))
