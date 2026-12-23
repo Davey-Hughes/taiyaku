@@ -2794,7 +2794,7 @@ fn kept_seed_rule_names_the_kept_rule() {
     }
 }
 
-// --- Titletree's directory layout --------------------------------------------
+// --- Titletree's directory layout -------------------------------------------
 
 /// A RuriDragon chapter as Titletree names it; its name reads chapter 10.
 const RURI: &str = "mangas/Cuvra (EN)/RuriDragon/Marrowell_Chapter 10_ Put It to Use.cbz";
