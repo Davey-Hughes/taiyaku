@@ -192,6 +192,10 @@ public struct SettingsView: View {
             }
 
             Section("About") {
+                if let tryLane = buildInfo.tryLane {
+                    LabeledContent("Try build", value: tryLane)
+                }
+
                 LabeledContent("Version", value: buildInfo.versionDisplay)
                     .monospacedDigit()
 

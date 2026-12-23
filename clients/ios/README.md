@@ -172,7 +172,7 @@ xcodebuild -project clients/ios/Taiyaku.xcodeproj -scheme Taiyaku -destination '
 
 List available simulator destinations on your machine with `xcrun simctl list devices available` if you want to substitute another iPhone or iPad model.
 
-Xcode builds run `scripts/inject-build-info.sh` to embed the current git commit (or `TAIYAKU_COMMIT`, when set) into the built app's `Info.plist` for Settings → About without modifying tracked files.
+Xcode builds run `scripts/inject-build-info.sh` to embed the current git commit (or `TAIYAKU_COMMIT`, when set) into the built app's `Info.plist` for Settings → About without modifying tracked files. The script stops a build whose icons are not those of the app it builds, as after a try run that was killed, or whose icons have no record of a finished render. The error names the command that repairs it.
 
 ## Install your own build on an iPhone or iPad (Free Apple ID)
 
@@ -192,6 +192,61 @@ The app intentionally uses no paid-account entitlements (no iCloud Keychain sync
 5. Press **⌘R** (Run) to build and install. On first launch, trust your developer certificate on the device under **Settings → General → VPN & Device Management**.
 
 Note: Apps signed with a free Personal Team expire after 7 days; reconnect and press **⌘R** in Xcode to re-sign without losing your local database, Keychain credentials, or downloaded volumes.
+
+To try a branch without installing over the app you read with, see [Trying a branch on a device](#trying-a-branch-on-a-device).
+
+## Trying a branch on a device
+
+`scripts/try-app.mjs` installs the build of a worktree on your device as an app of its own, beside the app you read with. Such a try app has its own name (**Taiyaku Blue**, **Taiyaku Teal**) and takes that colour in its icons and accents; **Settings → About** says which name it was built under. That name, by default the branch's, is the *lane*. A lane gets the first free colour and keeps it until you release it or its worktree is gone.
+
+It needs the [prerequisites](#prerequisites), Node (the version in `.node-version`), and the Apple ID, Developer Mode and trusted certificate of [Install your own build](#install-your-own-build-on-an-iphone-or-ipad-free-apple-id). Write its settings once, in `~/.config/taiyaku/try-app.json` (under `$XDG_CONFIG_HOME` if you set it):
+
+```json
+{
+  "team": "TEAM123456",
+  "device": "DEVICE-1",
+  "bundleId": "com.example.taiyaku",
+  "tryApps": 2
+}
+```
+
+- `team` is your Team ID. Choose your team in Xcode, then run `grep DEVELOPMENT_TEAM clients/ios/Taiyaku.xcodeproj/project.pbxproj` before the project is generated again: that drops the team and bundle ID chosen there, and the script does it.
+- `device` is the device's UDID, not its name: the **Identifier** that `xcrun devicectl list devices` or Xcode's Devices window shows. On recent devices it looks like `00008XXX-XXXXXXXXXXXXXXXX`. Older versions of `devicectl` show another identifier, `XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX`; take the UDID from Xcode then.
+- `bundleId` is the regular app's bundle ID, the one you gave it in Xcode. A try app gets the colour added to it (`com.example.taiyaku.blue`). With another ID here, `--main` installs a second app instead of updating yours.
+- `tryApps` is how many try apps there can be at once, up to 4. You can leave it out; it is then 2.
+
+The script builds the worktree it lies in, so run that worktree's copy, from its root:
+
+```sh
+scripts/try-app.mjs                        # this worktree's build, as the branch's try app
+scripts/try-app.mjs other-name             # under another name
+scripts/try-app.mjs --fresh                # remove that try app and its data, then install
+scripts/try-app.mjs --build-only           # build once and print the path; install nothing, but take a colour
+scripts/try-app.mjs --status               # which lane has which colour
+scripts/try-app.mjs --release              # give up the branch's colour
+scripts/try-app.mjs other-name --release   # give up another lane's colour
+scripts/try-app.mjs --main                 # origin's main, as the regular app
+scripts/try-app.mjs --main --build-only    # build that; install nothing
+```
+
+- **The regular app only gets main.** `--main` fetches and builds `origin`'s own `main` in a checkout of its own, whatever the worktree holds. A try run never installs or removes the regular app.
+- **A try run builds the worktree as it is**, uncommitted changes included. An install reports uncommitted changes to tracked files, not new untracked files. While it runs, do not build in that worktree by hand: the icons there are in the try colour until it ends.
+- **Release a lane when you are done with its branch.** `--release` frees the colour and removes the lane's build files. `--release NAME` also does this for a lane whose worktree is gone. The files are in `~/.cache/taiyaku-try-app` (under `$XDG_CACHE_HOME` if you set it). An app it installed stays on the device.
+- **A colour keeps its data.** A try app keeps its sources, sign-ins and downloads from one lane to the next, until `--fresh`.
+- **`--fresh` removes the try app from the device before it installs**, with its sources and downloads; you then add the sources and sign in again. The script asks for it, and installs nothing without it, when the app there has had database migrations that your build lacks. It compares their names only: if you edited a migration that the app has already run, use `--fresh` yourself, or the app keeps the old tables.
+- **One run at a time installs on the device**, `--main` included; another says that it waits. Ctrl-C ends a run that waits or builds, but not an install that has begun: the run ends after it. An install that takes longer than ten minutes fails. After any failed install the app can be on the device all the same, without a record of it; run the same command again.
+
+Limits:
+
+- A free Apple ID allows three apps on a device: the regular one and two try apps. Any other app signed with that Apple ID counts too. To make room, delete one of those from the device, or a try app, whose sources and downloads go with it. When every colour is taken, the script names the lanes that hold them.
+- With a home screen icon style that takes the colour out, such as **Tinted**, all these icons look the same, and only the name tells the apps apart.
+- Profiles last 7 days, for try apps too, and each install prints the day its profile ends. Install again to renew one that has run out: a try run builds the worktree as it is then, `--main` the newest `main`. Xcode keeps a profile that is still valid, so an earlier run does not move the day.
+- Reading progress syncs to the account a try app is signed in to, and so to the regular app on the same account. Sign in with a separate account to avoid that.
+- `taiyaku://` links open the regular app only. In a try app, use its own QR scanner.
+- The icon picker's descriptions still say vermilion in a try app.
+- A branch without `scripts/try-app.mjs` needs `git rebase origin/main` first.
+- Signing needs the Mac's screen unlocked. While it is locked, a build can fail with `No Accounts`, although Xcode has your account.
+- An install needs the device connected or paired over Wi-Fi, unlocked and awake.
 
 ## Timing page turns in the comic reader
 

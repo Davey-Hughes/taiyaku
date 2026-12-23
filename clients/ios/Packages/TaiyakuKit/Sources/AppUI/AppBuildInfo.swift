@@ -6,19 +6,23 @@ public struct AppBuildInfo: Sendable, Equatable {
     public static let privacyPolicyURL = URL(string: "https://taiyaku.app/privacy")!
     public static let commitInfoKey = "TaiyakuGitCommit"
     public static let dirtyInfoKey = "TaiyakuGitDirty"
+    public static let tryLaneInfoKey = "TaiyakuTryLane"
 
     public let shortVersion: String
     public let buildNumber: String
     public let commit: String?
     public let isDirty: Bool
     public let repositoryURL: URL
+    /// The lane a try app was built from; `nil` in a regular build.
+    public let tryLane: String?
 
     public init(
         shortVersion: String,
         buildNumber: String,
         commit: String?,
         isDirty: Bool,
-        repositoryURL: URL = defaultRepositoryURL
+        repositoryURL: URL = defaultRepositoryURL,
+        tryLane: String? = nil
     ) {
         let validCommit = Self.validFullHash(commit)
         self.shortVersion = shortVersion
@@ -27,6 +31,7 @@ public struct AppBuildInfo: Sendable, Equatable {
         // A dirty marker without an identifiable base commit is meaningless.
         self.isDirty = validCommit != nil ? isDirty : false
         self.repositoryURL = repositoryURL
+        self.tryLane = tryLane
     }
 
     public init(
@@ -43,7 +48,8 @@ public struct AppBuildInfo: Sendable, Equatable {
             buildNumber: buildNumber,
             commit: commit,
             isDirty: dirty,
-            repositoryURL: repositoryURL
+            repositoryURL: repositoryURL,
+            tryLane: Self.nonEmptyString(infoDictionary?[Self.tryLaneInfoKey])
         )
     }
 

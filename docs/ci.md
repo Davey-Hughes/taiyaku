@@ -12,7 +12,7 @@ repository's mirror there, and publishes the public image: see "The public image
 | --- | ---- |
 | `changes` | picks the jobs below that a pull request's changes need, with `scripts/ci-changes.mjs` after that script's own tests, then runs the comment guard, `scripts/check-comments.mjs`, and the tests of the release workflow's parts, `scripts/release-tags.test.mjs` — see "What a pull request runs", "The comment guard" and "The public image" |
 | `lint` | `cargo fmt --check`, then installs `libarchive-dev` and `libdav1d-dev` by apt for `cargo clippy -D warnings` and `cargo doc --document-private-items -D rustdoc::broken_intra_doc_links`, both `--all-features`, then `cargo check --workspace --all-targets --all-features --locked` at the `rust-version` the root `Cargo.toml` declares — see "Toolchain note" — and last `cargo clippy --lib --bins` with `-W clippy::pedantic -A clippy::too_many_lines -D warnings` — see "The pedantic lints, and why they block" |
-| `test` | installs `strace`, `libarchive-dev` and `libdav1d-dev` by apt, then `cargo llvm-cov nextest --workspace --all-features` — runs the tests under nextest's per-test timeout *and* gates their aggregate coverage — then installs node and runs `scripts/coverage-floor.mjs` over a re-rendered JSON report for the per-file half, `scripts/status-test-count.mjs`, and last the tests of the commit-message script and of the try server and its proxy |
+| `test` | installs `strace`, `libarchive-dev` and `libdav1d-dev` by apt, then `cargo llvm-cov nextest --workspace --all-features` — runs the tests under nextest's per-test timeout *and* gates their aggregate coverage — then installs node and runs `scripts/coverage-floor.mjs` over a re-rendered JSON report for the per-file half, `scripts/status-test-count.mjs`, and last the tests of the commit-message script and of the try server, its proxy and the try apps |
 | `default-features` | the build a plain `cargo build` makes, with no libarchive or libdav1d installed: fails if the default dependency graph reaches `compress-tools`, any `hayro` crate or any `dav1d` crate, then `cargo clippy -D warnings`, `cargo clippy --lib --bins` with `-W clippy::pedantic -A clippy::too_many_lines -D warnings`, the doc-link check and `cargo nextest run --workspace`, all without features — see "The default-features job, and why RAR and PDF are features" and "The pedantic lints, and why they block" |
 | `wasm` | builds `taiyaku-core` and `taiyaku-wasm` for `wasm32-unknown-unknown`, builds the browser package with `wasm-pack`, and runs `scripts/smoke-wasm.mjs` against the compiled module |
 | `web` | `pnpm install --frozen-lockfile`, `biome check` (formatting **and** lint), `tsc -b` typecheck, `vitest run --coverage` in `web/`, then `scripts/coverage-floor.mjs` for the per-file half |
@@ -27,8 +27,8 @@ script read from git: HEAD, with `dirty` true when tracked files differed from
 it, or `null` and `false` where it read no commit.
 
 The `test` job installs node for its four node steps: the per-file floor, the
-test count, the commit-message script's tests and the tests of the try server and
-its proxy. `rust:1-trixie` carries none, and the per-file floor is a node script
+test count, the commit-message script's tests and the tests of the try server, its
+proxy and the try apps. `rust:1-trixie` carries none, and the per-file floor is a node script
 because it is the *same* script the `web` job runs — see "The other half" below
 for why one file rather than two.
 
@@ -49,7 +49,7 @@ judged. The `changes` job gives the paths to `scripts/ci-changes.mjs`:
 
 | Changed | Runs |
 | --- | --- |
-| `clients/ios/`, `ios.yml` | none of the five, or `web` for `Resources/AppIcon/`, whose light icon `web/tests/favicons.test.ts` reads |
+| `clients/ios/`, `ios.yml` | none of the five, except: the Rust jobs for `scripts/`, both of whose scripts `scripts/try-app-icons.test.mjs` runs in `test`; and those with `web` for `Resources/AppIcon/`, which that test reads too and whose light icon `web/tests/favicons.test.ts` reads |
 | `web/` | `web`, and the Rust jobs too for `web/public/theme.js`, which `taiyaku-serve`'s tests read |
 | `crates/`, `.cargo/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.config/nextest.toml` | the Rust jobs: `lint`, `test`, `default-features` and `wasm` |
 | `docs/contracts/` | all five |
