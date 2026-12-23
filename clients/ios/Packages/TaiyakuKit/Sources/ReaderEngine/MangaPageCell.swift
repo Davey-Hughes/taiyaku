@@ -386,8 +386,12 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
 
     private let scrollView = UIScrollView()
     private let contentContainerView = UIView()
+    /// Each fills its half of the cell, or all of it for a single page, and holds that side's image view.
+    private let leftPaneView = UIView()
+    private let rightPaneView = UIView()
     private let leftImageView = UIImageView()
     private let rightImageView = UIImageView()
+    private var corrections: [MangaPageSide: PageCorrection] = [:]
     private let leftActivityIndicator = UIActivityIndicatorView(style: .medium)
     private let rightActivityIndicator = UIActivityIndicatorView(style: .medium)
     private let leftErrorOverlay = PageErrorOverlayView()
@@ -480,11 +484,12 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
         contentContainerView.backgroundColor = .black
         scrollView.addSubview(contentContainerView)
 
-        for imageView in [leftImageView, rightImageView] {
+        for (paneView, imageView) in [(leftPaneView, leftImageView), (rightPaneView, rightImageView)] {
             imageView.contentMode = .scaleAspectFit
             imageView.clipsToBounds = true
             imageView.backgroundColor = .clear
-            contentContainerView.addSubview(imageView)
+            paneView.addSubview(imageView)
+            contentContainerView.addSubview(paneView)
         }
 
         for indicator in [leftActivityIndicator, rightActivityIndicator] {
@@ -527,6 +532,7 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
         resetZoom(animated: false)
         leftImageView.image = nil
         rightImageView.image = nil
+        corrections = [:]
         statusState.reset()
         syncSideViews()
     }
@@ -556,13 +562,15 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
     /// Configures the cell for a single page or dual-page spread and returns the new fence token.
     ///
     /// The pages of a pair are shown together, but neither waits for one of `unreliablePages` unless both are.
+    /// A side with none of the `corrections` is drawn plain, whatever it was drawn with before.
     @discardableResult
-    public func configure(
+    func configure(
         slot: PageSlot,
         readingDirection: ReadingDirection,
         leadingImage: UIImage?,
         trailingImage: UIImage?,
-        unreliablePages: Set<Int> = []
+        unreliablePages: Set<Int> = [],
+        corrections: [MangaPageSide: PageCorrection] = [:]
     ) -> UUID {
         let token = UUID()
         configurationToken = token
@@ -577,6 +585,7 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
             hasTrailingImage: trailingImage != nil,
             unreliablePages: unreliablePages
         )
+        self.corrections = corrections
 
         switch slot {
         case .single:
@@ -609,6 +618,7 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
         fileprivate let statusState: PageSlotStatusState
         fileprivate let leftImage: UIImage?
         fileprivate let rightImage: UIImage?
+        fileprivate let corrections: [MangaPageSide: PageCorrection]
         fileprivate let zoomState: ZoomState
     }
 
@@ -622,6 +632,7 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
             statusState: statusState,
             leftImage: leftImageView.image,
             rightImage: rightImageView.image,
+            corrections: corrections,
             zoomState: currentZoomState
         )
     }
@@ -631,6 +642,7 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
         statusState = contents.statusState
         leftImageView.image = contents.leftImage
         rightImageView.image = contents.rightImage
+        corrections = contents.corrections
         syncSideViews()
         leftErrorOverlay.retryButton.isHidden = true
         rightErrorOverlay.retryButton.isHidden = true
@@ -707,8 +719,43 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
         imageView(for: side).image
     }
 
+    /// In the container's coordinates.
     func imageFrame(forSide side: MangaPageSide) -> CGRect {
-        imageView(for: side).frame
+        let view = imageView(for: side)
+        return view.convert(view.bounds, to: contentContainerView)
+    }
+
+    func correction(forSide side: MangaPageSide) -> PageCorrection? {
+        corrections[side]
+    }
+
+    /// The page beside the one read in Compare Editions, once it has loaded, and how it is drawn.
+    var companion: (page: Int, correction: PageCorrection?)? {
+        guard case let .compare(_, .aligned(page, _)) = slot else { return nil }
+        let side = statusState.companionSide(for: readingDirection)
+        return image(forSide: side) == nil ? nil : (page, corrections[side])
+    }
+
+    /// Only for a cell that is not on screen: on screen, the page would move under the reader.
+    func setCorrection(_ correction: PageCorrection?, forSide side: MangaPageSide) {
+        corrections[side] = correction
+        setNeedsLayout()
+        layoutIfNeeded()
+    }
+
+    /// Where the page's art is painted, in the container's coordinates, and before its pane clips it. `nil` without
+    /// an image.
+    func artFrame(forSide side: MangaPageSide) -> CGRect? {
+        let view = imageView(for: side)
+        guard let image = view.image else { return nil }
+        let fitted = aspectFitSize(for: image.size, inside: view.bounds.size)
+        let art = CGRect(
+            x: (view.bounds.width - fitted.width) / 2.0,
+            y: (view.bounds.height - fitted.height) / 2.0,
+            width: fitted.width,
+            height: fitted.height
+        )
+        return view.convert(art, to: contentContainerView)
     }
 
     func showsError(forSide side: MangaPageSide) -> Bool {
@@ -740,6 +787,10 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
 
     private func imageView(for side: MangaPageSide) -> UIImageView {
         side == .left ? leftImageView : rightImageView
+    }
+
+    private func paneView(for side: MangaPageSide) -> UIView {
+        side == .left ? leftPaneView : rightPaneView
     }
 
     private func activityIndicator(for side: MangaPageSide) -> UIActivityIndicatorView {
@@ -831,8 +882,9 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
     }
 
     /// Applies an asynchronously decoded image to `side` if `token` matches the cell,
-    /// clearing only that side's loading indicator and error UI.
-    public func setImage(_ image: UIImage, forSide side: MangaPageSide, token: UUID) {
+    /// clearing only that side's loading indicator and error UI. The page is drawn with `correction`, or plain
+    /// without one.
+    func setImage(_ image: UIImage, forSide side: MangaPageSide, token: UUID, correction: PageCorrection? = nil) {
         guard configurationToken == token,
               statusState.isValidSide(side),
               statusState.placeholderMessage(for: side) == nil
@@ -840,6 +892,7 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
 
         statusState.markLoaded(side: side)
         imageView(for: side).image = image
+        corrections[side] = correction
         syncSideViews()
         setNeedsLayout()
         layoutIfNeeded()
@@ -870,6 +923,7 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
 
     /// Applies an asynchronously decoded image if `expectedToken` still matches the cell,
     /// clearing only that page's loading and error state. One half of a pair stays hidden until the other settles.
+    /// The correction `setCorrection` gave stays, where `setImage` without one drops it.
     public func applyImage(_ image: UIImage, forPage pageIndex: Int, expectedToken: UUID) {
         guard configurationToken == expectedToken,
               let targetSide = statusState.markLoaded(pageIndex: pageIndex)
@@ -981,37 +1035,44 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
 
         switch slot {
         case .single:
-            leftImageView.frame = CGRect(origin: .zero, size: size)
-            rightImageView.frame = .zero
+            layoutImageView(on: .left, inPane: CGRect(origin: .zero, size: size), hug: .centre)
+            layoutImageView(on: .right, inPane: .zero, hug: .centre)
 
         case .pair, .compare:
             let halfWidth = size.width / 2.0
-            let halfSize = CGSize(width: halfWidth, height: size.height)
-
-            if let leftImage = leftImageView.image {
-                let fitted = aspectFitSize(for: leftImage.size, inside: halfSize)
-                leftImageView.frame = CGRect(
-                    x: halfWidth - fitted.width,
-                    y: (size.height - fitted.height) / 2.0,
-                    width: fitted.width,
-                    height: fitted.height
-                )
-            } else {
-                leftImageView.frame = CGRect(x: 0, y: 0, width: halfWidth, height: size.height)
-            }
-
-            if let rightImage = rightImageView.image {
-                let fitted = aspectFitSize(for: rightImage.size, inside: halfSize)
-                rightImageView.frame = CGRect(
-                    x: halfWidth,
-                    y: (size.height - fitted.height) / 2.0,
-                    width: fitted.width,
-                    height: fitted.height
-                )
-            } else {
-                rightImageView.frame = CGRect(x: halfWidth, y: 0, width: halfWidth, height: size.height)
-            }
+            let leftPane = CGRect(x: 0, y: 0, width: halfWidth, height: size.height)
+            let rightPane = CGRect(x: halfWidth, y: 0, width: halfWidth, height: size.height)
+            layoutImageView(on: .left, inPane: leftPane, hug: .rightEdge)
+            layoutImageView(on: .right, inPane: rightPane, hug: .leftEdge)
         }
+    }
+
+    /// Puts the art against the edge of the pane that `hug` names, then lines it up with its anchor's.
+    private func layoutImageView(on side: MangaPageSide, inPane pane: CGRect, hug: PageCorrection.Hug) {
+        let paneView = paneView(for: side)
+        let imageView = imageView(for: side)
+        let image = imageView.image
+        paneView.frame = pane
+
+        // Before the frame, which is undefined under a transform.
+        imageView.transform = .identity
+        // A centred view fills the pane, and centres the art itself.
+        let size = hug == .centre ? pane.size : aspectFitSize(for: image?.size ?? .zero, inside: pane.size)
+        imageView.frame = CGRect(
+            x: hug == .rightEdge ? pane.width - size.width : 0,
+            y: (pane.height - size.height) / 2.0,
+            width: size.width,
+            height: size.height
+        )
+
+        let transform = image.flatMap { image in
+            corrections[side]?.transform(
+                box: pane.size, drawnAspect: image.size.width / image.size.height, hug: hug
+            )
+        }
+        imageView.transform = transform ?? .identity
+        // Enlarged art would cover the other page. Any other page is left unclipped, so that no mask touches the spine.
+        paneView.clipsToBounds = transform != nil
     }
 
     private func aspectFitSize(for imageSize: CGSize, inside boundingSize: CGSize) -> CGSize {

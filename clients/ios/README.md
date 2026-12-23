@@ -178,6 +178,50 @@ The app intentionally uses no paid-account entitlements (no iCloud Keychain sync
 
 Note: Apps signed with a free Personal Team expire after 7 days; reconnect and press **⌘R** in Xcode to re-sign without losing your local database, Keychain credentials, or downloaded volumes.
 
+## Timing page turns in the comic reader
+
+An app launched with `TAIYAKU_PAINT_BENCH` in its environment turns and flips the pages of each comic you open by itself, and prints how long each press took to paint. Only Debug builds can do this. For times close to a Release build's, build Debug with optimisation, and give it a bundle identifier of its own so that it installs beside the app you use:
+
+```bash
+xcodebuild -project clients/ios/Taiyaku.xcodeproj -scheme Taiyaku -configuration Debug \
+  -destination 'generic/platform=iOS' -derivedDataPath <build directory> -allowProvisioningUpdates \
+  DEVELOPMENT_TEAM=<team> PRODUCT_BUNDLE_IDENTIFIER=<identifier> \
+  SWIFT_OPTIMIZATION_LEVEL=-O SWIFT_COMPILATION_MODE=wholemodule ENABLE_TESTABILITY=NO build
+xcrun devicectl device install app --device <device> <build directory>/Build/Products/Debug-iphoneos/Taiyaku.app
+xcrun devicectl device process launch --console --device <device> \
+  --environment-variables '{"TAIYAKU_PAINT_BENCH":"1"}' <identifier>
+```
+
+Then open a volume and leave it open until the last line. A run takes about five minutes, or longer when pages load slowly. The volume needs:
+
+- **Two comic editions.** Without a second one there is nothing to flip to or compare.
+- **At least 85 pages** in the edition it opens in. A shorter volume is refused.
+- **A wide screen**, so hold the device in landscape. Below `760 pt` Compare Editions is left out.
+
+**The bench turns pages for real, so it saves reading progress**, on the server too. Use a copy of the volume, or an account whose place in it does not matter.
+
+Each layout, Single Page and then Compare Editions, is timed in five rounds: one to warm up, then two without page matching and two with it, in turn. Each round with it starts with no page measured, whatever the app's own setting is. After Single Page's rounds come 20 cold first flips, without and with page matching in turn, each at a page that has just been drawn and not been measured.
+
+Each press prints one line, between those that open and close the run:
+
+```text
+paint start {"run":1,"pages":237}
+paint {"run":1,"layout":"single","round":3,"matching":"on","action":"first flip","page":40,"ms":84.6,"lead":7.9,"measured":true,"linedUp":true}
+paint {"run":1,"layout":"single","round":3,"matching":"on","action":"page turn","page":41,"ms":16.9,"lead":9.2}
+paint skipped {"run":1,"layout":"compare","reason":"the screen is too narrow"}
+paint incomplete {"run":1}
+```
+
+- `run` counts the volumes opened since the app was launched. Volumes are told apart by it and by `pages`, the page count of the edition that was opened.
+- `round` counts a layout's rounds from 1. The cold first flips are round 6.
+- `matching` is `"off"` or `"on"`, or `"warm-up"` in a layout's first round, which has page matching on. That round finds pages not fetched yet, so leave it out when you compare the two.
+- `page` is the index of the page shown after the press, counted from 0.
+- `ms` runs from the press to the frame due to show the page. It is `null` when nothing was painted within 10 seconds.
+- `lead` is how many milliseconds were left before that frame when the page was found ready. Near zero or below, the page may have missed that frame, and the real time may be longer than `ms`.
+- `measured` and `linedUp` are on the lines of flips only: whether the two pages to line up were measured when the flip was pressed, and whether the page came lined up. Both are `false` without page matching, and for a flip back to the page that was read. A page can come lined up though the two were not measured: the flip waited for them, or used their files' usual correction.
+- `paint skipped` says what was left out and why. When it is only the rest of the cold first flips, all of Single Page's rounds were run before that. Even in those, a flip that never painted leaves out the flips that would have followed it at that page. Closing the volume ends the run, and a reader that changes to another layout, as when the window gets too narrow for Compare Editions, ends that layout's part.
+- The last line is `paint done` when every press was made and painted, and `paint incomplete` otherwise.
+
 ## Reading progress sync
 
 When synced with a Taiyaku server that returns `save` ids on positions, every progress save carries a random `save` id and the server save ids the reader has already seen (`knew`):
@@ -214,6 +258,17 @@ You can choose **Compare Editions** as the global default under **Settings → R
 - **Gaps and unaligned pages:** Each active page maps to its aligned counterpart in the companion edition. Missing counterpart pages and unaligned editions show a placeholder message beside the active page.
 - **Selecting and swapping editions:** When comparing, the edition pill shows `Active ⇄ Companion` and offers **Swap Editions** (moving to the aligned page and transferring progress ownership to the newly active edition), **Active Edition**, and—on volumes with three or more comic editions—**Companion Edition**.
 - **Offline alignment caching:** Fetched `TaiyakuWorkDetail` sidecar JSON (including alignments) and each volume's chosen companion edition key persist locally so compare mode stays aligned offline after a relaunch. Editing a Taiyaku source's address or sign-in details, or deleting the source, clears its cached work detail JSON and companion choices.
+
+## Lining up two editions
+
+Two editions of a volume are rarely scanned and cropped alike, so the same art comes out at another size and place in each. The comic reader measures each pair of pages, and draws the other edition's page at the size and place of the page you are reading, which is itself always drawn as it is:
+
+- **Where:** In **Single Page**, the page you switch editions to is lined up with the one you were reading, until you turn the page. In **Compare Editions**, the companion is lined up with the active page. **2-Page Spread** and **Vertical Scroll** are drawn as they are.
+- **Measured ahead of time:** A moment after you stop at a page, the app measures it, the two after it and the one before it. For that it fetches small copies of the other edition's pages from the server while you read, or reads them from a downloaded edition. What it measures stays on the device, for the 32 pairs of files used last and up to 400 pages of each, and those line up offline too.
+- **Pages it has no measurement for:** Switching editions waits up to half a second for one, and not at all when you turn or switch quickly. Compare Editions never waits. A page not measured yet, nearly blank, or too unlike its counterpart gets the usual correction for that pair of files, or is drawn as it is when there is none yet. In Compare Editions it can also be drawn as it is when it loads before the page beside it. A page on screen never moves: a measurement that comes in late is used the next time the page appears.
+- **Pages left as they are:** Wide pages, joined spreads, and pages with no counterpart in the other edition.
+- **What it needs:** A Taiyaku server that has the two editions aligned. Local imports and OPDS volumes are drawn as they are.
+- **Turning it off:** **Settings → Reader Defaults → Page Matching**. It is on by default. While it is off, nothing is measured or fetched for it.
 
 ## EPUB books (/book engine)
 

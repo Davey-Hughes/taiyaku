@@ -35,8 +35,9 @@ struct MangaCompareEngineTests {
 }
 
 #if canImport(UIKit)
+/// Drives the real reader controller in a window, on a volume with several editions.
 @MainActor
-private struct CompareReaderFixture {
+struct CompareReaderFixture {
     let volume: Volume
     let editions: [Edition]
     let workDetail: TaiyakuWorkDetail?
@@ -47,6 +48,12 @@ private struct CompareReaderFixture {
     let savedProgress: ProgressRecorder
     let companionChanges: CompanionRecorder
     let initialFailures: FailureRecorder
+    let providersMade: ProviderRecorder
+
+    /// The edition of each provider the reader asked for, in turn.
+    final class ProviderRecorder {
+        var keys: [String] = []
+    }
 
     final class ProgressRecorder {
         var entries: [ReadingProgress] = []
@@ -144,12 +151,17 @@ private struct CompareReaderFixture {
         viewport: CGSize = CGSize(width: 1024, height: 768),
         layoutMode: PageLayoutMode = .compare,
         readingDirection: ReadingDirection = .rtl,
-        omitProviderKeys: Set<String> = []
+        omitProviderKeys: Set<String> = [],
+        prefetchCache: PagePrefetchCache? = nil,
+        pageMeasurer: PageMeasurer? = nil,
+        rest: Duration? = nil,
+        notificationCenter: NotificationCenter = .default
     ) throws -> CompareReaderFixture {
         let volume = Volume(id: "v1", sourceID: "s1", seriesID: "ser1", title: "Vol 1", editions: editions)
         let savedProgress = ProgressRecorder()
         let companionChanges = CompanionRecorder()
         let initialFailures = FailureRecorder()
+        let providersMade = ProviderRecorder()
 
         let controller = MangaReaderViewController(
             volume: volume,
@@ -159,14 +171,20 @@ private struct CompareReaderFixture {
             preferences: ReaderPreferences(readingDirection: readingDirection, layoutMode: layoutMode),
             workDetail: workDetail,
             providerFactory: { edition in
-                omitProviderKeys.contains(edition.key) ? nil : providers[edition.key]
+                providersMade.keys.append(edition.key)
+                return omitProviderKeys.contains(edition.key) ? nil : providers[edition.key]
             },
+            prefetchCache: prefetchCache,
             initialCompanionEditionKey: initialCompanionEditionKey,
             initialViewportWidth: Double(viewport.width),
             onCompanionEditionChange: { key in
                 companionChanges.keys.append(key)
-            }
+            },
+            pageMeasurer: pageMeasurer
         )
+        // Before the first page is laid out, which begins the first rest.
+        if let rest { controller.rest = rest }
+        controller.notificationCenter = notificationCenter
         controller.onProgressChange = { progress, _ in
             savedProgress.entries.append(progress)
         }
@@ -194,7 +212,8 @@ private struct CompareReaderFixture {
             collectionView: collectionView,
             savedProgress: savedProgress,
             companionChanges: companionChanges,
-            initialFailures: initialFailures
+            initialFailures: initialFailures,
+            providersMade: providersMade
         )
     }
 

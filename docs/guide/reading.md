@@ -263,6 +263,11 @@ through the pages** are drawn as they are. **Settings**, **Page matching**,
 turns it off. Page matching needs **Prefetch**, which decodes each page before
 showing it: with **Prefetch** off, both editions are drawn as they are.
 
+The iOS app lines pages up in the same way when you switch editions in **Single
+Page** and in **Compare Editions**, and measures them on the device. Switching
+editions there always resets the zoom. **Settings**, **Reader Defaults**,
+**Page Matching** turns it off.
+
 ### Arranging your libraries
 
 **Libraries**, the first section of the account screen at `/account`, holds the

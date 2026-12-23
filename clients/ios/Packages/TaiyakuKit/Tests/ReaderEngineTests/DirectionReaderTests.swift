@@ -309,7 +309,8 @@ struct DirectionReaderTests {
             providerFactory: { _ in nil },
             onPreferencesChange: { updated in
                 emittedPreferences.append(updated)
-            }
+            },
+            pageMeasurer: nil
         )
 
         #expect(view.sessionSeededPreferences.readingDirection == .ltr)

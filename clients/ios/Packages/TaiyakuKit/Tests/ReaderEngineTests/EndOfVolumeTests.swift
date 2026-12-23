@@ -1046,7 +1046,8 @@ struct EndOfVolumeTests {
             nextVolumeHint: sampleHint,
             providerFactory: { _ in FailingProvider(pageCount: 4) },
             onAdvanceToNextVolume: {},
-            onInitialPageLoadFailure: { _ in }
+            onInitialPageLoadFailure: { _ in },
+            pageMeasurer: nil
         )
     }
 
@@ -2299,6 +2300,7 @@ struct EndOfVolumeTests {
         #expect(abs(anchor.normalizedX - 0.82) < 0.01)
         #expect(abs(anchor.normalizedY - 0.70) < 0.01)
     }
+    #endif
 
     static func writeStoredZIP(to url: URL, entries: [(String, Data)]) throws {
         var archiveData = Data()
@@ -2383,5 +2385,4 @@ struct EndOfVolumeTests {
         }
         return ~crc
     }
-    #endif
 }

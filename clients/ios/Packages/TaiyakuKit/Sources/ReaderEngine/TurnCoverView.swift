@@ -10,13 +10,21 @@ final class TurnCoverView: UIView {
     /// How long a turn may take before the cover says that something is loading.
     private static let spinnerDelay: TimeInterval = 0.5
 
-    private let pagesView: MangaPageCell
+    /// Shows the pages, for the reader to ask which they are and how they are drawn.
+    let pagesView: MangaPageCell
+    /// Whose pages they are in Compare Editions. The cells under the cover can be filled from others while it is up.
+    let comparedEditions: MangaReaderViewController.ComparedEditions?
     private let spinner = UIActivityIndicatorView(style: .medium)
     /// Dark, since most pages are white and so is the spinner.
     private let spinnerBackground = UIView()
 
-    init(frame: CGRect, contents: MangaPageCell.Contents) {
+    init(
+        frame: CGRect,
+        contents: MangaPageCell.Contents,
+        comparedEditions: MangaReaderViewController.ComparedEditions?
+    ) {
         pagesView = MangaPageCell(frame: CGRect(origin: .zero, size: frame.size))
+        self.comparedEditions = comparedEditions
         super.init(frame: frame)
         isUserInteractionEnabled = false
         accessibilityElementsHidden = true

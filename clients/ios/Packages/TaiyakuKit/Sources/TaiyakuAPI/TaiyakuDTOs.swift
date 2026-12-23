@@ -460,26 +460,33 @@ public struct TaiyakuSidecarEdition: Codable, Sendable, Equatable {
             targetHalf = slots[slot].half
         }
 
-        var offset = 0
-        var matchedIndex: Int?
-        var localPage = 0
-        for (index, member) in members.enumerated() {
-            if targetPage < offset + member.pages {
-                matchedIndex = index
-                localPage = targetPage - offset
-                break
-            }
-            offset += member.pages
-        }
-        guard let memberIndex = matchedIndex else { return nil }
-        let member = members[memberIndex]
-        let nth = members[..<memberIndex].filter { $0.sha256 == member.sha256 }.count
+        guard let place = placeInMembers(ofPage: targetPage) else { return nil }
+        let member = members[place.member]
+        let nth = members[..<place.member].filter { $0.sha256 == member.sha256 }.count
         return TaiyakuMemberPageDTO(
             sha256: member.sha256,
             nth: nth,
-            page: localPage,
+            page: place.page,
             half: targetHalf
         )
+    }
+
+    /// The index of the member holding a page of the edition, and the page's place in it. `nil` out of range.
+    private func placeInMembers(ofPage page: Int) -> (member: Int, page: Int)? {
+        guard page >= 0 else { return nil }
+        var local = page
+        for (index, member) in members.enumerated() {
+            if local < member.pages { return (index, local) }
+            local -= member.pages
+        }
+        return nil
+    }
+
+    /// The page by its member file and its place there, as page matching names it. `nil` out of range and for a page
+    /// in `spreads`: a joined spread lines up with no single page.
+    public func pageRef(forPage page: Int) -> PageRef? {
+        guard !spreads.contains(page), let place = placeInMembers(ofPage: page) else { return nil }
+        return PageRef(sha256: members[place.member].sha256, page: place.page)
     }
 
     /// Converts this sidecar edition into a compact `PersistedEditionLayout` for offline anchor capture.

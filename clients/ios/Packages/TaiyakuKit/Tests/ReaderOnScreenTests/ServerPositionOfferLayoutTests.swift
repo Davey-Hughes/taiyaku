@@ -227,7 +227,8 @@ extension ReaderOnScreenTests {
                     editions: editions,
                     initialPage: 9,
                     serverPositionOffer: offer,
-                    providerFactory: { _ in StubProvider(pageCount: 1_200) }
+                    providerFactory: { _ in StubProvider(pageCount: 1_200) },
+                    pageMeasurer: nil
                 )
             }
             let (window, hosting) = show(view, size: size)
@@ -256,7 +257,8 @@ extension ReaderOnScreenTests {
                     editions: editions,
                     initialPage: 9,
                     serverPositionOffer: offer,
-                    providerFactory: { _ in StubProvider(pageCount: 1_200) }
+                    providerFactory: { _ in StubProvider(pageCount: 1_200) },
+                    pageMeasurer: nil
                 )
             }
             let (window, hosting) = show(view, size: size)
@@ -322,7 +324,8 @@ extension ReaderOnScreenTests {
                     editions: editions,
                     initialPage: 9,
                     serverPositionOffer: offer,
-                    providerFactory: { _ in StubProvider(pageCount: 1_200) }
+                    providerFactory: { _ in StubProvider(pageCount: 1_200) },
+                    pageMeasurer: nil
                 )
             }
             let (window, hosting) = show(view, size: Self.portrait)
@@ -446,7 +449,8 @@ extension ReaderOnScreenTests {
                     landAtEnd: false,
                     reconciledTarget: reconciledTarget,
                     providerFactory: { _ in StubProvider(pageCount: 20) },
-                    onProgressChange: onProgress
+                    onProgressChange: onProgress,
+                    pageMeasurer: nil
                 )
             }
         }

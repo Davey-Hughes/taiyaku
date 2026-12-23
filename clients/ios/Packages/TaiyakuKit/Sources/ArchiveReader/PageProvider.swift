@@ -10,6 +10,8 @@ public protocol PageProvider: Sendable {
     func originalPageData(at index: Int) async throws -> Data
     /// A small thumbnail image for filmstrip previews, defaulting to `pageData(at:)`.
     func thumbnailData(at index: Int) async throws -> Data
+    /// A rendition to measure, 512 px on the long edge where the source can give one, defaulting to `pageData(at:)`.
+    func smallPageData(at index: Int) async throws -> Data
     func pageDimensions(at index: Int) async throws -> (width: Int, height: Int)?
 }
 
@@ -21,6 +23,10 @@ extension PageProvider {
     }
 
     public func thumbnailData(at index: Int) async throws -> Data {
+        try await pageData(at: index)
+    }
+
+    public func smallPageData(at index: Int) async throws -> Data {
         try await pageData(at: index)
     }
 }

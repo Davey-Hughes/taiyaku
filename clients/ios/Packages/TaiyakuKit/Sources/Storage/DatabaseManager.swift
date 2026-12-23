@@ -660,6 +660,33 @@ public final class DatabaseManager: Sendable {
             }
         }
 
+        migrator.registerMigration("v19_page_matches") { db in
+            try db.create(table: "page_match_files", options: [.ifNotExists]) { t in
+                t.column("lowSHA256", .text).notNull()
+                t.column("highSHA256", .text).notNull()
+                t.column("matcherVersion", .integer).notNull()
+                t.column("usedAt", .double).notNull()
+                t.primaryKey(["lowSHA256", "highSHA256"])
+            }
+
+            try db.create(table: "page_matches", options: [.ifNotExists]) { t in
+                t.column("lowSHA256", .text).notNull()
+                t.column("highSHA256", .text).notNull()
+                t.column("lowPage", .integer).notNull()
+                t.column("highPage", .integer).notNull()
+                t.column("kind", .text).notNull()
+                t.column("score", .double)
+                t.column("s", .double)
+                t.column("dx", .double)
+                t.column("dy", .double)
+                t.column("aspectLow", .double).notNull()
+                t.column("aspectHigh", .double).notNull()
+                t.column("measuredAt", .double).notNull()
+                t.primaryKey(["lowSHA256", "highSHA256", "lowPage", "highPage"])
+                t.foreignKey(["lowSHA256", "highSHA256"], references: "page_match_files", onDelete: .cascade)
+            }
+        }
+
         return migrator
     }
 }
