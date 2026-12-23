@@ -1574,6 +1574,23 @@ body there is 375 px wide while the root's `clientWidth` still reads 390, and
 `Shell.browser.test.tsx` measures sideways scroll by the root's `scrollLeft`
 at its far edge.
 
+### The browser tests' own network
+
+Chromium can fail the requests it has waiting, with `ERR_NETWORK_CHANGED`, when a
+network interface or an address on the machine changes, and each Docker container
+started or stopped changes some. A page does not ask again for a module that
+failed, so a test file whose import was among them does not run: "Failed to fetch
+dynamically imported module". Firefox and WebKit are not affected.
+
+So on Linux `check-all.sh` runs the browser tests in a network namespace of their
+own, with nothing in it but loopback (`unshare --net`, inside a user namespace, so
+without root). Vite, the browsers and the tests are all inside it and talk over
+`localhost`; a test that needed any other host would fail there. Where the system
+does not allow one, as on macOS, they run on the machine's network, and a run red
+with that message is worth checking against the system log for an interface that
+came or went in the same second (docs/notes.md, "A module that did not load, and a
+scroll undone by a font (2026-12-23)").
+
 ### Stability guards and the browser probe
 
 Because CI runs `node` and `jsdom` without Playwright, visual stability checks

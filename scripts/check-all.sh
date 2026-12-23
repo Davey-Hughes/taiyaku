@@ -149,6 +149,13 @@ corpus_checks() {
   fi
 }
 
+# What runs the browser tests on a network of their own, loopback alone: Chromium can fail the
+# requests it has waiting when an interface or an address on the machine changes, as with each
+# Docker container started or stopped, and a test file that was loading a module then does not run.
+# See docs/ci.md, "The browser tests' own network".
+own_network=(unshare --user --map-current-user --keep-caps --net
+  sh -c 'ip link set lo up && exec "$@"' sh)
+
 # --- the browser tests, which are not a CI job ---
 # The forge runs the `node` and `jsdom` projects alone, since its `web` job would download a
 # browser on every run. So these are local-only, and named when they cannot run.
@@ -163,6 +170,8 @@ browser_tests() {
   if [ "$(uname -s)" = Darwin ]; then browsers="${HOME}/Library/Caches/ms-playwright"; fi
   if [ ! -d "$browsers" ]; then
     note_skip "the browser tests (no Playwright browsers — run \`pnpm -C web exec playwright install chromium webkit firefox\`)"
+  elif "${own_network[@]}" true 2>/dev/null; then
+    run "${own_network[@]}" pnpm -C web run test:browser
   else
     run pnpm -C web run test:browser
   fi
