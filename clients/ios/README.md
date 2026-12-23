@@ -117,7 +117,7 @@ swift test --no-parallel --package-path clients/ios/Packages/TaiyakuKit
 
 `--no-parallel` runs one test at a time, as CI does. Without it, tests can fail on a busy Mac because their time limits run out while they wait their turn (docs/ci.md, "The workflows that are not jobs").
 
-Run the UIKit cover tests on an iPhone simulator from the package directory:
+Run these UIKit tests on an iPhone simulator from the package directory:
 
 ```bash
 cd clients/ios/Packages/TaiyakuKit
@@ -127,7 +127,10 @@ xcodebuild test -scheme TaiyakuKit-Package \
   -only-testing:AppUITests/AuthenticatedCoverImageTests \
   -only-testing:AppUITests/ContinueReadLineLayoutTests \
   -only-testing:AppUITests/CoverCaptionLayoutTests \
+  -only-testing:AppUITests/DownloadFailureLabelTests \
   -only-testing:AppUITests/ReadingProgressSettingTests \
+  -only-testing:AppUITests/SourceEditorFieldTests \
+  -only-testing:ReaderEngineTests/SearchPanelFieldTests \
   CODE_SIGNING_ALLOWED=NO
 ```
 

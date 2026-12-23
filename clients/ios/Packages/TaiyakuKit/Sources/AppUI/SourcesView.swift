@@ -721,6 +721,8 @@ struct SourceEditorSheet: View {
                             text: $name
                         )
                         .focused($focusedField, equals: .name)
+                        .accessibilityLabel("Server Name")
+                        .accessibilityInputLabels(["Name", "Server Name"])
                     }
                     clearableTextFieldRow(
                         text: $urlText,
@@ -732,10 +734,15 @@ struct SourceEditorSheet: View {
                         }
                     ) {
                         TextField(
-                            kind == .taiyaku ? "https://taiyaku.example.com" : "https://opds.example.com/opds/v2/catalog",
-                            text: $urlText
+                            "Server URL",
+                            text: $urlText,
+                            // Verbatim, because SwiftUI shows an address in a literal as a link.
+                            prompt: Text(verbatim: kind == .taiyaku
+                                ? "https://taiyaku.example.com"
+                                : "https://opds.example.com/opds/v2/catalog")
                         )
                         .focused($focusedField, equals: .url)
+                        .accessibilityLabel("Server URL")
                         .keyboardType(.URL)
                         .textContentType(.URL)
                         .textInputAutocapitalization(.never)
@@ -753,20 +760,28 @@ struct SourceEditorSheet: View {
                     switch authMode {
                     case .apiKey:
                         SecureField("API Key (tyk_…)", text: $apiKey)
+                            .accessibilityLabel("API Key")
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+                            .steadyTextFieldHeight()
                     case .basic:
                         TextField("Username", text: $username)
+                            .accessibilityLabel("Username")
                             .textContentType(.username)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+                            .steadyTextFieldHeight()
                         SecureField("Password", text: $password)
+                            .accessibilityLabel("Password")
                             .textContentType(.password)
+                            .steadyTextFieldHeight()
                         if kind == .taiyaku {
                             TextField(
                                 "Device Key Name (e.g. \(AppEnvironment.defaultDeviceKeyName))",
                                 text: $deviceKeyName
                             )
+                            .accessibilityLabel("Device Key Name")
+                            .steadyTextFieldHeight()
                         }
                     case .none:
                         EmptyView()
@@ -888,6 +903,7 @@ struct SourceEditorSheet: View {
                 .accessibilityLabel(clearAccessibilityLabel)
             }
         }
+        .steadyTextFieldHeight()
     }
 
     private var credentialsFooterText: String? {
