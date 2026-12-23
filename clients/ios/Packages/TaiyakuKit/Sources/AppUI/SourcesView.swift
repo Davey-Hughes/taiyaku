@@ -1,3 +1,4 @@
+import CoreModels
 import UniformTypeIdentifiers
 
 /// Supported `UTType` values accepted by the local archive file importer (`.cbz`, `.zip`, and `.epub`).
@@ -16,8 +17,66 @@ public enum LocalImportTypes: Sendable {
     }
 }
 
+/// What came of the last refresh or connection test of a source.
+enum SourceResult: Equatable {
+    case synced(Date)
+    case message(String)
+
+    /// The row can show it for as long as the app runs, so it names the time, and the day unless that is today.
+    func text(now: Date, calendar: Calendar, locale: Locale) -> String {
+        switch self {
+        case .message(let message):
+            return message
+        case .synced(let date):
+            let style = Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone)
+            let time = date.formatted(style.hour().minute())
+            guard !calendar.isDate(date, inSameDayAs: now) else { return "Synced at \(time)" }
+            return "Synced on \(date.formatted(style.day().month())) at \(time)"
+        }
+    }
+}
+
+/// What the row of a source says about its catalog and its connection.
+enum SourceRowState: Equatable {
+    case beingRead(name: String)
+    case connectionTested(name: String)
+    /// `result` is what came of the last refresh or connection test, `problem` what was wrong with the last refresh.
+    case idle(result: String?, problem: String?)
+
+    init(source: Source, isBeingRead: Bool, isTested: Bool, result: String?, problem: SourceRefreshNotice?) {
+        if isBeingRead {
+            self = .beingRead(name: source.name)
+        } else if isTested {
+            self = .connectionTested(name: source.name)
+        } else {
+            self = .idle(result: result, problem: problem.map { "\($0.title). \($0.message)" })
+        }
+    }
+
+    /// The line under the address.
+    var text: String? {
+        switch self {
+        case .beingRead(let name): "\(name): reading the catalog"
+        case .connectionTested: nil
+        case .idle(let result, _): result
+        }
+    }
+
+    var problem: String? {
+        if case .idle(_, let problem) = self { problem } else { nil }
+    }
+
+    var showsSpinner: Bool {
+        if case .idle = self { false } else { true }
+    }
+
+    /// What VoiceOver says for the spinner. It is `nil` when `text` says it already.
+    var spinnerLabel: String? {
+        if case .connectionTested(let name) = self { "Testing the connection to \(name)" } else { nil }
+    }
+}
+
 #if canImport(UIKit)
-import CoreModels
 import SwiftUI
 import TaiyakuAPI
 import TaiyakuDesign
@@ -44,8 +103,8 @@ public struct SourcesView: View {
     @State private var fileImporterModalID: UUID?
     @State private var deleteAlertModalID: UUID?
     @State private var isImportingArchives = false
-    @State private var refreshingSourceID: String?
-    @State private var connectionResultByID: [String: String] = [:]
+    /// The source whose connection is being tested. The environment knows which are being read.
+    @State private var testedSourceID: String?
     @State private var sourcePendingDelete: Source?
 
     public init() {}
@@ -254,7 +313,15 @@ public struct SourcesView: View {
     // MARK: - Source Row
 
     private func sourceRow(_ source: Source) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let state = SourceRowState(
+            source: source,
+            isBeingRead: environment.isRefreshing(source),
+            isTested: testedSourceID == source.id,
+            result: environment.sourceResults[source.id]?
+                .text(now: .now, calendar: .autoupdatingCurrent, locale: .autoupdatingCurrent),
+            problem: environment.refreshProblem(of: source)
+        )
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
                 Image(systemName: Self.icon(for: source.kind))
                     .font(.title3)
@@ -267,6 +334,9 @@ public struct SourcesView: View {
                             .font(.body.weight(.semibold))
                             .lineLimit(1)
                             .truncationMode(.tail)
+                            // The list aligns the separator with the leftmost text, unless one says where it belongs.
+                            // The name and the link do, because the lines between them come and go.
+                            .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
                         Text(Self.badgeTitle(for: source.kind))
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(Self.tint(for: source.kind))
@@ -285,9 +355,11 @@ public struct SourcesView: View {
 
                 Spacer(minLength: 6)
 
-                if refreshingSourceID == source.id {
+                if state.showsSpinner {
                     ProgressView()
                         .controlSize(.small)
+                        .accessibilityLabel(state.spinnerLabel ?? "")
+                        .accessibilityHidden(state.spinnerLabel == nil)
                 } else if source.kind != .local {
                     Button {
                         Task { await refresh(source) }
@@ -300,14 +372,14 @@ public struct SourcesView: View {
                 }
             }
 
-            if let status = connectionResultByID[source.id] {
-                Text(status)
+            if let text = state.text {
+                Text(text)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
-            if let problem = environment.refreshProblem(of: source), refreshingSourceID != source.id {
-                Text("\(problem.title). \(problem.message)")
+            if let problem = state.problem {
+                Text(problem)
                     .font(.caption)
                     .foregroundStyle(.orange)
             }
@@ -318,6 +390,7 @@ public struct SourcesView: View {
                         Image(systemName: "list.bullet.indent")
                             .accessibilityHidden(true)
                         Text("Browse OPDS Catalog")
+                            .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
                     }
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.blue)
@@ -332,6 +405,7 @@ public struct SourcesView: View {
                         Image(systemName: "list.bullet.rectangle")
                             .accessibilityHidden(true)
                         Text("Manage Local Imports")
+                            .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
                         if itemCount > 0 {
                             Text("· \(itemCount) \(itemCount == 1 ? "item" : "items")")
                                 .font(.caption.monospacedDigit())
@@ -358,6 +432,8 @@ public struct SourcesView: View {
                 } label: {
                     Label("Test Connection", systemImage: "antenna.radiowaves.left.and.right")
                 }
+                // The result is dropped if the read outlasts the test, or another one begins during it.
+                .disabled(environment.isRefreshing(source))
 
                 Button {
                     editorPresentation = .edit(source)
@@ -397,36 +473,38 @@ public struct SourcesView: View {
     // MARK: - Actions
 
     private func refresh(_ source: Source) async {
-        refreshingSourceID = source.id
-        defer { refreshingSourceID = nil }
-
         do {
             try await environment.refreshSource(source)
-            connectionResultByID[source.id] = environment.refreshProblem(of: source) == nil ? "Synced just now" : nil
+            let result = environment.refreshProblem(of: source) == nil ? SourceResult.synced(.now) : nil
+            environment.noteResult(result, of: source)
         } catch {
             guard !AppEnvironment.isCancellationError(error) else { return }
             // The row already says what went wrong with an OPDS source.
-            connectionResultByID[source.id] = source.kind == .opds
-                ? nil
-                : "Sync failed: \(error.localizedDescription)"
+            let result = source.kind == .opds ? nil : SourceResult.message("Sync failed: \(error.localizedDescription)")
+            environment.noteResult(result, of: source)
         }
     }
 
     private func testConnection(for source: Source) async {
         guard let baseURL = source.baseURL else { return }
-        refreshingSourceID = source.id
-        defer { refreshingSourceID = nil }
+        testedSourceID = source.id
+        defer {
+            // The person can have started the test of another source since.
+            if testedSourceID == source.id { testedSourceID = nil }
+        }
 
+        let mark = environment.connectionTestMark(of: source)
+        let result: String
         do {
-            let summary = try await environment.testConnection(
+            result = try await environment.testConnection(
                 kind: source.kind,
                 baseURL: baseURL,
                 sourceCredentials: environment.credentials(for: source)
             )
-            connectionResultByID[source.id] = summary
         } catch {
-            connectionResultByID[source.id] = "Connection failed: \(error.localizedDescription)"
+            result = "Connection failed: \(error.localizedDescription)"
         }
+        environment.noteResult(.message(result), of: source, testedSince: mark)
     }
 
     private func handleFileImport(_ result: Result<[URL], Error>) {
@@ -998,21 +1076,21 @@ struct SourceEditorSheet: View {
         }
 
         do {
-            let saved: Source
-            if kind == .taiyaku {
-                saved = try await environment.saveTaiyakuSourceWithAutoMint(
-                    existingID: existingSource?.id,
-                    name: name,
-                    baseURL: url,
-                    authMode: authMode,
-                    apiKey: apiKey,
-                    username: username,
-                    password: password,
-                    deviceKeyName: deviceKeyName
-                )
-            } else {
+            try await environment.saveAndRefresh {
+                if kind == .taiyaku {
+                    return try await environment.saveTaiyakuSourceWithAutoMint(
+                        existingID: existingSource?.id,
+                        name: name,
+                        baseURL: url,
+                        authMode: authMode,
+                        apiKey: apiKey,
+                        username: username,
+                        password: password,
+                        deviceKeyName: deviceKeyName
+                    )
+                }
                 let resolution = resolvedInputCredentials()
-                saved = try await environment.saveSource(
+                return try await environment.saveSource(
                     existingID: existingSource?.id,
                     kind: kind,
                     name: name,
@@ -1027,10 +1105,6 @@ struct SourceEditorSheet: View {
             }
             guard !Task.isCancelled, !isDisappeared else { return }
             dismiss()
-            // Sync catalog immediately in the background after closing the sheet.
-            Task { @MainActor in
-                await environment.refreshSourceReportingError(saved)
-            }
         } catch {
             guard !Task.isCancelled, !isDisappeared else { return }
             testStatus = (false, displayErrorMessage(for: error))

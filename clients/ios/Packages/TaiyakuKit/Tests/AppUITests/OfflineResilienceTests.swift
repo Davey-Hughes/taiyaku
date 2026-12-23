@@ -1084,7 +1084,7 @@ struct OfflineResilienceTests {
         #expect(!snapshot.lateCallbackRan)
     }
 
-    @Test("Non-cooldown foreground activation still syncs Taiyaku pending progress while an onlyInterrupted OPDS refresh is running")
+    @Test("Non-cooldown foreground activation still syncs Taiyaku pending progress while an interrupted OPDS refresh is done again")
     func nonCooldownForegroundActivationSyncsPendingDuringInterruptedOPDSRefresh() async throws {
         let opdsHost = "opds-int-\(UUID().uuidString.lowercased()).local"
         let tykHost = "tyk-int-\(UUID().uuidString.lowercased()).local"
@@ -1106,17 +1106,19 @@ struct OfflineResilienceTests {
           <id>urn:opds-int-test</id>
           <title>OPDS Test</title>
           <updated>2026-01-01T00:00:00Z</updated>
+          <entry>
+            <title>Book</title>
+            <id>urn:opds-int-book</id>
+            <link rel="http://opds-spec.org/acquisition" type="application/x-cbz" href="/book.cbz"/>
+          </entry>
         </feed>
         """.utf8)
 
         OfflineStubURLProtocol.register(host: opdsHost) { request in
             let action: Int = opdsState.withLock { box in
-                if box.phase == 1 {
-                    if !box.signaledFirst {
-                        box.signaledFirst = true
-                        return 1
-                    }
-                    return 0
+                if box.phase == 1, !box.signaledFirst {
+                    box.signaledFirst = true
+                    return 1
                 }
                 if box.phase == 2 {
                     if !box.signaledSecond {
@@ -1130,10 +1132,6 @@ struct OfflineResilienceTests {
                 opdsFirstStarted.continuation.yield()
                 opdsFirstStarted.continuation.finish()
                 _ = opdsReleaseFirstRequest.wait(timeout: .now() + 5)
-                throw URLError(.networkConnectionLost)
-            }
-            if action == 0 {
-                throw URLError(.networkConnectionLost)
             }
             if action == 2 {
                 opdsSecondStarted.continuation.yield()
@@ -1180,23 +1178,29 @@ struct OfflineResilienceTests {
 
         let (env, defaults) = try Self.makeEnvironment(session: session)
         defer { defaults.cleanup() }
+        env.opdsCrawlPatience = .withoutPauses
         let opdsSource = Source(id: "opds-src", kind: .opds, name: "OPDS", baseURL: URL(string: "https://\(opdsHost)/opds")!)
         let tykSource = Source(id: "tyk-src", kind: .taiyaku, name: "Taiyaku", baseURL: URL(string: "https://\(tykHost)")!)
         try env.catalogStore.upsertSources([opdsSource, tykSource])
         env.reloadFromStore()
 
-        // 1. Trigger a full foreground refresh, background mid-OPDS crawl so opds-src is recorded as interrupted,
-        // while tyk-src succeeds and sets lastAutoRefreshDate = t0.
-        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
-        let initialRefresh = Task { @MainActor in
-            await env.refreshOnForegroundIfNeeded(now: t0)
+        // 1. Trigger a full foreground refresh, background mid-OPDS crawl and let its save fail so opds-src is recorded
+        // as interrupted, while tyk-src succeeds and sets lastAutoRefreshDate = t0.
+        try await env.database.dbQueue.write { db in
+            try db.execute(sql: """
+                CREATE TRIGGER fail BEFORE INSERT ON volumes WHEN NEW.sourceID = 'opds-src'
+                BEGIN SELECT RAISE(ABORT, 'no'); END
+                """)
         }
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let initialRefresh = RefreshUnderWay { await env.refreshOnForegroundIfNeeded(now: t0) }
         for await _ in opdsFirstStarted.stream { break }
         env.didEnterBackground()
         opdsReleaseFirstRequest.signal()
-        await initialRefresh.value
+        try await initialRefresh.end().get()
+        try await env.database.dbQueue.write { try $0.execute(sql: "DROP TRIGGER fail") }
 
-        // 2. Return during cooldown: starts an onlyInterrupted: true OPDS refresh in activeRefreshAllTask.
+        // 2. Return during cooldown: does the interrupted OPDS refresh again, in activeRefreshAll.
         opdsState.withLock { $0.phase = 2 }
         let t1 = t0.addingTimeInterval(10)
         let interruptedRetry = Task { @MainActor in
@@ -1205,7 +1209,7 @@ struct OfflineResilienceTests {
         for await _ in opdsSecondStarted.stream { break }
 
         // 3. Record unsynced progress on Taiyaku, advance past cooldown, and activate foreground
-        // while the onlyInterrupted OPDS refresh is still occupying activeRefreshAllTask.
+        // while that OPDS refresh is still occupying activeRefreshAll.
         _ = try Self.seedPendingVolumes(count: 1, in: env, source: tykSource, slugPrefix: "manga")
         let t2 = t0.addingTimeInterval(env.autoRefreshCooldown + 60)
         let activation = Task { @MainActor in
@@ -1216,7 +1220,37 @@ struct OfflineResilienceTests {
         await activation.value
         await interruptedRetry.value
 
-        #expect(tykProgressPutCount.withLock { $0 } >= 1, "Taiyaku pending progress must sync even while onlyInterrupted OPDS refresh is active")
+        #expect(tykProgressPutCount.withLock { $0 } >= 1, "Taiyaku pending progress must sync even while an interrupted OPDS refresh is done again")
+        #expect(try env.progressStore.fetchUnsyncedProgress().isEmpty)
+    }
+
+    @Test("A return sends pending progress while an OPDS refresh that waited for the app is still under way")
+    func returnSyncsPendingDuringAnOPDSRefreshThatWaited() async throws {
+        let library = try await OPDSLibrary()
+        let env = library.environment
+        let (source, taiyaku) = try await library.addTaiyakuSource()
+        taiyaku.listTaiyakuSeries("Manga")
+        taiyaku["/api/works/vol-1"] = .feed(String(decoding: Self.sidecarJSON(slug: "vol-1"), as: UTF8.self))
+        taiyaku["/api/works/vol-1/progress"] = .status(204)
+        library.serveSeries(["a"])
+        library.server.dropRequests(for: "/series/a", count: 1)
+        let gate = library.server.hold("/series/a")
+        let start = Date()
+        let first = RefreshUnderWay { await env.handleForegroundActivation(now: start) }
+        await gate.reached()
+        // By then the first activation has looked for progress to send.
+        try await eventually("The directions are not synced") { taiyaku.requestCount(for: "/api/me") == 1 }
+        env.didEnterBackground()
+        gate.open()
+        try await library.waitsForTheApp()
+
+        _ = try Self.seedPendingVolumes(count: 1, in: env, source: source)
+        let secondGate = library.server.hold("/series/a")
+        let onReturn = RefreshUnderWay { await env.handleForegroundActivation(now: start.addingTimeInterval(30)) }
+        try await eventually("No progress is sent") { taiyaku.requests.contains { $0.httpMethod == "PUT" } }
+        #expect(first.result == nil)
+        secondGate.open()
+        for activation in [first, onReturn] { try await activation.end().get() }
         #expect(try env.progressStore.fetchUnsyncedProgress().isEmpty)
     }
 }

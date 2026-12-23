@@ -45735,3 +45735,66 @@ frames before the row's slide ends; nine steps along, the card is then still
 0.78 px out. The row itself came to rest in place every time. With the CPU
 slowed six times the old test failed 6 runs of 60 and the new one, which waits
 for the slide to end as its neighbours do, none.
+
+## iOS: first read of a Stump and a Komga source (2026-12-22)
+
+Measured on an iPad on 2026-12-22, before the change that O967's row in
+`docs/status.md` calls PR 1. The app was built from `main` at #543. It had a
+Taiyaku source, a Komga server and a Stump server, the last two over OPDS.
+Times are Pacific (UTC-8). What was measured with the change is at the end.
+
+| Time | What happened |
+|---|---|
+| 15:59:04 | Pull to refresh, all sources at once |
+| 15:59:06 | Taiyaku source saved |
+| 16:00:32 | Komga done: 3,512 lists in about 88 s, with no problem (2,242 series, 26,784 volumes) |
+| 16:03:27 | Screen off, app in the background, Stump still being read |
+| 16:10:01 | After a wake: 1,114 Stump series and 7,227 volumes saved. Stump had listed about 1,127 series over OPDS 1.2 that morning. A second full read was queued |
+| 16:10:43 | Screen off again |
+| 16:13:57 | The refresh record says that it failed: "The request timed out." |
+
+So Stump had shown nothing for 4 minutes and 23 seconds when the screen went
+off. About 6 series and 10 volumes were then missing without a word. That is
+worked out from the complete 2.0 read of the next day, at the end of this
+section, and holds if the library did not change in between. The app stores
+more series over 1.2, because there it keeps apart those of the same name.
+
+- **The timeout** was probably the first request after the wake. This is
+  inferred from the record, which has the kind `failed` and no `crawledAt`: a
+  refresh leaves that when the first list of the catalog cannot be read.
+- **Why Stump's OPDS 2.0 lists are slow is not proven.** Next pages that never
+  end are ruled out: this server is 0.1.14 nightly, rev `702ca1e`, and has the
+  fix from Stump #1444, which stops lists of books from linking past their last
+  page. ("M3: what the Stump instance actually offers, measured 2026-07-31"
+  above describes 0.1.4.) The likely cause, read in the source at that rev and
+  not measured on the server, is that Stump opens the file of each book in a
+  list to learn the image type of its first page. A 2.0 list does that one book
+  after another (`OPDSPublication::vec_from_books`), a 1.2 list for its books
+  side by side (`join_all` in `v1_2.rs`).
+- **Stump's eight libraries** were found and filled. Their section in the
+  sidebar only starts closed, as any with more than five libraries does beside
+  other sources.
+- **The missing series** came with a later refresh: the complete read below
+  stored 7,237 volumes.
+
+With the change, on the same iPad on 2026-12-23:
+
+| Read | Lists | Time | Result |
+|---|---|---|---|
+| Stump over 2.0 | 1,331 | at least 6 min 32 s | complete, 1,120 series, 7,237 volumes |
+| Stump over 1.2, as a second source, after it | 1,324 | 3 min 13 s to 3 min 24 s | complete, 1,127 series, the same 7,237 volumes |
+
+- During the 2.0 read the iPad was locked and Wi-Fi came back only after the
+  return. The app was away for about 20 seconds, and the read went on to its
+  end without a problem. Its time is counted from that return, because the
+  record does not keep when a read began that the app left.
+- The 1.2 read came second, so the server could still have had the files in
+  memory.
+- Later that morning both sources were read at once. A refresh that the app
+  began by itself took at most 4 min 5 s over 1.2 and 7 min 10 s over 2.0.
+  Three pulls soon after it, with Komga read beside them, took at most
+  2 min 46 s and 3 min 46 s. So a read soon after another is much faster, and
+  2.0 stayed the slower one. "At most", because the end is when the record was
+  next looked at, about every 25 seconds.
+- 1.2 gives the page count of every book, 2.0 gave it for 1,088. 1.2 gives no
+  volume number, and the app found one in the title of only 346 books.

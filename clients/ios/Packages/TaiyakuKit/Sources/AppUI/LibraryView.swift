@@ -350,6 +350,7 @@ public enum LibraryEmptyState: Equatable, Sendable {
     case statusFilterNoMatches
     case mediaFilterNoMatches
     case emptyScope(isAllLibraries: Bool, canRefresh: Bool)
+    case readingSources(names: [String])
 
     public static func resolve(
         searchText: String,
@@ -372,11 +373,28 @@ public enum LibraryEmptyState: Equatable, Sendable {
         return .emptyScope(isAllLibraries: activeScope == .all, canRefresh: canRefreshScope)
     }
 
+    /// The state to show while the sources with these names are being read. A search or a filter that finds nothing stays,
+    /// because the person can change that here.
+    public func whileReading(_ names: [String]) -> LibraryEmptyState {
+        guard case .emptyScope = self, !names.isEmpty else { return self }
+        return .readingSources(names: names)
+    }
+
+    /// What VoiceOver says when this state takes the place of `previous`: the title when the screen starts or stops
+    /// saying that sources are being read.
+    func announcement(after previous: LibraryEmptyState) -> String? {
+        isReading == previous.isReading ? nil : title
+    }
+
+    private var isReading: Bool {
+        if case .readingSources = self { true } else { false }
+    }
+
     public var showsClearFiltersAction: Bool {
         switch self {
         case .statusFilterNoMatches, .mediaFilterNoMatches:
             return true
-        case .searchNoMatches, .searchUnavailable, .searchNeedsRefresh, .emptyScope:
+        case .searchNoMatches, .searchUnavailable, .searchNeedsRefresh, .emptyScope, .readingSources:
             return false
         }
     }
@@ -393,6 +411,8 @@ public enum LibraryEmptyState: Equatable, Sendable {
             return "Matches Need a Refresh"
         case .emptyScope:
             return "No Items Yet"
+        case .readingSources(let names):
+            return "Reading \(ListFormatter.localizedString(byJoining: names.map { "“\($0)”" }))"
         }
     }
 
@@ -402,7 +422,7 @@ public enum LibraryEmptyState: Equatable, Sendable {
             return "magnifyingglass"
         case .statusFilterNoMatches:
             return "line.3.horizontal.decrease.circle"
-        case .emptyScope:
+        case .emptyScope, .readingSources:
             return "book.closed"
         }
     }
@@ -427,6 +447,10 @@ public enum LibraryEmptyState: Equatable, Sendable {
                 return "This library has no readable items yet. Pull down to refresh."
             }
             return "This library has no readable items yet."
+        case .readingSources(let names):
+            return names.count == 1
+                ? "Its series appear here once the whole catalog is read."
+                : "Their series appear here once each catalog is read."
         }
     }
 }
@@ -1167,7 +1191,7 @@ public struct LibraryView: View {
         }
         .background(TaiyakuTheme.surfaceGrouped.ignoresSafeArea())
         .refreshable {
-            await environment.refreshCurrentScope()
+            await environment.refreshCurrentScopeForPull()
         }
         .onChange(of: environment.refreshNotices(for: activeScope)) { previous, current in
             if let notice = current.first(where: { !previous.contains($0) }) {
@@ -1720,7 +1744,9 @@ public struct LibraryView: View {
     }
 
     private func emptyView(_ state: LibraryEmptyState) -> some View {
-        ContentUnavailableView {
+        // Asked here and not for the snapshot, so that a library with series is not drawn again for each read.
+        let state = state.whileReading(environment.sourcesBeingRead(in: activeScope).map(\.name))
+        return ContentUnavailableView {
             Label(state.title, systemImage: state.systemImage)
         } description: {
             Text(state.message)
@@ -1743,9 +1769,20 @@ public struct LibraryView: View {
                 if canRefresh {
                     refreshLibraryButton("Refresh")
                 }
+            case .readingSources:
+                EmptyView()
             }
         }
         .padding(.top, 36)
+        .onChange(of: state) { previous, current in
+            // The tab view of the iPhone keeps the Library while another tab is shown.
+            guard environment.selectedTab == .library, let title = current.announcement(after: previous) else { return }
+            var announcement = AttributedString(title)
+            // VoiceOver also speaks when its focus leaves the Refresh button, which goes when a read begins, and for the
+            // notice of a read that failed. This waits for both and cuts neither off.
+            announcement.accessibilitySpeechAnnouncementPriority = .low
+            AccessibilityNotification.Announcement(announcement).post()
+        }
     }
 
     private func refreshLibraryButton(_ title: String) -> some View {

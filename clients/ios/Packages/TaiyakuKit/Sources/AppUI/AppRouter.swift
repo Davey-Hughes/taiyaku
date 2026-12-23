@@ -1032,6 +1032,7 @@ public final class AppEnvironment {
     private static let preferencesDefaultsKey = "dev.taiyaku.readerPreferences.v1"
     static let unshownPositionsDefaultsKey = "dev.taiyaku.unshownServerPositions.v1"
     private static let opdsRefreshDefaultsKey = "dev.taiyaku.opdsRefreshes.v1"
+    private static let unfinishedFirstReadsDefaultsKey = "dev.taiyaku.unfinishedFirstReads.v1"
     private static let formerAddressesDefaultsKey = "dev.taiyaku.opdsFormerAddresses.v1"
     private static let pendingServerMoveDefaultsKey = "dev.taiyaku.opdsPendingServerMove.v1"
     public static let librarySortOrderDefaultsKey = "taiyaku.librarySortOrder"
@@ -1133,6 +1134,13 @@ public final class AppEnvironment {
             userDefaults.set(try? JSONEncoder().encode(opdsRefreshRecords), forKey: Self.opdsRefreshDefaultsKey)
         }
     }
+    /// What came of the last refresh of a source that the person asked for in its row, or of its last connection test, by
+    /// source ID. A new read takes it out, because the row would show it as what came of that read. An edit or a deletion
+    /// does too, because it is about the source from before.
+    private(set) var sourceResults: [String: SourceResult] = [:]
+    /// How many reads of each source have begun, and edits been made to it, by source ID. One of either makes a
+    /// connection test that is under way old.
+    @ObservationIgnored private var readsAndEdits: [String: Int] = [:]
     public private(set) var dataVersion: Int = 0
     public private(set) var cachedMediaKindsBySeriesID: [String: Set<MediaKind>] = [:]
     public private(set) var cachedStandaloneVolumesBySeriesID: [String: Volume] = [:]
@@ -1165,7 +1173,15 @@ public final class AppEnvironment {
             sourceVersion: librarySearchSourceVersion
         )
     }
-    public var lastErrorMessage: String?
+    public var lastErrorMessage: String? {
+        didSet {
+            // One that waited behind a sheet was not on the screen.
+            guard oldValue != nil, lastErrorMessage == nil, !heldBackFailures.isEmpty, !isModalInTheWay else { return }
+            // Closing the alert can clear this twice, so a message put here at once could be lost unseen.
+            isAwaitingRootAlertDismiss = true
+            scheduleRootAlertDismissCompletion()
+        }
+    }
     /// The last message that came with a heading of its own.
     private var headedMessage: (heading: String, message: String)?
     /// What became of the last import, for Sources to show. Goes away when it is no longer true.
@@ -1266,14 +1282,18 @@ public final class AppEnvironment {
     /// Whether `RootNavigationView` can safely present the root error alert without colliding
     /// with active or dismissing covers, connect sheets, root alerts, or child modal sheets.
     public var canPresentRootAlert: Bool {
-        lastErrorMessage != nil
-            && activeReaderSession == nil
-            && pendingConnectRequest == nil
-            && deferredConnectRequest == nil
-            && !isAwaitingReaderDismiss
-            && !isAwaitingConnectSheetDismiss
-            && !isAwaitingRootAlertDismiss
-            && activeChildModalIDs.isEmpty
+        lastErrorMessage != nil && !isModalInTheWay
+    }
+
+    /// Whether a cover, sheet or alert is open, about to open or not gone yet.
+    private var isModalInTheWay: Bool {
+        activeReaderSession != nil
+            || pendingConnectRequest != nil
+            || deferredConnectRequest != nil
+            || isAwaitingReaderDismiss
+            || isAwaitingConnectSheetDismiss
+            || isAwaitingRootAlertDismiss
+            || !activeChildModalIDs.isEmpty
     }
 
     /// The heading of the root alert. Any message set without one gets the general heading.
@@ -1302,6 +1322,7 @@ public final class AppEnvironment {
     public func unregisterChildModal(_ id: UUID) {
         activeChildModalIDs.remove(id)
         presentDeferredConnectRequestIfNeeded()
+        tellHeldBackFailures()
     }
 
     func registerChildModal(into slot: inout UUID?) {
@@ -1326,6 +1347,7 @@ public final class AppEnvironment {
     public func didDismissReaderSession() {
         isAwaitingReaderDismiss = false
         presentDeferredConnectRequestIfNeeded()
+        tellHeldBackFailures()
     }
 
     /// Arms connect sheet dismissal tracking when `RootNavigationView` presents `pendingConnectRequest`.
@@ -1337,6 +1359,7 @@ public final class AppEnvironment {
     public func didDismissConnectSheet() {
         isAwaitingConnectSheetDismiss = false
         presentDeferredConnectRequestIfNeeded()
+        tellHeldBackFailures()
     }
 
     /// Marks root error alert dismissal complete and promotes any deferred connect request.
@@ -1345,6 +1368,7 @@ public final class AppEnvironment {
         rootAlertDismissTask = nil
         isAwaitingRootAlertDismiss = false
         presentDeferredConnectRequestIfNeeded()
+        tellHeldBackFailures()
     }
 
     private func scheduleRootAlertDismissCompletion() {
@@ -1465,6 +1489,8 @@ public final class AppEnvironment {
     @ObservationIgnored private var rootAlertDismissTask: Task<Void, Never>?
     @ObservationIgnored private let userDefaults: UserDefaults
     @ObservationIgnored private let customURLSession: URLSession?
+    /// Tests of a server that fails on purpose set this, so that they wait through no pause.
+    @ObservationIgnored internal var opdsCrawlPatience: OPDSCrawlPatience = .standard
     private enum ProgressSyncOutcome: Sendable {
         case done(adoptedServerPosition: Bool)
         case unreachable
@@ -1529,6 +1555,8 @@ public final class AppEnvironment {
 
     private struct ActivePendingSync {
         let revision: Int?
+        /// The `departuresInFront` of the gate when a pass that sends progress began. A flush of marks has none.
+        var departures: Int?
         let task: Task<Void, Never>
     }
 
@@ -1537,18 +1565,56 @@ public final class AppEnvironment {
     @ObservationIgnored private var credentialsCache: [String: CachedSourceAuth] = [:]
     @ObservationIgnored private var activePendingProgressSyncTasks: [String: ActivePendingSync] = [:]
     @ObservationIgnored private var activePendingMarkFlushTasks: [String: ActivePendingSync] = [:]
-    @ObservationIgnored private var activeForegroundActivationTask: Task<Void, Never>?
+    @ObservationIgnored private(set) var activeForegroundActivation: ActiveRefresh?
     @ObservationIgnored internal var localBookPreparationGracePeriod: Duration = LocalBookOpeningRace.defaultGracePeriod
     /// The last edit of each source that is not saved yet, by source ID.
     @ObservationIgnored private var sourceEdits: [String: Task<Source, any Error>] = [:]
     @ObservationIgnored private var activeRefreshCount: Int = 0
-    @ObservationIgnored private var activeRefreshAllTask: Task<Void, Never>?
+    @ObservationIgnored private var activeRefreshAll: ActiveRefresh?
     @ObservationIgnored private var shouldReportActiveRefreshAllErrors: Bool = false
-    @ObservationIgnored private var activeOPDSRefreshes: [String: Task<Void, any Error>] = [:]
+    @ObservationIgnored private var activeOPDSRefreshes: [String: Task<Void, any Error>] = [:] {
+        didSet { updateScreenAwake() }
+    }
+    /// The refreshes of Taiyaku sources that are part of a refresh of several sources, by source ID. The refresh of one
+    /// source alone is not among them.
+    @ObservationIgnored private var activeTaiyakuRefreshes: [String: ActiveTaiyakuRefresh] = [:]
     /// The OPDS sources whose refresh a person is waiting for.
-    @ObservationIgnored private var opdsRefreshesAskedFor: Set<String> = []
-    /// The OPDS sources whose refresh failed because the app was suspended during it.
+    @ObservationIgnored private(set) var opdsRefreshesAskedFor: Set<String> = [] {
+        didSet { updateScreenAwake() }
+    }
+    /// The OPDS sources whose catalog was read, but whose save failed after it began while the app was away, or the app
+    /// left during it.
     @ObservationIgnored private var interruptedOPDSRefreshes: Set<String> = []
+    /// The sources whose first read has not been saved yet, by ID.
+    ///
+    /// Saved, because iOS can end the app before the read is done.
+    @ObservationIgnored private(set) var unfinishedFirstReads: Set<String> {
+        didSet {
+            guard unfinishedFirstReads != oldValue else { return }
+            userDefaults.set(Array(unfinishedFirstReads), forKey: Self.unfinishedFirstReadsDefaultsKey)
+        }
+    }
+    /// The messages of first reads that lost their connection in an absence, by source ID. Each waits until the return
+    /// has read the source, which drops it, or has not, and then until nothing is in the way of the alert.
+    @ObservationIgnored private var heldBackFailures: [String: String] = [:]
+    /// How often the app had left when a return last chose which sources it reads. The gate has another number while the
+    /// app is away, and from then until the next return has chosen.
+    @ObservationIgnored private var departuresAnswered = 0
+    /// The reads that are under way, by source ID. There is one number for each: how often the app had left when it
+    /// began, or nil if the app was away then.
+    ///
+    /// A source can have several, because OPDS callers that share a crawl each count, a Taiyaku source can be read
+    /// again before an earlier read has ended, and a save counts beside the read it starts. An edit drops those from
+    /// before it.
+    @ObservationIgnored private var activeReads: [String: [Int?]] = [:] {
+        didSet {
+            let sourceIDs = Set(activeReads.keys)
+            if sourceIDs != sourceIDsBeingRead { sourceIDsBeingRead = sourceIDs }
+        }
+    }
+    /// The sources in `activeReads`, which alone sets this. The screens observe it, so it changes only when a source
+    /// enters or leaves, not with each read.
+    private var sourceIDsBeingRead: Set<String> = []
     /// Counts the edits of each source. A new password leaves the stored source as it was.
     @ObservationIgnored private let sourceRevisions = OSAllocatedUnfairLock<[String: Int]>(initialState: [:])
     /// Bumped when a source is deleted or changes URL, kind, or credentials so in-flight responses drop.
@@ -1572,8 +1638,8 @@ public final class AppEnvironment {
     @ObservationIgnored private var activeLibraryMetadataTask: (dataVersion: Int, task: Task<Void, Never>)?
     @ObservationIgnored private var loadedDownloadMetadataKey: (dataVersion: Int, volumeIDs: [String])?
     @ObservationIgnored private var downloadMetadataLoadToken: UInt64 = 0
-    @ObservationIgnored private var isInForeground = true
-    @ObservationIgnored private var backgroundEntryCount = 0
+    @ObservationIgnored let foregroundGate = ForegroundGate()
+    @ObservationIgnored internal var screenAwake = ScreenAwake()
     @ObservationIgnored private var inFlightEPUBCacheTasks: [String: InFlightEPUBCacheDownload] = [:]
     /// Makes the paths that earlier versions stored relative to the app's directories.
     @ObservationIgnored private(set) var storedPathRewrite: Task<Void, Never>?
@@ -1652,6 +1718,7 @@ public final class AppEnvironment {
         self.epubCacheLimitBytes = max(0, epubCacheLimitBytes)
         self.userDefaults = userDefaults
         self.unshownPositions = Set(userDefaults.stringArray(forKey: Self.unshownPositionsDefaultsKey) ?? [])
+        self.unfinishedFirstReads = Set(userDefaults.stringArray(forKey: Self.unfinishedFirstReadsDefaultsKey) ?? [])
         self.customURLSession = urlSession
         self.progressSyncDebounceInterval = progressSyncDebounceInterval
 
@@ -1664,6 +1731,8 @@ public final class AppEnvironment {
         {
             self.opdsRefreshRecords = records
         }
+
+        foregroundGate.didChange = { [weak self] in self?.updateScreenAwake() }
 
         coordinator.configureProviders(
             deviceDefault: { [weak self] in
@@ -1702,7 +1771,7 @@ public final class AppEnvironment {
     }
 
     public func makeOPDSAdapter(sessions: AuthenticatedSessionPool = .shared) -> OPDSAdapter {
-        OPDSAdapter(session: customURLSession, sessions: sessions)
+        OPDSAdapter(session: customURLSession, sessions: sessions, patience: opdsCrawlPatience)
     }
 
     /// Number of downloads currently queued or actively transferring.
@@ -2419,6 +2488,23 @@ public final class AppEnvironment {
         return try await edit.value
     }
 
+    /// Saves a source, then starts its refresh as one that a person asked for. It goes on when the caller is gone.
+    ///
+    /// `save` runs in the caller's task, so that nothing is saved when that is cancelled first, also while `save` asks
+    /// for a key.
+    @discardableResult
+    public func saveAndRefresh(_ save: () async throws -> Source) async throws -> Source {
+        try Task.checkCancellation()
+        let source = try await save()
+        // The refresh begins only after this has returned. A screen drawn before that would ask the person to refresh.
+        let read = beginRead(of: source)
+        Task {
+            await self.refreshSourceReportingError(source)
+            self.endRead(read)
+        }
+        return source
+    }
+
     private func editSource(
         id: String,
         baseURL: URL?,
@@ -2500,7 +2586,7 @@ public final class AppEnvironment {
             // of the app that notes none, which most likely found them at the one that is replaced now.
             if kind == .opds, formerAddresses[sourceID] == nil, let formerAddress = previous?.baseURL,
                formerAddress != baseURL,
-               try !catalogStore.fetchSeries(sourceID: sourceID, includeEPUBOnly: true).isEmpty
+               try catalogStore.hasSeries(sourceID: sourceID)
             {
                 noteAddress(formerAddress, ofSourceID: sourceID)
             }
@@ -2532,6 +2618,9 @@ public final class AppEnvironment {
                 credentialsCache.removeValue(forKey: ref)
             }
             throw error
+        }
+        if previous == nil, kind != .local {
+            unfinishedFirstReads.insert(sourceID)
         }
         AuthenticatedSessionPool.shared.invalidate(authHeader: previousAuthHeader)
         if let previous {
@@ -2623,6 +2712,7 @@ public final class AppEnvironment {
         sourceSessionEpoch[source.id, default: 0] &+= 1
         cancelProgressSyncTasks(matchingKeys: matchingSyncKeys)
         endWorkOnSource(id: source.id)
+        unfinishedFirstReads.remove(source.id)
         formerAddresses[source.id] = nil
         clearServerMove(ofSourceID: source.id)
         if let authRef = source.authRef {
@@ -2647,10 +2737,24 @@ public final class AppEnvironment {
         reloadFromStore()
     }
 
+    /// The screen stays on while the app is in front and reads a source for a person who is waiting. A refresh that waits
+    /// for the app keeps its entry, so only the closed gate lets the screen go off then.
+    private func updateScreenAwake() {
+        let holds = foregroundGate.isOpen && opdsRefreshesAskedFor.contains { activeOPDSRefreshes[$0] != nil }
+        screenAwake.set(.refresh, holds: holds)
+    }
+
     /// Keeps a refresh that began before a source is edited or deleted from writing to it afterwards.
     private func endWorkOnSource(id: String) {
         sourceRevisions.withLock { $0[id, default: 0] += 1 }
         activeOPDSRefreshes.removeValue(forKey: id)?.cancel()
+        activeTaiyakuRefreshes[id] = nil
+        activeReads[id] = nil
+        readsAndEdits[id, default: 0] += 1
+        dropResult(of: id)
+        heldBackFailures[id] = nil
+        // An edit is followed by a request of its own, and a deleted source has none to make.
+        opdsRefreshesAskedFor.remove(id)
         interruptedOPDSRefreshes.remove(id)
         if opdsRefreshRecords[id] != nil {
             opdsRefreshRecords[id] = nil
@@ -2872,6 +2976,14 @@ public final class AppEnvironment {
         await refresh(scope: displayedLibraryScope)
     }
 
+    /// The refresh of a pull. Returns when it has ended or the app leaves, and then the refresh goes on. iOS drops the
+    /// animation of the pull's spinner when the app leaves, so the spinner would stand still from the return to the end
+    /// of the refresh. The one in the toolbar tells of the rest.
+    func refreshCurrentScopeForPull() async {
+        let refresh = Task { await refreshCurrentScope() }
+        await foregroundGate.waitUntilDeparture(orEndOf: refresh)
+    }
+
     /// Syncs reading-direction preferences for configured Taiyaku sources without touching OPDS or local sources.
     public func syncReadingDirections(for sourceID: String? = nil) async {
         let allSources = (try? catalogStore.fetchSources()) ?? sources
@@ -2883,54 +2995,183 @@ public final class AppEnvironment {
         }
     }
 
+    /// A refresh of several sources, or an activation, which can begin one.
+    struct ActiveRefresh {
+        let task: Task<Void, Never>
+        let startDate: Date
+        /// How often the app had left when it began.
+        let departures: Int
+        /// Whether it is an activation that found the app gone and left out its refresh.
+        var skippedRefresh = false
+    }
+
+    private struct ActiveTaiyakuRefresh {
+        let task: Task<(Bool, String?), Never>
+        /// The `departuresInFront` of the gate when it began.
+        let departures: Int?
+    }
+
     /// Runs pending progress flushes and throttled foreground refreshes without letting one
     /// unreachable source delay other sources, and coalesces repeated foreground activations.
     public func handleForegroundActivation(now: Date = Date()) async {
+        // An activation still under way can be waiting for a refresh that waits for this.
+        foregroundGate.open(at: now)
         downloadManager.handleWillEnterForeground()
-        if let existing = activeForegroundActivationTask {
-            await existing.value
+        if let existing = activeForegroundActivation {
+            // An OPDS refresh can keep it under way through a whole absence, and what it did for the other sources
+            // is from before that.
+            async let pendingSync: Void = syncPendingProgress()
+            // One that found the app gone read nothing, so this return does it instead. Only the first one does.
+            activeForegroundActivation?.skippedRefresh = false
+            async let foregroundRefresh: Void = existing.skippedRefresh
+                ? refreshIfNeeded(now: now)
+                : refreshTaiyakuSources(beside: existing, now: now)
+            _ = await (pendingSync, foregroundRefresh, existing.task.value)
             return
         }
         let task = Task { @MainActor [weak self] in
-            defer { self?.activeForegroundActivationTask = nil }
+            defer { self?.activeForegroundActivation = nil }
             guard let self else { return }
             // Always run pending progress sync concurrently: per-source coalescing avoids double work
             // during normal refreshes while ensuring an in-flight interrupted-OPDS refresh cannot skip it.
             async let pendingSync: Void = self.syncPendingProgress()
-            async let foregroundRefresh: Void = self.refreshOnForegroundIfNeeded(now: now)
+            async let foregroundRefresh: Void = self.refreshIfNeeded(now: now)
             _ = await (pendingSync, foregroundRefresh)
         }
-        activeForegroundActivationTask = task
+        activeForegroundActivation = ActiveRefresh(task: task, startDate: now, departures: foregroundGate.departures)
         await task.value
     }
 
-    public func refreshOnForegroundIfNeeded(now: Date = Date()) async {
-        isInForeground = true
-        guard sources.contains(where: { $0.kind != .local }) else { return }
+    private func isCoolingDown(at now: Date, since last: Date?) -> Bool {
+        guard let last else { return false }
         // A refresh from the future means that the clock was set back.
-        let isCoolingDown = lastAutoRefreshDate.map { last in
-            now >= last && now.timeIntervalSince(last) < autoRefreshCooldown
-        } ?? false
-        if isCoolingDown {
-            async let directions: Void = syncReadingDirections()
-            // A refresh that the app left behind said nothing, so it has to be done again.
-            if !interruptedOPDSRefreshes.isEmpty {
-                await refreshAllSources(reportErrors: false, timestamp: now, onlyInterrupted: true)
-            }
-            await directions
-        } else {
-            await refreshAllSources(reportErrors: false, timestamp: now)
-            // A refresh that the app left behind said nothing, so it has to be done again.
-            if isInForeground, !interruptedOPDSRefreshes.isEmpty {
-                await refreshAllSources(reportErrors: false, timestamp: now, onlyInterrupted: true)
-            }
+        return now >= last && now.timeIntervalSince(last) < autoRefreshCooldown
+    }
+
+    /// Refreshes the Taiyaku sources while an earlier refresh is under way, if the app has left since that began and the
+    /// cooldown is over.
+    private func refreshTaiyakuSources(beside earlier: ActiveRefresh?, now: Date) async {
+        guard let earlier, foregroundGate.departures != earlier.departures else { return }
+        noteChoiceOfReturn()
+        // The earlier refresh is noted only at its end.
+        guard !isCoolingDown(at: now, since: earlier.startDate),
+              !isCoolingDown(at: now, since: lastAutoRefreshDate)
+        else {
+            // This return reads none of them.
+            tellHeldBackFailures()
+            return
         }
+        await refreshSeparately(sources.filter { $0.kind == .taiyaku && !hasReliableRead(of: $0) }, now: now)
+    }
+
+    /// Reads the sources whose first read is not done, because they show nothing until it is.
+    private func refreshUnfinishedFirstReads(now: Date) async {
+        noteChoiceOfReturn()
+        await refreshSeparately(sources.filter { source in
+            unfinishedFirstReads.contains(source.id)
+                && isDueForRefresh(source, at: now, onlyInterrupted: false)
+                // The pass for the interrupted sources has those.
+                && !interruptedOPDSRefreshes.contains(source.id)
+                && !hasReliableRead(of: source)
+        }, now: now)
+    }
+
+    /// Call when a return has chosen its sources, before anything is awaited. After that a source is being read, or this
+    /// return does not read it.
+    private func noteChoiceOfReturn() {
+        guard foregroundGate.isOpen else { return }
+        departuresAnswered = foregroundGate.departures
+    }
+
+    /// Tells why first reads were lost, except of sources that are being read or that the next return can still read.
+    ///
+    /// Waits while something is in the way of the alert. In a sheet the person can be correcting the address, and an
+    /// alert that is up has its own message and heading.
+    private func tellHeldBackFailures() {
+        guard departuresAnswered == foregroundGate.departures, lastErrorMessage == nil, !isModalInTheWay else { return }
+        let due = heldBackFailures.filter { activeReads[$0.key] == nil }
+        guard !due.isEmpty else { return }
+        heldBackFailures = heldBackFailures.filter { due[$0.key] == nil }
+        lastErrorMessage = due.values.sorted().joined(separator: "\n")
+    }
+
+    /// Whether a read is under way that a return can rely on. An OPDS read goes on after an absence, but a Taiyaku read
+    /// from before one has probably lost its connection.
+    private func hasReliableRead(of source: Source) -> Bool {
+        source.kind == .opds
+            ? activeOPDSRefreshes[source.id] != nil
+            : activeReads[source.id]?.contains(foregroundGate.departures) == true
+    }
+
+    /// Not in `activeRefreshAll`, because whoever asks for all sources meanwhile joins that, and would wait for these
+    /// before the others are read.
+    private func refreshSeparately(_ sources: [Source], now: Date) async {
+        guard !sources.isEmpty else { return }
+        beginRefresh()
+        defer {
+            endRefresh()
+            bumpCoverRefreshToken()
+        }
+        let departures = foregroundGate.departures
+        guard await refreshTogether(sources, timestamp: now).succeededCount > 0 else { return }
+        noteRefresh(at: refreshDate(startedAt: now, departures: departures))
+    }
+
+    /// Keeps the later time that another refresh has noted by now. One from the future means that the clock was set back.
+    private func noteRefresh(at date: Date) {
+        if let last = lastAutoRefreshDate, last > date, last <= Date() { return }
+        lastAutoRefreshDate = date
+    }
+
+    /// The time to note for a refresh: when it began, or when the app was last back if it left during the refresh. What
+    /// was read after a long absence would otherwise be due again at once.
+    private func refreshDate(startedAt date: Date, departures: Int) -> Date {
+        foregroundGate.departures == departures ? date : max(date, foregroundGate.lastReturnDate)
+    }
+
+    /// Only the refresh of a return, for tests. The app goes through `handleForegroundActivation`.
+    func refreshOnForegroundIfNeeded(now: Date = Date()) async {
+        foregroundGate.open(at: now)
+        await refreshIfNeeded(now: now)
+    }
+
+    /// Does nothing when the app has left again between the return and the task of its activation: the next return does
+    /// it, also while that activation is still under way. One that waited from here would note the time from before the
+    /// absence.
+    private func refreshIfNeeded(now: Date) async {
+        guard foregroundGate.isOpen else {
+            activeForegroundActivation?.skippedRefresh = true
+            return
+        }
+        guard sources.contains(where: { $0.kind != .local }) else { return }
+        let departures = foregroundGate.departures
+        if isCoolingDown(at: now, since: lastAutoRefreshDate) {
+            async let directions: Void = syncReadingDirections()
+            async let firstReads: Void = refreshUnfinishedFirstReads(now: now)
+            await refreshInterruptedSources(startedAt: now, departures: departures)
+            // That can have joined a refresh of all, which reads no source twice.
+            await refreshInterruptedSources(startedAt: now, departures: departures)
+            _ = await (directions, firstReads)
+        } else {
+            // The refresh below joins this one, which can have read the Taiyaku sources before the app left.
+            let earlier = activeRefreshAll
+            async let taiyakuRefresh: Void = refreshTaiyakuSources(beside: earlier, now: now)
+            await refreshAllSources(reportErrors: false, timestamp: now)
+            await refreshInterruptedSources(startedAt: now, departures: departures)
+            await taiyakuRefresh
+        }
+    }
+
+    /// Does the refreshes again that could not be saved while the app was away, because they said nothing.
+    private func refreshInterruptedSources(startedAt date: Date, departures: Int) async {
+        guard foregroundGate.isOpen, !interruptedOPDSRefreshes.isEmpty else { return }
+        let timestamp = refreshDate(startedAt: date, departures: departures)
+        await refreshAllSources(reportErrors: false, timestamp: timestamp, onlyInterrupted: true)
     }
 
     /// Call when the app leaves the foreground, where the system soon suspends it and drops its connections.
     public func didEnterBackground() {
-        isInForeground = false
-        backgroundEntryCount += 1
+        foregroundGate.close()
         downloadManager.handleDidEnterBackground()
     }
 
@@ -2938,26 +3179,31 @@ public final class AppEnvironment {
         if reportErrors {
             opdsRefreshesAskedFor.formUnion(sources.filter { $0.kind == .opds }.map(\.id))
         }
-        let task: Task<Void, Never>
-        if let existing = activeRefreshAllTask {
+        let refresh: ActiveRefresh
+        if let existing = activeRefreshAll {
             if reportErrors {
                 shouldReportActiveRefreshAllErrors = true
             }
-            task = existing
+            refresh = existing
         } else {
             shouldReportActiveRefreshAllErrors = reportErrors
-            let newTask = Task { @MainActor [weak self] in
+            let task = Task { @MainActor [weak self] in
                 guard let self else { return }
                 defer {
-                    self.activeRefreshAllTask = nil
+                    self.activeRefreshAll = nil
                     self.shouldReportActiveRefreshAllErrors = false
+                    // Someone can have asked since for a source that the run had already read, or that was added after
+                    // it began. The run does not read it for them, and it would count as asked for in its next refresh.
+                    self.opdsRefreshesAskedFor.formIntersection(
+                        Set(self.activeOPDSRefreshes.keys).union(self.interruptedOPDSRefreshes)
+                    )
                 }
                 await self.runRefreshAllSources(timestamp: timestamp, onlyInterrupted: onlyInterrupted)
             }
-            activeRefreshAllTask = newTask
-            task = newTask
+            refresh = ActiveRefresh(task: task, startDate: timestamp, departures: foregroundGate.departures)
+            activeRefreshAll = refresh
         }
-        await task.value
+        await refresh.task.value
     }
 
     private func runRefreshAllSources(timestamp: Date, onlyInterrupted: Bool) async {
@@ -2973,38 +3219,36 @@ public final class AppEnvironment {
             return
         }
 
+        let departures = foregroundGate.departures
         var firstError: String?
         var succeededCount = 0
 
+        // By itself the run leaves out a source that is being read, which would hold up whoever joins it. That holds
+        // when the read has ended, too. The time of the run can be from before an absence, so what it reads again now
+        // would be noted too early and be due again at once. The pass for the interrupted sources notes a later one.
+        var readElsewhere: Set<String> = []
+        if !onlyInterrupted { noteChoiceOfReturn() }
+
         // A person can ask for a refresh while one runs by itself, and then also wants the sources it left out.
         while true {
+            if !onlyInterrupted {
+                readElsewhere.formUnion(waitingSources.filter { hasReliableRead(of: $0) }.map(\.id))
+            }
             let dueSources = waitingSources.filter { source in
                 shouldReportActiveRefreshAllErrors
-                    || isDueForRefresh(source, at: timestamp, onlyInterrupted: onlyInterrupted)
+                    || !readElsewhere.contains(source.id)
+                    && isDueForRefresh(source, at: timestamp, onlyInterrupted: onlyInterrupted)
             }
             guard !dueSources.isEmpty else { break }
             waitingSources.removeAll { dueSources.contains($0) }
 
-            await withTaskGroup(of: (Bool, String?).self) { group in
-                for source in dueSources {
-                    group.addTask {
-                        await self.refreshSingleSourceForGroup(source, timestamp: timestamp)
-                    }
-                }
-
-                for await (succeeded, errorMessage) in group {
-                    if succeeded {
-                        succeededCount += 1
-                        reloadFromStore()
-                    } else if let errorMessage, firstError == nil {
-                        firstError = errorMessage
-                    }
-                }
-            }
+            let result = await refreshTogether(dueSources, timestamp: timestamp)
+            succeededCount += result.succeededCount
+            firstError = firstError ?? result.firstError
         }
 
         if succeededCount > 0 {
-            lastAutoRefreshDate = timestamp
+            noteRefresh(at: refreshDate(startedAt: timestamp, departures: departures))
         }
         if shouldReportActiveRefreshAllErrors, let firstError {
             lastErrorMessage = firstError
@@ -3018,9 +3262,70 @@ public final class AppEnvironment {
         return source.kind != .opds || opdsRefreshRecords[source.id]?.isDue(at: now) ?? true
     }
 
-    private func refreshSingleSourceForGroup(_ source: Source, timestamp: Date) async -> (Bool, String?) {
+    private func refreshTogether(
+        _ sources: [Source], timestamp: Date
+    ) async -> (succeededCount: Int, firstError: String?) {
+        var firstError: String?
+        var succeededCount = 0
+        // They count as being read from here on, though a refresh can first wait for one from before an absence. A
+        // message held back would otherwise be told between the two.
+        let reads = sources.map(beginRead(of:))
+        await withTaskGroup(of: (Bool, String?).self) { group in
+            for (source, read) in zip(sources, reads) {
+                group.addTask {
+                    await self.refreshSingleSourceForGroup(source, read: read, timestamp: timestamp)
+                }
+            }
+
+            for await (succeeded, errorMessage) in group {
+                if succeeded {
+                    succeededCount += 1
+                } else if let errorMessage, firstError == nil {
+                    firstError = errorMessage
+                }
+            }
+        }
+        return (succeededCount, firstError)
+    }
+
+    private func refreshSingleSourceForGroup(
+        _ source: Source, read: ActiveRead, timestamp: Date
+    ) async -> (Bool, String?) {
+        // Not left to the group, which would do it only after the screens have heard of the new series.
+        defer { endRead(read) }
+        guard source.kind == .taiyaku else { return await tryToRefresh(source, timestamp: timestamp) }
+        // A return can ask for one whose refresh from before the absence is still under way.
+        if let earlier = activeTaiyakuRefreshes[source.id] {
+            let isReliable = earlier.departures == foregroundGate.departuresInFront
+            let result = await earlier.task.value
+            // There is no message when it was saved, nor when an edit or a deletion overtook it, nor when it got its
+            // answer after a later read. If it lost its connection beside a later read, the source is read once more
+            // than needed.
+            guard !isReliable, result.1 != nil else { return result }
+            // Whoever began it clears it too, but nothing says that they wake first, and it would be taken for the next
+            // one here. Another who waited can have begun that already.
+            if activeTaiyakuRefreshes[source.id]?.task == earlier.task {
+                activeTaiyakuRefreshes[source.id] = nil
+            }
+        }
+        let refresh = activeTaiyakuRefreshes[source.id] ?? ActiveTaiyakuRefresh(
+            task: Task { await self.tryToRefresh(source, timestamp: timestamp) },
+            departures: foregroundGate.departuresInFront
+        )
+        activeTaiyakuRefreshes[source.id] = refresh
+        defer {
+            if activeTaiyakuRefreshes[source.id]?.task == refresh.task {
+                activeTaiyakuRefreshes[source.id] = nil
+            }
+        }
+        return await refresh.task.value
+    }
+
+    private func tryToRefresh(_ source: Source, timestamp: Date) async -> (Bool, String?) {
         do {
             try await refreshSourceInternal(source, timestamp: timestamp)
+            // At once, because the screens now draw the source as one that has been read, and would call it empty.
+            reloadFromStore()
             return (true, nil)
         } catch {
             if Self.isCancellationError(error) || source.kind == .opds {
@@ -3202,22 +3507,51 @@ public final class AppEnvironment {
     /// Refreshes a single source and surfaces any sync failure: an OPDS source's in `refreshNotices`,
     /// any other on `lastErrorMessage`.
     public func refreshSourceReportingError(_ source: Source) async {
+        let departures = foregroundGate.departuresInFront
+        // A source without series gets the marker as its read begins.
+        let hadMarker = unfinishedFirstReads.contains(source.id)
+            || (try? catalogStore.hasSeries(sourceID: source.id)) == false
         do {
             try await refreshSource(source)
         } catch {
             guard !Self.isCancellationError(error), source.kind != .opds else { return }
-            lastErrorMessage = "\(source.name): \(error.localizedDescription)"
+            let message = "\(source.name): \(error.localizedDescription)"
+            let hasMarker = unfinishedFirstReads.contains(source.id)
+            guard hadMarker || hasMarker, foregroundGate.departures != departures, OPDSCrawlGaps.isLostConnection(error)
+            else {
+                heldBackFailures[source.id] = nil
+                lastErrorMessage = message
+                return
+            }
+            // The return can still read a source with the marker, and has taken the marker away if it did that first.
+            if hasMarker {
+                heldBackFailures[source.id] = message
+                tellHeldBackFailures()
+            }
         }
     }
 
-    /// What the person should know about the OPDS sources in `scope`, and has not closed.
-    public func refreshNotices(for scope: LibraryScope) -> [SourceRefreshNotice] {
+    /// Whether the catalog of a source is being read, whoever asked for that. A refresh that waits for the app counts.
+    public func isRefreshing(_ source: Source) -> Bool {
+        sourceIDsBeingRead.contains(source.id)
+    }
+
+    public func sourcesBeingRead(in scope: LibraryScope) -> [Source] {
+        sources(in: scope).filter(isRefreshing)
+    }
+
+    private func sources(in scope: LibraryScope) -> [Source] {
         sources.filter { source in
             switch scope {
             case .all: true
             case .taiyakuLibrary(let sourceID, _), .opdsLibrary(let sourceID, _), .source(let sourceID): source.id == sourceID
             }
-        }.compactMap { source in
+        }
+    }
+
+    /// What the person should know about the OPDS sources in `scope`, and has not closed.
+    public func refreshNotices(for scope: LibraryScope) -> [SourceRefreshNotice] {
+        sources(in: scope).compactMap { source in
             opdsRefreshRecords[source.id]?.isNotice == true ? refreshProblem(of: source) : nil
         }
     }
@@ -3231,6 +3565,65 @@ public final class AppEnvironment {
         opdsRefreshRecords[sourceID]?.close()
     }
 
+    /// Taken as a connection test begins, for `noteResult`.
+    func connectionTestMark(of source: Source) -> Int {
+        readsAndEdits[source.id, default: 0]
+    }
+
+    /// Puts what came of a refresh or connection test into the row of its source. `mark` is that of a connection test.
+    func noteResult(_ result: SourceResult?, of source: Source, testedSince mark: Int? = nil) {
+        // Another read is still under way, and it can change what is true of the source.
+        guard !isRefreshing(source) else { return }
+        // A read that overtook a test knows more, and a test from before an edit can have asked another address.
+        guard mark == nil || mark == connectionTestMark(of: source) else { return }
+        if let result {
+            sourceResults[source.id] = result
+        } else {
+            dropResult(of: source.id)
+        }
+    }
+
+    private func dropResult(of sourceID: String) {
+        // Looked up first, so that the screens do not hear of a change where there is none.
+        if sourceResults[sourceID] != nil {
+            sourceResults[sourceID] = nil
+        }
+    }
+
+    /// What `endRead` needs to take the number of a read out of `activeReads`.
+    private struct ActiveRead {
+        let sourceID: String
+        let revision: Int?
+        let departures: Int?
+    }
+
+    /// Every read needs its `endRead`, however it ends.
+    private func beginRead(of source: Source) -> ActiveRead {
+        let read = ActiveRead(
+            sourceID: source.id,
+            revision: sourceRevision(for: source.id),
+            departures: foregroundGate.departuresInFront
+        )
+        activeReads[source.id, default: []].append(read.departures)
+        readsAndEdits[source.id, default: 0] += 1
+        dropResult(of: source.id)
+        return read
+    }
+
+    private func endRead(_ read: ActiveRead) {
+        // After an edit the numbers are those of later reads.
+        guard sourceRevision(for: read.sourceID) == read.revision,
+              let index = activeReads[read.sourceID]?.firstIndex(of: read.departures)
+        else {
+            return
+        }
+        activeReads[read.sourceID]?.remove(at: index)
+        if activeReads[read.sourceID]?.isEmpty == true {
+            activeReads[read.sourceID] = nil
+            tellHeldBackFailures()
+        }
+    }
+
     /// Throws `CancellationError` when the source is edited or deleted meanwhile, whatever else went wrong.
     private func refreshSourceInternal(_ source: Source, timestamp: Date) async throws {
         // The caller may hold the source as it was before an edit, with an address that the stored
@@ -3238,11 +3631,21 @@ public final class AppEnvironment {
         guard let source = try catalogStore.fetchSources().first(where: { $0.id == source.id }) else {
             throw CancellationError()
         }
-        let revision = sourceRevision(for: source.id)
+        // Not only a new one: an earlier version of the app noted nothing here, and a server that had no books can have
+        // some now.
+        if source.kind != .local, try !catalogStore.hasSeries(sourceID: source.id) {
+            unfinishedFirstReads.insert(source.id)
+        }
+        let read = beginRead(of: source)
+        defer { endRead(read) }
         do {
-            try await fetchAndStoreCatalog(of: source, revision: revision, timestamp: timestamp)
+            try await fetchAndStoreCatalog(of: source, revision: read.revision, timestamp: timestamp)
+            // After an edit the marker belongs to the read that follows it.
+            try checkUnchanged(source, since: read.revision)
+            unfinishedFirstReads.remove(source.id)
+            heldBackFailures[source.id] = nil
         } catch {
-            try checkUnchanged(source, since: revision)
+            try checkUnchanged(source, since: read.revision)
             throw error
         }
     }
@@ -3351,6 +3754,11 @@ public final class AppEnvironment {
             defer {
                 if activeOPDSRefreshes[source.id] == refresh {
                     activeOPDSRefreshes[source.id] = nil
+                    // Someone can have asked between the end of the crawl and here. A refresh that is to be done again
+                    // still has whoever asked waiting.
+                    if !interruptedOPDSRefreshes.contains(source.id) {
+                        opdsRefreshesAskedFor.remove(source.id)
+                    }
                 }
             }
             try await refresh.value
@@ -3384,20 +3792,25 @@ public final class AppEnvironment {
     }
 
     /// Runs in the source's entry of `activeOPDSRefreshes`, which is cancelled when the source changes.
-    /// A refresh that went wrong because the app was suspended counts as cancelled too.
+    /// A refresh whose save failed counts as cancelled too, if the save began while the app was away or the app left
+    /// during it.
     private func crawlAndStoreCatalog(of source: Source, timestamp: Date) async throws {
-        let backgroundEntries = backgroundEntryCount
+        let departures = foregroundGate.departures
         var feedCount: Int?
+        /// How often the app had left when the save began, or `nil` when it was away then.
+        var departuresAtSave: Int?
         do {
             guard let baseURL = source.baseURL else { throw AppEnvironmentError.invalidURL }
             var index = try await makeOPDSAdapter().buildLibraryIndex(
                 rootURL: baseURL,
                 sourceID: source.id,
-                authHeader: authHeader(for: source)
+                authHeader: authHeader(for: source),
+                awaitForeground: { [foregroundGate] in try await foregroundGate.wait() }
             )
             feedCount = index.feedCount
-            if index.isComplete, index.volumes.isEmpty {
-                index.gaps.foundNothing = try !catalogStore.fetchSeries(sourceID: source.id, includeEPUBOnly: true).isEmpty
+            departuresAtSave = foregroundGate.departuresInFront
+            if index.gaps.hidesNothing, index.volumes.isEmpty {
+                index.gaps.foundNothing = try catalogStore.hasSeries(sourceID: source.id)
             }
             // The source may be gone by now, and its addresses with it.
             try Task.checkCancellation()
@@ -3457,27 +3870,21 @@ public final class AppEnvironment {
                 )
             }
             try refreshSavedDownloadDirectionContexts(for: source)
-            // Any other gap would be there again the next time.
-            if index.gaps.lostConnection, backgroundEntryCount != backgroundEntries {
-                opdsRefreshRecords[source.id] = record
-                interruptedOPDSRefreshes.insert(source.id)
-                reloadFromStore()
-                throw CancellationError()
-            }
             let wasAskedFor = opdsRefreshesAskedFor.remove(source.id) != nil
-            record.note(index, startedAt: timestamp, wasAskedFor: wasAskedFor)
+            let date = refreshDate(startedAt: timestamp, departures: departures)
+            record.note(index, startedAt: date, wasAskedFor: wasAskedFor)
             opdsRefreshRecords[source.id] = record
             interruptedOPDSRefreshes.remove(source.id)
         } catch {
             guard !Self.isCancellationError(error), !Task.isCancelled else { throw CancellationError() }
-            let wasCrawled = feedCount != nil
-            if backgroundEntryCount != backgroundEntries, wasCrawled || OPDSCrawlGaps.isLostConnection(error) {
+            if feedCount != nil, foregroundGate.departures != departuresAtSave {
                 interruptedOPDSRefreshes.insert(source.id)
                 throw CancellationError()
             }
             let wasAskedFor = opdsRefreshesAskedFor.remove(source.id) != nil
+            let date = refreshDate(startedAt: timestamp, departures: departures)
             opdsRefreshRecords[source.id, default: OPDSRefreshRecord()]
-                .note(error, feedCount: feedCount, startedAt: timestamp, wasAskedFor: wasAskedFor)
+                .note(error, feedCount: feedCount, startedAt: date, wasAskedFor: wasAskedFor)
             interruptedOPDSRefreshes.remove(source.id)
             throw error
         }
@@ -4973,6 +5380,8 @@ public final class AppEnvironment {
                 flushPendingMarks: false
             )
         } else {
+            let read = beginRead(of: source)
+            defer { endRead(read) }
             try? await fetchAndStoreCatalog(
                 of: source,
                 revision: revision,
@@ -5020,8 +5429,10 @@ public final class AppEnvironment {
 
     private func syncPendingProgressForSource(id sourceID: String) async {
         while let existing = activePendingProgressSyncTasks[sourceID] {
+            // One from before an absence has probably lost its connection. The next one sends only what is still left.
+            let isReliable = existing.departures == foregroundGate.departuresInFront
             await existing.task.value
-            if existing.revision == sourceRevision(for: sourceID) {
+            if isReliable, existing.revision == sourceRevision(for: sourceID) {
                 return
             }
         }
@@ -5030,7 +5441,9 @@ public final class AppEnvironment {
             defer { self?.activePendingProgressSyncTasks.removeValue(forKey: sourceID) }
             await self?.runPendingProgressSync(forSourceID: sourceID)
         }
-        activePendingProgressSyncTasks[sourceID] = ActivePendingSync(revision: revision, task: task)
+        activePendingProgressSyncTasks[sourceID] = ActivePendingSync(
+            revision: revision, departures: foregroundGate.departuresInFront, task: task
+        )
         await task.value
     }
 

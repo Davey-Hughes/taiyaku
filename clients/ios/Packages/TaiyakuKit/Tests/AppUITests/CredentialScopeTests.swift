@@ -76,6 +76,7 @@ struct CredentialScopeTests {
             epubCacheDirectory: directory.appendingPathComponent("EPUB", isDirectory: true),
             userDefaults: defaults.defaults
         )
+        environment.opdsCrawlPatience = .withoutPauses
         let saved = try await environment.saveSource(
             kind: kind,
             name: "Source",
@@ -356,7 +357,7 @@ struct CredentialScopeTests {
     }
 
     /// Another port of the source's host gets a second try like the source itself, but no sign-in.
-    @Test("Every request of a refresh carries the sign-in to the source's server, a second try too, and none does elsewhere",
+    @Test("Every request of a refresh carries the sign-in to the source's server, each further try too, and none does elsewhere",
           arguments: ["127.0.0.1", "localhost"])
     @MainActor
     func signInDuringARefresh(linkedHost: String) async throws {
@@ -366,18 +367,27 @@ struct CredentialScopeTests {
                 : (503, ["Retry-After": "0"], Data())
         }
         let partner = other.url("/partner", host: linkedHost).absoluteString
-        let tries = AppUITestBox(0)
+        let tries = AppUITestBox<[String: Int]>([:])
         let source = try makeSourceServer { request in
+            var number = 0
+            tries.modify {
+                $0[request.path, default: 0] += 1
+                number = $0[request.path, default: 0]
+            }
             switch request.path {
-            case "/busy" where tries.get() < 2:
-                tries.set(tries.get() + 1)
+            case "/busy" where number < 3:
                 return (503, ["Retry-After": "1"], Data())
-            case "/busy", "/opds/2":
+            // A lost request is sent once more. A list for which that one is lost too is read again after the others.
+            case "/lost" where number < 2, "/late" where number < 3:
+                return RecordingHTTPServer.brokenOff
+            case "/busy", "/lost", "/late", "/opds/2":
                 return (200, Self.feedType, Self.bookFeed)
             default:
                 return (200, Self.feedType, Data("""
                 {"metadata":{"title":"Root"},"links":[{"rel":"next","href":"/opds/2"}],"navigation":[
                   {"href":"/busy","title":"Busy","type":"application/opds+json"},
+                  {"href":"/lost","title":"Lost","type":"application/opds+json"},
+                  {"href":"/late","title":"Late","type":"application/opds+json"},
                   {"href":"\(partner)","title":"Partner","type":"application/opds+json"}]}
                 """.utf8))
             }
@@ -390,7 +400,7 @@ struct CredentialScopeTests {
         defer { AuthenticatedSessionPool.shared.invalidate(authHeader: authorization(for: source.url("/opds"))) }
 
         await environment.refreshSourceReportingError(saved)
-        #expect(source.requests.map(\.path) == ["/opds", "/opds/2", "/busy", "/busy", "/busy"])
+        #expect(tries.get() == ["/opds": 1, "/opds/2": 1, "/busy": 3, "/lost": 2, "/late": 3])
         #expect(source.requests.allSatisfy { $0.headers["authorization"] == Self.header })
         #expect(source.requests.dropFirst().allSatisfy { $0.headers["cookie"] == "SESSION=source" })
         let secondTry = linkedHost == "127.0.0.1" ? ["/partner/2"] : []
@@ -1977,6 +1987,10 @@ private final class RecordingHTTPServer: @unchecked Sendable {
     typealias Reply = (status: Int, headers: [String: String], body: Data)
     typealias Handler = @Sendable (Request) -> Reply
 
+    /// Closes the connection in the middle of the answer. Closed before it, the system would send the request again by
+    /// itself.
+    static let brokenOff: Reply = (200, ["Content-Length": "1"], Data())
+
     let port: UInt16
     private let listener: Int32
     private let lock = NSLock()
@@ -2092,8 +2106,9 @@ private final class RecordingHTTPServer: @unchecked Sendable {
     }
 
     private static func send(_ reply: Reply, to client: Int32) {
-        var head = "HTTP/1.1 \(reply.status) Reply\r\nContent-Length: \(reply.body.count)\r\nConnection: close\r\n"
-        for (name, value) in reply.headers {
+        var head = "HTTP/1.1 \(reply.status) Reply\r\nConnection: close\r\n"
+        let length = ["Content-Length": String(reply.body.count)]
+        for (name, value) in reply.headers.merging(length, uniquingKeysWith: { own, _ in own }) {
             head += "\(name): \(value)\r\n"
         }
         let payload = Data((head + "\r\n").utf8) + reply.body

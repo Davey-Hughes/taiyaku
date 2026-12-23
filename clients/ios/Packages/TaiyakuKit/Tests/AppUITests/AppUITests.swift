@@ -814,6 +814,7 @@ struct AppUITests {
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(database: db, userDefaults: defaults, urlSession: session)
+        env.opdsCrawlPatience = .withoutPauses
         let opdsSource = Source(id: "opds-1", kind: .opds, name: "Komga", baseURL: URL(string: "https://\(host)/opds")!)
         try env.catalogStore.upsertSources([opdsSource])
         env.reloadFromStore()
@@ -6859,6 +6860,110 @@ struct AppUITests {
             canRefreshScope: true
         )
         #expect(hiddenChipsEmptyScope == .emptyScope(isAllLibraries: false, canRefresh: true))
+
+        let readingOne = emptyAll.whileReading(["Stump"])
+        #expect(readingOne == .readingSources(names: ["Stump"]))
+        #expect(readingOne.title == "Reading “Stump”")
+        #expect(readingOne.systemImage == "book.closed")
+        #expect(readingOne.message == "Its series appear here once the whole catalog is read.")
+        #expect(!readingOne.showsClearFiltersAction)
+
+        let readingTwo = emptyScoped.whileReading(["Komga", "Stump"])
+        #expect(readingTwo.title == "Reading “Komga” and “Stump”")
+        #expect(readingTwo.message == "Their series appear here once each catalog is read.")
+
+        #expect(emptyAll.whileReading([]) == emptyAll)
+        // The person can change a search or a filter that finds nothing, also while a source is read.
+        let otherStates: [LibraryEmptyState] = [
+            activeSearch, .searchUnavailable(query: "Kokoro"), .searchNeedsRefresh,
+            activeMediaFilter, .statusFilterNoMatches,
+        ]
+        for state in otherStates {
+            #expect(state.whileReading(["Stump"]) == state)
+        }
+
+        #expect(readingOne.announcement(after: emptyAll) == "Reading “Stump”")
+        #expect(emptyAll.announcement(after: readingOne) == "No Items Yet")
+        #expect(readingTwo.announcement(after: readingOne) == nil)
+        #expect(emptyAll.announcement(after: activeSearch) == nil)
+    }
+
+    @Test("The row of a source says when it was synced as its reader writes a time, with the day unless that is today")
+    func testSourceResultText() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try #require(TimeZone(identifier: "Asia/Tokyo"))
+        func date(day: Int, hour: Int, minute: Int) throws -> Date {
+            try #require(calendar.date(from: DateComponents(year: 2026, month: 12, day: day, hour: hour, minute: minute)))
+        }
+        func text(at hour: Int, _ minute: Int, now: Date, _ locale: Locale) throws -> String {
+            try SourceResult.synced(date(day: 22, hour: hour, minute: minute))
+                .text(now: now, calendar: calendar, locale: locale)
+                .replacingOccurrences(of: "\u{202F}", with: " ")
+        }
+        let (british, american) = (Locale(identifier: "en_GB"), Locale(identifier: "en_US"))
+        var components = Locale.Components(locale: american)
+        components.hourCycle = .zeroToTwentyThree
+        let americanWith24Hours = Locale(components: components)
+
+        // The day begins in this time zone while it is still the day before in Greenwich.
+        let today = try date(day: 22, hour: 23, minute: 59)
+        #expect(try text(at: 14, 5, now: today, british) == "Synced at 14:05")
+        #expect(try text(at: 0, 0, now: today, british) == "Synced at 00:00")
+        #expect(try text(at: 14, 5, now: today, american) == "Synced at 2:05 PM")
+        #expect(try text(at: 14, 5, now: today, americanWith24Hours) == "Synced at 14:05")
+
+        // Less than a day later, and on the same day of another month.
+        let tomorrow = try date(day: 23, hour: 0, minute: 0)
+        let nextMonth = try #require(calendar.date(byAdding: .month, value: 1, to: today))
+        for later in [tomorrow, nextMonth] {
+            #expect(try text(at: 14, 5, now: later, british) == "Synced on 22 Dec at 14:05")
+            #expect(try text(at: 14, 5, now: later, american) == "Synced on Dec 22 at 2:05 PM")
+        }
+
+        let message = SourceResult.message("Connected")
+        #expect(message.text(now: today, calendar: calendar, locale: british) == "Connected")
+    }
+
+    @Test("The row of a source says that it is read, or else that its connection is tested, or else what came of both")
+    func testSourceRowStates() {
+        let source = Source(id: "stump", kind: .opds, name: "Stump", baseURL: nil)
+        func state(isBeingRead: Bool, isTested: Bool) -> SourceRowState {
+            SourceRowState(
+                source: source,
+                isBeingRead: isBeingRead,
+                isTested: isTested,
+                result: "Synced at 14:05",
+                problem: SourceRefreshNotice(source: source, problem: .init(kind: .failed, reason: "It gave no answer."))
+            )
+        }
+
+        for isTested in [false, true] {
+            let beingRead = state(isBeingRead: true, isTested: isTested)
+            #expect(beingRead.text == "Stump: reading the catalog")
+            #expect(beingRead.problem == nil)
+            #expect(beingRead.showsSpinner)
+            #expect(beingRead.spinnerLabel == nil)
+        }
+
+        let tested = state(isBeingRead: false, isTested: true)
+        #expect(tested.text == nil)
+        #expect(tested.problem == nil)
+        #expect(tested.showsSpinner)
+        #expect(tested.spinnerLabel == "Testing the connection to Stump")
+
+        let idle = state(isBeingRead: false, isTested: false)
+        #expect(idle.text == "Synced at 14:05")
+        #expect(
+            idle.problem
+                == "“Stump” could not be refreshed. The library shown may be out of date. It gave no answer."
+        )
+        #expect(!idle.showsSpinner)
+        #expect(idle.spinnerLabel == nil)
+
+        let new = SourceRowState(source: source, isBeingRead: false, isTested: false, result: nil, problem: nil)
+        #expect(new == .idle(result: nil, problem: nil))
+        #expect(new.text == nil)
+        #expect(new.problem == nil)
     }
 
     @Test("Media filter chips stay hidden whenever any scoped series is unhydrated")
