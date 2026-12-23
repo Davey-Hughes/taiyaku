@@ -11,6 +11,7 @@ import { ABOUT } from './support/about'
 import { settleUntil } from './support/async'
 import { byHand, clickAt, pointAt, until } from './support/byHand'
 import { inProgress, seriesCard } from './support/continueRow'
+import { DOCUMENT_BAR_LIES_OVER, LIES_OVER } from './support/gutter'
 import { homePage } from './support/homePage'
 import { afterMotion } from './support/motion'
 import { mouse } from './support/mouse'
@@ -327,9 +328,10 @@ describe('the Continue row’s panel run past the end of a short home page (O417
     }
   }
 
-  it.each([1280, 390] as const)(
+  it.for([1280, 390] as const)(
     'moves no card and no grid tile as a panel runs past the end of a home page that did not scroll, and leaves as much room under the panel as under the last row, at %i px',
-    async (width) => {
+    async (width, { skip }) => {
+      skip(width === 390 && DOCUMENT_BAR_LIES_OVER, LIES_OVER)
       onTestFinished(pointerRulesAs('mouse'))
       const { host, main, cards, tiles } = await shortPage(
         width,

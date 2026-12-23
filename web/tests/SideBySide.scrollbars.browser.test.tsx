@@ -14,6 +14,7 @@ import {
 import * as rules from '../src/rules'
 import * as splitApi from '../src/splitEditions'
 import { withoutAct } from './support/act'
+import { DOCUMENT_BAR_LIES_OVER, LIES_OVER } from './support/gutter'
 import {
   accounts,
   answerPairs,
@@ -250,7 +251,10 @@ async function watch(split: HTMLElement, ms: number) {
 describe('within a scrollbar’s width above the breakpoint, the layout holds', () => {
   for (const { scroller, rootFont, from } of SCROLLERS) {
     for (const { opens, from: list, entry, height } of PAIRS) {
-      it(`draws ${opens} the same way for a second, with ${list} taller than the window and the page shorter, ${scroller} scrolling`, async () => {
+      it(`draws ${opens} the same way for a second, with ${list} taller than the window and the page shorter, ${scroller} scrolling`, async ({
+        skip,
+      }) => {
+        skip(scroller !== 'main' && DOCUMENT_BAR_LIES_OVER, LIES_OVER)
         document.documentElement.style.fontSize = rootFont
         onTestFinished(() => {
           document.documentElement.style.fontSize = ''
@@ -317,9 +321,10 @@ const SCREENS = [
 describe('every Configuration screen keeps the gutter the pair keeps', () => {
   // `main` scrolls at 1920, and the document at 390 (`shell.css`).
   for (const width of [1920, 390]) {
-    it.each(SCREENS)(
+    it.for(SCREENS)(
       `ends the tabs’ underline a scrollbar’s width short of the window’s edge on %s at ${width} px`,
-      async (entry) => {
+      async (entry, { skip }) => {
+        skip(width === 390 && DOCUMENT_BAR_LIES_OVER, LIES_OVER)
         const host = await configAt(width, 1200, entry)
         const bar = scrollbarWidth()
         expect(bar).toBeGreaterThan(0)

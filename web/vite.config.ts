@@ -29,6 +29,12 @@ const wasmPkgDir = fileURLToPath(new URL('../crates/taiyaku-wasm/pkg', import.me
 const licenceFile = fileURLToPath(new URL('../LICENSE', import.meta.url))
 const licenceAllow = [licenceFile, `${licenceFile}?raw`]
 
+// Headless Chromium on Linux rounds every glyph's width to a whole pixel.
+// macOS, phones and any screen of a higher density draw them at their real
+// widths, so a box sized to fit its words here could wrap there. With this
+// flag Linux draws the widths macOS does.
+const REAL_TEXT_WIDTHS = ['--font-render-hinting=none']
+
 // The browser tests that need a scrollbar to take its width: see the
 // `browser` project's `instances`.
 const SHOWN_SCROLLBARS = 'tests/**/*.scrollbars.browser.test.tsx'
@@ -162,6 +168,7 @@ export default defineConfig(({ isSsrBuild }) => ({
             instances: [
               {
                 browser: 'chromium',
+                provider: playwright({ launchOptions: { args: REAL_TEXT_WIDTHS } }),
                 // An instance's `exclude` replaces the project's rather than
                 // adding to it, so Vitest's own defaults are named again.
                 exclude: [...defaultExclude, SHOWN_SCROLLBARS],
@@ -171,7 +178,10 @@ export default defineConfig(({ isSsrBuild }) => ({
                 name: 'browser (chromium, scrollbars shown)',
                 include: [SHOWN_SCROLLBARS],
                 provider: playwright({
-                  launchOptions: { ignoreDefaultArgs: ['--hide-scrollbars'] },
+                  launchOptions: {
+                    args: REAL_TEXT_WIDTHS,
+                    ignoreDefaultArgs: ['--hide-scrollbars'],
+                  },
                 }),
               },
               // The two-page, lazy-figure and flow files alone run in WebKit

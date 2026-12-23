@@ -1166,6 +1166,9 @@ describe('a mouse dragging the rail', () => {
       await act(async () => {
         await moveTo(x, y)
         await press()
+        // On macOS a press on selected text starts a drag only once it has
+        // been held a moment.
+        await new Promise((resolve) => setTimeout(resolve, 200))
         await along(x, y, 0, 120)
         await release()
         await twoFrames()

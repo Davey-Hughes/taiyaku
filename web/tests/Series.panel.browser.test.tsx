@@ -21,6 +21,7 @@ import {
   scriptedIn,
 } from './support/motion'
 import { mouse } from './support/mouse'
+import { TO_TEXT_END } from './support/platform'
 import { areaOf, overlapOf, pointerRulesAs } from './support/pointer'
 import { seriesPage } from './support/seriesPage'
 
@@ -892,7 +893,7 @@ describe('closing a volume’s panel (O283)', () => {
     const field = panel.querySelector<HTMLTextAreaElement>("[name='title']")
     if (field === null) throw new Error('no Title field')
     await real(() => userEvent.click(field))
-    await real(() => userEvent.keyboard('{Control>}{End}{/Control} (2)'))
+    await real(() => userEvent.keyboard(`${TO_TEXT_END} (2)`))
     expect(field.value).toBe(TYPED)
     return { host, tiles, field }
   }
@@ -1341,7 +1342,7 @@ describe('a stamp plan drawn in a volume’s panel (O274)', () => {
       ".metadata-editor [name='title']",
     ) as HTMLElement
     await real(() => userEvent.click(field))
-    await real(() => userEvent.keyboard('{Control>}{End}{/Control} (2){Enter}'))
+    await real(() => userEvent.keyboard(`${TO_TEXT_END} (2){Enter}`))
     await settleUntil(
       'the unwritten reason',
       () => panel.querySelector('.unwritten li') !== null,

@@ -1,7 +1,7 @@
 import { act } from 'react'
 import { MemoryRouter } from 'react-router'
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
-import { cdp, page, userEvent } from 'vitest/browser'
+import { page, userEvent } from 'vitest/browser'
 import contract from '../../docs/contracts/library-arrangement.json'
 import { Account } from '../src/Account'
 import type { ArrangementItem, SavedItem } from '../src/arrangement'
@@ -17,6 +17,7 @@ import {
   drawn as pixelsOf,
 } from './support/drawn'
 import { typeInto } from './support/input'
+import { emulateMedia } from './support/media'
 import { mount } from './support/mount'
 import { mouse } from './support/mouse'
 import { coarseRulesOn } from './support/pointer'
@@ -1336,8 +1337,15 @@ describe('a group’s handle in the editor', () => {
       const field = getComputedStyle(copy)
       const pen = document.createElement('canvas').getContext('2d')
       if (pen === null) throw new Error('no canvas')
-      pen.font = `${field.fontStyle} ${field.fontWeight} ${field.fontSize} ${field.fontFamily}`
-      const capital = pen.measureText('H')
+      const face = (size: number) =>
+        `${field.fontStyle} ${field.fontWeight} ${size}px ${field.fontFamily}`
+      const size = px(field.fontSize)
+      pen.font = face(size)
+      const ascent = pen.measureText('H').fontBoundingBoxAscent
+      // Read large, since a canvas gives it to the whole pixel, and which
+      // one it rounds to differs between systems.
+      pen.font = face(100 * size)
+      const capital = pen.measureText('H').actualBoundingBoxAscent / 100
       const words = document.createRange()
       words.selectNodeContents(copy)
       const centred =
@@ -1345,10 +1353,7 @@ describe('a group’s handle in the editor', () => {
           copy.getBoundingClientRect().height) /
         2
       const capitals =
-        words.getClientRects()[0].top +
-        centred +
-        capital.fontBoundingBoxAscent -
-        capital.actualBoundingBoxAscent
+        words.getClientRects()[0].top + centred + ascent - capital
       const over = capitals - inner.top
       const under =
         inner.bottom - handleOf(screen, 'Raw').getBoundingClientRect().bottom
@@ -1432,10 +1437,7 @@ describe('a group’s handle in the editor', () => {
   // Set over the DevTools session, as a system set to forced colours has
   // the browser draw, and cleared after: the setting is the page's.
   it('keeps the grip in a system colour under forced colours, pointed at and focused too', async () => {
-    const force = (value: string) =>
-      cdp().send('Emulation.setEmulatedMedia', {
-        features: [{ name: 'forced-colors', value }],
-      })
+    const force = (value: string) => emulateMedia('forced-colors', value)
     onTestFinished(async () => {
       await force('')
     })

@@ -19,6 +19,7 @@ import { counted, dir, idle } from './support/libraries'
 import { tapWhereOver } from './support/touch'
 import { typeInto } from './support/input'
 import { mount, rerender } from './support/mount'
+import { pickKeys } from './support/platform'
 import { feedJob, serveFeed } from './support/scanFeed'
 import * as usersApi from '../src/users'
 
@@ -854,6 +855,9 @@ const REFUSED = new Error(
   '/api/library/roots/1/move: 409 {"error":"a scan or another library job is running; move the directory once it has finished","volumes":[]}',
 )
 
+// Light novels is the first option after the prompt in Move to.
+const LIGHT_NOVELS = pickKeys('Light novels', '{ArrowDown}')
+
 describe('Move…’s dialog, held controls in a real browser', () => {
   /**
    * Opens Move… with real keys and rehearses a move to Light novels, or to
@@ -868,9 +872,12 @@ describe('Move…’s dialog, held controls in a real browser', () => {
     const dialog = host.querySelector('dialog.move-root') as HTMLDialogElement
     const select = dialog.querySelector('select') as HTMLSelectElement
     expect(document.activeElement).toBe(select)
-    // The select's options are walked with the arrow keys: Light novels is
-    // the first after the prompt, and a new library the last.
-    await keys(to === 'library' ? '{ArrowDown}' : '{ArrowDown}{ArrowDown}')
+    // A new library is the last option.
+    await keys(
+      to === 'library'
+        ? LIGHT_NOVELS
+        : pickKeys('A new library…', '{ArrowDown}{ArrowDown}'),
+    )
     if (to === 'new') {
       await keys('{Tab}Volumes')
     }
@@ -909,7 +916,7 @@ describe('Move…’s dialog, held controls in a real browser', () => {
     await settle(WAIT_DRAWN_AFTER_MS + 100)
     expect(document.activeElement).toBe(select)
     expect(holdOf(select)).toBe('held')
-    await keys('{ArrowDown}')
+    await keys(pickKeys('A new library…', '{ArrowDown}'))
     expect(select.value).toBe('2')
     await keys('{Escape}')
     expect(dialog.matches(':modal')).toBe(true)
@@ -957,7 +964,7 @@ describe('Move…’s dialog, held controls in a real browser', () => {
     vi.mocked(librariesApi.moveCost).mockReturnValue(asked.promise)
     const host = await dirPage()
     await focusFirst(regime(host), called(host, 'Move…'))
-    await keys('{Enter}{ArrowDown}{Tab}')
+    await keys(`{Enter}${LIGHT_NOVELS}{Tab}`)
     const see = host.querySelector(
       'button[name="rehearse"]',
     ) as HTMLButtonElement
@@ -983,7 +990,7 @@ describe('Move…’s dialog, held controls in a real browser', () => {
   it('hands focus to Move to when a read of the list takes away the library chosen while See what this would do has focus', async () => {
     const host = await dirPage()
     await focusFirst(regime(host), called(host, 'Move…'))
-    await keys('{Enter}{ArrowDown}{Tab}')
+    await keys(`{Enter}${LIGHT_NOVELS}{Tab}`)
     const dialog = host.querySelector('dialog.move-root') as HTMLDialogElement
     const select = dialog.querySelector('select') as HTMLSelectElement
     const see = dialog.querySelector(
@@ -1009,7 +1016,7 @@ describe('Move…’s dialog, held controls in a real browser', () => {
   async function askedThen(onward: string) {
     const host = await dirPage()
     await focusFirst(regime(host), called(host, 'Move…'))
-    await keys('{Enter}{ArrowDown}{Tab}{Enter}')
+    await keys(`{Enter}${LIGHT_NOVELS}{Tab}{Enter}`)
     await settle()
     await keys(onward)
     const dialog = host.querySelector('dialog.move-root') as HTMLDialogElement
@@ -1196,21 +1203,21 @@ const account = <T extends Element = HTMLButtonElement>(
 ) => host.querySelector(selector) as T
 
 describe('an account’s page, held controls in a real browser', () => {
-  it('keeps focus on Role, changed with an arrow key, through the write’s drawn wait and a refusal; an arrow key changes nothing while it is held', async () => {
+  it('keeps focus on Role, changed with a key, through the write’s drawn wait and a refusal; a key changes nothing while it is held', async () => {
     const sent = deferred<usersApi.User>()
     vi.mocked(usersApi.patchUser).mockReturnValue(sent.promise)
     const host = await accountPage()
     const role = account<HTMLSelectElement>(host, 'select[name="role"]')
     await focusFirst(summary(host), role)
 
-    await keys('{ArrowDown}')
+    await keys(pickKeys('admin', '{ArrowDown}'))
     expect(vi.mocked(usersApi.patchUser).mock.calls).toEqual([
       [2, { role: 'admin' }],
     ])
     await settle(WAIT_DRAWN_AFTER_MS + 100)
     expect(document.activeElement).toBe(role)
     expect(holdOf(role)).toBe('held')
-    await keys('{ArrowUp}{ArrowDown}')
+    await keys(pickKeys('admin', '{ArrowUp}{ArrowDown}'))
     expect(usersApi.patchUser).toHaveBeenCalledTimes(1)
     expect(role.value).toBe('user')
 

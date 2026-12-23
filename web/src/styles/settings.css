@@ -524,7 +524,7 @@ section:has(.callout[data-over-focus], .linked[data-over-focus])
 .settings-row-control
   :where(input:not([type="checkbox"], [type="radio"]), select, textarea) {
   box-sizing: border-box;
-  width: 16rem;
+  width: var(--settings-field, 16rem);
   max-width: 100%;
   padding: var(--space-1) var(--space-2);
   font-size: var(--text-ui);
@@ -804,13 +804,18 @@ fieldset.settings-group:has(
 
 /* See what this would do, in the row under the fields it rehearses, starts
    where their boxes start: in the controls' column, at least a box's width
-   (`.settings-row-control`'s 16rem, above), while the labels sit beside
-   their controls, and at the row's start once they stack. Its wait's words
-   can be wider than a box; the column then grows on the label's side, so
-   that they keep one line. */
+   (`--settings-field`), while the labels sit beside their controls, and at
+   the row's start once they stack. The boxes here are a little wider than
+   elsewhere, to match its wait's words; where a font draws those wider
+   still, the column grows on the label's side, so that they keep one
+   line. */
+.settings-dialog.move-root {
+  --settings-field: 16.25rem;
+}
+
 .settings-dialog .move-rehearse > .settings-row-control {
   grid-column: -2;
-  min-width: 16rem;
+  min-width: var(--settings-field);
   justify-content: flex-start;
 }
 

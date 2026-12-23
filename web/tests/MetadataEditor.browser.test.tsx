@@ -16,6 +16,7 @@ import { tokenColour } from './support/colour'
 import { holdOf } from './support/held'
 import { lineCount, lineOf, oneLineIn } from './support/lines'
 import { mount, rerender } from './support/mount'
+import { TO_TEXT_END } from './support/platform'
 
 vi.mock('../src/stamp', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/stamp')>()),
@@ -334,7 +335,7 @@ describe('the Title field fits its title (O283)', () => {
     expect(rects(), 'clicked').toEqual(atRest)
 
     await act(async () => {
-      await userEvent.keyboard('{Control>}{End}{/Control}x')
+      await userEvent.keyboard(`${TO_TEXT_END}x`)
     })
     expect(field.value).toBe(typed)
     expect(rects(), 'typed into').toEqual(atRest)
@@ -354,7 +355,7 @@ describe('the Title field fits its title (O283)', () => {
       await userEvent.click(field)
     })
     await act(async () => {
-      await userEvent.keyboard(`{Control>}{End}{/Control}${suffix}`)
+      await userEvent.keyboard(`${TO_TEXT_END}${suffix}`)
     })
     expect(field.value).toBe(`${THREE}${suffix}`)
     expect(linesOf(field).inner - atRest.inner, 'grown by').toBe(atRest.line)
@@ -493,7 +494,7 @@ describe('the Title field’s label, Saved and what follows it (O283)', () => {
       await userEvent.click(field)
     })
     await act(async () => {
-      await userEvent.keyboard(`{Control>}{End}{/Control}${text}{Enter}`)
+      await userEvent.keyboard(`${TO_TEXT_END}${text}{Enter}`)
     })
   }
 
@@ -578,7 +579,7 @@ describe('the Title field’s label, Saved and what follows it (O283)', () => {
       await userEvent.click(field)
     })
     await act(async () => {
-      await userEvent.keyboard('{Control>}{End}{/Control}!')
+      await userEvent.keyboard(`${TO_TEXT_END}!`)
     })
     const before = rects()
     await act(async () => {
