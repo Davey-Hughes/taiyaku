@@ -44,7 +44,7 @@ struct AuthenticatedCoverImageTests {
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let db = try DatabaseManager.inMemory()

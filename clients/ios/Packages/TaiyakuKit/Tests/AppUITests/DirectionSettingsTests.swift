@@ -185,7 +185,7 @@ struct DirectionSettingsTests {
         defer { DirectionSettingsURLProtocol.unregister(host: host) }
 
         let suiteName = "taiyaku.dir.opds-lib.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let db = try DatabaseManager.inMemory()
@@ -259,7 +259,7 @@ struct DirectionSettingsTests {
     @Test("DirectionSettingsSnapshot exposes libraries for 2+-library OPDS sources, flattens 1-library sources, and updates settingsSummary")
     func directionSettingsSnapshotExposesLibrariesOnlyForMultiLibraryOPDSAndUpdatesSummary() async throws {
         let suiteName = "taiyaku.dir.settings-snap.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let db = try DatabaseManager.inMemory()
@@ -327,7 +327,7 @@ struct DirectionSettingsTests {
     @Test("DirectionSettingsSnapshot exposes a single-library OPDS source when it has a saved library override")
     func directionSettingsSnapshotExposesSingleLibraryOPDSWithExistingOverride() async throws {
         let suiteName = "taiyaku.dir.settings-single.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let db = try DatabaseManager.inMemory()
@@ -466,7 +466,7 @@ struct DirectionSettingsTests {
         defer { DirectionSettingsURLProtocol.unregister(host: host) }
 
         let suiteName = "taiyaku.dir.opds-refresh-ctx.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let db = try DatabaseManager.inMemory()

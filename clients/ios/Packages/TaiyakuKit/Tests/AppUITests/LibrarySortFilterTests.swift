@@ -115,8 +115,7 @@ struct LibrarySortFilterTests {
     @Test("AppEnvironment.librarySortOrder persists in UserDefaults across re-initialization")
     func testLibrarySortOrderPersistsInUserDefaults() throws {
         let suiteName = "taiyaku.test.sort.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
 
         let db = try DatabaseManager.inMemory()
         let firstEnv = AppEnvironment(database: db, userDefaults: defaults)
@@ -132,8 +131,7 @@ struct LibrarySortFilterTests {
     @Test("buildSnapshot returns grid-only Taiyaku web-progress series under .inProgress without hydrating volumes")
     func testBuildSnapshotInProgressGridOnlyTaiyakuSeries() async throws {
         let suiteName = "taiyaku.test.snapshot.tyk.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
 
         let db = try DatabaseManager.inMemory()
         let env = AppEnvironment(database: db, userDefaults: defaults)
@@ -202,8 +200,7 @@ struct LibrarySortFilterTests {
     @Test("buildSnapshot .downloaded includes Local Imports, filters Continue Reading to offline items, and yields clearable empty state")
     func testBuildSnapshotDownloadedAndFilteredEmptyState() async throws {
         let suiteName = "taiyaku.test.snapshot.dl.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
 
         let db = try DatabaseManager.inMemory()
         let env = AppEnvironment(database: db, userDefaults: defaults)

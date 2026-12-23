@@ -158,7 +158,7 @@ struct CoverCacheSpeedTests {
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let dlStore = DownloadStore(database: db)
@@ -307,7 +307,8 @@ struct CoverCacheSpeedTests {
             downloadManager: dlManager,
             coverCache: cache,
             localStorageDirectory: tempDir.appendingPathComponent("local", isDirectory: true),
-            epubCacheDirectory: tempDir.appendingPathComponent("epub", isDirectory: true)
+            epubCacheDirectory: tempDir.appendingPathComponent("epub", isDirectory: true),
+            userDefaults: InMemoryUserDefaults(suiteName: "taiyaku.test")
         )
 
         let customCoverURL = URL(string: "https://server.example/api/library/works/demo/cover?v=abc123")!
@@ -506,7 +507,8 @@ struct CoverCacheSpeedTests {
             database: db,
             coverCache: cache,
             localStorageDirectory: tempDir.appendingPathComponent("local", isDirectory: true),
-            epubCacheDirectory: tempDir.appendingPathComponent("epub", isDirectory: true)
+            epubCacheDirectory: tempDir.appendingPathComponent("epub", isDirectory: true),
+            userDefaults: InMemoryUserDefaults(suiteName: "taiyaku.test")
         )
 
         let sourceA = Source(id: "src-a", kind: .taiyaku, name: "A", baseURL: URL(string: "https://a.example")!)
@@ -666,7 +668,7 @@ struct CoverCacheSpeedTests {
         let db = try DatabaseManager.inMemory()
         let coverCache = CoverImageCache(diskDirectory: tempDir.appendingPathComponent("disk", isDirectory: true))
         let suiteName = "taiyaku.cover.scope.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(database: db, coverCache: coverCache, userDefaults: defaults)

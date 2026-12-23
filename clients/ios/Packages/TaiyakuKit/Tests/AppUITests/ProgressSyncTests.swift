@@ -4351,7 +4351,7 @@ final class CheckedPositionSaveTests {
 
     init(checkedSaves: Bool = true) async throws {
         let suiteName = "taiyaku.checked.test.\(UUID().uuidString)"
-        let userDefaults = try #require(UserDefaults(suiteName: suiteName))
+        let userDefaults = InMemoryUserDefaults(suiteName: suiteName)
         let database = try DatabaseManager.inMemory()
         let server = ProgressServerStub(checkedSaves: checkedSaves)
         self.server = server

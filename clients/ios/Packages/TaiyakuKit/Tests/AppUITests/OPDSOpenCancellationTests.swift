@@ -89,7 +89,7 @@ struct OPDSOpenCancellationTests {
             .appendingPathComponent("opds-open-guard-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         let db = try DatabaseManager.inMemory()
         let dlStore = DownloadStore(database: db)
         let dlManager = DownloadManager(

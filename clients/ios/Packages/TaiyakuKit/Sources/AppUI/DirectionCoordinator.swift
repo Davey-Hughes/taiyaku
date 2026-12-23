@@ -71,7 +71,7 @@ public final class DirectionCoordinator {
 
     public init(
         store: DirectionStore,
-        userDefaults: UserDefaults = .standard,
+        userDefaults: UserDefaults,
         urlSession: URLSession? = nil,
         deviceDefault: @escaping @MainActor () -> ReadingDirection = { .rtl },
         credentialsProvider: @escaping @MainActor (Source) -> SourceCredentials? = { _ in nil },

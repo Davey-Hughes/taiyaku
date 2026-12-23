@@ -243,7 +243,7 @@ struct AppUITests {
         let db = try DatabaseManager.inMemory()
         let storageDir = tempRoot.appendingPathComponent("LocalStorage", isDirectory: true)
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(
@@ -311,7 +311,7 @@ struct AppUITests {
             "source.taiyaku-1": .apiKey("tyk_test_secret"),
         ])
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(
@@ -353,7 +353,7 @@ struct AppUITests {
         try catalogStore.upsertCatalog(sourceID: source.id, series: [series], volumes: [volume], editions: [edition])
 
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(
@@ -499,7 +499,7 @@ struct AppUITests {
             "source.opds-1": .basic(username: "user", password: "pass"),
         ])
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(
@@ -664,7 +664,7 @@ struct AppUITests {
 
         let db = try DatabaseManager.inMemory()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(
@@ -810,7 +810,7 @@ struct AppUITests {
 
         let db = try DatabaseManager.inMemory()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(database: db, userDefaults: defaults, urlSession: session)
@@ -942,7 +942,7 @@ struct AppUITests {
 
         let db = try DatabaseManager.inMemory()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(
@@ -1008,7 +1008,7 @@ struct AppUITests {
     func testSourceEditorDraftPersistenceAndExplicitClear() throws {
         let db = try DatabaseManager.inMemory()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(database: db, userDefaults: defaults)
@@ -1133,7 +1133,7 @@ struct AppUITests {
 
         let db = try DatabaseManager.inMemory()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(database: db, userDefaults: defaults, urlSession: session)
@@ -1277,7 +1277,7 @@ struct AppUITests {
 
         let db = try DatabaseManager.inMemory()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(
@@ -1393,7 +1393,7 @@ struct AppUITests {
 
         let db = try DatabaseManager.inMemory()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(
@@ -1489,7 +1489,7 @@ struct AppUITests {
 
         let db = try DatabaseManager.inMemory()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(database: db, userDefaults: defaults, urlSession: session)
@@ -1559,7 +1559,7 @@ struct AppUITests {
 
         let db = try DatabaseManager.inMemory()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(database: db, userDefaults: defaults, urlSession: session)
@@ -1616,7 +1616,7 @@ struct AppUITests {
 
         let db = try DatabaseManager.inMemory()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(database: db, userDefaults: defaults, urlSession: session)
@@ -1943,7 +1943,7 @@ struct AppUITests {
 
         let db = try DatabaseManager.inMemory()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(database: db, userDefaults: defaults, urlSession: session)
@@ -2011,7 +2011,7 @@ struct AppUITests {
             downloadsDirectory: tempRoot
         )
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(
@@ -2103,7 +2103,7 @@ struct AppUITests {
             downloadStore: downloadStore, transport: CapturingTransport(), downloadsDirectory: tempRoot
         )
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let env = AppEnvironment(database: db, downloadManager: manager, userDefaults: defaults)
         let catalog = env.catalogStore
@@ -2221,7 +2221,7 @@ struct AppUITests {
             downloadsDirectory: tempRoot
         )
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(
@@ -2314,7 +2314,7 @@ struct AppUITests {
             downloadsDirectory: tempRoot
         )
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(
@@ -2372,7 +2372,7 @@ struct AppUITests {
         try makeMinimalCBZ(at: archiveURL, names: ["001.png", "002.heic", "003.png"])
 
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let env = AppEnvironment(database: try DatabaseManager.inMemory(), userDefaults: defaults)
         try env.catalogStore.upsertSources([
@@ -2413,7 +2413,7 @@ struct AppUITests {
         try makeMinimalCBZ(at: mixed, names: ["001.png", "002.heic", "003.png"])
 
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let env = AppEnvironment(
             database: try DatabaseManager.inMemory(),
@@ -2519,7 +2519,7 @@ struct AppUITests {
 
         let db = try DatabaseManager.inMemory()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(database: db, userDefaults: defaults, urlSession: session)
@@ -2584,7 +2584,7 @@ struct AppUITests {
         let db = try DatabaseManager.inMemory()
         let creds = InMemoryCredentialProvider()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(
@@ -2639,7 +2639,7 @@ struct AppUITests {
         let db = try DatabaseManager.inMemory()
         let creds = RecordingCredentialProvider()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(
@@ -2746,7 +2746,7 @@ struct AppUITests {
         let db = try DatabaseManager.inMemory()
         let creds = InMemoryCredentialProvider()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(
@@ -2821,7 +2821,11 @@ struct AppUITests {
     func testAuthHeaderCachesCredentialsAndInvalidatesOnMutation() async throws {
         let db = try DatabaseManager.inMemory()
         let creds = RecordingCredentialProvider()
-        let env = AppEnvironment(database: db, credentials: creds)
+        let env = AppEnvironment(
+            database: db,
+            credentials: creds,
+            userDefaults: InMemoryUserDefaults(suiteName: "taiyaku.test")
+        )
 
         let source = try await env.saveSource(
             kind: .taiyaku,
@@ -2927,7 +2931,7 @@ struct AppUITests {
     func testEPUBSeriesVisibilityContinueReadingAndOpenReader() throws {
         let db = try DatabaseManager.inMemory()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(database: db, userDefaults: defaults)
@@ -3113,7 +3117,7 @@ struct AppUITests {
         let storageDir = tempRoot.appendingPathComponent("LocalStorage", isDirectory: true)
         let cacheDir = tempRoot.appendingPathComponent("EPUBCache", isDirectory: true)
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(
@@ -3267,7 +3271,7 @@ struct AppUITests {
         let cacheDir = tempRoot.appendingPathComponent("EPUBCache", isDirectory: true)
         let creds = InMemoryCredentialProvider(initial: ["source.tyk-1": .apiKey("tyk_epub_secret")])
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(
@@ -3417,7 +3421,7 @@ struct AppUITests {
             "source.opds-epub": .basic(username: "reader", password: "pw"),
         ])
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(
@@ -3612,7 +3616,7 @@ struct AppUITests {
         let storageDir = tempRoot.appendingPathComponent("LocalStorage", isDirectory: true)
         let cacheDir = tempRoot.appendingPathComponent("EPUBCache", isDirectory: true)
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(
@@ -4335,7 +4339,7 @@ struct AppUITests {
 
         let db = try DatabaseManager.inMemory()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(database: db, userDefaults: defaults, urlSession: session)
@@ -4407,7 +4411,7 @@ struct AppUITests {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [AppUITestURLProtocol.self]
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let env = AppEnvironment(
             database: try DatabaseManager.inMemory(), userDefaults: defaults, urlSession: URLSession(configuration: config)
@@ -4476,7 +4480,7 @@ struct AppUITests {
         let db = try DatabaseManager.inMemory()
         let cacheDir = tempRoot.appendingPathComponent("EPUBCache", isDirectory: true)
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(
@@ -4605,7 +4609,7 @@ struct AppUITests {
             downloadsDirectory: downloadsDir
         )
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(database: db, downloadManager: manager, userDefaults: defaults)
@@ -4695,7 +4699,7 @@ struct AppUITests {
 
         let db = try DatabaseManager.inMemory()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(database: db, userDefaults: defaults, urlSession: session)
@@ -4794,7 +4798,7 @@ struct AppUITests {
         let db = try DatabaseManager.inMemory()
         let storageDir = tempRoot.appendingPathComponent("LocalStorage", isDirectory: true)
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(
@@ -4897,7 +4901,8 @@ struct AppUITests {
         let env = AppEnvironment(
             database: db,
             localStorageDirectory: downloadsDir,
-            epubCacheDirectory: cacheDir
+            epubCacheDirectory: cacheDir,
+            userDefaults: InMemoryUserDefaults(suiteName: "taiyaku.test")
         )
 
         env.clearImageCache()
@@ -4915,7 +4920,7 @@ struct AppUITests {
         let db = try DatabaseManager.inMemory()
         let creds = RecordingCredentialProvider()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(database: db, credentials: creds, userDefaults: defaults)
@@ -4955,7 +4960,7 @@ struct AppUITests {
         let db = try DatabaseManager.inMemory()
         let creds = RecordingCredentialProvider()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(database: db, credentials: creds, userDefaults: defaults)
@@ -5024,7 +5029,7 @@ struct AppUITests {
     func testHandleIncomingURLIgnoresNonTaiyakuSchemeAndReportsMalformedTaiyakuURLs() throws {
         let db = try DatabaseManager.inMemory()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(database: db, userDefaults: defaults)
@@ -5054,7 +5059,7 @@ struct AppUITests {
     func testHandleIncomingConnectURLDefersPresentationWhileReaderIsOpen() throws {
         let db = try DatabaseManager.inMemory()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(database: db, userDefaults: defaults)
@@ -5087,7 +5092,7 @@ struct AppUITests {
     func testChildModalRegistrationDefersConnectPresentationAndBumpsDismissGeneration() throws {
         let db = try DatabaseManager.inMemory()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(database: db, userDefaults: defaults)
@@ -5129,7 +5134,7 @@ struct AppUITests {
     func testMalformedTaiyakuURLDismissesActiveModalsAndGatesRootAlert() throws {
         let db = try DatabaseManager.inMemory()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(database: db, userDefaults: defaults)
@@ -5207,7 +5212,7 @@ struct AppUITests {
     func testMidDismissalSecondLinkReplacesDeferredWithoutPrematurePromotion() throws {
         let db = try DatabaseManager.inMemory()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(database: db, userDefaults: defaults)
@@ -5261,7 +5266,7 @@ struct AppUITests {
     func testPresentDeferredConnectRequestIsNoOpWhileReaderIsActive() throws {
         let db = try DatabaseManager.inMemory()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(database: db, userDefaults: defaults)
@@ -5289,7 +5294,7 @@ struct AppUITests {
     func testUserInitiatedDismissalsGateRootAlertsAndDeepLinksUntilOnDismiss() throws {
         let db = try DatabaseManager.inMemory()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(database: db, userDefaults: defaults)
@@ -5361,7 +5366,7 @@ struct AppUITests {
 
         let db = try DatabaseManager.inMemory()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(database: db, userDefaults: defaults)
@@ -5430,7 +5435,7 @@ struct AppUITests {
     func testBackToBackIncomingConnectURLsReplaceRequestWithDistinctID() throws {
         let db = try DatabaseManager.inMemory()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(database: db, userDefaults: defaults)
@@ -5589,7 +5594,7 @@ struct AppUITests {
     func testNavigationDestinationScopeAndSelectedTabSynchronization() throws {
         let db = try DatabaseManager.inMemory()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(database: db, userDefaults: defaults)
@@ -5802,7 +5807,7 @@ struct AppUITests {
 
         let db = try DatabaseManager.inMemory()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(database: db, userDefaults: defaults, urlSession: session)
@@ -5875,7 +5880,7 @@ struct AppUITests {
         config.protocolClasses = [AppUITestURLProtocol.self]
         let db = try DatabaseManager.inMemory()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let env = AppEnvironment(database: db, userDefaults: defaults, urlSession: URLSession(configuration: config))
         let source = Source(id: "src", kind: .taiyaku, name: "Taiyaku", baseURL: URL(string: "https://\(host)"))
@@ -5964,7 +5969,7 @@ struct AppUITests {
 
         let db = try DatabaseManager.inMemory()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(database: db, userDefaults: defaults, urlSession: session)
@@ -6033,7 +6038,7 @@ struct AppUITests {
 
         let db = try DatabaseManager.inMemory()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(database: db, userDefaults: defaults, urlSession: session)
@@ -6136,7 +6141,7 @@ struct AppUITests {
 
         let db = try DatabaseManager.inMemory()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(database: db, userDefaults: defaults, urlSession: session)
@@ -6284,7 +6289,7 @@ struct AppUITests {
 
         let db = try DatabaseManager.inMemory()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(database: db, userDefaults: defaults, urlSession: session)
@@ -6353,7 +6358,7 @@ struct AppUITests {
         let transport = CapturingTransport()
         let manager = DownloadManager(downloadStore: downloadStore, transport: transport, downloadsDirectory: downloadsDir)
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(
@@ -7095,7 +7100,7 @@ struct AppUITests {
         let storageDir = tempRoot.appendingPathComponent("LocalStorage", isDirectory: true)
         let cacheDir = tempRoot.appendingPathComponent("EPUBCache", isDirectory: true)
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(
@@ -7164,7 +7169,7 @@ struct AppUITests {
         let db = try DatabaseManager.inMemory()
         let manager = DownloadManager(downloadStore: DownloadStore(database: db), transport: CapturingTransport(), downloadsDirectory: tempRoot)
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
         let env = AppEnvironment(database: db, downloadManager: manager, userDefaults: defaults, urlSession: session)
         let source = Source(id: "opds", kind: .opds, name: "OPDS", baseURL: feedURL)
@@ -7202,7 +7207,7 @@ struct AppUITests {
         let transport = CapturingTransport()
         let manager = DownloadManager(downloadStore: downloadStore, transport: transport, downloadsDirectory: downloadsDir)
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(
@@ -7382,7 +7387,7 @@ struct AppUITests {
         let db = try DatabaseManager.inMemory()
         let creds = InMemoryCredentialProvider()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(
@@ -7481,7 +7486,7 @@ struct AppUITests {
         let db = try DatabaseManager.inMemory()
         let creds = InMemoryCredentialProvider()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(database: db, credentials: creds, userDefaults: defaults)
@@ -7534,7 +7539,7 @@ struct AppUITests {
         let db = try DatabaseManager.inMemory()
         let creds = InMemoryCredentialProvider()
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(database: db, credentials: creds, userDefaults: defaults)

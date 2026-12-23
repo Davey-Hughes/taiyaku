@@ -37,7 +37,7 @@ struct AdoptedFinishNoticeTests {
         editions customEditions: [Edition]? = nil
     ) async throws -> Fixture {
         let suiteName = "taiyaku.adopted-finish.\(UUID().uuidString)"
-        let userDefaults = try #require(UserDefaults(suiteName: suiteName))
+        let userDefaults = InMemoryUserDefaults(suiteName: suiteName)
         let database = try DatabaseManager.inMemory()
         let server = ProgressServerStub(checkedSaves: checkedSaves)
         let config = URLSessionConfiguration.ephemeral

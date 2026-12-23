@@ -512,7 +512,7 @@ struct ReadUnreadMarksTests {
         server: LibraryMarksServerStub? = nil
     ) async throws -> (env: AppEnvironment, source: Source, cleanup: () -> Void) {
         let suiteName = "taiyaku.test.readunread.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [AppUITestURLProtocol.self]
         let env = AppEnvironment(
@@ -1438,7 +1438,7 @@ struct ReadUnreadMarksTests {
         server.setSeriesWorks(works)
         server.setUnfiledWorks(unfiled)
         let suiteName = "taiyaku.clears.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [AppUITestURLProtocol.self]
         let env = AppEnvironment(
@@ -2039,7 +2039,7 @@ struct LiveServerReadUnreadMarksTests {
         let creds = TaiyakuCredentials.basic(username: username, password: password)
 
         let suiteName = "taiyaku.live.marks.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         let env = AppEnvironment(
             database: try DatabaseManager.inMemory(),
             userDefaults: defaults,

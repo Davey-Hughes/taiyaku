@@ -2886,10 +2886,9 @@ final class OPDSLibrary {
     let environment: AppEnvironment
     let source: Source
     let defaults: UserDefaults
-    private let suiteName = "taiyaku.test.\(UUID().uuidString)"
 
     init(credentials: any CredentialProvider = InMemoryCredentialProvider()) async throws {
-        defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults = InMemoryUserDefaults(suiteName: "taiyaku.test.\(UUID().uuidString)")
         environment = AppEnvironment(
             database: try DatabaseManager.inMemory(),
             credentials: credentials,
@@ -2903,10 +2902,6 @@ final class OPDSLibrary {
             baseURL: server.url("/opds"),
             sourceCredentials: .basic(username: "reader", password: "hunter2")
         )
-    }
-
-    deinit {
-        UserDefaults.standard.removePersistentDomain(forName: suiteName)
     }
 
     /// A root that lists these series, with one volume in each.

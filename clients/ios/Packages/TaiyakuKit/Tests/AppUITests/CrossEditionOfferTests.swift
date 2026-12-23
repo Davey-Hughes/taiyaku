@@ -212,7 +212,7 @@ struct CrossEditionOfferTests {
     @Test("Cross-edition finish offer flow sends 0 PUTs on accept and lists finish save id on next turn", arguments: ["en", "novel"])
     func testCrossEditionFinishOfferFlowSendsZeroPuts(otherEdition: String) async throws {
         let suiteName = "taiyaku.cross-edition.\(UUID().uuidString)"
-        let userDefaults = try #require(UserDefaults(suiteName: suiteName))
+        let userDefaults = InMemoryUserDefaults(suiteName: suiteName)
         let database = try DatabaseManager.inMemory()
         let server = ProgressServerStub(checkedSaves: true)
         let config = URLSessionConfiguration.ephemeral
@@ -320,7 +320,7 @@ struct CrossEditionOfferTests {
         cleanup: () -> Void
     ) {
         let suiteName = "taiyaku.cross-edition.\(UUID().uuidString)"
-        let userDefaults = try #require(UserDefaults(suiteName: suiteName))
+        let userDefaults = InMemoryUserDefaults(suiteName: suiteName)
         let database = try DatabaseManager.inMemory()
         let server = ProgressServerStub(checkedSaves: true)
         let config = URLSessionConfiguration.ephemeral
