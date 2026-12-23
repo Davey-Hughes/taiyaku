@@ -10,7 +10,7 @@ import { clipboardContext } from './support/clipboard'
 import { inProgress, seriesCard } from './support/continueRow'
 import { BROWSE_KEY, homePage } from './support/homePage'
 import { waitingLibrary, waitingLibraryScan } from './support/libraries'
-import { servedImages } from './support/servedImages'
+import { ASKED_WITHIN, servedImages } from './support/servedImages'
 import { expectNoLayoutShift, whileSettling } from './support/steady'
 import { topLevel } from './support/arrangement'
 
@@ -606,7 +606,7 @@ it('recovers a failed cover and keeps a loaded one-pixel cover on hydration', as
   expect(tiny.complete).toBe(true)
   expect(tiny.naturalWidth).toBe(0)
   await expect(tiny.decode()).resolves.toBeUndefined()
-  await expect.poll(() => servedImages.asked(run)).toContain(1)
+  await expect.poll(() => servedImages.asked(run), ASKED_WITHIN).toContain(1)
   expect(waiting.complete).toBe(false)
 
   const client = await act(() => hydrateDocument(root, seed))

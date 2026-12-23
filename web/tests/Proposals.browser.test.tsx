@@ -10,6 +10,7 @@ import { ProposalProcessingContext } from '../src/shell'
 import { deferred, flush } from './support/async'
 import { mount } from './support/mount'
 import { coarseRulesOn } from './support/pointer'
+import { ASKED_WITHIN } from './support/servedImages'
 
 /**
  * The collapsed inbox row, laid out — which is the one thing about it neither
@@ -455,8 +456,9 @@ describe('the collapsed inbox row, in a browser', () => {
           .toBeLessThanOrEqual(1)
         const images = [...first.querySelectorAll('img')]
         expect(images).toHaveLength(6)
-        await vi.waitFor(async () =>
-          expect(await commands.imagesAsked(run)).toHaveLength(6),
+        await vi.waitFor(
+          async () => expect(await commands.imagesAsked(run)).toHaveLength(6),
+          ASKED_WITHIN,
         )
         expect(images.every((img) => !img.complete)).toBe(true)
         const fieldsTop = fields.map((field) => ({ field, before: top(field) }))

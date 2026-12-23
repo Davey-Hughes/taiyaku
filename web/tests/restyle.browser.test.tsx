@@ -13,25 +13,40 @@ import '../src/index.css'
  * it: no other launch matches its name (`vite.config.ts`).
  */
 
-type TraceEvent = { name: string; args?: { elementCount?: number } }
+type TraceEvent = {
+  name: string
+  args?: { elementCount?: number; beginData?: { frame?: string } }
+}
+
+type FrameTree = { frame: { id: string }; childFrames?: FrameTree[] }
+
+const framesIn = ({ frame, childFrames = [] }: FrameTree): string[] => [
+  frame.id,
+  ...childFrames.flatMap(framesIn),
+]
 
 /**
  * The most elements one style update restyled while `change` was made and
  * forced, by Chromium's own count (`UpdateLayoutTree`'s `elementCount` in a
  * DevTools timeline trace): a count, which the machine's load does not move
- * as it moves a time.
+ * as it moves a time. The trace covers every page the browser has open, and
+ * Vitest runs other test files in pages beside this one, so only an update in
+ * one of this page's frames is counted.
  */
 async function restyled(change: () => void): Promise<number> {
   const session = cdp()
   // The first `send` sets up the server's session for this frame; an `on`
   // sent before it can be given a session of its own, which the trace never
   // reaches (`keptPage.browser.test.tsx`'s `serveCovers`).
-  await session.send('Page.getLayoutMetrics')
+  const { frameTree } = await session.send('Page.getFrameTree')
+  const frames = new Set(framesIn(frameTree))
   const counts: number[] = []
   const collect = ({ value }: { value: unknown[] }) => {
     for (const event of value as TraceEvent[]) {
-      if (event.name === 'UpdateLayoutTree') {
-        counts.push(event.args?.elementCount ?? 0)
+      if (event.name !== 'UpdateLayoutTree') continue
+      const { elementCount, beginData } = event.args ?? {}
+      if (elementCount !== undefined && frames.has(beginData?.frame ?? '')) {
+        counts.push(elementCount)
       }
     }
   }

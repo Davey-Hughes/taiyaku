@@ -4,7 +4,7 @@ import { beforeEach, expect, it, vi } from 'vitest'
 import { page } from 'vitest/browser'
 import '../src/index.css'
 import { deferred } from './support/async'
-import { serveComicArtwork } from './support/comicArtwork'
+import { ARTWORK_WITHIN, serveComicArtwork } from './support/comicArtwork'
 import { fakeResolver, whole } from './support/fixtures'
 import { mount } from './support/mount'
 import { mouse } from './support/mouse'
@@ -75,10 +75,12 @@ async function reader(last?: Promise<number>) {
   expect(images).toHaveLength(6)
   for (const image of images) image.loading = 'eager'
   await expect
-    .poll(() =>
-      (last ? images.slice(0, -1) : images).every(
-        (image) => image.naturalWidth > 0,
-      ),
+    .poll(
+      () =>
+        (last ? images.slice(0, -1) : images).every(
+          (image) => image.naturalWidth > 0,
+        ),
+      ARTWORK_WITHIN,
     )
     .toBe(true)
   return scroller
@@ -163,6 +165,8 @@ it('discards a thumb visit to the ending when the reader leaves before the final
   await dragThumb(area, false)
   await expect.poll(() => area.scrollTop).toBe(0)
   last.resolve(200)
-  await expect.poll(() => finalImage.naturalWidth).toBeGreaterThan(0)
+  await expect
+    .poll(() => finalImage.naturalWidth, ARTWORK_WITHIN)
+    .toBeGreaterThan(0)
   await positionWithoutInput(area, area.scrollHeight)
 })
