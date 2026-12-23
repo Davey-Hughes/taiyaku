@@ -390,6 +390,17 @@ fn a_run_of_text_must_be_a_run_on_a_book_and_not_a_region_too() {
         "an unmoved empty run is kept"
     );
     assert_eq!(reads, 0, "an unmoved run's book is not read");
+    let none = std::collections::HashSet::new();
+    let on_a_comic =
+        |doc: &Notes| validate_against(doc, "t", &book, &held, &none, &mut { nine_units });
+    assert!(
+        on_a_comic(&held).is_ok(),
+        "an unmoved run is kept on an edition that is no book now"
+    );
+    assert!(
+        matches!(on_a_comic(&ran(4, 5, None)), Err(Invalid::Refused(why)) if why.contains("is not a run")),
+        "a moved run is refused there"
+    );
     let unread = |_: &str, _: u32| Err("no".to_string());
     let moved = ran(4, 5, None);
     assert!(

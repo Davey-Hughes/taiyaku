@@ -786,7 +786,8 @@ public struct TaiyakuReaderPreparation: Sendable {
     public let didReadServerPositions: Bool
     /// Editions with a server position that the work detail cannot map to a page.
     public let unmappedEditionKeys: Set<String>
-    /// Ordered server positions returned by `GET /api/works/{slug}/progress` (newest first).
+    /// Ordered server positions returned by `GET /api/works/{slug}/progress`: newest first among the editions
+    /// the work has, then any on a key it no longer has.
     public let remotePositions: [TaiyakuPositionDTO]
     /// Optional active server clear id returned by `GET /api/works/{slug}/progress`.
     public let remoteClearedID: String?

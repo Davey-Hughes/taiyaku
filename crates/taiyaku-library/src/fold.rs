@@ -31,21 +31,22 @@
 //! **The guarantee is per row, not per table.** Moving `progress`, `note`,
 //! `truth_page` and `truth_member` is not the same as moving *every* row in
 //! them: all four `edition` columns are plain `TEXT` with no foreign key to
-//! `edition(key)`, and every mover here is keyed on a key out of the
-//! `edition` table. A row on a key that table does not hold is moved by
-//! nothing, counted by nothing and taken by the delete — which is why
-//! [`absorb`] looks for exactly that shape and refuses. See [`stranded`].
+//! `edition(key)`. A row on a key the superseded work has no edition for is on
+//! no edition the mapping names, and the delete would take it — which is why
+//! [`absorb`] looks for exactly that shape: the row goes where the file it
+//! names goes, or it is carried over under its own key, or the fold is refused
+//! where the target has an edition of that key. See [`stranded`].
 //!
 //! **What this module is *not* asked to decide.** Which work is superseded
 //! and which absorbed it is `derive::superseded`'s answer, reached from
 //! member digests, paths and roots. [`absorb`] is handed that pair and asks
 //! six questions of its own — which edition of the target holds each edition
 //! of the superseded work's archives; whether anything the reader owns is on
-//! a key neither side can name; whether every row addressed by slot — the
-//! folded work's and the surviving work's own alike — can name the same page
-//! and half afterwards, and whether the flags it would write would change the
-//! pages an alignment the surviving work holds pairs; whether one reader holds one note id on both
-//! works with two copies that differ; whether the ground truth meeting on a
+//! a key only the target has an edition of; whether every row addressed by
+//! slot — the folded work's and the surviving work's own alike — can name the
+//! same page and half afterwards, and whether the flags it would write would
+//! change the pages an alignment the surviving work holds pairs; whether one
+//! reader holds one note id on both works with two copies that differ; whether the ground truth meeting on a
 //! mapped edition was drawn against the same archives on the two sides; and
 //! whether the two works hold different hand-set titles, volumes or series —
 //! and refuses the whole fold when the answer to any of them is wrong. Two
@@ -71,6 +72,7 @@ use taiyaku_core::{
 
 use crate::EndObservation;
 use crate::derive::spreads::{page_pairs, slot_pairs};
+use crate::follow::{Carried, Onto, Row, Waiting, Why, follow_rekeyed};
 use crate::state::{AtColumns, at_from_columns, resolve_note, resolve_position};
 
 /// What one absorption moved.
@@ -148,8 +150,8 @@ pub struct Moved {
     /// as gone as a declined one, and counting the write in [`Self::positions`]
     /// says nothing about it.
     ///
-    /// **Rows on unmapped keys cancel rather than distort.** [`stranded`] has
-    /// already refused any `from_work` reader row on a key the map does not
+    /// **Rows on unmapped keys cancel rather than distort.** [`absorb`]
+    /// carries or refuses any `from_work` reader row on a key the map does not
     /// hold, so `offered` is exactly what the loop is about to carry; and a
     /// grandfathered `into_work` row on a key no `into_key` names is untouched
     /// by every statement below, so it is in `held` and in `after` both.
@@ -581,23 +583,24 @@ type Stranded = BTreeMap<String, Vec<(&'static str, usize)>>;
 /// entry for, as `key -> [(table, rows)]`.
 ///
 /// **The guarantee this module makes is per row, and this is what makes it
-/// so.** [`move_positions`], [`move_notes`] and [`move_truth`] are all keyed on
-/// a `from_key` drawn from [`edition_map`], which is built from the `edition`
-/// *table*. A row on a key that table does not hold is invisible to all three,
-/// absent from [`DISCARDED`], and taken by [`absorb`]'s final `DELETE`.
-/// Pinned by
-/// `fold::tests::a_reader_row_on_an_edition_the_work_does_not_hold_refuses_the_fold`.
+/// so.** [`edition_map`] is built from the `edition` *table*, so a row on a key
+/// that table does not hold would be taken by [`absorb`]'s final `DELETE`.
 ///
-/// **The state is reachable, and three places in this repository produce it.**
-/// `taiyaku-serve`'s `notes` calls an edition key one of "the two things a
-/// re-solve can invalidate underneath a note that nobody touched" and
-/// grandfathers such a note deliberately, so it is a *supported* state rather
-/// than corruption; `routes::put_truth` validates no edition key at all; and
+/// **[`absorb`] takes such a row where the page it names goes**
+/// ([`settle_waiting`]), and else carries it over under its own key, to wait
+/// there as it did (O709): refused, the volume would stand on two works for as
+/// long as the row waits. Where the target has an edition of that key, the row
+/// would name a page of files it was never on, and the fold is refused.
+///
+/// **The state is reachable, and four places in this repository produce it.**
+/// `derive::retire` leaves a row that cannot follow its files to another key;
+/// `taiyaku-serve`'s `notes` keeps a note whose key a re-solve took;
+/// `routes::put_truth` validates no edition key at all; and
 /// `import::replace_editions` under `Scope::Document` deletes a work's
 /// editions wholesale, stranding whatever named a key the incoming document
 /// dropped or renamed.
 ///
-/// **Why [`absorb`] refuses rather than counting these as [`DISCARDED`].**
+/// **Why it refuses rather than counting these as [`DISCARDED`].**
 /// That list is the library's own description of the material — derived,
 /// visible on screen and re-doable by hand. This is the reader's own state,
 /// with no file on disk behind it. Leaving a volume visibly duplicated is the
@@ -644,6 +647,46 @@ fn stranded(
         }
     }
     Ok(found)
+}
+
+/// Put each reader's row on one of `from_work`'s `keys`, which it has no
+/// edition of, on the edition that shows the page the row names, so the fold
+/// takes it where that file goes; a row no one edition shows stays. Answers
+/// whether a place was given up: where the reader has one there too, the older
+/// is deleted and counted in [`Moved::lost_positions`], as [`move_positions`]
+/// does where two meet.
+///
+/// **What [`absorb`] writes before its last refusal**, which rolls it back:
+/// every check after it reads a row where the fold would take it from.
+fn settle_waiting(conn: &Connection, from_work: i64, keys: &Stranded) -> Result<bool, String> {
+    let editions: Vec<Onto> = edition_keys(conn, from_work)?
+        .into_iter()
+        .map(|key| Onto {
+            work_id: from_work,
+            key,
+        })
+        .collect();
+    let mut given_up = false;
+    for key in keys.keys() {
+        let from = (from_work, key.as_str());
+        let followed = follow_rekeyed(conn, from, &[], &editions, &mut Carried::default())?;
+        for Waiting { row, why } in followed.waiting {
+            if let (Row::Position { user_id }, Why::PositionHeld) = (row, why) {
+                conn.execute(
+                    "DELETE FROM progress WHERE user_id = ?1 AND work_id = ?2 AND edition = ?3",
+                    rusqlite::params![user_id, from_work, key],
+                )
+                .map_err(|e| {
+                    format!(
+                        "giving up reader {user_id}'s older place on `{key}` of work \
+                         {from_work}: {e}"
+                    )
+                })?;
+                given_up = true;
+            }
+        }
+    }
+    Ok(given_up)
 }
 
 /// Everything one `note` row says apart from whose it is and where it is kept
@@ -1930,7 +1973,7 @@ fn carry_hand_values(
 /// `from_work`.
 ///
 /// Returns [`Outcome::Refused`] — nothing moved, nothing deleted — on seven
-/// counts, each a `SELECT` made before the first move, so that a refusal
+/// counts, each read before the first move into `into_work`, so that a refusal
 /// costs the database nothing however long the list grows:
 ///
 /// 1. **`from_work == into_work`.** Every edition would map to itself, every
@@ -1943,10 +1986,10 @@ fn carry_hand_values(
 ///    that rule and is mappable by nothing. Half a fold would be worse than
 ///    none, and a scan that died of one unfoldable work would be worse than
 ///    both. A chapter entry maps onto a superset too, unless it holds truth.
-/// 3. **A reader row on an edition key `from_work` does not hold** — see
-///    [`stranded`], which is where the reasoning for refusing rather than
-///    counting it lives. This is the one arm that is about a *row* rather
-///    than an edition, and the guarantee the module makes is per row.
+/// 3. **A reader row on an edition key `from_work` does not hold and
+///    `into_work` does, its page shown by no one edition of `from_work`** — see
+///    [`stranded`], also for why others are carried. This is the one arm about
+///    a *row* rather than an edition: the module's guarantee is per row.
 /// 4. **A row the fold would leave naming another page** — see [`plan_slots`].
 ///    A `progress` or `note` slot, on either work, whose page or half has no
 ///    slot on the surviving edition, and an alignment `into_work` already holds
@@ -2036,12 +2079,23 @@ pub fn absorb(conn: &Connection, from_work: i64, into_work: i64) -> Result<Outco
     }
 
     // **Per row, not per table** — see `stranded`. Every mover below is
-    // keyed on a `from_key` out of `map`, so a reader row naming a key that
-    // is not in it is moved by nothing, counted by nothing and taken by the
-    // `DELETE`. Checked after the unmapped-editions arm above so that a key
-    // the work *does* hold is reported as the mapping failure it is, rather
-    // than as a stranded row.
-    let stranded = stranded(&tx, from_work, &map)?;
+    // keyed on a `from_key` out of `carried`, so a reader row naming a key
+    // that is not in it is moved by nothing, counted by nothing and taken by
+    // the `DELETE`. Checked after the unmapped-editions arm above so that a
+    // key the work *does* hold is reported as the mapping failure it is,
+    // rather than as a stranded row. Those that name a page an edition shows
+    // are on that edition first; counted before, as that can give a place up.
+    let offered = positions_on(&tx, from_work)?;
+    let given_up = settle_waiting(&tx, from_work, &stranded(&tx, from_work, &map)?)?;
+    let theirs = edition_keys(&tx, into_work)?;
+    let (stranded, waiting): (Stranded, Stranded) = stranded(&tx, from_work, &map)?
+        .into_iter()
+        .partition(|(key, _)| theirs.contains(key));
+    // Each key a reader row may stand on, with the key it goes to: `map`'s,
+    // and those of the rows that wait. What reads or writes an edition keeps
+    // to `map`, as neither work has one of a waiting row's key.
+    let mut carried = map.clone();
+    carried.extend(waiting.into_keys().map(|key| (key.clone(), key)));
     if !stranded.is_empty() {
         let rows: usize = stranded.values().flatten().map(|(_, count)| count).sum();
         let named: Vec<String> = stranded
@@ -2069,7 +2123,8 @@ pub fn absorb(conn: &Connection, from_work: i64, into_work: i64) -> Result<Outco
                 |row| row.get::<_, bool>(0),
             )
             .map_err(|e| format!("reading whether work {into_work} is a volume: {e}"))?;
-    if entry_into_volume && competing_positions(&tx, from_work, into_work, &map)? {
+    if entry_into_volume && (given_up || competing_positions(&tx, from_work, into_work, &carried)?)
+    {
         return Ok(Outcome::EntryProgressConflict(format!(
             "folding chapter entry {from_work} into volume work {into_work} would leave two \
              reading positions on one reader's edition; nothing was moved and nothing was deleted",
@@ -2078,8 +2133,9 @@ pub fn absorb(conn: &Connection, from_work: i64, into_work: i64) -> Result<Outco
 
     // **Every slot placed before anything is compared or written.** After
     // `stranded`, so every reader row still on `from_work` is on a key the map
-    // holds; before the shared-note read, which compares two copies where
-    // each will stand rather than as stored. See `plan_slots`.
+    // holds, or waits and keeps its slot; before the shared-note read, which
+    // compares two copies where each will stand rather than as stored. See
+    // `plan_slots`.
     let plan = plan_slots(&tx, from_work, into_work, &map, &onto_spares, &renumbered)?;
     let unplaced = unplaceable(&tx, from_work, into_work, &plan)?;
     if !unplaced.is_empty() {
@@ -2101,7 +2157,7 @@ pub fn absorb(conn: &Connection, from_work: i64, into_work: i64) -> Result<Outco
     }
 
     // **After `stranded`, and that ordering is what makes the read exact.**
-    // Every note still on `from_work` here is on a key the map holds, so the
+    // Every note still on `from_work` here is on a key `carried` holds, so the
     // whole-work read below is asking about exactly the rows `move_notes` is
     // about to carry across — no per-edition loop, and nothing missed.
     //
@@ -2109,7 +2165,7 @@ pub fn absorb(conn: &Connection, from_work: i64, into_work: i64) -> Result<Outco
     // column a reader can see are one note and are dropped from the source
     // further down — after the last refusal, not here, so that a fold refused
     // over one conflicting id has written nothing, identical copies included.
-    let shared = shared_note_ids(&tx, from_work, into_work, &map, &plan)?;
+    let shared = shared_note_ids(&tx, from_work, into_work, &carried, &plan)?;
     let conflicting = &shared.conflicting;
     if !conflicting.is_empty() {
         // **A count and the first few, not the whole list.** The realistic
@@ -2138,7 +2194,7 @@ pub fn absorb(conn: &Connection, from_work: i64, into_work: i64) -> Result<Outco
         )));
     }
 
-    let clashing = truth_provenance_clashes(&tx, from_work, into_work, &map)?;
+    let clashing = truth_provenance_clashes(&tx, from_work, into_work, &carried)?;
     if !clashing.is_empty() {
         // The reason travels with the key because the two arms are two
         // different things to go and look at: one is two labellers
@@ -2216,18 +2272,16 @@ pub fn absorb(conn: &Connection, from_work: i64, into_work: i64) -> Result<Outco
     resequence_rows(&tx, from_work, Side::Source, &plan)?;
     carry_alignments(&tx, from_work, into_work, &plan)?;
 
-    // **The two halves of the position identity, read before the first
-    // write.** Other works hold positions too, but no statement in this loop
-    // touches any work other than these two; so `offered + held` is what exists
-    // now of what this fold is about, and the same read of `into_work`
-    // afterwards is what exists then. The difference is every position the fold
-    // destroyed on either side, whichever side lost it and whichever edition
-    // key sorted first — see `Moved::lost_positions` for why a per-edition
-    // `offered - landed` could not say that.
-    let offered = positions_on(&tx, from_work)?;
+    // **The two halves of the position identity, each read before the first
+    // write to its work.** Other works hold positions too, but this fold writes
+    // none of theirs; so `offered + held` is what it is about, and the same read
+    // of `into_work` afterwards is what exists then. The difference is every
+    // position the fold destroyed on either side, whichever side lost it and
+    // whichever edition key sorted first — see `Moved::lost_positions` for why a
+    // per-edition `offered - landed` could not say that.
     let held = positions_on(&tx, into_work)?;
 
-    for (from_key, into_key) in &map {
+    for (from_key, into_key) in &carried {
         moved.positions += move_positions(&tx, from_work, into_work, from_key, into_key)?;
         moved.notes += move_notes(&tx, from_work, into_work, from_key, into_key)?;
         let (pages, collisions) = move_truth(&tx, from_work, into_work, from_key, into_key)?;
@@ -2236,6 +2290,7 @@ pub fn absorb(conn: &Connection, from_work: i64, into_work: i64) -> Result<Outco
         moved.aliases += move_aliases(&tx, from_work, into_work, from_key, into_key)?;
     }
     // Equal slot sequences can still divide their pages among members differently.
+    // A waiting row keeps its evidence, as no edition is there to judge it by.
     for key in map.values().collect::<BTreeSet<_>>() {
         keep_position_end_identity(&tx, into_work, key, None)?;
     }
@@ -2640,7 +2695,7 @@ fn competing_positions(
         let user: i64 = row.get(1).map_err(failed)?;
         let edition: String = row.get(2).map_err(failed)?;
         if work == from_work {
-            // `stranded` already refused a source position without a map.
+            // [`absorb`] already refused a source position on any other key.
             if let Some(key) = map.get(&edition)
                 && !landed.insert((user, key.clone()))
             {

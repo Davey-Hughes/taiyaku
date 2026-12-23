@@ -10175,12 +10175,11 @@ fn a_rule_taking_a_joined_copy_out_of_its_set_retires_its_copy_edition_whichever
 }
 
 /// A rule keys the raw's files `raw`. With the switch off v01 shows under
-/// `raw`, v01b its spare, and `ja` stands holding v01, as a key a rule renamed
-/// leaves it, with the reader's place and note. With the switch on v01b shows
-/// as `raw-2`; where the switch came first its old copy edition `ja-2` is
-/// retired, its file counted as the spare it is with the switch off. Both
-/// orders end with the same works, editions, members and spares, the rows on
-/// `ja` kept as with the switch off and the place on `ja-2` waiting at its key
+/// `raw`, v01b its spare, and `ja` is retired, the reader's place and note
+/// following v01 to `raw`. With the switch on v01b shows as `raw-2`; where the
+/// switch came first its old copy edition `ja-2` is retired too. Both orders
+/// end with the same works, editions, members and spares and the same rows on
+/// `raw`, and the place on `ja-2`, past its file's last page, waits at its key
 /// and slot. A second derive writes nothing.
 #[test]
 fn a_rule_renaming_the_key_of_a_joined_raw_retires_its_old_copy_edition_whichever_comes_first() {
@@ -10205,19 +10204,15 @@ fn a_rule_renaming_the_key_of_a_joined_raw_retires_its_old_copy_edition_whicheve
             Some(stores.pair.clone()),
         )
     };
-    let rows_on_ja = [
-        on_oshi(&format!("note {RAW_NOTE}"), "ja", 1),
-        on_oshi("place", "ja", 2),
+    let rows_on_raw = [
+        on_oshi(&format!("note {RAW_NOTE}"), "raw", 1),
+        on_oshi("place", "raw", 2),
     ];
 
     assert_eq!(
         off.laid,
-        [
-            laid("Oshi", "en", en),
-            joined("ja", v01),
-            joined("raw", v01)
-        ],
-        "the switch off: ja stands as the renamed key leaves it, v01 shows under raw"
+        [laid("Oshi", "en", en), joined("raw", v01)],
+        "the switch off: ja is gone, v01 shows under raw"
     );
     assert_eq!(
         off.spared,
@@ -10225,12 +10220,12 @@ fn a_rule_renaming_the_key_of_a_joined_raw_retires_its_old_copy_edition_whicheve
         "the switch off: v01b is raw's spare"
     );
     assert_eq!(
-        off.readers, rows_on_ja,
-        "the switch off keeps the rows on ja"
+        off.readers, rows_on_raw,
+        "the switch off: the rows on ja follow v01 to raw"
     );
     assert_eq!(
         (off_report.retired_editions, off_report.kept_editions),
-        (0, 1),
+        (1, 0),
         "{off_report:?}"
     );
     assert_eq!(
@@ -10242,11 +10237,10 @@ fn a_rule_renaming_the_key_of_a_joined_raw_retires_its_old_copy_edition_whicheve
         switch_first.laid,
         [
             laid("Oshi", "en", en),
-            joined("ja", v01),
             joined("raw", v01),
             joined("raw-2", v01b),
         ],
-        "ja-2 is gone, v01b shows as raw-2"
+        "ja and ja-2 are gone, v01b shows as raw-2"
     );
     assert_eq!(
         (
@@ -10270,17 +10264,17 @@ fn a_rule_renaming_the_key_of_a_joined_raw_retires_its_old_copy_edition_whicheve
         "the English work stands with en for hub"
     );
     assert_eq!(
-        rule_first.readers, rows_on_ja,
-        "rule then switch keeps the rows on ja as the switch off does"
+        rule_first.readers, rows_on_raw,
+        "rule then switch: the rows follow to raw as with the switch off"
     );
     assert_eq!(
         switch_first.readers,
         [
-            on_oshi(&format!("note {RAW_NOTE}"), "ja", 1),
-            on_oshi("place", "ja", 2),
+            on_oshi(&format!("note {RAW_NOTE}"), "raw", 1),
             on_oshi("place", "ja-2", 3),
+            on_oshi("place", "raw", 2),
         ],
-        "switch then rule keeps them too, and the place on ja-2 waits at its key and slot"
+        "switch then rule moves them too, and the place on ja-2 waits at its key and slot"
     );
     assert_eq!(
         [off.again, rule_first.again, switch_first.again],
@@ -10297,8 +10291,8 @@ fn a_rule_renaming_the_key_of_a_joined_raw_retires_its_old_copy_edition_whicheve
             report.editions,
             report.members
         ),
-        (1, 1, 1, 0, 1, 3, 3),
-        "ja-2 retired and ja kept: {report:?}"
+        (2, 0, 1, 0, 1, 3, 3),
+        "ja and ja-2 retired: {report:?}"
     );
 }
 

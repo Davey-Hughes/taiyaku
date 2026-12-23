@@ -1,18 +1,21 @@
 //! A reader's rows follow the page they name from one work's edition to
-//! another's (chapters design §7): a derive that files a chapter on another
-//! work takes its places and notes with it, and `How::Copy` is there for a
-//! pack cut to copy them onto the piece holding their page.
+//! another's, or to another key of the same work (chapters design §7): a
+//! derive that files a chapter on another work takes its places and notes with
+//! it, and `How::Copy` is there for a pack cut to copy them onto the piece
+//! holding their page.
 //!
 //! A row lands with its anchor untouched, at the slot `state::` reads it at
 //! there (O121, O240, O244). One that cannot land waits where it is, and none
-//! is overwritten, re-keyed or deleted: a slot the reader is in the middle of,
-//! or a note they wrote, has no file on disk to come back from.
+//! is overwritten, merged or deleted: a slot the reader is in the middle of,
+//! or a note they wrote, has no file on disk to come back from. Only
+//! [`follow_rekeyed`] moves a row already on the target, a place older than
+//! the one that lands there.
 //!
 //! A position past every page of a volume its edition held reads that volume
 //! through, and the volume is marked read at the end the reader sees, as if
 //! they had turned to it (O801).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use rusqlite::{Connection, params};
 use taiyaku_core::{Direction, Edition, MemberPage, SlotOf};
@@ -42,7 +45,9 @@ pub(crate) enum How {
     /// page, so it uses the stored slot while its copy is set aside.
     MoveChapter,
     /// For a page `from` keeps while another work shows it too: every row
-    /// whose page an `Onto` holds is copied there, the source untouched.
+    /// whose page an `Onto` holds is copied there, the source untouched. Onto
+    /// another work only: a note's key is (reader, work, id), so a copy of one
+    /// to another key of its own work fails on the row it copies.
     #[cfg_attr(
         not(test),
         expect(
@@ -71,8 +76,10 @@ pub(crate) enum Why {
     /// Two `Onto` of the kind that would take it hold its page, so nothing
     /// says which series it was read in.
     SeveralHolders,
-    /// The reader already holds a position on the target edition, and
-    /// neither reading is known to be the one they are in the middle of.
+    /// The reader already holds a position on the target edition. Off another
+    /// work, neither reading is known to be the one they are in the middle of;
+    /// off another key of the same work, the one there is as new or newer
+    /// ([`follow_rekeyed`]).
     PositionHeld,
     /// The reader already holds a note of its id on the target work (O78).
     NoteIdHeld,
@@ -90,6 +97,24 @@ pub(crate) struct Followed {
     pub positions: usize,
     pub notes: usize,
     pub waiting: Vec<Waiting>,
+}
+
+/// What the calls of [`follow_rekeyed`] in one derive have carried.
+#[derive(Debug, Default)]
+pub(crate) struct Carried {
+    /// Where each place stood, by its reader and the (work, key) it is on now.
+    stood: BTreeMap<(i64, i64, String), Stood>,
+    /// How many places a newer one then sent back where they stood, each
+    /// counted in the [`Followed::positions`] of the call that carried it.
+    pub returned: usize,
+}
+
+/// The work, key and slot a place stood at.
+#[derive(Debug)]
+struct Stood {
+    work_id: i64,
+    key: String,
+    slot: i64,
 }
 
 /// Carry each position and note on work `from.0`'s edition `from.1` to the
@@ -112,7 +137,41 @@ pub(crate) fn follow(
     onto: &[Onto],
     how: How,
 ) -> Result<Followed, String> {
-    carry(conn, from, onto, how, None)
+    carry(conn, from, onto, how, None, None)
+}
+
+/// [`follow`] with [`How::Move`] off an edition whose files took another key.
+/// Where the reader has a place on the edition of the same work it goes to,
+/// the later saved ends there, the one `state::NEWEST_FIRST` opens, and the
+/// other is offered every edition in its turn, to wait on `from`'s key if none
+/// takes it. Saved at one time, neither moves.
+///
+/// Two places that met on one key each go to their own again once that key
+/// goes, whichever edition is followed first; while another file keeps it, they
+/// stay (O968).
+///
+/// # Errors
+///
+/// As [`follow`].
+pub(crate) fn follow_rekeyed(
+    conn: &Connection,
+    from: (i64, &str),
+    onto: &[Onto],
+    beside: &[Onto],
+    carried: &mut Carried,
+) -> Result<Followed, String> {
+    let rekeyed = Rekeyed { beside, carried };
+    carry(conn, from, onto, How::Move, None, Some(rekeyed))
+}
+
+/// What [`follow_rekeyed`] asks of [`carry`] past a [`follow`].
+struct Rekeyed<'a> {
+    /// The work's other editions. A row whose page none of `onto` holds goes to
+    /// the one that shows it: a place that made way for a newer one can stand on
+    /// a key whose files it never named. A copy held aside takes none.
+    beside: &'a [Onto],
+    /// Where the places it moved before stood, for one that makes way to go back.
+    carried: &'a mut Carried,
 }
 
 /// [`follow`] with [`How::Move`] for only the rows on `from` whose anchor
@@ -129,22 +188,30 @@ pub(crate) fn follow_naming(
     onto: &[Onto],
     named: &BTreeSet<String>,
 ) -> Result<Followed, String> {
-    carry(conn, from, onto, How::Move, Some(named))
+    carry(conn, from, onto, How::Move, Some(named), None)
 }
 
-/// [`follow`], for only the rows naming one of `named` where it is given.
+/// [`follow`], for only the rows naming one of `named` where it is given, and
+/// as [`follow_rekeyed`] where `rekeyed` is.
 fn carry(
     conn: &Connection,
     from: (i64, &str),
     onto: &[Onto],
     how: How,
     named: Option<&BTreeSet<String>>,
+    rekeyed: Option<Rekeyed<'_>>,
 ) -> Result<Followed, String> {
     let (from_work, from_key) = from;
     let tx = crate::Nested::open(conn, "follow").map_err(|e| {
         format!("starting to follow the rows of `{from_key}` on work {from_work}: {e}")
     })?;
     let source = Holder::read(&tx, from_work, from_key)?;
+    let takers = onto.len();
+    let (beside, mut carried) = match rekeyed {
+        Some(Rekeyed { beside, carried }) => (beside, Some(carried)),
+        None => (&[][..], None),
+    };
+    let onto: Vec<&Onto> = onto.iter().chain(beside).collect();
     let targets = onto
         .iter()
         .map(|onto| Holder::read(&tx, onto.work_id, &onto.key))
@@ -153,15 +220,21 @@ fn carry(
     let mut followed = Followed::default();
     let mut landed_positions: BTreeMap<usize, BTreeSet<i64>> = BTreeMap::new();
     let mut refreshed = false;
-    for (row, stored, at) in rows_on(&tx, from_work, from_key)? {
-        if named.is_some_and(|named| !at.as_ref().is_some_and(|at| named.contains(&at.sha256))) {
+    // With each row, why it waits if nothing takes it, where that is settled:
+    // a place that made way for a newer one, whatever page it names.
+    let mut offered: VecDeque<(AnchoredRow, Option<Why>)> = rows_on(&tx, from_work, from_key)?
+        .into_iter()
+        .map(|row| (row, None))
+        .collect();
+    while let Some(((row, stored, at), made_way)) = offered.pop_front() {
+        if !names_one_of(at.as_ref(), named) {
             continue;
         }
         let Some(at) = at else {
             if source.is_none() {
                 followed.waiting.push(Waiting {
                     row,
-                    why: Why::NamesNoPage,
+                    why: made_way.unwrap_or(Why::NamesNoPage),
                 });
             }
             continue;
@@ -182,23 +255,53 @@ fn carry(
             }
             continue;
         }
-        let (target, slot) = match landing(&targets, &at) {
+        let (target, slot) = match landing(&targets, takers, &at) {
             Ok(found) => found,
             Err(why) => {
+                let why = made_way.unwrap_or(why);
                 followed.waiting.push(Waiting { row, why });
                 continue;
             }
         };
-        let onto = &onto[target];
-        if let Some(why) = already_held(&tx, &row, onto)? {
-            followed.waiting.push(Waiting { row, why });
-            continue;
+        let onto = onto[target];
+        if let Some(why) = already_held(&tx, &row, from_work, onto)? {
+            if let (Row::Position { user_id }, Some(carried)) = (&row, carried.as_deref_mut())
+                && onto.work_id == from_work
+                && newer(&tx, *user_id, from, &onto.key)?
+            {
+                let home = carried
+                    .stood
+                    .remove(&(*user_id, onto.work_id, onto.key.clone()));
+                carried.returned += usize::from(home.is_some());
+                if take_over(&tx, *user_id, from, &onto.key, slot, home.as_ref())? {
+                    // `onto` now holds a later saved place, so this ends.
+                    let left = rows_on(&tx, from_work, from_key)?
+                        .into_iter()
+                        .filter(|(left, ..)| *left == row)
+                        .map(|left| (left, Some(why)));
+                    offered.extend(left);
+                }
+            } else {
+                followed.waiting.push(Waiting { row, why });
+                continue;
+            }
+        } else {
+            land(&tx, &row, from, onto, slot, how)?;
         }
-        land(&tx, &row, from, onto, slot, how)?;
         match row {
             Row::Position { user_id } => {
                 followed.positions += 1;
                 landed_positions.entry(target).or_default().insert(user_id);
+                if let Some(carried) = carried.as_deref_mut() {
+                    carried.stood.insert(
+                        (user_id, onto.work_id, onto.key.clone()),
+                        Stood {
+                            work_id: from_work,
+                            key: from_key.to_owned(),
+                            slot: stored,
+                        },
+                    );
+                }
             }
             Row::Note { .. } => followed.notes += 1,
         }
@@ -220,6 +323,30 @@ fn carry(
         format!("committing the rows followed off `{from_key}` of work {from_work}: {e}")
     })?;
     Ok(followed)
+}
+
+/// Whether a row naming the page `at` is one [`follow_naming`] weighs for
+/// `named`; every row is one without a `named`.
+fn names_one_of(at: Option<&MemberPage>, named: Option<&BTreeSet<String>>) -> bool {
+    named.is_none_or(|named| at.is_some_and(|at| named.contains(&at.sha256)))
+}
+
+/// How many rows stand on `from`, or with `named` how many of them
+/// [`follow_naming`] weighs.
+///
+/// # Errors
+///
+/// As [`follow`], reading the rows.
+pub(crate) fn rows_weighed(
+    conn: &Connection,
+    from: (i64, &str),
+    named: Option<&BTreeSet<String>>,
+) -> Result<usize, String> {
+    let rows = rows_on(conn, from.0, from.1)?;
+    Ok(rows
+        .iter()
+        .filter(|(_, _, at)| names_one_of(at.as_ref(), named))
+        .count())
 }
 
 /// One edition's layout, with the copies it does not show.
@@ -269,18 +396,28 @@ const fn slot_shown(found: SlotOf) -> u32 {
     }
 }
 
-/// Which of `targets` takes `at`, by index, and the slot it lands at.
-fn landing(targets: &[Option<Holder>], at: &MemberPage) -> Result<(usize, u32), Why> {
+/// Which of `targets` takes `at`, by index, and the slot it lands at. Those
+/// past the first `takers` are [`follow_rekeyed`]'s `beside`.
+fn landing(
+    targets: &[Option<Holder>],
+    takers: usize,
+    at: &MemberPage,
+) -> Result<(usize, u32), Why> {
     let mut members = Vec::new();
     let mut aside = Vec::new();
+    let mut beside = Vec::new();
     for (index, target) in targets.iter().enumerate() {
         match target.as_ref().and_then(|target| target.holds(at)) {
-            Some(Holds::Member(slot)) => members.push((index, slot)),
-            Some(Holds::Aside(slot)) => aside.push((index, slot)),
-            None => {}
+            Some(Holds::Member(slot)) if index < takers => members.push((index, slot)),
+            Some(Holds::Aside(slot)) if index < takers => aside.push((index, slot)),
+            Some(Holds::Member(slot)) => beside.push((index, slot)),
+            Some(Holds::Aside(_)) | None => {}
         }
     }
-    let holders = if members.is_empty() { aside } else { members };
+    let holders = [members, aside, beside]
+        .into_iter()
+        .find(|holders| !holders.is_empty())
+        .unwrap_or_default();
     match holders.as_slice() {
         [] => Err(Why::NoHolder),
         [one] => Ok(*one),
@@ -352,9 +489,15 @@ fn rows_on(conn: &Connection, work_id: i64, key: &str) -> Result<Vec<AnchoredRow
         .collect()
 }
 
-/// Why `row` cannot land on `onto`, if its reader already holds its key
-/// there.
-fn already_held(conn: &Connection, row: &Row, onto: &Onto) -> Result<Option<Why>, String> {
+/// Why `row` of work `from_work` cannot land on `onto`, if its reader already
+/// holds its key there. A note's key is (reader, work, id), so on its own work
+/// the row this would find is the note itself.
+fn already_held(
+    conn: &Connection,
+    row: &Row,
+    from_work: i64,
+    onto: &Onto,
+) -> Result<Option<Why>, String> {
     let (held, why) = match row {
         Row::Position { user_id } => (
             conn.query_row(
@@ -365,6 +508,7 @@ fn already_held(conn: &Connection, row: &Row, onto: &Onto) -> Result<Option<Why>
             ),
             Why::PositionHeld,
         ),
+        Row::Note { .. } if onto.work_id == from_work => return Ok(None),
         Row::Note { user_id, id } => (
             conn.query_row(
                 "SELECT EXISTS (SELECT 1 FROM note WHERE user_id = ?1 AND work_id = ?2 AND id = ?3)",
@@ -377,6 +521,81 @@ fn already_held(conn: &Connection, row: &Row, onto: &Onto) -> Result<Option<Why>
     let held =
         held.map_err(|e| format!("reading what work {} holds of {row:?}: {e}", onto.work_id))?;
     Ok(held.then_some(why))
+}
+
+/// Whether reader `user_id`'s place on work `work_id`'s `from_key` is newer
+/// than theirs on its `to_key`, times compared as `state::NEWEST_FIRST` does.
+fn newer(
+    conn: &Connection,
+    user_id: i64,
+    (work_id, from_key): (i64, &str),
+    to_key: &str,
+) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM progress moving
+                          JOIN progress held ON held.user_id = moving.user_id
+                                            AND held.work_id = moving.work_id
+                         WHERE moving.user_id = ?1 AND moving.work_id = ?2
+                           AND moving.edition = ?3 AND held.edition = ?4
+                           AND moving.updated > held.updated)",
+        params![user_id, work_id, from_key, to_key],
+        |row| row.get(0),
+    )
+    .map_err(|e| {
+        format!(
+            "comparing reader {user_id}'s places on `{from_key}` and `{to_key}` of work \
+             {work_id}: {e}"
+        )
+    })
+}
+
+/// The key a place stands under while [`take_over`] moves the one whose key it
+/// takes, as `progress` holds one per key: no edition's, since no path and no
+/// key a person types holds a NUL.
+const BETWEEN_KEYS: &str = "\0";
+
+/// Put reader `user_id`'s place on work `work_id`'s `from_key` on its `to_key`
+/// at `slot`, and the one there back at `home`, or on `from_key` with none. A
+/// place already on `home`'s key takes `from_key`: one an earlier call put
+/// there, off `to_key` or another key, since two places can have one home.
+/// Answers whether one is left on `from_key`.
+fn take_over(
+    conn: &Connection,
+    user_id: i64,
+    (work_id, from_key): (i64, &str),
+    to_key: &str,
+    slot: u32,
+    home: Option<&Stood>,
+) -> Result<bool, String> {
+    let put = |from: (i64, &str), onto: (i64, &str), slot: Option<i64>| {
+        conn.execute(
+            "UPDATE progress SET work_id = ?1, edition = ?2, slot = coalesce(?3, slot)
+              WHERE user_id = ?4 AND work_id = ?5 AND edition = ?6",
+            params![onto.0, onto.1, slot, user_id, from.0, from.1],
+        )
+        .map_err(|e| {
+            format!("putting reader {user_id}'s newer place on `{to_key}` of work {work_id}: {e}")
+        })
+    };
+    put(
+        (work_id, from_key),
+        (work_id, BETWEEN_KEYS),
+        Some(i64::from(slot)),
+    )?;
+    let left = if let Some(Stood {
+        work_id: at,
+        key,
+        slot,
+    }) = home
+    {
+        let left = put((*at, key), (work_id, from_key), None)?;
+        put((work_id, to_key), (*at, key), Some(*slot))?;
+        left
+    } else {
+        put((work_id, to_key), (work_id, from_key), None)?
+    };
+    put((work_id, BETWEEN_KEYS), (work_id, to_key), None)?;
+    Ok(left > 0)
 }
 
 /// Whether a position at `at` on the edition `order` holds in page order has
@@ -503,7 +722,7 @@ pub(crate) fn mark_read(
         work_id,
         key: key.to_owned(),
     };
-    if already_held(&tx, &Row::Position { user_id }, &onto)?.is_some() {
+    if already_held(&tx, &Row::Position { user_id }, onto.work_id, &onto)?.is_some() {
         return Ok(Marked::Held);
     }
     let access = crate::account::access_for(&tx, user_id)?;

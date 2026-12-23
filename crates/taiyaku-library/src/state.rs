@@ -71,12 +71,33 @@ use crate::{EndObservation, Note, Notes, Position, Progress, Region, TextRange};
 
 // --- progress ----------------------------------------------------------
 
-/// Every position one reader holds on one work, newest first.
+/// The `ORDER BY` of a reader's positions, `p` the `progress` row: by work,
+/// newest first among the editions the work still has, then any on a key a
+/// derive retired (`derive::retire`). Such a position shows in no edition, so
+/// first it would open the work at its hub's start, and hide the finished mark
+/// and the place the reader has under the new key. A work holding only such
+/// positions answers the newest of them, so it still counts as begun.
+pub(crate) const NEWEST_FIRST: &str = "p.work_id,
+                NOT EXISTS (SELECT 1 FROM edition e
+                             WHERE e.work_id = p.work_id AND e.key = p.edition),
+                p.updated DESC, p.edition";
+
+/// Whether work `work_id` has an edition `key`, as [`NEWEST_FIRST`] asks it.
+fn has_edition(conn: &Connection, work_id: i64, key: &str) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM edition WHERE work_id = ?1 AND key = ?2)",
+        params![work_id, key],
+        |row| row.get(0),
+    )
+    .map_err(|e| format!("reading whether work {work_id} has an edition `{key}`: {e}"))
+}
+
+/// Every position one reader holds on one work, newest first, those on an
+/// edition the work no longer has after the rest ([`NEWEST_FIRST`]).
 ///
 /// **A vector rather than an `Option`**: a reader holds a place in each
-/// edition of a volume. The head is the most recently updated, which is what a
-/// caller wanting "where was I" should take — see `serve`'s `get_progress` and
-/// `web/src/api.ts`'s `getProgress`.
+/// edition of a volume. The head is what a caller wanting "where was I" should
+/// take — see `serve`'s `get_progress` and `web/src/api.ts`'s `getProgress`.
 ///
 /// Each slot is the one the position's page shows in the store's layout now,
 /// as the module doc says, not necessarily the number stored.
@@ -154,13 +175,13 @@ fn read_progress(
     account: Option<&crate::account::Access>,
 ) -> Result<Vec<Position>, String> {
     let mut statement = conn
-        .prepare(
-            "SELECT edition, slot, updated, at_sha256, at_nth, at_page, at_half, end_observation,
-                    save_id
-               FROM progress
-              WHERE work_id = ?1 AND user_id = ?2
-              ORDER BY updated DESC, edition ASC",
-        )
+        .prepare(&format!(
+            "SELECT p.edition, p.slot, p.updated, p.at_sha256, p.at_nth, p.at_page, p.at_half,
+                    p.end_observation, p.save_id
+               FROM progress p
+              WHERE p.work_id = ?1 AND p.user_id = ?2
+              ORDER BY {NEWEST_FIRST}"
+        ))
         .map_err(|e| format!("preparing the progress read: {e}"))?;
     let rows = statement
         .query_map(params![work_id, user_id], |row| {
@@ -296,12 +317,12 @@ pub fn progress_clear_in(
 /// `migrate::apply_progress`,
 /// reinstating positions out of a `taiyaku.progress.json` this project
 /// exported from this very column. Stamping *those* now lands every position
-/// a reader holds in the same second, which collapses
-/// [`progress`]'s `ORDER BY updated DESC, edition ASC` to alphabetical — and
-/// that head is what `web/src/api.ts`'s `getProgress` resumes into, so a
-/// reader 190 slots into `raw-mono` and 2 into `en-fan` reopens in `en-fan`.
-/// The document records when each position was reached; honouring it is the
-/// difference between restoring a reading and restoring a set of slots.
+/// a reader holds in the same second, which collapses [`progress`]'s order to
+/// alphabetical — and that head is what `web/src/api.ts`'s `getProgress`
+/// resumes into, so a reader 190 slots into `raw-mono` and 2 into `en-fan`
+/// reopens in `en-fan`. The document records when each position was reached;
+/// honouring it is the difference between restoring a reading and restoring a
+/// set of slots.
 ///
 /// **The string is written as given, and it is compared lexically
 /// everywhere.** This table's own `ORDER BY`, and
@@ -420,8 +441,10 @@ fn upsert_progress(
 }
 
 /// Write in the caller's write transaction, keeping the row first in the
-/// ordering used by the reader. Other editions may already have a timestamp
-/// from this second or from a clock ahead of ours.
+/// ordering used by the reader ([`NEWEST_FIRST`]). Other editions may already
+/// have a timestamp from this second or from a clock ahead of ours. A row on
+/// an edition the work no longer has, as a tab left open there saves, is
+/// written behind those on the editions it has.
 pub(crate) fn upsert_live_progress(
     tx: &Transaction<'_>,
     work: i64,
@@ -433,12 +456,14 @@ pub(crate) fn upsert_live_progress(
 ) -> Result<(), String> {
     let updated: Option<String> = tx
         .query_row(
-            "SELECT datetime(updated, '+1 second')
-               FROM progress
-              WHERE user_id = ?1 AND work_id = ?2 AND edition <> ?3
-                AND updated >= datetime('now')
-              ORDER BY updated DESC, edition ASC
-              LIMIT 1",
+            &format!(
+                "SELECT datetime(p.updated, '+1 second')
+                   FROM progress p
+                  WHERE p.user_id = ?1 AND p.work_id = ?2 AND p.edition <> ?3
+                    AND p.updated >= datetime('now')
+                  ORDER BY {NEWEST_FIRST}
+                  LIMIT 1"
+            ),
             params![user, work, progress.edition],
             |row| row.get(0),
         )
@@ -451,13 +476,19 @@ pub(crate) fn upsert_live_progress(
     // range. Check the actual stored head before committing a live save.
     let first: String = tx
         .query_row(
-            "SELECT edition FROM progress WHERE user_id = ?1 AND work_id = ?2
-              ORDER BY updated DESC, edition ASC LIMIT 1",
+            &format!(
+                "SELECT p.edition FROM progress p WHERE p.user_id = ?1 AND p.work_id = ?2
+                  ORDER BY {NEWEST_FIRST} LIMIT 1"
+            ),
             params![user, work],
             |row| row.get(0),
         )
         .map_err(|e| format!("checking the newest progress for work {work}, user {user}: {e}"))?;
-    if first != progress.edition {
+    // Only a row on an edition the work no longer has can be behind one on an
+    // edition it has whatever their times.
+    if first != progress.edition
+        && has_edition(tx, work, &first)? == has_edition(tx, work, &progress.edition)?
+    {
         return Err(format!(
             "cannot put edition `{}` ahead of `{first}` for work {work}, user {user}",
             progress.edition
@@ -659,7 +690,7 @@ pub enum Checked {
     /// active mark-as-unread clear, or a save that sent no list was overtaken,
     /// or the row of a [`Put::SamePage`] names another page by now or is gone,
     /// whatever the client knew. These are the positions the account is shown,
-    /// newest first, and the active clear id when one exists.
+    /// in [`progress`]'s order, and the active clear id when one exists.
     Refused {
         positions: Vec<Position>,
         cleared: Option<String>,
@@ -668,7 +699,8 @@ pub enum Checked {
 
 /// Record where a reader got to for a save with an id, `knew`, or `knew_clear`,
 /// unless [`saves::judge`]/[`saves::judge_unlisted`] refuses it or a
-/// [`Put::SamePage`] row moved or disappeared.
+/// [`Put::SamePage`] row moved or disappeared. Where the work has only one of
+/// the save's edition and the first position's, [`saves::judge_across`] judges.
 ///
 /// `shown` and `cleared` are read inside the write transaction so refusal
 /// matches `GET` for that snapshot and hidden rows never trap a client. A
@@ -706,7 +738,21 @@ pub fn put_checked_progress(
         Put::SamePage { edition, .. } => edition,
     };
     let overtaken = held.superseded(user_id, work_id, arrival);
+    let retired = !has_edition(&held.tx, work_id, edition)?;
+    let across = match positions.first() {
+        Some(first) => has_edition(&held.tx, work_id, &first.edition)? == retired,
+        None => false,
+    };
     let verdict = match knew {
+        Some(knew) if across => saves::judge_across(
+            &positions,
+            cleared.as_deref(),
+            edition,
+            retired,
+            save,
+            knew,
+            knew_clear,
+        ),
         Some(knew) => saves::judge(
             &positions,
             cleared.as_deref(),

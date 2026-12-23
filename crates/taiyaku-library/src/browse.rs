@@ -1729,7 +1729,7 @@ fn opening_edition<'a, T>(
 /// The edition each of `work_ids` holds this reader's **newest** position in.
 ///
 /// Shares [`crate::finished::newest_positions_for`] so the opening edition and
-/// finished status read one `ORDER BY` (`updated DESC, edition`).
+/// finished status read one `ORDER BY` (`state::NEWEST_FIRST`).
 fn opens_by_work(
     conn: &Connection,
     user_id: i64,
@@ -1921,8 +1921,9 @@ pub(crate) fn opening_editions(
             .push(edition);
     }
     let positions = if matches!(account, Access::Every) {
-        // The unrestricted progress route keeps every row, and the reader
-        // falls back to the hub if the first row's edition no longer exists.
+        // Every row, as the unrestricted progress route sends them. A row on
+        // an edition the work no longer has comes after the others, and a
+        // work with no other opens its hub.
         opens_by_work(conn, user, works)?
     } else {
         let asked = by_work

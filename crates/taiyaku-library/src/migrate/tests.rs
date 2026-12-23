@@ -43,6 +43,25 @@ fn a_work(conn: &Connection, root: &Path) -> (i64, PathBuf) {
     (work_id, path)
 }
 
+/// [`a_work`] with `full-color` and `en-fan` beside its edition: positions are
+/// ordered by their times only among the editions their work has.
+fn a_work_in_three_editions(conn: &Connection, root: &Path) -> (i64, PathBuf) {
+    let path = root.join("taiyaku.json");
+    let json = r#"{"taiyaku":1,"work":{"title":"T","reading":"rtl"},
+        "editions":{
+          "raw-mono":{"label":"R","members":[
+            {"path":"raw/v01.cbz","sha256":"deadbeef","pages":300}]},
+          "full-color":{"label":"C","members":[
+            {"path":"color/v01.cbz","sha256":"c0c0","pages":300}]},
+          "en-fan":{"label":"E","members":[
+            {"path":"en/v01.cbz","sha256":"eeee","pages":300}]}},
+        "hub":"raw-mono","alignments":[]}"#;
+    std::fs::write(&path, json).unwrap();
+    let doc = taiyaku_core::Sidecar::from_json(json).expect("parses");
+    let work_id = crate::import::sidecar(conn, &doc, &path).expect("import");
+    (work_id, path)
+}
+
 fn write_sibling(root: &Path, suffix: &str, text: &str) {
     std::fs::write(root.join(format!("taiyaku.{suffix}")), text).unwrap();
 }
@@ -97,7 +116,7 @@ fn a_versioned_progress_json_migrates_every_position() {
     let root = scratch("progress-versioned");
     let library = Library::open_in_memory().expect("library");
     let conn = library.conn();
-    let (work_id, path) = a_work(&conn, &root);
+    let (work_id, path) = a_work_in_three_editions(&conn, &root);
     write_sibling(
         &root,
         "progress.json",
@@ -388,7 +407,7 @@ fn a_database_error_partway_through_a_progress_json_writes_nothing_and_is_retrie
     let root = scratch("progress-fails-partway");
     let library = Library::open_in_memory().expect("library");
     let conn = library.conn();
-    let (work_id, path) = a_work(&conn, &root);
+    let (work_id, path) = a_work_in_three_editions(&conn, &root);
     write_sibling(
         &root,
         "progress.json",

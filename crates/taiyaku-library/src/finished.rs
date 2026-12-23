@@ -15,7 +15,7 @@ use taiyaku_read::Format;
 
 use crate::account::Access;
 use crate::browse::{MEMBER_SCAN, Place, holes, member_under, prepare};
-use crate::state::{AtColumns, at_from_columns};
+use crate::state::{AtColumns, NEWEST_FIRST, at_from_columns};
 use crate::{EndObservation, Position};
 
 /// An edition as `last_slots` is asked for it: (work id, edition key).
@@ -322,11 +322,10 @@ fn newest_from_row(
 
 /// Each work `user_id` holds a position on, with its newest position.
 ///
-/// **`opens_by_work`'s `ORDER BY`, string for string** (`updated DESC,
-/// edition`): the card's edition and its finished state must name one row,
-/// in a tie and across mixed time formats alike. Only `read_at` reads the
-/// times as times. One statement, however many positions the reader holds
-/// (O85).
+/// **`opens_by_work`'s `ORDER BY`** ([`NEWEST_FIRST`]): the card's edition
+/// and its finished state must name one row, in a tie and across mixed time
+/// formats alike. Only `read_at` reads the times as times. One statement,
+/// however many positions the reader holds (O85).
 ///
 /// # Errors
 ///
@@ -337,12 +336,14 @@ pub(crate) fn newest_positions(
 ) -> Result<HashMap<i64, Newest>, String> {
     let mut stmt = prepare(
         conn,
-        "SELECT p.work_id, p.edition,
+        &format!(
+            "SELECT p.work_id, p.edition,
                 MAX(datetime(p.updated)) OVER (PARTITION BY p.work_id),
                 p.at_sha256, p.at_nth, p.at_page, p.at_half, p.end_observation, p.slot
            FROM progress p
           WHERE p.user_id = ?
-          ORDER BY p.work_id, p.updated DESC, p.edition",
+          ORDER BY {NEWEST_FIRST}"
+        ),
     )
     .map_err(|e| format!("preparing the newest positions: {e}"))?;
     let mut read = || -> rusqlite::Result<_> {
@@ -363,7 +364,7 @@ pub(crate) fn newest_positions(
 }
 
 /// Each work in `work_ids` that `user_id` holds a position on, with its newest
-/// position (`updated DESC, edition`, matching [`newest_positions`]).
+/// position ([`NEWEST_FIRST`], matching [`newest_positions`]).
 ///
 /// Never filters `end_observation IS NOT NULL` in SQL: an older finished
 /// edition superseded by a newer mid-read edition must resolve to the newer
@@ -384,11 +385,13 @@ pub(crate) fn newest_positions_for(
     let wanted = serde_json::to_string(work_ids).map_err(|e| format!("encoding work ids: {e}"))?;
     let mut stmt = prepare(
         conn,
-        "SELECT p.work_id, p.edition,
+        &format!(
+            "SELECT p.work_id, p.edition,
                 p.at_sha256, p.at_nth, p.at_page, p.at_half, p.end_observation, p.slot
            FROM progress p
           WHERE p.user_id = ? AND p.work_id IN (SELECT value FROM json_each(?))
-          ORDER BY p.work_id, p.updated DESC, p.edition",
+          ORDER BY {NEWEST_FIRST}"
+        ),
     )
     .map_err(|e| format!("preparing the position listing: {e}"))?;
     let mut read = || -> rusqlite::Result<_> {

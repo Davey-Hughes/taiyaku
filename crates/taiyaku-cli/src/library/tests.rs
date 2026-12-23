@@ -1146,7 +1146,20 @@ fn a_work_whose_siblings_all_read_cleanly_produces_no_warning_at_all() {
 #[test]
 fn round_trip_export_wipe_the_database_and_reimport_recovers_the_same_state() {
     let root = scratch("siblings-round-trip");
-    let path = write_fixture(&root, "dd44");
+    // Both editions the positions below name: times order positions only among
+    // the editions their work has.
+    let path = root.join("taiyaku.json");
+    std::fs::write(
+        &path,
+        r#"{"taiyaku":1,"work":{"title":"T","reading":"rtl"},
+            "editions":{
+              "raw":{"label":"R","members":[
+                {"path":"raw/v01.cbz","sha256":"dd44","pages":300}]},
+              "en-fan":{"label":"E","members":[
+                {"path":"en/v01.cbz","sha256":"ee55","pages":300}]}},
+            "hub":"raw","alignments":[]}"#,
+    )
+    .expect("the sidecar");
     let canonical = canonical_sidecar_path(&path).expect("canonicalises");
 
     // A library with real reader activity against it — no sibling files
@@ -1158,12 +1171,12 @@ fn round_trip_export_wipe_the_database_and_reimport_recovers_the_same_state() {
     {
         let conn = library_a.conn();
         // **Two positions in different editions, at different times.** One
-        // renders right and wrong identically: `state::progress` orders
-        // `updated DESC, edition ASC` and `web/src/api.ts`'s `getProgress`
-        // resumes into the head, so a round trip that restamped every
-        // reimported row with `datetime('now')` ties them and the alphabet
-        // decides — this reader, 190 slots into `raw`, comes back into
-        // `en-fan` at slot 2.
+        // renders right and wrong identically: `state::progress` orders the
+        // editions the work has by `updated DESC, edition ASC` and
+        // `web/src/api.ts`'s `getProgress` resumes into the head, so a round
+        // trip that restamped every reimported row with `datetime('now')` ties
+        // them and the alphabet decides — this reader, 190 slots into `raw`,
+        // comes back into `en-fan` at slot 2.
         taiyaku_library::state::put_progress(
             &conn,
             work_id_a,
@@ -1255,7 +1268,7 @@ fn round_trip_export_wipe_the_database_and_reimport_recovers_the_same_state() {
     assert_eq!(
         positions[1].updated, "2026-08-01 09:00:00",
         "and each position's own recorded time came back with it, which is \
-         the only thing that order rests on"
+         what orders two editions the work has"
     );
 
     let notes = taiyaku_library::state::notes(&conn, work_id_b, 1).expect("reads");
@@ -1640,7 +1653,7 @@ fn derive_summary_says_what_a_fold_moved_and_what_its_delete_took() {
     assert!(!quiet.contains("dropped"), "{quiet}");
 }
 
-/// Rows a chapter left behind are counted on every derive that finds them, so
+/// Rows left where they were are counted on each derive that finds them, so
 /// the clause prints on each, and only where there are any.
 #[test]
 fn derive_summary_names_rows_left_waiting_only_where_there_are_any() {
@@ -1648,7 +1661,7 @@ fn derive_summary_names_rows_left_waiting_only_where_there_are_any() {
     report.waiting_rows = 3;
     let line = derive_summary(&report, 0);
     assert!(
-        line.contains(", 3 position(s) and note(s) left waiting where their chapter was"),
+        line.contains(", 3 position(s) and note(s) left waiting where they were"),
         "{line}"
     );
     let quiet = derive_summary(&derive_report(), 0);
@@ -1670,12 +1683,12 @@ fn derive_summary_names_volumes_read_through_only_where_there_are_any() {
     assert!(!quiet.contains("counted as read"), "{quiet}");
 }
 
-/// A row that followed its chapter to another work is counted as moved with no
+/// A row that followed its page to another edition is counted as moved with no
 /// fold or edition move, so the counts print on their own where neither
 /// happened, each where it is the only one, and only inside the fold's clause,
 /// not twice, where one did.
 #[test]
-fn derive_summary_names_rows_that_followed_their_chapter_without_a_fold() {
+fn derive_summary_names_rows_that_followed_their_page_without_a_fold() {
     for (positions, notes) in [(3, 5), (3, 0), (0, 5)] {
         let mut report = derive_report();
         report.moved_positions = positions;
@@ -1683,8 +1696,8 @@ fn derive_summary_names_rows_that_followed_their_chapter_without_a_fold() {
         let line = derive_summary(&report, 0);
         assert!(
             line.contains(&format!(
-                ", {positions} position(s) and {notes} note(s) followed their chapter to \
-                 another work"
+                ", {positions} position(s) and {notes} note(s) followed their page to \
+                 another edition"
             )),
             "{line}"
         );
@@ -1699,9 +1712,9 @@ fn derive_summary_names_rows_that_followed_their_chapter_without_a_fold() {
         line.contains("2 work(s) folded away (3 position(s) written,"),
         "{line}"
     );
-    assert!(!line.contains("followed their chapter"), "{line}");
+    assert!(!line.contains("followed their page"), "{line}");
     let quiet = derive_summary(&derive_report(), 0);
-    assert!(!quiet.contains("followed their chapter"), "{quiet}");
+    assert!(!quiet.contains("followed their page"), "{quiet}");
 }
 
 /// A superseded work the fold could not map is left standing and duplicated,

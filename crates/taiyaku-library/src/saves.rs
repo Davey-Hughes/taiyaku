@@ -68,6 +68,15 @@ impl Knew {
     fn is_empty(&self) -> bool {
         self.0.values().all(BTreeSet::is_empty)
     }
+
+    /// Whether the client knew `position`. One without an id counts as known,
+    /// so refusing can always terminate.
+    fn covers(&self, position: &Position) -> bool {
+        position
+            .save
+            .as_deref()
+            .is_none_or(|id| self.has(&position.edition, id))
+    }
 }
 
 impl TryFrom<BTreeMap<String, Vec<String>>> for Knew {
@@ -136,13 +145,12 @@ fn clear_unknown(cleared: Option<&str>, knew_clear: Option<&KnewClear>) -> bool 
     }
 }
 
-/// `positions` newest first, as `GET` answers them, with the active `cleared`
-/// id when set. `knew_clear` is `None` when omitted (skip check),
-/// `Some(KnewClear::None)` when no clear was known, or
+/// `positions` in [`crate::state::progress`]'s order, as `GET` answers them,
+/// with the active `cleared` id when set. `knew_clear` is `None` when omitted
+/// (skip check), `Some(KnewClear::None)` when no clear was known, or
 /// `Some(KnewClear::Known(id))`.
 ///
 /// `end` is not inspected by `judge`.
-/// Positions without an id count as known so refusing can always terminate.
 #[must_use]
 pub fn judge(
     positions: &[Position],
@@ -153,12 +161,6 @@ pub fn judge(
     knew_clear: Option<&KnewClear>,
     overtaken: bool,
 ) -> Verdict {
-    let known = |position: &Position| {
-        position
-            .save
-            .as_deref()
-            .is_none_or(|id| knew.has(&position.edition, id))
-    };
     let own = positions.iter().find(|p| p.edition == edition);
     let newest = positions.first();
 
@@ -169,15 +171,45 @@ pub fn judge(
         return Verdict::Refuse;
     }
     match (own, newest) {
-        (Some(own), _) if !known(own) => Verdict::Refuse,
+        (Some(own), _) if !knew.covers(own) => Verdict::Refuse,
         // The position this edition's client knew was cleared.
         (None, _) if knew.names_any(edition) => Verdict::Refuse,
         // The client did not know the volume's newest position in another edition (O930).
-        (_, Some(newest)) if !known(newest) => Verdict::Refuse,
+        (_, Some(newest)) if !knew.covers(newest) => Verdict::Refuse,
         // Nothing is stored. What the client knew in another edition was
         // cleared, or a mark that arrived later cleared the volume.
         (_, None) if overtaken || !knew.is_empty() => Verdict::Refuse,
         _ => Verdict::Write,
+    }
+}
+
+/// As [`judge`], where the work has only one of the save's edition and the
+/// first position's, `retired` when that is not the save's. The place on the
+/// other is no reason to refuse: the work can show only one of the two, and a
+/// save on a retired edition replaces nothing the work shows. Such a save is
+/// written too where the place its client knew there is gone while another is
+/// stored, since a derive moves a place to its edition's new key.
+pub(crate) fn judge_across(
+    positions: &[Position],
+    cleared: Option<&str>,
+    edition: &str,
+    retired: bool,
+    save: Option<&SaveId>,
+    knew: &Knew,
+    knew_clear: Option<&KnewClear>,
+) -> Verdict {
+    let own = positions.iter().find(|p| p.edition == edition);
+    if landed(own, save) {
+        return Verdict::Landed;
+    }
+    let unknown = match own {
+        Some(own) => !knew.covers(own),
+        None => !retired && knew.names_any(edition),
+    };
+    if unknown || clear_unknown(cleared, knew_clear) {
+        Verdict::Refuse
+    } else {
+        Verdict::Write
     }
 }
 

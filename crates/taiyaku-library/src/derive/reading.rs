@@ -14,7 +14,9 @@ use rusqlite::{Connection, params};
 use taiyaku_core::{Edition, Member, MemberPage};
 
 use super::{DeriveReport, Wrote};
-use crate::follow::{How, Marked, Onto, PageOrder, follow, follow_naming, mark_read, read_through};
+use crate::follow::{
+    How, Marked, Onto, PageOrder, follow, follow_naming, mark_read, read_through, rows_weighed,
+};
 use crate::state::{AtColumns, at_from_columns};
 
 /// Every (work id, key) whose readers' rows may follow a chapter this derive
@@ -28,6 +30,21 @@ use crate::state::{AtColumns, at_from_columns};
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct Before {
     pub keys: BTreeMap<(i64, String), Stood>,
+}
+
+impl Before {
+    /// How many of the rows now on work `from.0`'s key `from.1`
+    /// [`follow_chapters`] weighs, and so counts as moved or waiting.
+    ///
+    /// # Errors
+    ///
+    /// As [`rows_weighed`].
+    pub(super) fn weighs(&self, conn: &Connection, from: (i64, &str)) -> Result<usize, String> {
+        match self.keys.get(&(from.0, from.1.to_owned())) {
+            Some(stood) => rows_weighed(conn, from, stood.chapters_aside.then_some(&stood.named)),
+            None => Ok(0),
+        }
+    }
 }
 
 /// What one (work, key) of [`Before`] held.
