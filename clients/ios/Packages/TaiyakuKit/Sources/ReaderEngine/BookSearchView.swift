@@ -376,6 +376,7 @@ struct BookSearchPanelView: View {
                             }
                         )
                     )
+                    .accessibilityLabel("Search this book")
                     .focused($isSearchFieldFocused)
                     .submitLabel(.search)
                     .textInputAutocapitalization(.never)
@@ -383,6 +384,7 @@ struct BookSearchPanelView: View {
                     .onSubmit {
                         onSubmitSearch()
                     }
+                    .steadyTextFieldHeight()
 
                     if !controller.query.isEmpty {
                         Button {

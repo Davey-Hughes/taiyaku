@@ -1646,7 +1646,7 @@ public struct TaiyakuBookReaderView: View {
 // MARK: - Search Panel
 
 @MainActor
-private struct TaiyakuBookSearchPanelView: View {
+struct TaiyakuBookSearchPanelView: View {
     let controller: TaiyakuBookSearchController
     let tocEntries: [TaiyakuBookTOCEntry]
     let focusOnAppear: Bool
@@ -1723,6 +1723,7 @@ private struct TaiyakuBookSearchPanelView: View {
                             }
                         )
                     )
+                    .accessibilityLabel("Search this book")
                     .focused($isSearchFieldFocused)
                     .submitLabel(.search)
                     .textInputAutocapitalization(.never)
@@ -1730,6 +1731,7 @@ private struct TaiyakuBookSearchPanelView: View {
                     .onSubmit {
                         onSubmitSearch()
                     }
+                    .steadyTextFieldHeight()
 
                     if !controller.query.isEmpty {
                         Button {
