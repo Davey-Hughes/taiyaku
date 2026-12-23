@@ -18196,7 +18196,10 @@ anchor already stored and unchanged from the edition and slot checks, so a note
 on a key a re-solve renamed survives later writes. But `absorb` runs `stranded`
 before `shared_note_ids`, and `stranded` refuses any note on a key the edition
 map does not hold, so a note the grandfathering keeps never reaches the shared-id
-check. Deleting one copy through the app was not tried.
+check. Deleting one copy through the app was not tried. *Since O709 closed, a row
+on a key the old work has no edition of goes with the file it names, or is
+carried over where neither work has an edition of that key, and its note ids are
+checked with the rest.*
 
 ### The rule, and NULL
 
@@ -36304,10 +36307,12 @@ run 5's 11 are run 4's. Run 5 ran at the head fix rounds 14 to 16 left.
 - **Retire's early return.** A derive that filed no spare and brought no
   file by a content move, on a store where no key is a `<key>-N` and a
   group wrote every work holding an edition, reads no member row to retire
-  (`may_retire`). A missing work, or one imported from a `taiyaku.json`, is
-  a work no group writes, so on a store holding one each derive reads every
-  member row and asks the scan whether files of such a work that it wrote
-  nowhere are gone. That costs time only, and was not measured.
+  (`may_retire`). Since O709 closed on 2026-12-22 the question is only
+  whether the store holds an edition the derive did not write. A missing
+  work, or one imported from a `taiyaku.json`, is a work no group writes, so
+  on a store holding one each derive reads every member row and asks the scan
+  whether files of such a work that it wrote nowhere are gone. That costs time
+  only, and was not measured.
 - **A rule beside the switch.** With each copy an edition, a rule that takes
   a copy out of its set retires the copy's edition, and its readers' rows
   wait on the old work and key until the rule is undone; by reading, a later
@@ -39867,16 +39872,17 @@ key on another work that holds a file its rows name.
 of its files is a member the derive wrote on another work under that
 edition's key: standing, it would show those chapters on two works. Its
 readers' rows follow on the same derive. `derive::may_retire` sends
-`retire` looking where an edition the derive did not write holds a chapter,
+`retire` looking where the store holds an edition the derive did not write,
 and not wherever a library holds chapters, which would cost `retire`'s
-member read on every derive. Four cases stand apart, the last two rules older
-than this PR that take an edition the first two would leave standing:
+member read on every derive.
 
-- A chapter edition with a file the derive wrote under another key stands,
-  and the places on it stay
-  (`a_chapter_edition_one_of_whose_files_left_under_another_key_stands`).
-- So does one with a file gone, by reading: the rule asks for every file on
-  another work. That is O243's shape (c) for that case, and O835's.
+This PR left standing a chapter edition with a file the derive wrote under
+another key, and one with a file gone. Both go since O709 closed, unless
+something is set by hand on them or their work has a `taiyaku.json`
+(`a_chapter_edition_whose_files_left_under_other_keys_is_retired`; "An
+edition left by a key change (O709, 2026-12-22)", below). Two rules older than
+this PR take other editions:
+
 - One holding a file the derive filed as a spare goes by the spare rule
   older than this PR, whatever the spare's key; a row on it whose page no
   edition under its key holds then waits there.
@@ -45880,3 +45886,207 @@ desktop at a load of 31 to 85; a fresh page is a copy of the test file run with
   WebKit sends no `loadingdone`, so there the reader hears of its fonts once,
   through `document.fonts.ready`. A touch in Chromium whose events had all come
   before the fonts landed was kept on main in 12 tries of 12.
+
+## An edition left by a key change (O709, 2026-12-22)
+
+A directory's key, a rule or an accepted proposal set after the first scan
+files the same files under another edition key. Until O709 closed, the edition
+they left stood beside the new one, each file showed twice, and the old edition
+stayed the hub a reader opened. `derive::retire` now takes it.
+
+### The rule
+
+An edition the derive did not write goes when all of these hold:
+
+- one of its files at least is a member the derive wrote on the same work under
+  another key, and every other is too, or is gone from the scan. The files may
+  go to several keys;
+- nothing is set by hand on it, and its work has no `taiyaku.json`
+  (`derive::holds_hand_work`).
+
+A chapter edition's files count on any work, since one key change can part them
+between their entry and the volumes or series they join. A volume's count on
+its own work alone: where its file goes to another work the old edition stands,
+as the ruling on O243 says. An entry whose fold was refused keeps its edition,
+as it would be left with none
+(`a_chapter_entry_a_fold_refuses_keeps_its_edition`).
+
+**Why hand work keeps it.** A derive can write a derived value again under the
+new key. It cannot write again a label, a credit, a chapter number or a
+corrected alignment that a person set under the old one. So the edition stands,
+showing its files twice, until those are cleared. A `taiyaku.json` would bring
+the edition back on its next import.
+
+**Why the rows follow in the delete's transaction.** No later derive looks at a
+volume's rows on a key its work no longer has, so a derive stopped between the
+two would leave them there for good. Each row goes to the edition that holds the
+page it names. One that names no page, or a page of a file replaced since, stays
+under the old key, and shows again if that key comes back. The old edition placed
+such a row by its slot number, and once it is gone nothing says which page that
+was. A place saved before migration 021 (2026-11-11) and not since names no page.
+
+**Which of two places shows.** Where a reader has a place under both keys, the
+one saved last ends under the new key and the other takes the old one, each with
+its own finished mark, read count and save id (`follow::follow_rekeyed`). Saved
+at the same time, they stay as they are. The same holds for an undo
+(`a_volume_finished_under_the_new_key_stays_finished_as_the_key_is_taken_back`)
+and for two editions given one key, whichever goes first
+(`the_newest_place_of_two_editions_given_one_key_is_the_one_shown`). The place
+that waits sorts after every place on an edition the work has
+(`state::NEWEST_FIRST`), so it hides neither the finished mark nor the place
+that shows. A place whose page went to another work gives way to the one its
+reader has there, as a chapter's does (O801).
+
+**A place that made way can stand on a key whose files it never named.** So a
+retired edition's rows are offered every edition of the work, those its files
+went to first, and each goes to the one that shows its page. No copy or spare of
+an edition its files did not go to takes one
+(`a_place_goes_to_another_editions_own_file_and_to_no_copy_of_it`). Two
+directories given a key no other directory has, then their own back, together or
+one at a time in any order, end with every place and note where it began
+(`keys_given_and_taken_back_a_directory_at_a_time_end_as_they_began`), but for
+an older place where the library shows each copy as an edition of its own. Two
+copies of a volume then stand as `en` and `en-2`. Where `en`'s directory is the
+first to take its own key back, a place on `en-2` older than its reader's on `en`
+stays on `en-2`, which no edition then has, and the card shows the newer (O968).
+While another directory keeps the shared key, the rows on it stay there ("What it
+leaves", below).
+
+After such an undo the hub need not come back. Where both keys go back at once,
+it is the edition that takes most of the files it held under the shared key. Where
+its own directory goes back first, it stays with the other's files, unless its
+copy stood numbered (`en-2`).
+
+**Where the hub goes.** A pin counts its work's hub's blocks, and a reader with no
+place opens the hub. So where the hub's files took another key, the hub is the
+edition that holds them, and again the old one once the key is taken back
+(`derive::held_hub`,
+`a_hub_stays_with_its_file_as_its_directory_takes_a_key_and_gives_it_back`).
+Where they went to several keys it is the one holding most of them, or the first
+file's of two holding as many. No one edition then holds the blocks a pin counts,
+so while the work has any pin the old hub stands
+(`a_hub_whose_files_part_goes_to_the_key_of_most_or_stands_while_its_work_is_pinned`).
+It stands for a pin too where the one key they went to holds another file beside
+them, shown or a spare, since the hub would stay on that key and that file once
+the hub's own key is taken back
+(`a_hub_given_a_key_that_holds_another_file_stands_while_its_work_is_pinned`).
+
+**A row that waits goes along with a fold.** A volume keyed after its first scan
+can later join another series' work. `fold::absorb` refused a fold over any row
+on a key the old work has no edition of, so one waiting place would have left the
+volume on two works on every derive after. A row that names a page of the
+volume's file now goes with that file, also where the other work has an edition
+of the row's key, as it does under the default one
+(`a_place_waiting_on_a_retired_key_joins_another_work_with_the_file_it_names`).
+Where the reader has a place there too, the newer stays and the other is counted
+in `lost_positions`, as a fold does on any key; a chapter entry is kept off a
+volume instead, as it is wherever a reader has two places that would meet.
+
+A row that names no page, or one no edition shows, is carried over under its own
+key where the other work has no edition of that key either, and waits there as it
+did. Once the key is taken back it shows again, or waits if the place beside it is
+newer (`a_row_waiting_on_a_retired_key_goes_along_as_its_volume_joins_another_work`).
+Naming no page, it stands by its slot on whichever file that work next shows
+under the key, which can be another. Where the other work has an edition of the
+key, the fold is refused as before
+(`a_waiting_row_no_edition_shows_is_carried_under_its_key_or_refuses_the_fold`).
+
+**A note that waits refuses no save.** A client sends every note back on each
+save, and a highlight on an edition that is gone was refused for not being on a
+book. `notes::validate_against` now asks that of a new or moved highlight only
+(`a_highlight_waiting_on_a_retired_key_refuses_no_other_write`).
+
+A chapter's rows go where its own file went. A file of the same bytes under
+another series' name is a spare or a copy of that file, and goes with it
+(`a_place_follows_its_own_chapter_and_not_another_series_copy_of_it`).
+
+### On a copy of a real store
+
+After main's derive had settled:
+
+| | Before | After |
+| --- | --- | --- |
+| Files in two editions of one work | 539 | 0 |
+| Files in two editions anywhere | 941 | 0 |
+| Editions | 5842 | 5832 |
+| Members | 9142 | 8201 |
+| Works | 5323 | 5323 |
+| Works with editions whose hub names none of them | 0 | 0 |
+| Editions kept, as the derive reports them | 10 | 0 |
+| Editions retired | | 10 |
+
+The ten are three volumes and seven chapter entries; four of the seven had
+chapters that went to several works. All 941 member rows removed belong to the
+ten, and none was added. No work's content key, title, series, volume or slug
+changed, and only the ten works that lost an edition have another `hub`. A second
+derive retires nothing and changes no row in any table.
+
+Readers' rows were seeded on the ten editions. All 56 that name a page, and whose
+reader has nothing in the way, followed it. In 49 pairs of places under both keys
+of one work, each naming a page, the one saved last ended under the new key and
+the other under the old, whichever key it began on; 10 pairs saved at the same
+time stayed. Also left on the old key were 30 rows that name no page, 5 places
+whose page went to another work where the reader has a place, and 4 notes whose id
+the reader already has on the other work. None was lost or overwritten, and only
+the work, key and slot of a row changed.
+
+Giving a directory of 114 volumes another key after its first scan leaves each
+file once, under the new key, with joins and alignments kept; main shows all 114
+twice. A chapter directory keyed the same way shows its 138 files once, where
+main shows them twice. In both cases taking the key away brought back every
+edition, hub and join, and every place and note, those that waited included, with
+one exception: where a reader's place under the new key was the newer from the
+start, it then shows under the old key and the older one waits under the new.
+
+No difference in a settled derive's processor time was measured: about 1.7 s
+with and without the change on this store.
+
+### What it leaves
+
+- **A file gone from the scan** does not keep the edition, and a place on that
+  file waits under the old key.
+- **A tab left open** on an edition a scan retires gets 404 on its next save once
+  the server has read the work again, about 2 s later. Pages turned there are not
+  saved, and only the console says so, until the book is opened again. In those
+  2 s, by reading, a reader with places under both keys can open at the hub's
+  start.
+- **Reading done offline in the iOS app** on a downloaded edition that a scan has
+  since retired is not saved either, by reading: `AppRouter` finds no such
+  edition on the server and marks the reading as needing no sync. O970 holds this
+  and the open tab.
+- **Reading a volume through.** `reading::read_through_volumes` looks only under
+  the old key, so a volume read through is not marked read where the key changes
+  in the same derive as the volumes arrive.
+- **A key another edition of the work has.** Where the hub's directory is given
+  one, the work shows one of the two files under it, and the other is its spare.
+  With the hub's file shown and no pin, that key is the hub, and stays it once
+  the key is taken back, with the other file. With the other shown, the hub's
+  file is a spare, and its edition goes by the spare rule, which is older than
+  this one and asks about no pin: the first key in order is the hub, and stays
+  it, and the work's pins then count another file's blocks. Readers' rows on an
+  edition that goes so stay under its key, not counted as waiting for a volume,
+  and show again if it comes back. That was so before O709 closed too; with the
+  hub's file shown, the old edition then stood.
+
+  Where the library shows each copy as an edition of its own, both files stand,
+  one numbered (`ko-2`), and the hub goes with its file, pinned or not. Once the
+  key is taken back, the hub stays on the shared key if its file had it, now with
+  the other file, and the places and notes that followed stay there too.
+
+  In a chapter entry one chapter that becomes a spare is enough for the spare
+  rule: the entry's whole edition goes, and places and notes on its other chapters
+  wait under the old key, counted as waiting.
+- **That key taken back while the other directory keeps it (O968).** The shared
+  key's edition is written again, now with the other file, so it is not retired,
+  and the places, finished marks and notes that followed stay on it: a place shows
+  another page, or the last, and a note is stale. Before O709 closed they never
+  left the old edition. Giving the key again brings them right, and so does the
+  other directory leaving the key.
+- **Two directories that swap keys (O968)** keep both editions, each with the
+  other's file, and the rows stay on the keys.
+- **Only some files keyed (O968).** An edition that keeps some of its files is
+  written again, never retired, so the rows on the files that left stay with it.
+- **An entry whose chapters all part between other works (O969)** loses its
+  edition with what was set by hand on it, and its rows then wait under the old
+  key. With nothing set by hand they follow
+  (`chapters_parted_between_their_volumes_take_a_new_key_in_any_order`).

@@ -628,11 +628,11 @@ function parseProgressState(body: unknown, context: string): ProgressState {
  * both positions and `cleared` are absent, and 200 with `cleared` after a
  * mark-as-unread.
  *
- * The server answers **every** edition's position, newest first. The reader
- * resumes into the head: it opens one edition at a time, and the most recently
- * updated is the one the reader was last in. The rest are not discarded
- * server-side — switching edition and coming back finds the place that
- * edition held.
+ * The server answers **every** edition's position: newest first among the
+ * editions the work has, then any on a key it no longer has. The reader opens
+ * one edition at a time and resumes into the head, the one it was last in of
+ * those the work has. The rest are not discarded server-side — switching
+ * edition and coming back finds the place that edition held.
  */
 export async function getProgressState(work: string): Promise<ProgressState> {
   const res = await request(`/api/works/${seg(work)}/progress`)

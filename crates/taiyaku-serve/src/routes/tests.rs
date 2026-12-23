@@ -366,7 +366,7 @@ async fn progress_round_trips_through_the_api() {
     );
 }
 
-/// Every edition the reader holds a position in comes back, newest first.
+/// Every position comes back, newest first among the editions the work has.
 ///
 /// Built on `progress_round_trips_through_the_api`'s harness directly above,
 /// but on `state_with_two_editions` rather than `state`: the plain `state`
@@ -747,6 +747,30 @@ mod a_checked_save {
             test_support::get_json(&self.router, &self.uri).await
         }
 
+        /// Takes `raw` from the store, as a derive filing its files under
+        /// another key does. The server's copy of the work holds it still,
+        /// until [`Self::reads_the_work_again`].
+        fn retires_raw(&self) {
+            self.state
+                .library
+                .conn()
+                .execute_batch("DELETE FROM edition WHERE key = 'raw'; UPDATE work SET hub = 'en'")
+                .expect("retires raw");
+        }
+
+        fn reads_the_work_again(&self) {
+            let read = self.state.works.refresh_if_moved(&self.state.library);
+            assert_eq!(
+                read,
+                Ok(crate::registry::Refresh::Refreshed { kept: vec![] })
+            );
+        }
+
+        /// What the next read sends, as (edition, slot, save id).
+        async fn sent_places(&self) -> Vec<(String, u64, String)> {
+            places(&self.sent().await)
+        }
+
         fn stored(&self) -> Vec<Stored> {
             self.state
                 .library
@@ -772,6 +796,26 @@ mod a_checked_save {
             })
             .collect::<serde_json::Map<_, _>>()
             .into()
+    }
+
+    /// The positions of `answer` in its order, as (edition, slot, save id).
+    fn places(answer: &Value) -> Vec<(String, u64, String)> {
+        answer["positions"]
+            .as_array()
+            .expect("positions")
+            .iter()
+            .map(|p| {
+                (
+                    p["edition"].as_str().expect("an edition").to_owned(),
+                    p["slot"].as_u64().expect("a slot"),
+                    p["save"].as_str().expect("a save id").to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    fn place(edition: &str, slot: u64, save: &str) -> (String, u64, String) {
+        (edition.to_owned(), slot, save.to_owned())
     }
 
     /// Read as a missing key, a malformed one would be an unchecked save.
@@ -1261,6 +1305,178 @@ mod a_checked_save {
             (Some("raw"), Some("r2")),
             "{sent}"
         );
+    }
+
+    /// A client opens a work at the first position sent, and at its hub's
+    /// start where the work has no such edition, so a place on an edition a
+    /// derive retired comes after one the reader can be shown, however new.
+    #[tokio::test]
+    async fn a_place_on_an_edition_the_work_has_is_sent_before_a_newer_one_on_a_retired_one() {
+        let served = Served::new();
+        for (edition, slot, save) in [("en", 1, "e1"), ("raw", 2, "r1")] {
+            served
+                .saves(&json!({ "edition": edition, "slot": slot, "save": save }))
+                .await;
+        }
+        let (en, raw) = (place("en", 1, "e1"), place("raw", 2, "r1"));
+        assert_eq!(
+            served.sent_places().await,
+            [raw.clone(), en.clone()],
+            "the fixture: raw's is the newer"
+        );
+
+        served.retires_raw();
+        assert_eq!(served.sent_places().await, [en.clone(), raw.clone()]);
+        served.reads_the_work_again();
+        assert_eq!(served.sent_places().await, [en, raw], "once read again");
+    }
+
+    #[tokio::test]
+    async fn a_readers_only_place_is_sent_as_it_was_once_its_edition_is_retired() {
+        let served = Served::new();
+        served
+            .saves(&json!({ "edition": "raw", "slot": 2, "save": "r1" }))
+            .await;
+        let before = served.sent().await;
+        assert_eq!(places(&before), [place("raw", 2, "r1")], "the fixture");
+
+        served.retires_raw();
+        assert_eq!(served.sent().await, before);
+        served.reads_the_work_again();
+        assert_eq!(served.sent().await, before, "once read again");
+    }
+
+    /// Between a derive that retires `raw` and the server's next read of the
+    /// work, a tab left open there still saves: on its own key, whether or not
+    /// it knew the place under `en`, which stays as it was. After that read
+    /// the work has no `raw` to save on, as
+    /// [`progress_for_an_edition_the_work_does_not_have_is_refused`] says.
+    #[tokio::test]
+    async fn a_tab_left_open_on_a_retired_edition_saves_there_and_not_over_the_new_keys_place() {
+        for (case, under_en, knew) in [
+            ("its place waits on raw", "e1", json!({ "raw": ["r1"] })),
+            // A place that follows keeps its save's id.
+            ("its place followed to en", "r1", json!({ "raw": ["r1"] })),
+            ("it had saved none", "e1", json!({})),
+        ] {
+            let served = Served::new();
+            served
+                .saves(&json!({ "edition": "en", "slot": 1, "save": under_en }))
+                .await;
+            if case == "its place waits on raw" {
+                served
+                    .saves(&json!({ "edition": "raw", "slot": 1, "save": "r1" }))
+                    .await;
+            }
+            served.retires_raw();
+            let en = served.stored()[0].clone();
+            assert_eq!((en.0.as_str(), en.1), ("en", 1), "{case}: the fixture");
+
+            for (slot, save, knew) in [(2, "t1", knew), (3, "t2", json!({ "raw": ["t1"] }))] {
+                served
+                    .saves(&json!({ "edition": "raw", "slot": slot, "save": save, "knew": knew }))
+                    .await;
+                let stored = served.stored();
+                assert_eq!(stored[0], en, "{case}, {save}: the place under en");
+                assert_eq!(
+                    served.sent_places().await,
+                    [place("en", 1, under_en), place("raw", slot, save)],
+                    "{case}, {save}"
+                );
+            }
+            // A finish, and a client from before the checks.
+            for body in [
+                json!({ "edition": "raw", "slot": 3, "save": "f1" }),
+                json!({ "edition": "raw", "slot": 0 }),
+            ] {
+                served.saves(&body).await;
+                assert_eq!(served.stored()[0], en, "{case}: {body}");
+            }
+
+            served.reads_the_work_again();
+            let before = served.stored();
+            let late = json!({ "edition": "raw", "slot": 1, "save": "t3", "knew": {} });
+            assert_eq!(
+                served.put(&late).await.status,
+                StatusCode::NOT_FOUND,
+                "{case}"
+            );
+            assert_eq!(served.stored(), before, "{case}: nothing is written");
+        }
+    }
+
+    /// A place on a retired edition can be offered to no reader, so one its
+    /// client did not know refuses no save on an edition the work has.
+    #[tokio::test]
+    async fn a_place_on_a_retired_edition_refuses_no_save_on_one_the_work_has() {
+        for (case, held, knew) in [
+            ("no place on en", false, json!({})),
+            ("a place on en, known", true, json!({ "en": ["e1"] })),
+        ] {
+            let served = Served::new();
+            if held {
+                served
+                    .saves(&json!({ "edition": "en", "slot": 1, "save": "e1" }))
+                    .await;
+            }
+            served
+                .saves(&json!({ "edition": "raw", "slot": 1, "save": "r1" }))
+                .await;
+            served.retires_raw();
+
+            served
+                .saves(&json!({ "edition": "en", "slot": 2, "save": "p1", "knew": knew }))
+                .await;
+            assert_eq!(
+                served.sent_places().await,
+                [place("en", 2, "p1"), place("raw", 1, "r1")],
+                "{case}"
+            );
+        }
+    }
+
+    /// Two devices are refused over each other's places as ever: on editions
+    /// the work has, whatever waits on one it has not, and on a retired one.
+    #[tokio::test]
+    async fn a_place_on_a_retired_edition_hides_no_other_devices_place() {
+        let served = Served::new();
+        for (edition, save) in [("en", "e1"), ("raw", "r1")] {
+            served
+                .saves(&json!({ "edition": edition, "slot": 1, "save": save }))
+                .await;
+        }
+        served
+            .state
+            .library
+            .conn()
+            .execute(
+                "INSERT INTO progress (user_id, work_id, edition, slot, updated, save_id)
+                 SELECT 1, id, 'old', 0, datetime('now', '+1 hour'), 'o1' FROM work",
+                [],
+            )
+            .expect("a newer place on a key the work does not have");
+        let before = served.stored();
+        let refused = served
+            .refuses(&json!({ "edition": "en", "slot": 2, "save": "p1", "knew": { "en": ["e1"] } }))
+            .await;
+        assert_eq!(
+            places(&refused),
+            [
+                place("raw", 1, "r1"),
+                place("en", 1, "e1"),
+                place("old", 0, "o1")
+            ],
+            "raw's place, which the client did not know, is the one to offer"
+        );
+        assert_eq!(served.stored(), before, "a refusal writes nothing");
+
+        served.retires_raw();
+        served
+            .refuses(
+                &json!({ "edition": "raw", "slot": 2, "save": "p2", "knew": { "raw": ["x"] } }),
+            )
+            .await;
+        assert_eq!(served.stored(), before, "two tabs left open on raw");
     }
 
     #[tokio::test]
@@ -5208,6 +5424,122 @@ async fn a_run_of_text_stored_before_its_check_stays_editable() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "a move: {body}");
     assert!(body.contains("4 units long"), "a move: {body}");
     assert_eq!(notes_at(&app, &uri).await, before);
+}
+
+/// A highlight on a page a corrected file no longer has waits on `raw` as its
+/// directory takes the key `en`. It refuses no write it is not changed in: an
+/// echo, a new note, or a write by an account that is not sent it, whose write
+/// keeps it. Moved, it is refused as a new one would be, and it can be deleted.
+#[tokio::test]
+async fn a_highlight_waiting_on_a_retired_key_refuses_no_other_write() {
+    for limited in [false, true] {
+        let tmp = crate::test_support::Fixture::new(if limited {
+            "notes-waiting-limited"
+        } else {
+            "notes-waiting"
+        });
+        let (state, slug) =
+            crate::test_support::one_book(&tmp, &["First paragraph.", "Second one."]);
+        let app = build_router(state.clone());
+        let uri = format!("/api/works/{slug}/notes");
+        let (tag, _) = notes_at(&app, &uri).await;
+        let sent = format!(
+            r#"{{"work":"{slug}","notes":[{}]}}"#,
+            a_run("01J8", "kept", 0, 5)
+        );
+        let (status, body) = put_notes_at(&app, &uri, &tag, sent).await;
+        assert_eq!(status, StatusCode::OK, "the fixture: {body}");
+        drop(app);
+        {
+            use taiyaku_library::scan;
+            let conn = state.library.conn();
+            let root = scan::roots(&conn).unwrap().remove(0);
+            let _ = taiyaku_read::test_support::epub(
+                &std::path::Path::new(&root.path).join("Book"),
+                "Book v01.epub",
+                &["First paragraph, corrected.", "Second one."],
+            );
+            scan::scan_root(&conn, &root).unwrap();
+            taiyaku_library::derive::derive(&conn).unwrap();
+            let keyed = scan::RootPatch {
+                edition_key: Some(Some("en".into())),
+                ..Default::default()
+            };
+            scan::update_root(&conn, root.id, &keyed).unwrap();
+            let root = scan::roots(&conn).unwrap().remove(0);
+            scan::scan_root(&conn, &root).unwrap();
+            let report = taiyaku_library::derive::derive(&conn).unwrap();
+            assert_eq!(
+                (report.retired_editions, report.waiting_rows),
+                (1, 1),
+                "the fixture: `raw` is retired and the highlight waits"
+            );
+            if limited {
+                crate::test_support::grant_root(&conn, root.id);
+            }
+        }
+        let mut state = Arc::try_unwrap(state).expect("the one holder");
+        state.works = crate::Works::fixed(crate::works::from_library(&state.library).unwrap());
+        let state = Arc::new(state);
+        let app = build_router(state.clone());
+        let stored = || -> Vec<(String, String)> {
+            let conn = state.library.conn();
+            conn.prepare("SELECT id, edition FROM note ORDER BY id")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap()
+        };
+        let held = |id: &str, edition: &str| (id.to_owned(), edition.to_owned());
+
+        let (tag, read) = notes_at(&app, &uri).await;
+        let sent: serde_json::Value = serde_json::from_str(&read).unwrap();
+        assert_eq!(
+            sent["notes"].as_array().unwrap().len(),
+            usize::from(!limited),
+            "limited {limited}: {read}"
+        );
+        let (status, body) = put_notes_at(&app, &uri, &tag, read).await;
+        assert_eq!(status, StatusCode::OK, "limited {limited}, an echo: {body}");
+        assert_eq!(stored(), [held("01J8", "raw")], "limited {limited}");
+
+        let mut added = sent.clone();
+        added["notes"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "id": "01J9", "edition": "en", "slot": 1, "body": "new",
+                "created": "2026-08-06T10:00:00Z", "updated": "2026-08-06T10:00:00Z"
+            }));
+        let (tag, _) = notes_at(&app, &uri).await;
+        let (status, body) = put_notes_at(&app, &uri, &tag, added.to_string()).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "limited {limited}, a new note: {body}"
+        );
+        let both = [held("01J8", "raw"), held("01J9", "en")];
+        assert_eq!(stored(), both, "limited {limited}");
+        if limited {
+            continue;
+        }
+
+        let before = notes_at(&app, &uri).await;
+        let mut moved: serde_json::Value = serde_json::from_str(&before.1).unwrap();
+        let waiting = moved["notes"][0].as_object_mut().unwrap();
+        assert_eq!(waiting["id"], "01J8", "the fixture");
+        waiting["text"]["end"] = 4.into();
+        let (status, body) = put_notes_at(&app, &uri, &before.0, moved.to_string()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "moved: {body}");
+        assert_eq!(notes_at(&app, &uri).await, before, "nothing was written");
+
+        let mut without: serde_json::Value = serde_json::from_str(&before.1).unwrap();
+        without["notes"].as_array_mut().unwrap().remove(0);
+        let (status, body) = put_notes_at(&app, &uri, &before.0, without.to_string()).await;
+        assert_eq!(status, StatusCode::OK, "deleted: {body}");
+        assert_eq!(stored(), [held("01J9", "en")]);
+    }
 }
 
 /// A run is measured against the block it names: on a book of `Hi.` and a

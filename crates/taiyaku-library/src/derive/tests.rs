@@ -190,13 +190,13 @@ fn editing_a_rule_re_derives_the_library_without_touching_the_filesystem() {
 
     assert_eq!(report.works, 3);
     // **Every key, sorted, rather than `SELECT key FROM edition LIMIT 1`.**
-    // Both keys are present, and that query would answer `colour` from the
-    // `(work_id, key)` index — where `colour` sorts before `raw` — whether or
-    // not the rename had replaced anything.
+    // That query would answer `colour` from the `(work_id, key)` index — where
+    // `colour` sorts before `raw` — whether or not the rename had replaced
+    // anything.
     assert_eq!(
         edition_keys(&conn),
-        vec!["colour", "colour", "colour", "raw", "raw", "raw"],
-        "the rule decided a new key, and the old edition is kept rather than deleted"
+        vec!["colour", "colour", "colour"],
+        "the rule decided a new key, and the old edition is retired"
     );
 }
 
@@ -213,13 +213,11 @@ fn edition_keys(conn: &rusqlite::Connection) -> Vec<String> {
 }
 
 #[test]
-fn a_rule_edit_that_renames_an_edition_key_leaves_the_old_edition_standing_and_counts_it() {
-    // The stated cost of `import::scanned` not deleting an edition the scan
-    // did not name, and the reason `kept_editions` exists: the orphan is
-    // reported rather than discovered. Without the counter, "the rule edit
-    // renamed the edition" and "the rule edit added a second one beside the
-    // first" read identically from the summary — one of them is a library
-    // that needs fixing and the other is not.
+fn a_rule_edit_that_renames_an_edition_key_retires_the_old_edition_and_counts_it() {
+    // `import::scanned` leaves an edition the scan did not name, and
+    // `derive::retire` takes it once its files show under the new key. Without
+    // the counter, "the rule edit renamed the edition" and "the rule edit
+    // added a second one beside the first" read identically from the summary.
     let tree = fixture();
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
@@ -240,7 +238,8 @@ fn a_rule_edit_that_renames_an_edition_key_leaves_the_old_edition_standing_and_c
     let report = derive::derive(&conn).expect("second");
 
     assert_eq!(
-        report.kept_editions, 3,
+        (report.retired_editions, report.kept_editions),
+        (3, 0),
         "the `raw` edition of each of the three works: the two volumes and the chapter entry"
     );
     assert_eq!(
@@ -1690,8 +1689,19 @@ fn another_series(work: &str) -> String {
     )
 }
 
+/// Labels each edition `key` by hand, so a key change leaves it standing.
+fn label_by_hand(conn: &Connection, key: &str) {
+    let labelled = conn
+        .execute(
+            "UPDATE edition SET label_hand = 'Kept', label = 'Kept' WHERE key = ?1",
+            [key],
+        )
+        .expect("labels the edition by hand");
+    assert!(labelled > 0, "the fixture: an edition `{key}`");
+}
+
 /// Names the editions of `dir`'s directory `scan` and derives, so each work
-/// there keeps its `raw` edition beside the new one
+/// there keeps its `raw` edition, labelled by hand first, beside the new one
 /// ([`derive::DeriveReport::kept_editions`]).
 fn a_kept_edition(conn: &Connection, dir: &std::path::Path) {
     let root = scan::roots(conn)
@@ -1699,6 +1709,14 @@ fn a_kept_edition(conn: &Connection, dir: &std::path::Path) {
         .into_iter()
         .find(|r| r.path == dir.canonicalize().expect("canonical"))
         .expect("the directory");
+    let labelled = conn
+        .execute(
+            "UPDATE edition SET label_hand = 'Kept', label = 'Kept'
+              WHERE id IN (SELECT edition_id FROM member WHERE root_id = ?1)",
+            [root.id],
+        )
+        .expect("labels the old editions by hand");
+    assert!(labelled > 0, "the fixture: an edition to keep");
     scan::update_root(
         conn,
         root.id,
@@ -9312,14 +9330,11 @@ fn deriving_after_a_fold_moves_the_reader_onto_the_target_and_deletes_the_work()
 /// named, and leaves everything standing — through `derive()` rather than
 /// through `fold`'s own tests.
 ///
-/// **The refusal here is the reader-row one**, which is the reachable shape:
-/// a note on an edition key the work no longer holds is a *supported* state —
-/// `taiyaku-serve`'s `notes` module grandfathers exactly this so it survives
-/// later writes — and `progress.edition`, `note.edition`, `truth_page.edition`
-/// and `truth_member.edition` are plain `TEXT` with no foreign key to
-/// `edition(key)`. Every mover in `fold` is keyed on a `from_key` out of the
-/// `edition` table, so without the guard this note would be moved by nothing,
-/// counted by nothing, and taken by the `DELETE FROM work`.
+/// **The refusal here is the reader-row one**: a note on an edition key the work
+/// no longer holds and the target does, whose files are not the ones the note is
+/// on. `taiyaku-serve`'s `notes` module keeps such a note through later writes,
+/// and `note.edition` is plain `TEXT` with no foreign key to `edition(key)`, so
+/// without the guard the `DELETE FROM work` would take it.
 ///
 /// The message travelling out in `DeriveReport::unfoldable` is the other half:
 /// a count tells an operator that something was refused and not which work to
@@ -9331,13 +9346,13 @@ fn deriving_leaves_a_work_standing_when_the_fold_is_refused_and_names_it() {
     let conn = library.conn();
     let colour = two_works_before_the_fold(&tree, &conn);
 
-    // A rule edit renamed this work's edition key some derives ago; the note
-    // still names the old one, which is what `notes.rs` promises it may.
+    // The note names a key this work had before, which `notes.rs` promises it
+    // may, and which the fold rule gives the target's edition.
     seed_notes(
         &conn,
         colour,
         1,
-        "the-key-a-rule-edit-dropped",
+        "full-color",
         &["01JEXAMPLE0000000000000001"],
     );
 
@@ -9352,7 +9367,8 @@ fn deriving_leaves_a_work_standing_when_the_fold_is_refused_and_names_it() {
     assert_eq!(second.unfoldable.len(), 1, "{:?}", second.unfoldable);
     let why = &second.unfoldable[0];
     assert!(
-        why.contains(&colour.to_string()) && why.contains("the-key-a-rule-edit-dropped"),
+        why.contains(&format!("work {colour} carries 1 reader row"))
+            && why.contains("`full-color` (1 note)"),
         "the refusal must name the work to look at and the key stranded on it: {why}"
     );
 
@@ -9367,7 +9383,7 @@ fn deriving_leaves_a_work_standing_when_the_fold_is_refused_and_names_it() {
         .expect("the note");
     assert_eq!(
         (note_work, note_edition.as_str()),
-        (colour, "the-key-a-rule-edit-dropped"),
+        (colour, "full-color"),
         "and the note nobody could map is exactly where the reader left it"
     );
 }
@@ -14416,9 +14432,9 @@ fn rows_root_ids_aside(conn: &Connection, top: &std::path::Path) -> Vec<String> 
 /// no worse". Store A: Kids, at `m/kids` with `edition_key = en`, takes Bleach
 /// over from Manga. Store B: Manga alone, with a rule on `kids/` that sets
 /// edition `en`. The works, editions, members, positions and notes agree, root
-/// ids aside: each Bleach work keeps `raw` beside `en`, counted in
-/// `kept_editions`, with the reader left on `raw`. The series agrees too:
-/// both name it after the directory holding the volumes, `Bleach`.
+/// ids aside: each Bleach work holds `en` alone, and the reader's rows, which
+/// name no page, wait on `raw`. The series agrees too: both name it after the
+/// directory holding the volumes, `Bleach`.
 #[test]
 fn taking_over_a_nested_directory_leaves_the_rows_an_in_root_rule_edit_leaves() {
     let (a_top, a, a_manga) =
@@ -14474,8 +14490,13 @@ fn taking_over_a_nested_directory_leaves_the_rows_an_in_root_rule_edit_leaves() 
 
     assert_eq!(
         (taken.kept_editions, edited.kept_editions),
+        (0, 0),
+        "no Bleach work keeps raw beside en"
+    );
+    assert_eq!(
+        (taken.waiting_rows, edited.waiting_rows),
         (2, 2),
-        "each Bleach work keeps raw beside en"
+        "the place and the note name no page, so both wait"
     );
     let (a_rows, b_rows) = (
         rows_root_ids_aside(&a.conn(), a_top.path()),
@@ -14486,6 +14507,14 @@ fn taking_over_a_nested_directory_leaves_the_rows_an_in_root_rule_edit_leaves() 
         "the fixture: {a_rows:#?}"
     );
     assert_eq!(a_rows, b_rows);
+    let reader: Vec<&String> = a_rows
+        .iter()
+        .filter(|row| row.starts_with("progress ") || row.starts_with("note "))
+        .collect();
+    assert!(
+        reader.len() == 2 && reader.iter().all(|row| row.contains(" raw ")),
+        "the place and the note name no page, so they wait on raw: {reader:#?}"
+    );
     let held: Vec<(String, i64)> = a
         .conn()
         .prepare(
@@ -14503,9 +14532,8 @@ fn taking_over_a_nested_directory_leaves_the_rows_an_in_root_rule_edit_leaves() 
         .expect("reads where Bleach's members are held");
     assert_eq!(
         held,
-        [("en", kids), ("en", kids), ("raw", kids), ("raw", kids)]
-            .map(|(key, root)| (key.to_string(), root)),
-        "the kept raw members are Kids' too, so a grant of Kids reaches them"
+        [("en", kids), ("en", kids)].map(|(key, root)| (key.to_string(), root)),
+        "the members are Kids', so a grant of Kids reaches them"
     );
     assert_eq!(
         (
@@ -18865,10 +18893,11 @@ fn a_rule_that_files_a_volume_onto_its_copy_folds_the_old_work() {
 }
 
 /// An edition the scan stopped naming keeps nothing an earlier derive filed
-/// as its spares: `en`, holding Foo's v01 with Bar's v01 its spare, stands
-/// once its rules go, and when a rule files Bar's v01 onto Foo again, Bar's
-/// work folds onto `raw`, the edition this derive filed the spare in, not
-/// onto `en`, whose key sorts first and whose old row would cover it.
+/// as its spares: `en`, labelled by hand and holding Foo's v01 with Bar's v01
+/// its spare, stands once its rules go, and when a rule files Bar's v01 onto
+/// Foo again, Bar's work folds onto `raw`, the edition this derive filed the
+/// spare in, not onto `en`, whose key sorts first and whose old row would
+/// cover it.
 #[test]
 fn a_fold_follows_the_spares_this_derive_wrote_not_a_kept_editions() {
     let dir = crate::tests::tempdir("spares-kept-edition-fold");
@@ -18908,6 +18937,7 @@ fn a_fold_follows_the_spares_this_derive_wrote_not_a_kept_editions() {
         )],
         "the fixture: en holds Bar's v01 as a spare"
     );
+    label_by_hand(&conn, "en");
     conn.execute("DELETE FROM rule WHERE ordinal IN (98, 99)", [])
         .expect("drops both rules");
     derive::derive(&conn).expect("derives raw beside en, and Bar's own work");
@@ -19060,11 +19090,11 @@ fn a_rule_made_key_n_whose_file_shows_under_another_key_of_its_set_is_retired() 
     assert_eq!(report.retired_editions, 1, "{report:?}");
 }
 
-/// A rule-made `raw-2` whose file the rule now keys `en` stands, kept as an
-/// edition no derive names is: `en` is no key of `raw`'s set, so the file
-/// was not renumbered within it.
+/// A rule-made `raw-2` whose file the rule now keys `en` is retired: `en` is
+/// no key of `raw`'s set, so the file was not renumbered within it, but it
+/// shows under another key of its work.
 #[test]
-fn a_rule_made_key_n_whose_file_shows_under_a_key_of_no_set_stands() {
+fn a_rule_made_key_n_whose_file_shows_under_a_key_of_no_set_is_retired() {
     let (_dir, library, _root, work) = keyed_by_a_rule("retire-rule-made-key-en");
     let conn = library.conn();
     conn.execute(
@@ -19077,18 +19107,12 @@ fn a_rule_made_key_n_whose_file_shows_under_a_key_of_no_set_stands() {
 
     assert_eq!(
         (the_work(&conn), files_by_key(&conn, work)),
-        (
-            work,
-            vec![
-                ("en".to_owned(), "Foo v01.cbz".to_owned()),
-                ("raw-2".to_owned(), "Foo v01.cbz".to_owned()),
-            ]
-        ),
-        "raw-2 stands beside en: {report:?}"
+        (work, vec![("en".to_owned(), "Foo v01.cbz".to_owned())]),
+        "raw-2 is gone: {report:?}"
     );
     assert_eq!(
         (report.retired_editions, report.kept_editions),
-        (0, 1),
+        (1, 0),
         "{report:?}"
     );
 }
@@ -19119,99 +19143,55 @@ fn a_rule_made_key_n_whose_file_shows_changed_under_its_key_again_is_retired() {
     );
 }
 
-/// A library holding no copies, its one work written, gives retire nothing to
-/// look for, so it reads no member row; a stored key shaped as a copy's own, a
-/// spare this derive filed, a file a content move brought, a work no group
-/// wrote holding an edition, or an edition holding a chapter that this derive
-/// did not write, sends it looking. One it wrote does not.
+/// A library whose every edition this derive wrote gives retire nothing to
+/// look for, so it reads no member row; one it did not write sends it looking.
 #[test]
-fn retire_looks_only_where_a_copy_can_be() {
+fn retire_looks_only_where_an_edition_is_unwritten() {
     let dir = crate::tests::tempdir("retire-looks");
     write_archive(&dir.path().join("Foo").join("Foo v01.cbz"), 3);
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
     scanned_root(&conn, dir.path(), None);
     derive::derive(&conn).expect("derives");
-    let written: BTreeMap<i64, String> = [(the_work(&conn), "raw".to_owned())].into();
-    let editions: BTreeSet<(i64, String)> = [(the_work(&conn), "raw".to_owned())].into();
-    let asks =
-        |wrote: &super::Wrote, hubs: &BTreeMap<i64, String>, editions: &BTreeSet<(i64, String)>| {
-            super::may_retire(&conn, editions, wrote, hubs).expect("asks")
-        };
-
-    let none = asks(&super::Wrote::default(), &written, &editions);
-    let mut spared = super::Wrote::default();
-    spared
-        .spare_paths
-        .insert("/a/spare".to_owned(), (1, "raw".to_owned()));
-    let with_a_spare = asks(&spared, &written, &editions);
-    let mut moved = super::Wrote::default();
-    moved.moved.insert("/a/moved".to_owned(), "raw".to_owned());
-    let with_a_move = asks(&moved, &written, &editions);
-    let with_a_work_unwritten = asks(&super::Wrote::default(), &BTreeMap::new(), &editions);
-    conn.execute("UPDATE member SET copy_chapter = 1", [])
-        .expect("files the volume's file as a chapter");
-    let with_a_chapter_written = asks(&super::Wrote::default(), &written, &editions);
-    let with_a_chapter_unwritten = asks(&super::Wrote::default(), &written, &BTreeSet::new());
-    conn.execute("UPDATE member SET copy_chapter = 0", [])
-        .expect("files the file as a volume's again");
-    conn.execute("UPDATE edition SET key = 'raw-2'", [])
-        .expect("keys the edition as a copy's own");
-    let with_a_copy_key = asks(&super::Wrote::default(), &written, &editions);
+    let work = the_work(&conn);
+    let asks = |written: &[(i64, &str)]| {
+        let written = written
+            .iter()
+            .map(|(work, key)| (*work, (*key).to_owned()))
+            .collect();
+        super::may_retire(&conn, &written).expect("asks")
+    };
 
     assert_eq!(
-        (
-            none,
-            with_a_spare,
-            with_a_move,
-            with_a_work_unwritten,
-            with_a_chapter_written,
-            with_a_chapter_unwritten,
-            with_a_copy_key
-        ),
-        (false, true, true, true, false, true, true),
-        "no copy, a spare written, a content move, a work no group wrote, a chapter edition \
-         written and not, a copy's key stored"
+        [
+            asks(&[(work, "raw")]),
+            asks(&[]),
+            asks(&[(work, "en")]),
+            asks(&[(work + 1, "raw")]),
+        ],
+        [false, true, true, true],
+        "raw written, nothing written, another key written, another work's raw written"
     );
 }
 
-/// Each key [`super::copy_set_of`] reads as a copy's own is one
-/// `may_retire` looks for, so retire is never skipped where it would act: a
-/// copy's key is `<key>-N` with N in ASCII digits from 2.
+/// The keys [`super::copy_set_of`] reads as a copy's own, and the set each is
+/// a copy of: a copy's key is `<key>-N` with N in ASCII digits from 2.
 #[test]
-fn a_key_is_a_copys_own_only_where_may_retire_looks() {
-    let dir = crate::tests::tempdir("retire-copy-keys");
-    write_archive(&dir.path().join("Foo").join("Foo v01.cbz"), 3);
-    let library = Library::open_in_memory().expect("open");
-    let conn = library.conn();
-    scanned_root(&conn, dir.path(), None);
-    derive::derive(&conn).expect("derives");
-    let written: BTreeMap<i64, String> = [(the_work(&conn), "raw".to_owned())].into();
-
-    let read: Vec<(&str, Option<&str>, bool)> =
-        ["raw-2", "raw-02", "en-raw-3", "raw-1", "raw-+2", "raw-2b"]
-            .into_iter()
-            .map(|key| {
-                conn.execute("UPDATE edition SET key = ?1", [key])
-                    .expect("keys the edition");
-                let editions = BTreeSet::from([(the_work(&conn), key.to_owned())]);
-                let looks = super::may_retire(&conn, &editions, &super::Wrote::default(), &written)
-                    .expect("asks");
-                (key, super::copy_set_of(key), looks)
-            })
-            .collect();
+fn a_key_is_a_copys_own_only_with_ascii_digits_from_2() {
+    let read = ["raw-2", "raw-02", "en-raw-3", "raw-1", "raw-+2", "raw-2b"]
+        .map(|key| (key, super::copy_set_of(key)));
 
     assert_eq!(
         read,
         [
-            ("raw-2", Some("raw"), true),
-            ("raw-02", Some("raw"), true),
-            ("en-raw-3", Some("en-raw"), true),
-            ("raw-1", None, true),
-            ("raw-+2", None, false),
-            ("raw-2b", None, true),
+            ("raw-2", Some("raw")),
+            ("raw-02", Some("raw")),
+            ("en-raw-3", Some("en-raw")),
+            ("raw-1", None),
+            ("raw-+2", None),
+            ("raw-2b", None),
         ],
-        "each key: the set it is a copy of, and whether retire looks"
+        "each key and the set it is a copy of"
     );
 }
 
@@ -19366,8 +19346,9 @@ fn a_fold_places_a_place_on_a_spare_it_clears_by_the_page_it_opens() {
     );
 }
 
-/// A paused directory's edition the scan no longer names keeps the spare rows
-/// its last derive wrote, as the derive reads none of its files (O320).
+/// A paused directory's edition the scan no longer names, kept for its hand
+/// label, keeps the spare rows its last derive wrote, as the derive reads none
+/// of its files (O320).
 #[test]
 fn a_paused_kept_edition_keeps_its_spares() {
     let dir = crate::tests::tempdir("spares-paused-kept");
@@ -19387,6 +19368,7 @@ fn a_paused_kept_edition_keeps_its_spares() {
     let work = the_work(&conn);
     let spares = spare_rows_of(&conn, work);
     assert_eq!(spares.len(), 1, "the fixture: en holds v01b as a spare");
+    label_by_hand(&conn, "en");
     conn.execute("DELETE FROM rule WHERE ordinal = 99", [])
         .expect("drops the rule");
     pause(&conn, &root);
@@ -19975,11 +19957,11 @@ fn a_refused_fold_whose_edition_is_retired_says_so() {
 }
 
 /// A volume and its bytes again under one directory are a member and a spare;
-/// a rule then keys the volume `en`, and `raw` stands as a key a rule renamed
-/// leaves it. Its file is `en`'s member, not a spare, though its digest is the
-/// spare's, so it stands and is kept, as it would with no copy beside it.
+/// a rule then keys the volume `en`. The file `raw` holds is `en`'s member, not
+/// a spare, though its digest is the spare's, so `raw` is retired for its key,
+/// as it would be with no copy beside it.
 #[test]
-fn an_old_edition_holding_a_file_shown_beside_its_copy_stands() {
+fn an_old_edition_holding_a_file_shown_beside_its_copy_is_retired() {
     let dir = crate::tests::tempdir("retire-file-shown-beside-copy");
     let archive = dir.path().join("Foo").join("Foo v01.cbz");
     write_archive(&archive, 3);
@@ -20005,8 +19987,8 @@ fn an_old_edition_holding_a_file_shown_beside_its_copy_stands() {
 
     assert_eq!(
         shown_by_of(&conn, work),
-        [("en".to_owned(), None), ("raw".to_owned(), None)],
-        "raw stands beside en"
+        [("en".to_owned(), None)],
+        "raw is gone"
     );
     assert_eq!(
         spare_rows_of(&conn, work)
@@ -20024,7 +20006,7 @@ fn an_old_edition_holding_a_file_shown_beside_its_copy_stands() {
     );
     assert_eq!(
         (report.retired_editions, report.kept_editions),
-        (0, 1),
+        (1, 0),
         "{report:?}"
     );
 }

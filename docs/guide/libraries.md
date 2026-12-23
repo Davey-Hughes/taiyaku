@@ -244,6 +244,50 @@ no schedule, and walks an Off directory as it walks any other it reaches. A
 directory another library already holds keeps the schedule it shares, ticked
 or not.
 
+Giving a directory another edition key after its first scan, or adding a rule
+that sets one, moves its files to that key at the next scan or, for a rule, when
+the rule editor saves it. The edition they leave goes once all its files have
+moved, and each reader's place and notes follow the page they were on. A reader
+with a place under both keys sees the newer one, also after the key is changed
+back, and the older is kept under the other key. If the volume later joins another
+series that has that volume too, the older is dropped. A place or a note that names
+no page, or a page of a file replaced since, is kept under the old key too, and
+shows again if that key comes back, unless the reader has a newer place by then.
+
+Changing a key back does not bring everything back where another directory of the
+same book has that key too. Places, finished marks and notes that moved to the key
+stay on it, now beside the other directory's files, and the book can keep opening
+at those files, under their title. Give the key again, or change the other
+directory's, and the places and notes are on their own pages once more.
+
+An edition that keeps some of its files stays, and places and notes on the files
+that left stay with it. Where the new key already shows another copy of the volume
+and goes on showing it, the moved file becomes a spare: the old edition goes, and
+places and notes on it are kept under the old key in the same way. In a chapter
+entry, one chapter that becomes a spare is enough: the whole edition goes, and
+places and notes on its other chapters are kept under the old key.
+
+Where all its files take one key that no other edition of the book has, a reader
+with no place in the book opens the same files as before, and its book pins hold.
+
+The old edition stays beside the new one, showing its files twice, and readers'
+places and notes stay on it, while it holds something set by hand: a label,
+language, kind or cover, credits or credit pages, a chapter number, an
+alignment, a book pin or ground truth. A work's hub, the edition its pins are
+counted in, also stays while any of its editions is pinned, where its files went
+to several keys, or are shown under one that holds another file too. Clear it and
+scan again, and the edition goes. It also stays on
+a work that has a `taiyaku.json`, or where one of its files could not be placed
+or, for a volume, went to another work. The scan
+report counts such editions as Editions kept. A chapter entry's edition goes
+once all its chapters are shown elsewhere, though one whose entry is counted
+under Works unfolded can stay, and is not counted as kept. Where an entry's
+chapters all leave it for several other works in one scan, its edition goes even
+so, with what was set by hand on it, also on a work that has a `taiyaku.json`.
+Places and notes follow their pages, unless the chapters changed key too and the
+edition held something set by hand or its work has a `taiyaku.json`: they then
+wait under the old key.
+
 ## Matching editions by page content
 
 **Each library with matching on also matches editions by what their pages
@@ -458,8 +502,9 @@ CLI acceptance does not queue the web app's background update.
 `--dismiss` records "no" so it stops being asked;
 `--dismissed` lists the dismissed ones and `--reopen` takes one back.
 `--accepted` lists the accepted ones, and `--unaccept` undoes an accept: that
-removes its rule and reopens every proposal the rule answered, and leaves
-standing what it already derived.
+removes its rule and reopens every proposal the rule answered. The next scan
+files the material as it was before the accept; a volume's edition whose file
+has since gone to a work of its own stays on the work it left.
 
 ## Rules and roots over HTTP
 

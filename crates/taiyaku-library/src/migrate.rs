@@ -566,10 +566,9 @@ fn apply_progress(
     // **The document's own `updated`, not `datetime('now')`.** These rows are
     // a reading being reinstated rather than one being made, and stamping them
     // now puts every position a reader holds in one second — which makes
-    // `state::progress`'s `ORDER BY updated DESC, edition ASC` alphabetical
-    // and hands `getProgress` an arbitrary edition to resume into. The legacy
-    // bare form records no time, so it gets the stamp: see
-    // `state::put_progress_at_with_end`.
+    // `state::NEWEST_FIRST` alphabetical and hands `getProgress` an arbitrary
+    // edition to resume into. The legacy bare form records no time, so it gets
+    // the stamp: see `state::put_progress_at_with_end`.
     //
     // **One transaction around every position, so a failure partway writes
     // none of them (O79).** Without it, a statement refused at the second

@@ -23,8 +23,8 @@ use taiyaku_library::{EndObservation, Library, Position, Progress};
 use crate::view::View;
 use crate::works::{self, Mint, NoRow, Work};
 
-/// Every position this reader holds on this work, newest first, shown to them
-/// or not: what a save is placed against. A reader is sent [`sent_in`].
+/// Every position this reader holds on this work, in `state::progress`'s order,
+/// shown or not: what a save is placed against. A reader is sent [`sent_in`].
 ///
 /// An empty vector where nothing was ever recorded. "Never opened" is an empty
 /// set and "on the first page" is a set holding slot 0, and conflating them
@@ -61,8 +61,9 @@ pub fn load(
     Ok(positions)
 }
 
-/// The positions `account` is sent on this work, newest first, each numbered
-/// as `view` sends its edition, with the evidence that still holds.
+/// The positions `account` is sent on this work, newest first but for those on
+/// an edition the work no longer has, which come last (`state::progress`), each
+/// numbered as `view` sends its edition, with the evidence that still holds.
 ///
 /// The one place that narrows them, so a checked save is judged by what a read
 /// would answer. `conn` is the caller's for the same reason: the check reads in

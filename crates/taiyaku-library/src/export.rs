@@ -256,7 +256,7 @@ pub fn work(
 
     let notes_json = serde_json::to_string_pretty(&notes)
         .map_err(|e| format!("serialising notes for work `{slug}`: {e}"))?;
-    // `state::progress` answers one position per edition, newest first;
+    // `state::progress` answers one position per edition;
     // `taiyaku.progress.json` carries all of them, versioned, via
     // `progressdoc::to_json` — see that module's doc comment for why the
     // document carries every one of them rather than only the head.

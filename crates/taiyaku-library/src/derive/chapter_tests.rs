@@ -4138,13 +4138,12 @@ fn a_move_under_another_edition_key_retires_the_departed_key() {
     );
 }
 
-/// A chapter edition goes only once each of its files is on another work
-/// under its key: where a rule keys `d`'s c002 `fr` as `d` moves, Target's
-/// entry holds c001 under `en` and c002 under `fr`, so Source's row keeps
-/// its `en` edition whole, counted in `kept_editions`, and the places on
-/// both chapters stay where they were.
+/// A chapter edition goes once each of its files is on any work under any
+/// key: where a rule keys `d`'s c002 `fr` as `d` moves, Target's entry holds
+/// c001 under `en` and c002 under `fr`, Source's row keeps e's chapter
+/// alone, and the place on each of `d`'s chapters follows it to its key.
 #[test]
-fn a_chapter_edition_one_of_whose_files_left_under_another_key_stands() {
+fn a_chapter_edition_whose_files_left_under_other_keys_is_retired() {
     let tree = crate::tests::tempdir("chapters-moved-two-keys");
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
@@ -4172,7 +4171,6 @@ fn a_chapter_edition_one_of_whose_files_left_under_another_key_stands() {
         )
         .expect("a reader's place");
     }
-    let before = table(&conn, "progress");
     crate::rules::create(
         &conn,
         &crate::rules::NewRule {
@@ -4195,9 +4193,18 @@ fn a_chapter_edition_one_of_whose_files_left_under_another_key_stands() {
     for pass in 1..=2 {
         let report = derive::derive(&conn).expect("derives after the move");
 
+        let entries = entries_of(&conn, "S");
+        let target = entries.last().expect("Target's entry").0;
+        let placed: Vec<(i64, i64, String, i64)> = conn
+            .prepare("SELECT user_id, work_id, edition, slot FROM progress ORDER BY user_id")
+            .and_then(|mut stmt| {
+                stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                    .collect()
+            })
+            .expect("reads the places");
         assert_eq!(
             (
-                entries_of(&conn, "S")
+                entries
                     .into_iter()
                     .map(|(id, entry)| (id == row, keys_of(&conn, id), entry))
                     .collect::<Vec<_>>(),
@@ -4207,14 +4214,14 @@ fn a_chapter_edition_one_of_whose_files_left_under_another_key_stands() {
                     report.moved_positions,
                     report.waiting_rows
                 ),
-                table(&conn, "progress"),
+                placed,
             ),
             (
                 vec![
                     (
                         true,
-                        vec!["en".to_string(), "raw".to_string()],
-                        in_library("Source", &["S - c001.cbz", "S - c002.cbz", "S - c003.cbz"])
+                        vec!["raw".to_string()],
+                        in_library("Source", &["S - c003.cbz"])
                     ),
                     (
                         false,
@@ -4222,11 +4229,18 @@ fn a_chapter_edition_one_of_whose_files_left_under_another_key_stands() {
                         in_library("Target", &["S - c001.cbz", "S - c002.cbz"])
                     ),
                 ],
-                (0, 1, 0, 0),
-                before.clone(),
+                if pass == 1 {
+                    (1, 0, 2, 0)
+                } else {
+                    (0, 0, 0, 0)
+                },
+                vec![
+                    (1, target, "fr".to_string(), 1),
+                    (2, target, "en".to_string(), 1)
+                ],
             ),
-            "derive {pass}: Source's row keeps its `en` edition whole beside Target's entry \
-             of c001 under `en` and c002 under `fr`, and both places stay"
+            "derive {pass}: Source's row keeps e's chapter alone beside Target's entry of \
+             c001 under `en` and c002 under `fr`, and each place is on its page there"
         );
     }
 }

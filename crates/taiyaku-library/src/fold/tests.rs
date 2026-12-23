@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use rusqlite::{Connection, params};
 use taiyaku_core::{Kind, RegionMember, TruthDoc, TruthEdition, TruthRegion};
 
-use super::{Moved, Outcome, absorb, keep_position_end_identity, move_edition};
+use super::{Moved, Outcome, absorb, keep_position_end_identity, move_edition, positions_on};
 use crate::state::{progress, put_notes, put_progress, put_truth};
 use crate::{Note, Notes, Progress, Region};
 
@@ -88,6 +88,25 @@ fn folded_pair() -> (Connection, i64, i64) {
     );
     seed_work(&conn, 2, "superseded", &[("raw", &["bbb"])]);
     (conn, 2, 1)
+}
+
+/// Edition `key` of one archive, `sha256`, on a work already seeded.
+fn gains_edition(conn: &Connection, work_id: i64, key: &str, sha256: &str) {
+    conn.execute(
+        "INSERT INTO edition (work_id, key, label) VALUES (?1, ?2, ?2)",
+        params![work_id, key],
+    )
+    .expect("seeding an edition");
+    conn.execute(
+        "INSERT INTO member (edition_id, ordinal, path, sha256, pages)
+         VALUES (?1, 0, ?2, ?3, 1)",
+        params![
+            conn.last_insert_rowid(),
+            format!("archive/{sha256}"),
+            sha256
+        ],
+    )
+    .expect("seeding a member");
 }
 
 /// [`absorb`], with the refusal arm turned into a panic naming its reason —
@@ -1112,14 +1131,14 @@ fn each_hand_classification_alone_is_discarded() {
 }
 
 /// A reader row on an edition key the work no longer carries stops the fold
-/// dead — the one shape that is invisible to every mover and to the count.
+/// dead where the target holds an edition of that key, whose files are not the
+/// ones the row was on.
 ///
 /// **`progress.edition`, `note.edition`, `truth_page.edition` and
 /// `truth_member.edition` are plain `TEXT` with no foreign key to
 /// `edition(key)`**, and `move_positions`, `move_notes` and `move_truth` are
-/// all keyed on a `from_key` drawn from the `edition` *table*. A row naming a
-/// key that table does not hold is therefore moved by nothing, absent from
-/// [`super::DISCARDED`], and taken by the final `DELETE`.
+/// keyed on a `from_key` the mapping gives. A row naming a key it does not hold
+/// is therefore moved by nothing and taken by the final `DELETE`.
 ///
 /// **The state is reachable and the repository documents it.**
 /// `taiyaku-serve`'s `notes` module calls an edition key one of "the two
@@ -1140,6 +1159,7 @@ fn each_hand_classification_alone_is_discarded() {
 #[test]
 fn a_reader_row_on_an_edition_the_work_does_not_hold_refuses_the_fold() {
     let (conn, from, into) = folded_pair();
+    gains_edition(&conn, into, "dropped", "ccc");
     put_progress(
         &conn,
         from,
@@ -1635,6 +1655,345 @@ fn target_boxes_with_no_provenance_do_not_take_the_sources() {
     }
 }
 
+/// Rows on a key neither work holds an edition of go along under that key and
+/// wait on the target as they did, end evidence included (O709), beside the
+/// rows the mapping moves.
+#[test]
+fn a_reader_row_on_a_key_neither_work_holds_is_carried_under_it() {
+    let (conn, from, into) = folded_pair();
+    for (edition, slot) in [("raw", 7), ("dropped", 33)] {
+        put_progress(
+            &conn,
+            from,
+            1,
+            &Progress {
+                edition: edition.into(),
+                slot,
+            },
+        )
+        .expect("a place");
+    }
+    seed_note(&conn, from, "dropped", 33);
+    seed_truth(&conn, from, "dropped", 33, "bbb");
+    let end = r#"{"kind":"epub","revision":"seen"}"#;
+    conn.execute(
+        "UPDATE progress SET completed_at = '2026-12-01 00:00:00', read_count = 2,
+                at_sha256 = 'gone', at_nth = 0, at_page = 33, end_observation = ?1
+          WHERE edition = 'dropped'",
+        [end],
+    )
+    .expect("a finished place naming a page neither work holds");
+    let whole = |edition: &str| -> (i64, i64, i64, Option<String>, Option<i64>, Option<String>) {
+        conn.query_row(
+            "SELECT work_id, slot, read_count, completed_at, at_page, end_observation
+               FROM progress WHERE edition = ?1",
+            [edition],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .expect("one place under the key")
+    };
+    let before = whole("dropped");
+
+    let moved = folded(&conn, from, into);
+
+    assert_eq!(
+        whole("dropped"),
+        (into, before.1, before.2, before.3, before.4, before.5)
+    );
+    assert_eq!(whole("full-color").1, 7, "the mapped place beside it");
+    assert_eq!(
+        (
+            moved.positions,
+            moved.notes,
+            moved.truth_pages,
+            moved.lost_positions,
+            moved.uncarried_alignments
+        ),
+        (2, 1, 1, 0, 0)
+    );
+    for table in ["note", "truth_page", "truth_box", "truth_member"] {
+        let on: (i64, String) = conn
+            .query_row(&format!("SELECT work_id, edition FROM {table}"), [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .expect("one row");
+        assert_eq!(on, (into, "dropped".to_owned()), "{table}");
+    }
+}
+
+/// Where the reader has a place waiting on the same key of the target, the
+/// newer of the two stays and the other is counted lost, as on a key the
+/// mapping moves.
+#[test]
+fn of_two_places_waiting_on_one_key_the_newer_stays_and_the_other_is_counted() {
+    for (saved, stays) in [("2099-01-01 00:00:00", 4), ("2000-01-01 00:00:00", 33)] {
+        let (conn, from, into) = folded_pair();
+        for (work, slot) in [(from, 33), (into, 4)] {
+            put_progress(
+                &conn,
+                work,
+                1,
+                &Progress {
+                    edition: "dropped".into(),
+                    slot,
+                },
+            )
+            .expect("a place on a key the work does not hold");
+        }
+        conn.execute(
+            "UPDATE progress SET updated = ?1 WHERE work_id = ?2",
+            params![saved, into],
+        )
+        .expect("dates the target's");
+
+        let moved = folded(&conn, from, into);
+
+        let held: Vec<(String, u32)> = progress(&conn, into, 1)
+            .expect("reading back")
+            .into_iter()
+            .map(|p| (p.edition, p.slot))
+            .collect();
+        assert_eq!(held, [("dropped".to_owned(), stays)], "saved {saved}");
+        assert_eq!(moved.lost_positions, 1, "saved {saved}");
+    }
+}
+
+/// Rows waiting on one key of both works meet as on a key the mapping moves: a
+/// note both hold alike is kept once, and two copies of a note that differ,
+/// truth drawn against other archives, or a chapter entry's place beside the
+/// volume's each refuse the fold.
+#[test]
+fn rows_waiting_on_one_key_of_both_works_meet_as_on_a_mapped_key() {
+    let (conn, from, into) = folded_pair();
+    for work in [from, into] {
+        seed_note(&conn, work, "dropped", 33);
+    }
+    let moved = folded(&conn, from, into);
+    assert_eq!((moved.notes, moved.dropped_notes), (0, 1));
+
+    let outcome = |seed: &dyn Fn(&Connection, i64, i64)| {
+        let (conn, from, into) = folded_pair();
+        seed(&conn, from, into);
+        absorb(&conn, from, into).expect("the scan must not die of this")
+    };
+    let notes = outcome(&|conn, from, into| {
+        seed_note(conn, from, "dropped", 33);
+        seed_note(conn, into, "dropped", 34);
+    });
+    assert!(
+        matches!(&notes, Outcome::Refused(why) if why.contains("two copies differ")),
+        "{notes:?}"
+    );
+    let truth = outcome(&|conn, from, into| {
+        seed_truth(conn, from, "dropped", 33, "bbb");
+        seed_truth(conn, into, "dropped", 34, "ccc");
+    });
+    assert!(
+        matches!(&truth, Outcome::Refused(why) if why.contains("one provenance")),
+        "{truth:?}"
+    );
+    let entry = outcome(&|conn, from, into| {
+        conn.execute(
+            "UPDATE work SET chapter_entry = (id = ?1), volume = CASE WHEN id = ?2 THEN 1 END",
+            [from, into],
+        )
+        .expect("an entry and a volume");
+        for work in [from, into] {
+            let place = Progress {
+                edition: "dropped".into(),
+                slot: 33,
+            };
+            put_progress(conn, work, 1, &place).expect("a place on both");
+        }
+    });
+    assert!(
+        matches!(&entry, Outcome::EntryProgressConflict(_)),
+        "{entry:?}"
+    );
+}
+
+/// Work 1 holds `raw` and `full-color`, work 2 the latter's file under `raw`,
+/// six pages each; and, where `held`, work 1 a one-page `dropped` too.
+fn paged_pair(held: bool) -> (Connection, i64, i64) {
+    let conn = open();
+    let editions: [(&str, &str, u32, &[u32]); 2] =
+        [("raw", "aaa", 6, &[]), ("full-color", "bbb", 6, &[])];
+    seed_paged_work(&conn, 1, "target", "rtl", &editions);
+    seed_paged_work(&conn, 2, "superseded", "rtl", &[("raw", "bbb", 6, &[])]);
+    if held {
+        gains_edition(&conn, 1, "dropped", "ccc");
+    }
+    (conn, 2, 1)
+}
+
+/// Every place and note of `work` on `raw` waits on `dropped` instead, naming
+/// the page it named.
+fn waits_on_dropped(conn: &Connection, work: i64) {
+    for table in ["progress", "note"] {
+        conn.execute(
+            &format!("UPDATE {table} SET edition = 'dropped' WHERE work_id = ?1"),
+            [work],
+        )
+        .expect("rows left on a retired key");
+    }
+}
+
+/// A row on a key its work has no edition of goes where the file it names goes,
+/// whether or not the target has an edition of that key (O709). Where its
+/// reader has a place on that file already, the newer is kept and the other
+/// counted lost, whatever that one names.
+#[test]
+fn a_waiting_row_goes_where_the_file_it_names_goes() {
+    const EARLY: &str = "2026-12-01 00:00:00";
+    const LATE: &str = "2026-12-02 00:00:00";
+    // When the waiting place was saved, when the one on the file was and what
+    // that one names, then the slot of the one kept.
+    let cases = [
+        (LATE, None, 4),
+        (LATE, Some((EARLY, "its page")), 4),
+        (LATE, Some((EARLY, "no page")), 4),
+        (LATE, Some((EARLY, "a file replaced since")), 4),
+        (EARLY, Some((LATE, "its page")), 2),
+        (EARLY, Some((EARLY, "its page")), 2),
+    ];
+    for held in [false, true] {
+        for (saved, standing, kept) in cases {
+            let what = format!("saved {saved}, beside {standing:?}, the key held {held}");
+            let (conn, from, into) = paged_pair(held);
+            place_at(&conn, from, 1, "raw", 4, saved);
+            seed_note(&conn, from, "raw", 3);
+            waits_on_dropped(&conn, from);
+            if let Some((at, names)) = standing {
+                place_at(&conn, from, 1, "raw", 2, at);
+                let anchor = match names {
+                    "no page" => "at_sha256 = NULL, at_nth = NULL, at_page = NULL",
+                    "a file replaced since" => "at_sha256 = 'gone'",
+                    _ => "at_sha256 = at_sha256",
+                };
+                conn.execute(
+                    &format!("UPDATE progress SET {anchor} WHERE edition = 'raw'"),
+                    [],
+                )
+                .expect("what the place names");
+            }
+
+            let moved = folded(&conn, from, into);
+
+            let at = match standing {
+                Some((at, _)) if kept == 2 => at,
+                _ => saved,
+            };
+            assert_eq!(
+                positions_of(&conn, into, "full-color"),
+                [(1, kept, at.to_owned())],
+                "{what}"
+            );
+            assert_eq!(note_slot(&conn, into, "full-color"), 3, "{what}");
+            assert_eq!(positions_on(&conn, into), Ok(1), "{what}");
+            assert_eq!(
+                (moved.positions, moved.notes, moved.lost_positions),
+                (1, 1, usize::from(standing.is_some())),
+                "{what}"
+            );
+        }
+    }
+}
+
+/// A row that names no page, or a page no edition of its work shows, is carried
+/// under its own key where the target has no edition of it, and refuses the
+/// fold where it has. A refusal leaves every row where it was, one that names a
+/// page the work shows among them.
+#[test]
+fn a_waiting_row_no_edition_shows_is_carried_under_its_key_or_refuses_the_fold() {
+    for held in [false, true] {
+        for names in ["NULL", "'gone'"] {
+            for kind in ["progress", "note"] {
+                let what = format!("a {kind} row naming {names}, the key held {held}");
+                let (conn, from, into) = paged_pair(held);
+                if kind == "progress" {
+                    place_at(&conn, from, 1, "raw", 4, "2026-12-01 00:00:00");
+                } else {
+                    seed_note(&conn, from, "raw", 4);
+                }
+                let anchor = if names == "NULL" { "NULL" } else { "0" };
+                conn.execute_batch(&format!(
+                    "UPDATE {kind} SET at_sha256 = {names}, at_nth = {anchor}, at_page = {anchor}"
+                ))
+                .expect("the page it names");
+                place_at(&conn, from, 2, "raw", 3, "2026-12-01 00:00:00");
+                waits_on_dropped(&conn, from);
+                let before = store_dump(&conn);
+
+                let outcome = absorb(&conn, from, into).expect("the scan must not die of this");
+
+                if held {
+                    let Outcome::Refused(why) = outcome else {
+                        panic!("{what}: {outcome:?}");
+                    };
+                    assert!(
+                        why.contains(&format!("`dropped` (1 {kind})")),
+                        "{what}: {why}"
+                    );
+                    assert_eq!(store_dump(&conn), before, "{what}");
+                    continue;
+                }
+                assert!(matches!(outcome, Outcome::Folded(_)), "{what}: {outcome:?}");
+                let waits: (i64, String, i64) = conn
+                    .query_row(
+                        &format!("SELECT work_id, edition, slot FROM {kind} WHERE user_id = 1"),
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .expect("the row");
+                assert_eq!(waits, (into, "dropped".to_owned(), 4), "{what}");
+                assert_eq!(position_slot(&conn, into, 2, "full-color"), 3, "{what}");
+            }
+        }
+    }
+}
+
+/// A chapter entry folding into a volume keeps both of two places that would
+/// meet, one of them waiting: the entry's work stands, with every row as it was.
+#[test]
+fn a_waiting_place_beside_another_keeps_a_chapter_entry_off_a_volume() {
+    for beside in [true, false] {
+        let (conn, from, into) = paged_pair(true);
+        conn.execute(
+            "UPDATE work SET chapter_entry = (id = ?1), volume = CASE WHEN id = ?2 THEN 1 END",
+            [from, into],
+        )
+        .expect("an entry and a volume");
+        place_at(&conn, from, 1, "raw", 4, "2026-12-01 00:00:00");
+        waits_on_dropped(&conn, from);
+        if beside {
+            place_at(&conn, from, 1, "raw", 2, "2026-12-02 00:00:00");
+        }
+        let before = store_dump(&conn);
+
+        let outcome = absorb(&conn, from, into).expect("the scan must not die of this");
+
+        if beside {
+            assert!(
+                matches!(outcome, Outcome::EntryProgressConflict(_)),
+                "{outcome:?}"
+            );
+            assert_eq!(store_dump(&conn), before);
+        } else {
+            assert!(matches!(outcome, Outcome::Folded(_)), "{outcome:?}");
+            assert_eq!(position_slot(&conn, into, 1, "full-color"), 4);
+        }
+    }
+}
+
 /// Each stranded count is printed against its own table, and the fixture is
 /// what makes that assertable.
 ///
@@ -1650,6 +2009,7 @@ fn target_boxes_with_no_provenance_do_not_take_the_sources() {
 #[test]
 fn the_stranded_message_pairs_each_count_with_the_table_it_came_from() {
     let (conn, from, into) = folded_pair();
+    gains_edition(&conn, into, "dropped", "ccc");
     conn.execute(
         "INSERT INTO user (id, name, password_hash, role) VALUES (2, 'second', '!', 'user')",
         [],

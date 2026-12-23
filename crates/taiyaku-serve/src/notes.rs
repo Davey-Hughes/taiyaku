@@ -102,17 +102,18 @@ pub type BlockUnits<'a> = dyn FnMut(&str, u32) -> Result<Option<usize>, String> 
 /// `work`, if two notes in the document share an `id`, if a note's colour
 /// is not lowercase ASCII letters, digits and dashes of at most 24
 /// characters, if a note's region strays outside `0..1` of its slot by
-/// more than floating-point slack, or if a new or moved run of text marks
-/// nothing or runs past its block, as `units` measures it (O291). A run
-/// `units` cannot measure, its book unread, is not refused.
+/// more than floating-point slack, if a run of text ends before it starts or
+/// is a region too, or if a new or moved one is on no book, marks nothing or
+/// runs past its block, as `units` measures it (O291). A run `units` cannot
+/// measure, its book unread, is not refused.
 ///
 /// Returns `Invalid::Missing` (a 404's shape) if a note's anchor — its
 /// `edition` and `slot` — is new or has moved, and names an edition `sidecar`
 /// does not have, or a slot at or past that edition's slot count, or if a
 /// new or moved run of text names a block its book does not have. An anchor
 /// already present, unmoved, in `stored` is exempt from that edition/slot
-/// check, which is what keeps a re-solve that invalidates an untouched
-/// note's anchor from refusing every write on the work thereafter.
+/// check, which is what keeps a re-solve or a key change that invalidates an
+/// untouched note's anchor from refusing every write on the work thereafter.
 #[expect(
     clippy::implicit_hasher,
     reason = "the set goes on to `book::is_book`, which takes the default hasher"
@@ -184,12 +185,16 @@ pub fn validate_against(
             }
         }
 
-        let on_a_book = sidecar
-            .editions
-            .get(&note.edition)
-            .is_some_and(|edition| crate::book::is_book(&note.edition, edition, books));
+        // Whether the edition is a book is asked of a new or moved run alone:
+        // a derive can retire the edition of a run nobody touched (O709).
+        let on_a_book = || {
+            sidecar
+                .editions
+                .get(&note.edition)
+                .is_some_and(|edition| crate::book::is_book(&note.edition, edition, books))
+        };
         if let Some(text) = note.text
-            && (text.start > text.end || note.region.is_some() || !on_a_book)
+            && (text.start > text.end || note.region.is_some() || !(unchanged || on_a_book()))
         {
             return Err(Invalid::Refused(format!(
                 "note `{}` marks the run of text {}..{}, which is not a run; a run starts \

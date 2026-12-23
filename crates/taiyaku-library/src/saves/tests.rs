@@ -1,4 +1,4 @@
-use super::{Knew, KnewClear, SaveId, Verdict, judge, judge_unlisted};
+use super::{Knew, KnewClear, SaveId, Verdict, judge, judge_across, judge_unlisted};
 use crate::{EndObservation, Position};
 use serde::Deserialize;
 
@@ -105,6 +105,111 @@ fn a_position_without_an_id_counts_as_known() {
         judge(&stored, None, "en", Some(&save), &knew("{}"), None, false),
         Verdict::Write
     );
+}
+
+/// Another tab saved on the save's edition since the client last read, and
+/// the newest place, on the other edition, is one the client did know.
+#[test]
+fn a_place_it_did_not_know_on_its_own_edition_refuses_beside_a_known_newest() {
+    let stored = [
+        position("en", Some("e1"), false),
+        position("raw", Some("r2"), false),
+    ];
+    let save = SaveId::try_from("p1".to_string()).unwrap();
+    for (own, verdict) in [("r1", Verdict::Refuse), ("r2", Verdict::Write)] {
+        let knows = knew(&format!(r#"{{"en": ["e1"], "raw": ["{own}"]}}"#));
+        assert_eq!(
+            judge(&stored, None, "raw", Some(&save), &knows, None, false),
+            verdict,
+            "knowing {own}"
+        );
+    }
+}
+
+/// `en` is an edition the work has and `raw` one it no longer has. The place
+/// on the other of the two is never the reason: only one the client did not
+/// know on the save's own edition refuses, and a clear.
+#[test]
+fn across_a_retirement_only_the_saves_own_edition_and_a_clear_refuse() {
+    let (en, raw) = (|save| ("en", save), |save| ("raw", save));
+    let save = SaveId::try_from("p1".to_string()).unwrap();
+    for (case, stored, edition, knows, verdict) in [
+        (
+            "no place there",
+            vec![en("e1")],
+            "raw",
+            "{}",
+            Verdict::Write,
+        ),
+        (
+            "its known place",
+            vec![en("e1"), raw("r1")],
+            "raw",
+            r#"{"raw": ["r1"]}"#,
+            Verdict::Write,
+        ),
+        (
+            "its known place moved to the new key",
+            vec![en("r1")],
+            "raw",
+            r#"{"raw": ["r1"]}"#,
+            Verdict::Write,
+        ),
+        (
+            "another tab's place",
+            vec![en("e1"), raw("r2")],
+            "raw",
+            r#"{"en": ["e1"], "raw": ["r1"]}"#,
+            Verdict::Refuse,
+        ),
+        (
+            "a retry that landed",
+            vec![en("e1"), raw("p1")],
+            "raw",
+            "{}",
+            Verdict::Landed,
+        ),
+        (
+            "none under the new key",
+            vec![raw("r1")],
+            "en",
+            "{}",
+            Verdict::Write,
+        ),
+        (
+            "one known under the new key, cleared since",
+            vec![raw("r1")],
+            "en",
+            r#"{"en": ["e1"]}"#,
+            Verdict::Refuse,
+        ),
+    ] {
+        let stored: Vec<Position> = stored
+            .into_iter()
+            .map(|(edition, save)| position(edition, Some(save), false))
+            .collect();
+        let judged = |cleared| {
+            judge_across(
+                &stored,
+                cleared,
+                edition,
+                edition == "raw",
+                Some(&save),
+                &knew(knows),
+                Some(&KnewClear::None),
+            )
+        };
+        assert_eq!(judged(None), verdict, "{edition}: {case}");
+        let over_a_clear = match verdict {
+            Verdict::Landed => Verdict::Landed,
+            Verdict::Write | Verdict::Refuse => Verdict::Refuse,
+        };
+        assert_eq!(
+            judged(Some("c1")),
+            over_a_clear,
+            "{edition}: {case}, cleared"
+        );
+    }
 }
 
 #[test]

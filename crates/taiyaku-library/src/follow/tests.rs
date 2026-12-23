@@ -3,7 +3,8 @@ use rusqlite::{Connection, params};
 use taiyaku_core::{Edition, Member, MemberPage};
 
 use super::{
-    Followed, How, Marked, Onto, PageOrder, Row, Waiting, Why, follow, mark_read, read_through,
+    Carried, Followed, How, Marked, Onto, PageOrder, Row, Waiting, Why, follow, follow_rekeyed,
+    mark_read, read_through,
 };
 use crate::account::{access_for, grant_library};
 use crate::browse::{Home, home};
@@ -303,6 +304,60 @@ fn a_note_follows_its_page_and_half() {
     assert_eq!(table(&conn, "note"), [moved(&before[0], T, 5)]);
 }
 
+/// S's edition `raw` is renamed `en` under the rows, so their key names no
+/// edition and `en` holds their page at the slot they stand at.
+#[test]
+fn a_row_follows_its_page_to_another_key_of_its_work() {
+    let conn = open();
+    a_work(&conn, S, &[("x", 3), ("y", 2)]);
+    place(&conn, S, 1, 4);
+    write_notes(&conn, S, 1, vec![a_note("01NOTE", 4, "a sign")]);
+    let before = (table(&conn, "progress"), table(&conn, "note"));
+    assert_eq!(
+        before
+            .0
+            .iter()
+            .chain(&before.1)
+            .map(stands)
+            .collect::<Vec<_>>(),
+        [on_y(S, 4, 1), on_y(S, 4, 1)]
+    );
+    conn.execute("UPDATE edition SET key = 'en' WHERE work_id = ?1", [S])
+        .expect("the edition renamed");
+
+    let en = Onto {
+        work_id: S,
+        key: "en".to_string(),
+    };
+    let followed = follow(&conn, (S, "raw"), &[en], How::Move).expect("follows");
+
+    assert_eq!(
+        followed,
+        Followed {
+            positions: 1,
+            notes: 1,
+            waiting: vec![],
+        }
+    );
+    let on_en = |rows: &[Stored]| {
+        rows.iter()
+            .map(|row| {
+                row.iter()
+                    .map(|(name, value)| {
+                        let value = match name.as_str() {
+                            "edition" => Value::Text("en".to_string()),
+                            _ => value.clone(),
+                        };
+                        (name.clone(), value)
+                    })
+                    .collect()
+            })
+            .collect::<Vec<Stored>>()
+    };
+    assert_eq!(table(&conn, "progress"), on_en(&before.0));
+    assert_eq!(table(&conn, "note"), on_en(&before.1));
+}
+
 #[test]
 fn a_row_whose_page_its_edition_still_holds_stays() {
     let conn = s_and_t();
@@ -512,6 +567,137 @@ fn a_position_the_reader_holds_on_the_target_waits() {
             "S at {on_s}, T at {on_t}"
         );
         assert_eq!(table(&conn, "progress"), before, "S at {on_s}, T at {on_t}");
+    }
+}
+
+/// T's y goes to S's `en` as S's own `raw` takes that key. S's place, the
+/// newer, ends there, and T's waits on T at its own slot, whichever is carried
+/// first: a place carried from another work goes back to it.
+#[test]
+fn an_older_place_from_another_work_waits_there_whichever_is_carried_first() {
+    for order in [[S, T], [T, S]] {
+        let conn = s_and_t();
+        place_at(&conn, S, 1, 4, "2026-12-02 09:00:00");
+        place_at(&conn, T, 1, 5, "2026-12-01 09:00:00");
+        let before = table(&conn, "progress");
+        conn.execute("UPDATE edition SET key = 'en' WHERE work_id = ?1", [S])
+            .expect("S's edition renamed");
+        without_y_on(&conn, T);
+        let en = [Onto {
+            work_id: S,
+            key: "en".to_string(),
+        }];
+        let mut carried = Carried::default();
+
+        let positions: usize = order
+            .iter()
+            .map(|work| {
+                follow_rekeyed(&conn, (*work, "raw"), &en, &[], &mut carried)
+                    .expect("follows")
+                    .positions
+            })
+            .sum();
+
+        let on_en = before[0]
+            .iter()
+            .map(|(name, value)| match name.as_str() {
+                "edition" => (name.clone(), Value::Text("en".to_string())),
+                _ => (name.clone(), value.clone()),
+            })
+            .collect();
+        assert_eq!(
+            table(&conn, "progress"),
+            [on_en, before[1].clone()],
+            "{order:?}"
+        );
+        assert_eq!(positions - carried.returned, 1, "{order:?}");
+    }
+}
+
+/// Places change keys on one work alone. T's place, the newest, waits where S's
+/// `en` now holds its page and its reader's place too, though T has an older one
+/// of theirs under `en`.
+#[test]
+fn a_newer_place_from_another_work_waits_beside_an_older_one_of_the_key_it_names() {
+    let conn = s_and_t();
+    place_at(&conn, S, 1, 4, "2026-12-01 09:00:00");
+    place_at(&conn, T, 1, 5, "2026-12-02 09:00:00");
+    conn.execute_batch(&format!(
+        "UPDATE edition SET key = 'en' WHERE work_id = {S};
+         UPDATE progress SET edition = 'en' WHERE work_id = {S};
+         INSERT INTO progress (user_id, work_id, edition, slot, updated)
+         VALUES (1, {T}, 'en', 0, '2026-11-01 09:00:00');"
+    ))
+    .expect("S under en, and an old place on T's");
+    without_y_on(&conn, T);
+    let before = table(&conn, "progress");
+    let en = [Onto {
+        work_id: S,
+        key: "en".to_string(),
+    }];
+    let mut carried = Carried::default();
+
+    let followed = follow_rekeyed(&conn, (T, "raw"), &en, &[], &mut carried).expect("follows");
+
+    assert_eq!(
+        followed,
+        Followed {
+            positions: 0,
+            notes: 0,
+            waiting: vec![waiting(position(1), Why::PositionHeld)],
+        }
+    );
+    assert_eq!(table(&conn, "progress"), before);
+}
+
+/// A row goes to one of the editions beside those that took its key's files
+/// only where none of these has its page, shown or aside, and one of them alone
+/// shows it: having it aside is not enough.
+#[test]
+fn a_row_goes_beside_only_to_the_one_edition_that_shows_its_page() {
+    type Case<'a> = (&'a [i64], &'a [i64], Result<(i64, i64), Why>);
+    let cases: [Case; 5] = [
+        (&[], &[T], Ok((T, 5))),
+        (&[T], &[T2], Ok((T, 5))),
+        (&[U], &[T], Ok((U, 3))),
+        (&[], &[U], Err(Why::NoHolder)),
+        (&[], &[T, T2], Err(Why::SeveralHolders)),
+    ];
+    for (onto, beside, ends) in cases {
+        let what = format!("onto {onto:?}, beside {beside:?}");
+        let conn = s_and_t();
+        a_work(&conn, T2, &[("y", 2), ("z", 3)]);
+        a_work_holding_y_aside(&conn, U);
+        place(&conn, S, 1, 4);
+        write_notes(&conn, S, 1, vec![a_note("01NOTE", 4, "a sign")]);
+        let before = (table(&conn, "progress"), table(&conn, "note"));
+        conn.execute("DELETE FROM edition WHERE work_id = ?1", [S])
+            .expect("S's edition gone");
+        let [onto, beside] =
+            [onto, beside].map(|works| works.iter().copied().map(raw).collect::<Vec<_>>());
+
+        let followed = follow_rekeyed(&conn, (S, "raw"), &onto, &beside, &mut Carried::default())
+            .expect("follows");
+
+        let (rows, waits) = match ends {
+            Ok((work, slot)) => (
+                (
+                    vec![moved(&before.0[0], work, slot)],
+                    vec![moved(&before.1[0], work, slot)],
+                ),
+                vec![],
+            ),
+            Err(why) => (
+                before,
+                vec![waiting(position(1), why), waiting(note(1, "01NOTE"), why)],
+            ),
+        };
+        assert_eq!(
+            (table(&conn, "progress"), table(&conn, "note")),
+            rows,
+            "{what}"
+        );
+        assert_eq!(followed.waiting, waits, "{what}");
     }
 }
 

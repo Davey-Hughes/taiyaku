@@ -109,9 +109,9 @@ enum Scope {
 /// This extends a principle the store already had: [`replace_editions`] carries
 /// `chapter_declared` across its own wholesale replace, keyed on `sha256`.
 ///
-/// **What it costs, stated rather than left to be discovered.** A rule edit
-/// that removes an edition an alignment references leaves that edge naming an
-/// edition the work no longer holds. Nothing corrupts: `Sidecar::edge_between`
+/// **What it costs, stated rather than left to be discovered.** Once
+/// `derive::retire` drops an edition a rule edit rekeyed, an alignment naming
+/// it names none the work holds. Nothing corrupts: `Sidecar::edge_between`
 /// and `quality_of` resolve with `.find()` and answer `None`,
 /// `Sidecar::runs_of` returns `Err("no edition named …")`, and `quality_of`
 /// recomputes from the runs so no stored verdict can mean anything on its own.
@@ -518,9 +518,9 @@ fn clear_stale_path_claim(conn: &Connection, work_id: i64, path: &Path) -> Resul
 /// an edition the document does not carry — so the key written here is over a
 /// different edition than the one `work.hub` names. Nothing reads the two
 /// together: the projection takes its hub from the row, and that edition is
-/// still there, because [`replace_editions`] does not delete what a scan did
-/// not name, and is counted in `DeriveReport::kept_editions`; a join moving it
-/// off the row has `derive` give the row the hub the key was computed over.
+/// still there, as [`replace_editions`] deletes none a scan did not name; once
+/// `derive::retire` drops it or a join moves it off the row, `derive` gives
+/// the row the hub the key was computed over.
 ///
 /// **Two statements rather than one `COALESCE` per column**, which is the
 /// shape the settled wording ("`COALESCE`-style") suggests and the schema
@@ -931,9 +931,9 @@ pub fn volume_text(volume: f64) -> String {
 /// standing rather than deleted, because "the scan never saw this edition"
 /// and "a rule edit removed it" are the same statement from here and the
 /// consequences are not: a deleted hand-aligned edition is unrecoverable,
-/// while an orphaned one is visible and fixable. The cost is stated where it
-/// is paid — a rule edit that renames an edition key leaves the old edition
-/// in place — and counted, as `DeriveReport::kept_editions`. Under
+/// while an orphaned one is visible and fixable. The cost is the import's
+/// alone: a rule edit that renames an edition key leaves the old edition here,
+/// and `derive::retire` drops it or leaves it to `kept_editions`. Under
 /// [`Scope::Document`] the wholesale delete stands: a `taiyaku.json` that no
 /// longer lists an edition means the work no longer has it, which is the same
 /// reason a document replaces its own page flags below.
@@ -1057,10 +1057,10 @@ fn replace_editions(
         // this edition" and "a rule edit removed it" are different facts that
         // nothing here can tell apart, and a deleted hand-aligned edition is
         // unrecoverable where an orphan is visible and fixable: a rule edit
-        // renaming a key leaves the old edition standing, counted as
-        // `DeriveReport::kept_editions`. Derive itself retires one holding a
-        // spare whose other files are spares, shown or gone (`derive::retire`),
-        // as standing it would serve a spare's pages.
+        // renaming a key leaves the old edition standing here. Derive knows
+        // where the files went, so `derive::retire` then drops one that would
+        // show a file twice or serve a spare's pages, and what it leaves is
+        // counted as `DeriveReport::kept_editions`.
         Scope::Scan => {
             for key in doc.editions.keys() {
                 conn.execute(

@@ -639,6 +639,11 @@ fn a_live_save_on_a_later_named_edition_wins_a_timestamp_tie() {
     let library = Library::open_in_memory().expect("library");
     let conn = library.conn();
     let work = a_work(&conn);
+    conn.execute(
+        "INSERT INTO edition (work_id, key, label) VALUES (?1, 'en', 'E')",
+        [work],
+    )
+    .expect("the work has both editions");
     let stamp = "2099-01-01 00:00:00";
     put_progress_at(
         &conn,
@@ -687,6 +692,99 @@ fn a_live_save_on_a_later_named_edition_wins_a_timestamp_tie() {
     let saved = progress(&conn, work, 1).unwrap();
     assert_eq!((&*saved[0].edition, saved[0].slot), ("raw-mono", 7));
     assert_eq!(saved[1], imported[0]);
+}
+
+/// A work with `en` and `fr`, and reader 1's places on `fr` and on `raw`,
+/// a key it has no edition under, at the times given.
+fn beside_a_retired_edition(conn: &Connection, fr: &str, raw: &str) -> i64 {
+    let json = r#"{"taiyaku":1,"work":{"title":"T","reading":"rtl"},
+        "editions":{
+          "en":{"label":"E","members":[{"path":"en/v01.cbz","sha256":"ee","pages":9}]},
+          "fr":{"label":"F","members":[{"path":"fr/v01.cbz","sha256":"ff","pages":9}]}},
+        "hub":"en","alignments":[]}"#;
+    let doc = taiyaku_core::Sidecar::from_json(json).expect("parses");
+    let work =
+        crate::import::sidecar(conn, &doc, Path::new("/x/taiyaku.json")).expect("imports en, fr");
+    for (edition, updated) in [("fr", fr), ("raw", raw)] {
+        put_progress_at(
+            conn,
+            work,
+            1,
+            &Progress {
+                edition: edition.into(),
+                slot: 2,
+            },
+            Some(updated),
+            Numbering::Store,
+        )
+        .expect("a place at a time of its own");
+    }
+    work
+}
+
+/// Reader 1's live save of slot 5 on `en`.
+fn saved_on_en(library: &Library, conn: &Connection, work: i64) -> Result<Landed, String> {
+    put_progress_in_order(
+        conn,
+        library.progress_order(),
+        Arrival::next(),
+        work,
+        1,
+        &Progress {
+            edition: "en".into(),
+            slot: 5,
+        },
+        Numbering::Store,
+    )
+}
+
+fn keys_and_times(conn: &Connection, work: i64) -> Vec<(String, String)> {
+    progress(conn, work, 1)
+        .expect("reads the places")
+        .into_iter()
+        .map(|p| (p.edition, p.updated))
+        .collect()
+}
+
+/// SQLite has no second after the last it can write, so no save goes past a
+/// place there by its time. On a retired edition it is behind every place the
+/// work can show, so a save on `en` need only go past `fr`'s.
+#[test]
+fn a_live_save_goes_first_whatever_the_time_of_a_place_on_a_retired_edition() {
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let last = "9999-12-31 23:59:59";
+    let work = beside_a_retired_edition(&conn, "2099-01-01 00:00:00", last);
+
+    assert_eq!(saved_on_en(&library, &conn, work), Ok(Landed::Written));
+
+    let at = |edition: &str, updated: &str| (edition.to_owned(), updated.to_owned());
+    assert_eq!(
+        keys_and_times(&conn, work),
+        [
+            at("en", "2099-01-01 00:00:01"),
+            at("fr", "2099-01-01 00:00:00"),
+            at("raw", last)
+        ]
+    );
+}
+
+/// A save that would land behind a place the work can show is refused as an
+/// error, though the newest place of all is on a retired edition.
+#[test]
+fn a_live_save_that_cannot_go_first_is_an_error_beside_a_newer_retired_editions_place() {
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let work = beside_a_retired_edition(&conn, "9999-12-31 23:59:59", "9999-12-31T23:59:59Z");
+    let before = keys_and_times(&conn, work);
+
+    assert_eq!(
+        saved_on_en(&library, &conn, work),
+        Err(format!(
+            "cannot put edition `en` ahead of `fr` for work {work}, user 1"
+        ))
+    );
+    assert_eq!(keys_and_times(&conn, work), before, "nothing is written");
 }
 
 #[test]
