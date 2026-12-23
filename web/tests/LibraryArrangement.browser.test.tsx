@@ -10,7 +10,7 @@ import { Shell } from '../src/Shell.tsx'
 import { ABOUT } from './support/about'
 import { withoutAct } from './support/act'
 import { land, settleUntil } from './support/async'
-import { tokenColour } from './support/colour'
+import { type Channels, contrast, tokenColour } from './support/colour'
 import {
   apart as colourApart,
   pixelAt,
@@ -1199,9 +1199,30 @@ describe('a group’s handle in the editor', () => {
   )
 
   /**
-   * Read from the pixels the grip draws over the handle, the hairline's
-   * columns at its end left out: their middle against the name's.
+   * The pixels the grip draws over the handle, against the ground beside
+   * them. The screenshot is cut on whole pixels, so its first and last rows
+   * can hold the box's edge, and its last columns hold the hairline: both
+   * are left out.
    */
+  async function gripOf(handle: Element) {
+    const image = await pixelsOf(handle)
+    const scale = image.width / handle.getBoundingClientRect().width
+    const clear = Math.ceil(2 * scale)
+    const ground = pixelAt(image, 0, Math.floor(image.height / 2))
+    const marks: { x: number; y: number; colour: Channels }[] = []
+    for (let y = clear; y < image.height - clear; y += 1)
+      for (let x = 0; x < image.width - clear; x += 1) {
+        const colour = pixelAt(image, x, y)
+        if (colourApart(colour, ground) > 24) marks.push({ x, y, colour })
+      }
+    const rows = marks.map(({ y }) => y)
+    // The fixture tells: the grip is drawn, and is not the whole handle.
+    expect(marks.length).toBeGreaterThan(0)
+    expect(Math.max(...rows) - Math.min(...rows)).toBeLessThan(image.height / 2)
+    return { marks, rows, ground, scale }
+  }
+
+  /** The grip's middle against the name's, read from its pixels. */
   it.each(['fine', 'coarse'] as const)(
     'draws its grip level with the group’s name, in the middle of the handle (%s pointer)',
     async (pointer) => {
@@ -1209,25 +1230,8 @@ describe('a group’s handle in the editor', () => {
       const name = screen.querySelector('input[aria-label="Rename Manga"]')
       if (name === null) throw new Error('no name for Manga')
       const at = handle.getBoundingClientRect()
-      const image = await pixelsOf(handle)
-      const scale = image.width / at.width
-      // The screenshot is cut on whole pixels, so its first and last rows
-      // can hold the box's edge, and its last columns hold the hairline.
-      const clear = Math.ceil(2 * scale)
-      const ground = pixelAt(image, 0, Math.floor(image.height / 2))
-      const rows: number[] = []
-      const columns: number[] = []
-      for (let y = clear; y < image.height - clear; y += 1)
-        for (let x = 0; x < image.width - clear; x += 1)
-          if (colourApart(pixelAt(image, x, y), ground) > 24) {
-            rows.push(y)
-            columns.push(x)
-          }
-      // The fixture tells: the grip is drawn, and is not the whole handle.
-      expect(rows.length).toBeGreaterThan(0)
-      expect(Math.max(...rows) - Math.min(...rows)).toBeLessThan(
-        image.height / 2,
-      )
+      const { marks, rows, scale } = await gripOf(handle)
+      const columns = marks.map(({ x }) => x)
       const mid = (all: number[]) =>
         (Math.min(...all) + Math.max(...all) + 1) / 2 / scale
       const box = name.getBoundingClientRect()
@@ -1240,7 +1244,29 @@ describe('a group’s handle in the editor', () => {
     },
   )
 
-  it('comes up from the line’s colour to the heading grey, by colour alone, pointed at or focused', async () => {
+  /**
+   * At rest the grip alone says the side can be held, so it keeps the 3:1
+   * WCAG 2.2 asks of a control's marks (1.4.11). Read from the pixels, since
+   * the dots are a gradient that a colour of 3:1 could still draw fainter.
+   */
+  it.each(['paper', 'ink'] as const)(
+    'draws its grip at 3:1 or more against its ground at rest (%s)',
+    async (theme) => {
+      document.documentElement.setAttribute('data-theme', theme)
+      onTestFinished(() =>
+        document.documentElement.removeAttribute('data-theme'),
+      )
+      const { handle } = await manga('fine')
+      // The fixture tells: the handle is at rest.
+      expect(handle.matches(':is(:hover, :focus)')).toBe(false)
+      const { marks, ground } = await gripOf(handle)
+      expect(
+        Math.max(...marks.map(({ colour }) => contrast(colour, ground))),
+      ).toBeGreaterThanOrEqual(3)
+    },
+  )
+
+  it('comes up to the heading grey, by colour alone, pointed at or focused', async () => {
     const { screen, group, handle } = await manga('fine')
     const line = group.querySelector('.arrangement-row')
     const name = screen.querySelector('input[aria-label="Rename Manga"]')
@@ -1262,7 +1288,7 @@ describe('a group’s handle in the editor', () => {
     const before = places()
     const rest = {
       rule: tokenColour(screen, '--line'),
-      grip: tokenColour(screen, '--line'),
+      grip: tokenColour(screen, '--line-strong'),
       ground: 'rgba(0, 0, 0, 0)',
     }
     const raised = {
