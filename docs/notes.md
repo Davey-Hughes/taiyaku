@@ -45851,3 +45851,32 @@ desktop at a load of 31 to 85; a fresh page is a copy of the test file run with
   and each turn waits three frames, so frames four times slower than usual are
   enough. It now leaves out the longest chapter, and the lines of a spread are
   measured once, not three times: 2.2 and 2.7 s, against 6.2 to 10.2 s before.
+
+## A module that did not load, and a scroll undone by a font (2026-12-23)
+
+- **"Failed to fetch dynamically imported module"** stopped a whole browser test
+  file in two gates, on 2026-12-11 and 2026-12-22. In both a Docker container's
+  interface got its address in that same second. In a network namespace of its
+  own, with 40 imports under way at any time, one link or address changed made
+  Chromium 151 fail 28 to 30 of them, a pair of links brought up 56 and three
+  links removed 102. Firefox and WebKit failed none. On the desktop itself a
+  probe that kept importing lost 28 at the moment such an interface changed, and
+  a run of 15 copies of one test file lost 6 of them in the second a container
+  stopped. A probe of four minutes before that saw such changes and lost nothing,
+  which is not explained. `check-all.sh` now gives the browser tests a network of
+  their own (docs/ci.md, "The browser tests' own network").
+- **O976, a scroll undone by a font: a fix tried and dropped.** The real app was
+  served with a vertical *Botchan*, its fonts held back in the browser. With a
+  scroll forced between a font's arrival and that scroll's event, main undid it
+  in 10 tries of 10 in Chromium and 10 of 10 in Firefox. The change had
+  `BookReader.tsx` leave the text alone wherever no scroll event had reported it
+  yet, and with it both kept all 10. In WebKit (Playwright's 26.5; Safari was not
+  tried) it did harm. As the last faces land there, the text goes to its start by
+  itself before any event says so. Main puts the reader back; with the change, a
+  reader who had scrolled 1,200 px by wheel was left at the start in 4 tries of 4
+  with half the faces late. The browser tests could not show it, since
+  `bookPlace.browser.test.tsx` runs in Chromium alone.
+
+  WebKit sends no `loadingdone`, so there the reader hears of its fonts once,
+  through `document.fonts.ready`. A touch in Chromium whose events had all come
+  before the fonts landed was kept on main in 12 tries of 12.
