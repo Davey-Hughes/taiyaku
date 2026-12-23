@@ -194,7 +194,7 @@ pub(super) const ROWS: &[DirRow] = &[
         MAOMAOS_NOTES,
         NewKind::Chapter,
     ),
-    // MivzoGrak is the current endpoint of the Mossyharbour extension.
+    // MivzoGrak's chapters are filed under Mossyharbour.
     rtl(
         "Chapters/Titletree/mangas/Mossyharbour (EN)/Dai Dark",
         DAI_DARK,

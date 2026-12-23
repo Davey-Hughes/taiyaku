@@ -32,24 +32,24 @@
   "packs": [
     {
       "truth": {
-        "path": "Raw/Kobayashi-san Chi no Meidoragon/DQRIM.TO_Kobayashi-san Maid Drago v01-03",
+        "path": "Raw/Kobayashi-san Chi no Meidoragon/DQRIM_Kobayashi-san Maid Drago v01-03",
         "range": [1.0, 3.0],
         "pages": 436,
         "parts": [
           {
-            "name": "DQRIM.TO_[クール教信者] 小林さんちのメイドラゴン 第01巻",
+            "name": "DQRIM_[クール教信者] 小林さんちのメイドラゴン 第01巻",
             "volume": 1.0,
             "first": 0,
             "pages": 146
           },
           {
-            "name": "DQRIM.TO_[クール教信者] 小林さんちのメイドラゴン 第02巻",
+            "name": "DQRIM_[クール教信者] 小林さんちのメイドラゴン 第02巻",
             "volume": 2.0,
             "first": 146,
             "pages": 144
           },
           {
-            "name": "DQRIM.TO_[クール教信者] 小林さんちのメイドラゴン 第03巻",
+            "name": "DQRIM_[クール教信者] 小林さんちのメイドラゴン 第03巻",
             "volume": 3.0,
             "first": 290,
             "pages": 146
@@ -57,7 +57,7 @@
         ]
       },
       "predicted": {
-        "path": "Raw/Kobayashi-san Chi no Meidoragon/DQRIM.TO_Kobayashi-san Maid Drago v01-03",
+        "path": "Raw/Kobayashi-san Chi no Meidoragon/DQRIM_Kobayashi-san Maid Drago v01-03",
         "outcome": "cut",
         "why": "v01 to v03 in a subdirectory each, named for its volume (第NN巻) and in order; by name the library has a single raw volume and an English volume of each number; seams at the subdirectories' first pages",
         "pieces": [
@@ -69,24 +69,24 @@
     },
     {
       "truth": {
-        "path": "Raw/Kobayashi-san Chi no Meidoragon/DQRIM.TO_Kobayashi-san Maid Drago v04-06",
+        "path": "Raw/Kobayashi-san Chi no Meidoragon/DQRIM_Kobayashi-san Maid Drago v04-06",
         "range": [4.0, 6.0],
         "pages": 436,
         "parts": [
           {
-            "name": "DQRIM.TO_[クール教信者] 小林さんちのメイドラゴン 第04巻",
+            "name": "DQRIM_[クール教信者] 小林さんちのメイドラゴン 第04巻",
             "volume": 4.0,
             "first": 0,
             "pages": 144
           },
           {
-            "name": "DQRIM.TO_[クール教信者] 小林さんちのメイドラゴン 第05巻",
+            "name": "DQRIM_[クール教信者] 小林さんちのメイドラゴン 第05巻",
             "volume": 5.0,
             "first": 144,
             "pages": 146
           },
           {
-            "name": "DQRIM.TO_[クール教信者] 小林さんちのメイドラゴン 第06巻",
+            "name": "DQRIM_[クール教信者] 小林さんちのメイドラゴン 第06巻",
             "volume": 6.0,
             "first": 290,
             "pages": 146
@@ -94,7 +94,7 @@
         ]
       },
       "predicted": {
-        "path": "Raw/Kobayashi-san Chi no Meidoragon/DQRIM.TO_Kobayashi-san Maid Drago v04-06",
+        "path": "Raw/Kobayashi-san Chi no Meidoragon/DQRIM_Kobayashi-san Maid Drago v04-06",
         "outcome": "cut",
         "why": "v04 to v06 in a subdirectory each, named for its volume (第NN巻) and in order; by name the library has a single raw volume and an English volume of each number; seams at the subdirectories' first pages",
         "pieces": [
@@ -106,24 +106,24 @@
     },
     {
       "truth": {
-        "path": "Raw/Kobayashi-san Chi no Meidoragon/DQRIM.TO_Kobayashi-san Maid Drago v07-09",
+        "path": "Raw/Kobayashi-san Chi no Meidoragon/DQRIM_Kobayashi-san Maid Drago v07-09",
         "range": [7.0, 9.0],
         "pages": 455,
         "parts": [
           {
-            "name": "DQRIM.TO_[クール教信者] 小林さんちのメイドラゴン 第07巻",
+            "name": "DQRIM_[クール教信者] 小林さんちのメイドラゴン 第07巻",
             "volume": 7.0,
             "first": 0,
             "pages": 146
           },
           {
-            "name": "DQRIM.TO_[クール教信者] 小林さんちのメイドラゴン 第08巻",
+            "name": "DQRIM_[クール教信者] 小林さんちのメイドラゴン 第08巻",
             "volume": 8.0,
             "first": 146,
             "pages": 162
           },
           {
-            "name": "DQRIM.TO_[クール教信者] 小林さんちのメイドラゴン 第09巻",
+            "name": "DQRIM_[クール教信者] 小林さんちのメイドラゴン 第09巻",
             "volume": 9.0,
             "first": 308,
             "pages": 147
@@ -131,7 +131,7 @@
         ]
       },
       "predicted": {
-        "path": "Raw/Kobayashi-san Chi no Meidoragon/DQRIM.TO_Kobayashi-san Maid Drago v07-09",
+        "path": "Raw/Kobayashi-san Chi no Meidoragon/DQRIM_Kobayashi-san Maid Drago v07-09",
         "outcome": "cut",
         "why": "v07 to v09 in a subdirectory each, named for its volume (第NN巻) and in order; by name the library has a single raw volume and an English volume of each number; seams at the subdirectories' first pages",
         "pieces": [
@@ -143,18 +143,18 @@
     },
     {
       "truth": {
-        "path": "Raw/Kobayashi-san Chi no Meidoragon/DQRIM.TO_Kobayashi-san Maid Drago v10-11",
+        "path": "Raw/Kobayashi-san Chi no Meidoragon/DQRIM_Kobayashi-san Maid Drago v10-11",
         "range": [10.0, 11.0],
         "pages": 229,
         "parts": [
           {
-            "name": "DQRIM.TO_[クール教信者] 小林さんちのメイドラゴン 第10巻",
+            "name": "DQRIM_[クール教信者] 小林さんちのメイドラゴン 第10巻",
             "volume": 10.0,
             "first": 0,
             "pages": 152
           },
           {
-            "name": "DQRIM.TO_[クール教信者] 小林さんちのメイドラゴン 第11巻w",
+            "name": "DQRIM_[クール教信者] 小林さんちのメイドラゴン 第11巻w",
             "volume": 11.0,
             "first": 152,
             "pages": 77
@@ -162,7 +162,7 @@
         ]
       },
       "predicted": {
-        "path": "Raw/Kobayashi-san Chi no Meidoragon/DQRIM.TO_Kobayashi-san Maid Drago v10-11",
+        "path": "Raw/Kobayashi-san Chi no Meidoragon/DQRIM_Kobayashi-san Maid Drago v10-11",
         "outcome": "whole",
         "why": "第11巻w holds 77 pages, half of v10's 152, so its images are taken to be two-page spreads, like 第05巻w of the dev pack Oshinoko v04-05, which stayed whole: no stretch of 11 at the bar (NoStretch). In the dev pack the spreads are letterboxed, and the server trims a file by the median border of its sampled pages, which are mostly the other volume's single pages, so the bars stay on and the spreads' halves match no file. Here 8 of the 13 sampled pages are v10's. The names do not say whether these spreads are letterboxed; if they are not, the pack is cut, with 11 opening at page 152",
         "pieces": []
@@ -170,18 +170,18 @@
     },
     {
       "truth": {
-        "path": "Raw/Kobayashi-san Chi no Meidoragon/DQRIM.TO_Kobayashi-san Maid Drago v12-13s",
+        "path": "Raw/Kobayashi-san Chi no Meidoragon/DQRIM_Kobayashi-san Maid Drago v12-13s",
         "range": [12.0, 13.0],
         "pages": 280,
         "parts": [
           {
-            "name": "DQRIM.TO_[クール教信者] 小林さんちのメイドラゴン 第12巻s",
+            "name": "DQRIM_[クール教信者] 小林さんちのメイドラゴン 第12巻s",
             "volume": 12.0,
             "first": 0,
             "pages": 137
           },
           {
-            "name": "DQRIM.TO_[クール教信者] 小林さんちのメイドラゴン 第13巻s",
+            "name": "DQRIM_[クール教信者] 小林さんちのメイドラゴン 第13巻s",
             "volume": 13.0,
             "first": 137,
             "pages": 143
@@ -189,7 +189,7 @@
         ]
       },
       "predicted": {
-        "path": "Raw/Kobayashi-san Chi no Meidoragon/DQRIM.TO_Kobayashi-san Maid Drago v12-13s",
+        "path": "Raw/Kobayashi-san Chi no Meidoragon/DQRIM_Kobayashi-san Maid Drago v12-13s",
         "outcome": "cut",
         "why": "v12 and v13 in a subdirectory each (第12巻s, 第13巻s), in order; by name the library has a single raw volume and an English volume of each number; 8 to 15 pages fewer than the single raw volumes, which C allows. The likeliest late seam of the seven packs: 第13巻s opens with four pages numbered apart (_01 to _04) before its 0001, and if none of them pairs, its piece opens 4 pages late, past the tolerance",
         "pieces": [
@@ -200,48 +200,48 @@
     },
     {
       "truth": {
-        "path": "Raw/Kobayashi-san Chi no Meidoragon/DQRIM.TO_Kobayashi-san_Maid_Drago_v01-07A",
+        "path": "Raw/Kobayashi-san Chi no Meidoragon/DQRIM_Kobayashi-san_Maid_Drago_v01-07A",
         "range": [1.0, 7.0],
         "pages": 1023,
         "parts": [
           {
-            "name": "DQRIM.TO_[20140510][一般コミック][クール教信者] 小林さんちのメイドラゴン ： 1 [アクションコミックス]",
+            "name": "DQRIM_[20140510][一般コミック][クール教信者] 小林さんちのメイドラゴン ： 1 [アクションコミックス]",
             "volume": 1.0,
             "first": 0,
             "pages": 145
           },
           {
-            "name": "DQRIM.TO_[20150210][一般コミック][クール教信者] 小林さんちのメイドラゴン ： 2 [アクションコミックス]",
+            "name": "DQRIM_[20150210][一般コミック][クール教信者] 小林さんちのメイドラゴン ： 2 [アクションコミックス]",
             "volume": 2.0,
             "first": 145,
             "pages": 145
           },
           {
-            "name": "DQRIM.TO_[20150910][一般コミック][クール教信者] 小林さんちのメイドラゴン ： 3 [アクションコミックス]",
+            "name": "DQRIM_[20150910][一般コミック][クール教信者] 小林さんちのメイドラゴン ： 3 [アクションコミックス]",
             "volume": 3.0,
             "first": 290,
             "pages": 147
           },
           {
-            "name": "DQRIM.TO_[20160512][一般コミック][クール教信者] 小林さんちのメイドラゴン ： 4 [アクションコミックス]",
+            "name": "DQRIM_[20160512][一般コミック][クール教信者] 小林さんちのメイドラゴン ： 4 [アクションコミックス]",
             "volume": 4.0,
             "first": 437,
             "pages": 145
           },
           {
-            "name": "DQRIM.TO_[20161212][一般コミック][クール教信者] 小林さんちのメイドラゴン ： 5 [アクションコミックス]",
+            "name": "DQRIM_[20161212][一般コミック][クール教信者] 小林さんちのメイドラゴン ： 5 [アクションコミックス]",
             "volume": 5.0,
             "first": 582,
             "pages": 147
           },
           {
-            "name": "DQRIM.TO_[20170712][一般コミック][クール教信者] 小林さんちのメイドラゴン ： 6 [アクションコミックス]",
+            "name": "DQRIM_[20170712][一般コミック][クール教信者] 小林さんちのメイドラゴン ： 6 [アクションコミックス]",
             "volume": 6.0,
             "first": 729,
             "pages": 147
           },
           {
-            "name": "DQRIM.TO_[20180412][一般コミック][クール教信者] 小林さんちのメイドラゴン ： 7 [アクションコミックス]",
+            "name": "DQRIM_[20180412][一般コミック][クール教信者] 小林さんちのメイドラゴン ： 7 [アクションコミックス]",
             "volume": 7.0,
             "first": 876,
             "pages": 147
@@ -249,7 +249,7 @@
         ]
       },
       "predicted": {
-        "path": "Raw/Kobayashi-san Chi no Meidoragon/DQRIM.TO_Kobayashi-san_Maid_Drago_v01-07A",
+        "path": "Raw/Kobayashi-san Chi no Meidoragon/DQRIM_Kobayashi-san_Maid_Drago_v01-07A",
         "outcome": "cut",
         "why": "v01 to v07 in a subdirectory each, in order, its number after the title (： N), which the name parser does not read and is filled by hand; by name the library has a single raw volume and an English volume of each number; each subdirectory's cover image is listed after its numbered pages, so a part opens on its page 00001; seams at the subdirectories' first pages",
         "pieces": [
@@ -265,48 +265,48 @@
     },
     {
       "truth": {
-        "path": "Raw/Kobayashi-san Chi no Meidoragon/DQRIM.TO_Kobayashi-san_Maid_Drago_v08-14A",
+        "path": "Raw/Kobayashi-san Chi no Meidoragon/DQRIM_Kobayashi-san_Maid_Drago_v08-14A",
         "range": [8.0, 14.0],
         "pages": 1076,
         "parts": [
           {
-            "name": "DQRIM.TO_[20190212][一般コミック][クール教信者] 小林さんちのメイドラゴン ： 8 [アクションコミックス]",
+            "name": "DQRIM_[20190212][一般コミック][クール教信者] 小林さんちのメイドラゴン ： 8 [アクションコミックス]",
             "volume": 8.0,
             "first": 0,
             "pages": 163
           },
           {
-            "name": "DQRIM.TO_[20191112][一般コミック][クール教信者] 小林さんちのメイドラゴン ： 9  [アクションコミックス]",
+            "name": "DQRIM_[20191112][一般コミック][クール教信者] 小林さんちのメイドラゴン ： 9  [アクションコミックス]",
             "volume": 9.0,
             "first": 163,
             "pages": 148
           },
           {
-            "name": "DQRIM.TO_[20200811][一般コミック][クール教信者] 小林さんちのメイドラゴン ： 10 [アクションコミックス]",
+            "name": "DQRIM_[20200811][一般コミック][クール教信者] 小林さんちのメイドラゴン ： 10 [アクションコミックス]",
             "volume": 10.0,
             "first": 311,
             "pages": 153
           },
           {
-            "name": "DQRIM.TO_[20210610][一般コミック][クール教信者] 小林さんちのメイドラゴン ： 11 [アクションコミックス]",
+            "name": "DQRIM_[20210610][一般コミック][クール教信者] 小林さんちのメイドラゴン ： 11 [アクションコミックス]",
             "volume": 11.0,
             "first": 464,
             "pages": 153
           },
           {
-            "name": "DQRIM.TO_[20220112][一般コミック][クール教信者] 小林さんちのメイドラゴン ： 12 [アクションコミックス]",
+            "name": "DQRIM_[20220112][一般コミック][クール教信者] 小林さんちのメイドラゴン ： 12 [アクションコミックス]",
             "volume": 12.0,
             "first": 617,
             "pages": 153
           },
           {
-            "name": "DQRIM.TO_[20221110][一般コミック][クール教信者] 小林さんちのメイドラゴン ： 13 [アクションコミックス]",
+            "name": "DQRIM_[20221110][一般コミック][クール教信者] 小林さんちのメイドラゴン ： 13 [アクションコミックス]",
             "volume": 13.0,
             "first": 770,
             "pages": 153
           },
           {
-            "name": "DQRIM.TO_[20230912][一般コミック][クール教信者] 小林さんちのメイドラゴン ： 14 [アクションコミックス]",
+            "name": "DQRIM_[20230912][一般コミック][クール教信者] 小林さんちのメイドラゴン ： 14 [アクションコミックス]",
             "volume": 14.0,
             "first": 923,
             "pages": 153
@@ -314,7 +314,7 @@
         ]
       },
       "predicted": {
-        "path": "Raw/Kobayashi-san Chi no Meidoragon/DQRIM.TO_Kobayashi-san_Maid_Drago_v08-14A",
+        "path": "Raw/Kobayashi-san Chi no Meidoragon/DQRIM_Kobayashi-san_Maid_Drago_v08-14A",
         "outcome": "cut",
         "why": "v08 to v14 in a subdirectory each, in order, its number after the title (： N), which the name parser does not read and is filled by hand; by name the library has a single raw volume and an English volume of each number; its v11 has 153 pages, so it is not the spread copy v10-11 holds; each subdirectory's cover image is listed after its numbered pages; seams at the subdirectories' first pages",
         "pieces": [

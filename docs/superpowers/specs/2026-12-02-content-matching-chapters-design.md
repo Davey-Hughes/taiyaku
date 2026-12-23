@@ -35,7 +35,7 @@ and no volume is counted and dropped (`derive.rs:1929-1934`), and the
 the sole member of an edition in a work with a volume takes part
 (`matches.rs:174-181`).
 
-Much of that folder is filled by Titletree, which downloads new chapters by
+Much of that folder is filled by Titletree, which adds new chapters by
 itself. The owner, 2026-12-02: "I want it to be a good experience when new
 chapters are added without me explicitly checking on it", and "in general all
 the Manga/Chapters should be handled well". Hand fixing now and then is
@@ -68,8 +68,8 @@ Manga library (owner, 2026-12-02; §2, Delivery).
 Names look like `MangaPlus_Chapter 10_ Put It to Use.cbz`,
 `VIZ Media_Chapter 8_ Chapter 8 - Volume 2 (1v0k).cbz`,
 `_q_uintette_Vol.1 Ch.1 - Iruru and Taketo.cbz`,
-`www.mossyharbour.gg_Chapter 0.1.cbz`, Frieren's `Chapter 118.cbz` with no
-translator, and Dandadan's numberless `www.mossyharbour.gg_(1v0k).cbz` and
+`Mossyharbour_Chapter 0.1.cbz`, Frieren's `Chapter 118.cbz` with no
+translator, and Dandadan's numberless `Mossyharbour_(1v0k).cbz` and
 `(1v0k) f.cbz`. Some MarshFen Kobayashi names carry a volume:
 `Vol.18 Ch.170.5 - Volume 18 Afterword`. RuriDragon's copies come from
 MangaPlus, VIZ Media and others; Witch Hat's from K Manga, Umlix and Unknown.
@@ -898,7 +898,7 @@ the owner's ruling of 2026-12-13, 5e is three PRs, and `Manga/Chapters`,
 
 Moving Titletree is an owner step at deployment (owner, 2026-12-02): once
 taiyaku's Manga library is set up, the owner moves the folder into a directory
-of its own such as `Manga/Titletree`, points Titletree's download path there,
+of its own such as `Manga/Titletree`, points Titletree there,
 and adds the directory to the Manga library with its key, kind and language
 (§2). Komga reads the same folders, so the move takes those chapters out of
 Komga, which the owner accepts: "that is ok to do once taiyaku's manga library

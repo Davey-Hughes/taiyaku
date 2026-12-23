@@ -89,7 +89,7 @@ geometry mean anything — they are six groups. Page indices are zero-based:
 | 226–229 | 4 | `c005.5` | 0–3 | start | the volume's own front matter |
 
 Every page in the table below the first row was extracted and viewed. The three
-pleas are the same `WE NEED DONATIONS! … lumbertrellis.com` card, verbatim, at
+pleas are the same `WE NEED DONATIONS! … lumbertrellis` card, verbatim, at
 175,385, 174,117 and 170,889 bytes with three different SHA-256s — each chapter
 re-encoded it, so exact-hash deduplication finds none of them.
 

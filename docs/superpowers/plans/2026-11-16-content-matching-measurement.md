@@ -249,7 +249,7 @@ pub(super) fn is_omnibus_name(dir_and_file: &str) -> bool   // (?i)kanzenban|per
   - Verify: file count and summed `stat -c %s` are equal on both sides, recorded in `$EV/comics-copy.txt`.
 - [ ] **Step 2: Isolation baseline.** Write `stat -c '%n %s %Y %i' ~/temp/manga-test/library.db` into `$EV/isolation/before.txt`, then `touch $EV/isolation/marker`. From here on nothing writes under `manga-test`.
 - [ ] **Step 3: Write the failing tests.**
-  - `names_parse_into_volumes_packs_chapters_and_copies`, one assertion per name: `Oshinoko v01` → Volume (1,1); `Oshinoko v01-03` → Pack (1,3); `Oshinoko v01b` → (1,1) copy `b`; `Kaguya-sama_Zunousen_v01_DC` → (1,1) copy `_DC`; `DQRIM.TO_Kobayashi-san_Maid_Drago_v01-07A` → Pack (1,7); `Kaguya-sama … - v16 c152.cbz` → Chapter `152`, `in_volume` 16; `… - v1 c5.5.cbz` → Chapter `5.5`, `in_volume` None; `Bocchi the Rock - v1 c0.cbz` → `in_volume` None; `One Piece - c1134 (2024).cbz` → Chapter `1134`; `ch01-15` → ChapterPack; `Invincible 001 (2003) (digital) (Marigolds-InkyDaisies).cbz` → Issue 1; `[Oshi no Ko] - v01 (2023).cbz` → (1,1).
+  - `names_parse_into_volumes_packs_chapters_and_copies`, one assertion per name: `Oshinoko v01` → Volume (1,1); `Oshinoko v01-03` → Pack (1,3); `Oshinoko v01b` → (1,1) copy `b`; `Kaguya-sama_Zunousen_v01_DC` → (1,1) copy `_DC`; `DQRIM_Kobayashi-san_Maid_Drago_v01-07A` → Pack (1,7); `Kaguya-sama … - v16 c152.cbz` → Chapter `152`, `in_volume` 16; `… - v1 c5.5.cbz` → Chapter `5.5`, `in_volume` None; `Bocchi the Rock - v1 c0.cbz` → `in_volume` None; `One Piece - c1134 (2024).cbz` → Chapter `1134`; `ch01-15` → ChapterPack; `Invincible 001 (2003) (digital) (Marigolds-InkyDaisies).cbz` → Issue 1; `[Oshi no Ko] - v01 (2023).cbz` → (1,1).
   - `labels_are_symmetric`: every ordered pair of a dozen synthetic members gives `label(a,b) == label(b,a)`.
   - `labels_follow_the_class_rules`: one assertion per `Label` variant.
   - `an_adjudication_overrides_the_name_label`.
@@ -308,7 +308,7 @@ Chapters whose number lies inside a transcribed range get `in_volume`. Fractiona
 - Modify: `docs/notes.md`. Append `## Edition matching by content: PR 1's measurement (2026-11-16)` with a subsection `### Pre-registered before any page was fingerprinted`.
 - Create: `crates/taiyaku-cli/src/match_experiment/nas_sample.txt`. Each line is `class<TAB>path relative to the NAS's "media 1"` (`Manga/Volumes/…`, `Manga/Raw/…`, `Manga/Chapters/…`, `Comics/…`). Every path must exist under `manga-test` at the same place: `Manga/` maps to `manga-test/`, `Comics/` to `manga-test/Comics/`. The sample:
   - six EN volumes: Kaguya v01 and v02, One Piece v105 and v106, Monster - The Perfect Edition v01, Bocchi v01
-  - five raw members: `Oshinoko v01`, `Kaguya-sama_Zunousen_v02`, `Monster v01`, `DQRIM.TO_Kobayashi-san Maid Drago v02`, the pack `Oshinoko v01-03`
+  - five raw members: `Oshinoko v01`, `Kaguya-sama_Zunousen_v02`, `Monster v01`, `DQRIM_Kobayashi-san Maid Drago v02`, the pack `Oshinoko v01-03`
   - twelve chapters: Kaguya `v16 c152`–`c161`, One Piece `c1134` and `c1135`
   - comics: two issues and one collected edition
 

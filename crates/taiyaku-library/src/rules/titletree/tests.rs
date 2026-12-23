@@ -27,7 +27,7 @@ fn in_no_language(title: &str) -> Option<LayoutChapter<'_>> {
 fn a_chapter_under_a_source_and_title_reads_its_title_and_language() {
     let ruri = "mangas/Cuvra (EN)/RuriDragon/MangaPlus_Chapter 10_ Put It to Use.cbz";
     let maid = "Chapters/Titletree/mangas/MarshFen (EN)/Miss Kobayashi's Dragon Maid/_q_uintette_Ch.171 - Kobayashi and Exercise.cbz";
-    let dandadan = "mangas/Mossyharbour (EN)/Dandadan/www.mossyharbour.gg_(1v0k).cbz";
+    let dandadan = "mangas/Mossyharbour (EN)/Dandadan/Mossyharbour_(1v0k).cbz";
     let oshi = "mangas/X (EN)/Oshi no Ko (Official)/c1.cbz";
     assert_eq!(
         read_each(&[ruri, maid, dandadan, oshi]),

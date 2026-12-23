@@ -2794,13 +2794,13 @@ fn kept_seed_rule_names_the_kept_rule() {
     }
 }
 
-// --- Titletree's download layout --------------------------------------------
+// --- Titletree's directory layout -------------------------------------------
 
-/// A RuriDragon chapter as Titletree downloads it; its name reads chapter 10.
+/// A RuriDragon chapter as Titletree names it; its name reads chapter 10.
 const RURI: &str = "mangas/Cuvra (EN)/RuriDragon/MangaPlus_Chapter 10_ Put It to Use.cbz";
 
 /// A Dandadan chapter whose name reads no chapter number.
-const DANDADAN: &str = "mangas/Mossyharbour (EN)/Dandadan/www.mossyharbour.gg_(1v0k).cbz";
+const DANDADAN: &str = "mangas/Mossyharbour (EN)/Dandadan/Mossyharbour_(1v0k).cbz";
 
 /// A chapter of a source of several languages, tagged `ALL`.
 const ALL_SOURCE: &str = "mangas/Cirvox (Understory) (ALL)/Kimetsu no Yaiba/Chapter 1.cbz";
@@ -2972,7 +2972,7 @@ fn a_disabled_layout_rule_reads_as_without_it() {
     // directory, so a numbered one beside it lets the directory rule name it.
     let shape = shape_of(&[
         DANDADAN,
-        "mangas/Mossyharbour (EN)/Dandadan/www.mossyharbour.gg_Chapter 1.cbz",
+        "mangas/Mossyharbour (EN)/Dandadan/Mossyharbour_Chapter 1.cbz",
         "thumbnails",
     ]);
 

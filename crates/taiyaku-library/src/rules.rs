@@ -86,7 +86,7 @@
 //!   for a lone book. It reads no `match_on` string; it counts as a capture and
 //!   as a directory-reading rule for O89, so a qualifier its directory carries
 //!   survives a filename capture.
-//! - [`RuleKind::BuiltinTitletree`] — Titletree's download layout,
+//! - [`RuleKind::BuiltinTitletree`] — Titletree's directory layout,
 //!   `mangas/<source (LANG)>/<title>/<chapter>` ([`titletree`]), read from the
 //!   whole `rel_path` whatever `match_on` names. The title is the series,
 //!   counted as a capture and as directory-reading as the directory rule's is;

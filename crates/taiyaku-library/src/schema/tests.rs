@@ -5285,7 +5285,7 @@ fn migration_44_seeds_it_at_the_largest_ordinal_beside_a_rule_there() {
 /// last, and a chapter whose name reads no number is a chapter of the title.
 #[test]
 fn a_fresh_store_reads_the_layout() {
-    const DANDADAN: &str = "mangas/Mossyharbour (EN)/Dandadan/www.mossyharbour.gg_(1v0k).cbz";
+    const DANDADAN: &str = "mangas/Mossyharbour (EN)/Dandadan/Mossyharbour_(1v0k).cbz";
     let library = crate::Library::open_in_memory().expect("open");
     let conn = library.conn();
     let (rules, complaints) = crate::rules::read(&conn).expect("reads the rules");

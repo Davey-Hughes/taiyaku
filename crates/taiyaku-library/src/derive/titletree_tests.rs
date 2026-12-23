@@ -1,4 +1,4 @@
-//! Titletree's download layout, `mangas/<source (LANG)>/<title>/<file>`, as
+//! Titletree's directory layout, `mangas/<source (LANG)>/<title>/<file>`, as
 //! derive reads it: every file of a title is a chapter of the title's entry
 //! (`docs/superpowers/specs/2026-12-02-content-matching-chapters-design.md`,
 //! §2). Each fixture puts the layout at its root's top unless its test names
@@ -16,10 +16,10 @@ use crate::{Library, derive, scan};
 /// Dandadan as Mossyharbour's source saves it: two chapters whose names give
 /// a number and two whose names give none.
 const DANDADAN: [&str; 4] = [
-    "mangas/Mossyharbour (EN)/Dandadan/www.mossyharbour.gg_Chapter 0.1.cbz",
-    "mangas/Mossyharbour (EN)/Dandadan/www.mossyharbour.gg_Chapter 1.cbz",
-    "mangas/Mossyharbour (EN)/Dandadan/www.mossyharbour.gg_(1v0k) f.cbz",
-    "mangas/Mossyharbour (EN)/Dandadan/www.mossyharbour.gg_(1v0k).cbz",
+    "mangas/Mossyharbour (EN)/Dandadan/Mossyharbour_Chapter 0.1.cbz",
+    "mangas/Mossyharbour (EN)/Dandadan/Mossyharbour_Chapter 1.cbz",
+    "mangas/Mossyharbour (EN)/Dandadan/Mossyharbour_(1v0k) f.cbz",
+    "mangas/Mossyharbour (EN)/Dandadan/Mossyharbour_(1v0k).cbz",
 ];
 
 /// The title of `series`' chapter entry.
@@ -64,8 +64,8 @@ fn every_file_of_a_title_is_a_member_of_its_titles_entry() {
     assert_eq!(entry_of(&conn, "Dandadan"), DANDADAN.map(file_name));
     assert_eq!(
         (
-            chapter_of(&conn, "www.mossyharbour.gg_(1v0k) f.cbz").0,
-            chapter_of(&conn, "www.mossyharbour.gg_(1v0k).cbz").0,
+            chapter_of(&conn, "Mossyharbour_(1v0k) f.cbz").0,
+            chapter_of(&conn, "Mossyharbour_(1v0k).cbz").0,
         ),
         (None, None),
         "a numberless chapter carries no number"

@@ -95,7 +95,7 @@ Run `mkdir -p $EV/logs $EV/copy`, then `touch $EV/copy/start`, then `stat` `$LIB
 - [ ] **Step 4: List the fourteen sources on the NAS**
 
 The sources are the eight `Chapters/` folders, `Chapters/Titletree` and the five `Volumes/` folders the design names. Quote each remote path for the remote shell (zsh `${(q)…}`), since the root holds a space and two names hold `×` or two spaces. For each source run `ssh -o BatchMode=yes $NAS "find <quoted path> -type f -printf '%s\t%T@\t%C@\t%P\n'" | sort >| $EV/copy/before-<slug>.tsv`.
-Expected: 1,418 files in all: 678 in the Chapters folders (their `cover.jpg` and `cover.png` included), 645 in Titletree and 95 in the volumes. Write each source's count to `$EV/copy/counts.txt`. Report any count that differs: the design's figures date from 2026-12-02, and Titletree downloads on its own.
+Expected: 1,418 files in all: 678 in the Chapters folders (their `cover.jpg` and `cover.png` included), 645 in Titletree and 95 in the volumes. Write each source's count to `$EV/copy/counts.txt`. Report any count that differs: the design's figures date from 2026-12-02, and Titletree adds chapters on its own.
 
 - [ ] **Step 5: Copy from the listing**
 
@@ -171,8 +171,8 @@ fn names_read_as_section_1_says() {
     // "_q_uintette_Vol.18 Ch.170.5 - Volume 18 Afterword.cbz"              170.5, true,  None,          Some(18)
     // "_q_uintette_Ch.193 - Kanna and Mensealer Saikawa (Second Half).cbz" 193,   false, None,          None
     // "MangaPlus_Chapter 10_ Put It to Use.cbz"                            10,    false, None,          None
-    // "www.mossyharbour.gg_Chapter 0.1.cbz"                                0.1,   true,  None,          None
-    // "www.mossyharbour.gg_Chapter 246_ The Oni Club and How To Use It.cbz" 246,  false, None,          None
+    // "Mossyharbour_Chapter 0.1.cbz"                                       0.1,   true,  None,          None
+    // "Mossyharbour_Chapter 246_ The Oni Club and How To Use It.cbz"       246,   false, None,          None
     // "Chapter 118.cbz"                                                    118,   false, None,          None
     // "Unknown_Chapter 0_ Oneshot.cbz"                                     0,     false, None,          None
     // "Grand Blue Dreaming - c065_extra (2020).cbz"                        65,    true,  None,          None
@@ -183,7 +183,7 @@ fn names_read_as_section_1_says() {
     // "One Piece - Cover Stories - Digital Colored Comics - c035-075 - Buggy's Crew Adventure Chronicles.cbz"
     //                                                                      None,  false, Some((35, 75)), None
     // "ch01-15"                                                            None,  false, Some((1, 15)),  None
-    // "www.mossyharbour.gg_(1v0k).cbz" and "(1v0k) f.cbz"                  None,  false, None,          None
+    // "Mossyharbour_(1v0k).cbz" and "(1v0k) f.cbz"                         None,  false, None,          None
 }
 
 #[test]

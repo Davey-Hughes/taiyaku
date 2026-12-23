@@ -19,7 +19,7 @@ use super::{
 const RAW: &str = "/srv/library/Raw";
 const VOLUMES: &str = "/srv/library/Volumes";
 /// A held-out pack, as its root holds it.
-const HELD_PACK: &str = "Kobayashi-san Chi no Meidoragon/DQRIM.TO_Kobayashi-san Maid Drago v10-11";
+const HELD_PACK: &str = "Kobayashi-san Chi no Meidoragon/DQRIM_Kobayashi-san Maid Drago v10-11";
 /// A dev pack, as its root holds it.
 const DEV_PACK: &str =
     "Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/[Akasaka Aka] Kaguya-sama v05-08";

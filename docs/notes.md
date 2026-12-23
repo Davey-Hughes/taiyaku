@@ -1459,9 +1459,9 @@ all, so the minimum is zero and the trim is cancelled for the entire member. A
 the measured border per page shows why:
 
 ```
-Dq-Rim.Net-03.jpg   1920x1080   left=8   right=200   top=0   bottom=0
-Dq-Rim.Net-04.jpg   1920x1080   left=8   right=200   top=0   bottom=8
-Dq-Rim.Net-05.jpg   1920x1080   left=8   right=200   top=3   bottom=0
+Dq-Rim-03.jpg   1920x1080   left=8   right=200   top=0   bottom=0
+Dq-Rim-04.jpg   1920x1080   left=8   right=200   top=0   bottom=8
+Dq-Rim-05.jpg   1920x1080   left=8   right=200   top=3   bottom=0
 ```
 
 `right=200` is the true padding. `left=8` is not: a single-column scan seam near
@@ -1654,7 +1654,7 @@ Every naming scheme below is one the corpus actually contains, for four series:
 | Go-Toubun raw | `001.jpg` … `195.jpg` — 3-digit, 1-based |
 | Kaguya raw | `0001.jpg` — 4-digit, 1-based |
 | Kaguya raw, other copy | `000.jpg` — 3-digit, **0-based** |
-| Kobayashi raw | `DQRIM.TO_001.jpg` — a prefix before the number |
+| Kobayashi raw | `DQRIM_001.jpg` — a prefix before the number |
 | [Oshi no Ko] raw | `0001.jpg`…`0215.jpg` **plus** `_01.jpg`…`_08.jpg` |
 | Go-Toubun EN official | `… - c001 (v01) - p000 [Cover] [dig] [Kodansha Comics] {HQ}.jpg` |
 | Go-Toubun EN colour | `…(KiteNine Scans)/Chapter 1 - The Five-part Bride/001.jpg` |
@@ -1671,7 +1671,7 @@ Worth doing — it removes a whole class of ingestion bugs for the cost of a ren
 pass:
 
 - Zero-padding width, and 0-based versus 1-based numbering.
-- A prefix before the number (`DQRIM.TO_`), and mixed schemes in one directory.
+- A prefix before the number (`DQRIM_`), and mixed schemes in one directory.
 - Nested per-chapter folders, which sort correctly only until `Chapter 10`.
 - Padding entries like Go-Toubun's `ZBlank (1).jpg`.
 
@@ -1723,7 +1723,7 @@ Ranked by what each actually prevents, measured against this library:
    joined spread without decoding anything, and the volume's spreads are what
    the schema now has to model.
 4. **One directory per edition, one archive or directory per member.** Do not
-   mix `Series v01`, `Series_v01` and `DQRIM.TO_Series v01` in one folder, which
+   mix `Series v01`, `Series_v01` and `DQRIM_Series v01` in one folder, which
    this library does.
 5. **Suffix alternate copies distinctly** — `v01`, `v01b` is already the
    convention here, but nothing says which is good. Since alignment quality
@@ -2002,7 +2002,7 @@ The same experiment on Bocchi looked like it was going the same way and then did
 | -------- | ----- | -------- |
 | `v01-02b/１巻` | 124 | 6 runs, 123 paired |
 | `v01-04/第01巻` | 125 | 7 runs, 123 paired |
-| `Mesvo-Zux.info_Bocchi the Rock v01` | 185 | **1 run, 0 paired — refused** |
+| `Mesvo-Zux_Bocchi the Rock v01` | 185 | **1 run, 0 paired — refused** |
 
 The first two are **not** the identity case, though the page counts come within
 one of saying so. Run as a duplicate set they measure **2 runs, 124 of 125**:
@@ -2402,7 +2402,7 @@ from counting seven times. The consequence is that the name it groups on is that
 directory's, and one candidate in this corpus is nested:
 
 ```
-corpus/incoming/op-duplicates/v095-colour-c1/DQRIM.TO_ワンピース カラー版 第095巻
+corpus/incoming/op-duplicates/v095-colour-c1/DQRIM_ワンピース カラー版 第095巻
 ```
 
 The default marker scan reads `第095巻` and groups it with `v095-colour-c0`
@@ -2692,7 +2692,7 @@ about the alignment.
 `colorwalk-comp2` (highest margin and highest separation of any needle),
 `op-xcalendar-2015` (identical to Monster on both calibration statistics),
 and `op-jump-2021-24` and `-31`. The rest are reproducible from the NAS —
-calendars and Jump issues under `needs_processing/_op/DQRIM.TO_One_Piece_ vol
+calendars and Jump issues under `needs_processing/_op/DQRIM_One_Piece_ vol
 01-109/`, and Color Walk Compendium 2 under `needs_processing/manga/`, which is
 316 pages at 410 MB each and should be sampled rather than copied.
 
@@ -2707,7 +2707,7 @@ Three locations, all on the NAS:
 
 | Path | Holds |
 | ---- | ----- |
-| `media 1/needs_processing/manga/` | raw archives as downloaded |
+| `media 1/needs_processing/manga/` | archives not yet organised |
 | `media 1/Manga/` | English editions, already organised |
 | `media 1/Manga (RAW)/` | Japanese editions, already organised |
 
@@ -2715,12 +2715,12 @@ Three locations, all on the NAS:
 
 | Finding | Archive, under `needs_processing/manga/` | Members |
 | ------- | ---------------------------------------- | ------- |
-| 2:1 repagination | `17KV.ME_Monster vol 01-18.rar` | `…/17KV.ME_Monster v01-06/…第01巻`, `…第02巻` |
+| 2:1 repagination | `17KV_Monster vol 01-18.rar` | `…/17KV_Monster v01-06/…第01巻`, `…第02巻` |
 | 4:1 repagination | `(一般コミック) [宮崎駿] 風の谷のナウシカ 全07巻/…第01巻.zip` … `第04巻.zip` | whole zips |
-| Base selection | `DQRIM.AC_Chensoman vol 01-22.rar` | groupings `v01`, `v01b`, `v01-02`, `color v01-11` |
-| Mislabelled *Gaiden* | `Mesvo-Zux.info_Bocchi the Rock v01.rar` | whole archive |
-| Bocchi real scans | `DQRIM.APP_Bocchi The Rock  vol 01-08.rar` | groupings `v01-02b`, `v01-04` |
-| Duplicate resolution | `DQRIM.TO_One_Piece_ vol 01-109.rar` | extracted whole to `needs_processing/_op` |
+| Base selection | `DQRIM_Chensoman vol 01-22.rar` | groupings `v01`, `v01b`, `v01-02`, `color v01-11` |
+| Mislabelled *Gaiden* | `Mesvo-Zux_Bocchi the Rock v01.rar` | whole archive |
+| Bocchi real scans | `DQRIM_Bocchi The Rock  vol 01-08.rar` | groupings `v01-02b`, `v01-04` |
+| Duplicate resolution | `DQRIM_One_Piece_ vol 01-109.rar` | extracted whole to `needs_processing/_op` |
 | Art books | `Color Walk 10/`, `Color Walk Compendium 2/` | loose TIFFs, not archived |
 
 English counterparts are in `Manga/` under the obvious names, except two worth
@@ -2997,7 +2997,7 @@ indices are zero-based:
 
 **Four of the six groups are a single unpaired page sitting at its member's
 final index, and all four are credit pages.** Three are the same
-`WE NEED DONATIONS! … lumbertrellis.com` card, verbatim. The fourth is a staff
+`WE NEED DONATIONS! … lumbertrellis` card, verbatim. The fourth is a staff
 credits page — a meme panel captioned `TL: 5KVSigma / TLC/PR: TimberHollow /
 ED: morel`. The 42-page group is genuine content the raw volume does not contain
 — `c000` page 20 was extracted as a negative control and is ordinary manga.
@@ -3203,7 +3203,7 @@ it.
 
 | Edition | Pages | Member, local | Run | At end | Marked | What it actually is |
 | ------- | ----- | ------------- | --: | ------ | ------ | ------------------- |
-| go-toubun | 95 | `c001` 51/52 | 1 | yes | **credits** | donation card, `lumbertrellis.com` — true positive |
+| go-toubun | 95 | `c001` 51/52 | 1 | yes | **credits** | donation card, `lumbertrellis` — true positive |
 | go-toubun | 168 | `c003` 31/32 | 1 | yes | **credits** | the same donation card, re-encoded — true positive |
 | go-toubun | 198 | `c004` 29/30 | 1 | yes | **credits** | the same donation card again — true positive |
 | go-toubun | 225 | `c005` 26/27 | 1 | yes | **credits** | staff credits, `TL: 5KVSigma / TLC/PR: TimberHollow / ED: morel` — true positive |
@@ -28054,7 +28054,7 @@ manifest order.
   (`volume`: Kaguya v01 and v02, One Piece v105 and v106, Monster - The
   Perfect Edition v01 and Bocchi v01), five raw members (`raw`:
   `Oshinoko v01`, `Kaguya-sama_Zunousen_v02`, `Monster v01`,
-  `DQRIM.TO_Kobayashi-san Maid Drago v02` and the pack
+  `DQRIM_Kobayashi-san Maid Drago v02` and the pack
   `Oshinoko v01-03`), twelve chapters (`chapter`: Kaguya v16 c152 to
   c161, One Piece c1134 and c1135), two issues (`issue`: Invincible #1
   and #2) and one collected edition (`collected`: Invincible v01).
@@ -28465,9 +28465,9 @@ all cores.
 4 threads, under 24 h, so the pre-registered condition for asking the
 owner before PR 2 is not met. On all 8 cores it takes 17.48 h. The busy
 run puts the same pass at 56.53 h at 4 threads. The quiet figure is the
-NAS with its downloads paused and no CI job when it began. The busy
-figure is the NAS with its downloads running and, by the run's end, a
-build.
+storage server with its file transfers paused and no CI job when it began.
+The busy figure is the storage server with its file transfers running and,
+by the run's end, a build.
 
 **Beside the method, descriptive only.** Neither figure in this
 paragraph replaces those above. The quiet run's size-weighted read rate
@@ -37126,8 +37126,8 @@ titled "Chapter 2", with matching on and with it off.
 
 ## Content matching PR 5c-2: Titletree's layout (2026-12-11)
 
-Titletree saves each chapter it downloads as
-`mangas/<source (LANG)>/<title>/<chapter>`, and the covers it fetched in a
+Titletree saves each chapter as
+`mangas/<source (LANG)>/<title>/<chapter>`, and the covers in a
 `thumbnails` directory beside `mangas`. This PR reads that layout with a
 rule kind of its own, `builtin-titletree` (`rules::titletree`), and closes
 O800. The Titletree rule's migration seeds it after every rule, enabled, on
@@ -38161,14 +38161,14 @@ freeze").
 ### The new material, and the strip check
 
 The held-out set is new material (the owner's choice of 2026-12-06):
-chapters newly downloaded, and volumes no measurement had scored, from the
-NAS and the owner's Japanese volumes, staged under
+chapters newly added, and volumes no measurement had scored, from the
+storage server and the owner's Japanese volumes, staged under
 `~/temp/o776-material/library`: 831 members, of them 508 chapters,
 181 English single volumes, 16 omnibuses and 126 raw volumes
-(R/`task-8-resume-report.md`). Most chapters came from the NAS's Titletree;
-the owner's raw RARs were unpacked into stored zips, and Zelda's Legendary
-Editions, RARs under `.cbz` names, were repacked as stored zips. Until the
-freeze nobody read them beyond entry names and header sizes.
+(R/`task-8-resume-report.md`). Most chapters came from the storage server's
+Titletree; the owner's raw RARs were unpacked into stored zips, and Zelda's
+Legendary Editions, RARs under `.cbz` names, were repacked as stored zips.
+Until the freeze nobody read them beyond entry names and header sizes.
 
 The strip check, by header sizes under the strict join, found runs in 62 of
 135 Mossyharbour archives, 2 of 126 raw, 1 of 192 official, 1 of 132
@@ -43578,7 +43578,7 @@ release `taiyaku` binary, full `fingerprint_pass` + `match_pass` with no
     `after v15`. Trailing `c112.1..123.3` stayed in the chapter entry, and the
     series cover stayed `spy-family-v01/volumes`.
   - `Dandadan` (`19` works) — same upstream duplicate-content cause:
-    `www.mossyharbour.gg_Chapter 0.cbz` matched `dandadan-v05` at `c = 1.0`
+    `Mossyharbour_Chapter 0.cbz` matched `dandadan-v05` at `c = 1.0`
     (the only matched chapter in `v1..v6`), pulling all `19` extras
     (`0.1..0.8`, `2.1`, `3.1`, `4.1`, `5.5`, `6.1`, `6.2`, `9.1`, `85.1`,
     `92.3..92.5`) to `after v5.0`; trailing `211.1` and `231.1` stayed in the
@@ -43594,13 +43594,13 @@ release `taiyaku` binary, full `fingerprint_pass` + `match_pass` with no
     `v14`), `Go-Toubun no Hanayome` (`4`), `Kaguya-sama Zunousen` (`6`),
     `Sono Bisuku Doru wa Koi o Suru` (`6`), `Bocchi the Rock!` (`2`: `57.5` and
     `57.9` after `v5`), and `Kobayashi` (`3` works across two split `Raw/`
-    series: `114.5` after `v12` in `DQRIM.TO_Kobayashi-san Maid Drago`, `152.5`
-    after `v16` and `161.5` after `v17` in `DQRIM.TO_Kobayashi-san_Maid_Drago`).
+    series: `114.5` after `v12` in `DQRIM_Kobayashi-san Maid Drago`, `152.5`
+    after `v16` and `161.5` after `v17` in `DQRIM_Kobayashi-san_Maid_Drago`).
   - Unanchored copy-series merge and non-merges: `Miss Kobayashi's Dragon Maid`
     linked via `21` `same_number` pairs at `c = 1.0` to
     `Chapters/Kobayashi-san cno Meidoragon - Alt Translated`, merging all `58`
     `Miss Kobayashi's Dragon Maid` members into
-    `DQRIM.TO_Kobayashi-san_Maid_Drago` (stock default rules kept `Raw/`
+    `DQRIM_Kobayashi-san_Maid_Drago` (stock default rules kept `Raw/`
     directory names, splitting Kobayashi across `4` series IDs). Cross-series
     pairs did not merge: `Kaguya-sama v5 c50.5` ↔ `Go-Toubun c050.5`
     (`same_number`, `c = 0.4167 < COPY_BAR`), `Kaguya-sama wo Kataritai v06
@@ -44070,7 +44070,7 @@ is shown beside another copy of its set.
 | `dropped_alignments` | unchanged | 0 | 0 |
 
 The four followers are the ones 5e-2 found. In
-`dqrim-to-kobayashi-san-maid-drago-v17`, `chapters` c161 (14 pages, at offset 85)
+`dqrim-kobayashi-san-maid-drago-v17`, `chapters` c161 (14 pages, at offset 85)
 follows `titletree` c161, and `titletree` c155 (16 pages, at offset 15) follows
 `chapters` c155. In `ruridragon-v03`, MangaPlus 17 and Official 17 are spares of
 VIZ 17. Main's derive of the passed store changed no member or spare row.
@@ -44800,7 +44800,7 @@ check does rests on the unit tests and hand mutations above.
 
 ## Live NAS store: where the Manga scan filed things (2026-12-20)
 
-Read on 2026-12-20 about 07:20Z from the live store, read-only (`sqlite3 -readonly` with `mode=ro` on the NAS), after the first scan of the Manga library's four directories: Volumes (`en`), Raw (`ja`, four excludes), Chapters (`en-ch`) and Titletree (`en-web`, a download directory laid out as `<source>/<title>/`), on the image built from main after #523. It opened O940 to O945 and O947, and adds to O709. A directory ending `Alt Translated` holds a translation other than the publisher's, and its files are called alt chapters here. Counts are from before the two renames below. The figures for O942, O943 and O945 were read again on 2026-12-22, when the same chapters stood in the same places.
+Read on 2026-12-20 about 07:20Z from the live store, read-only (`sqlite3 -readonly` with `mode=ro` on the NAS), after the first scan of the Manga library's four directories: Volumes (`en`), Raw (`ja`, four excludes), Chapters (`en-ch`) and Titletree (`en-web`, a directory laid out as `<source>/<title>/`), on the image built from main after #523. It opened O940 to O945 and O947, and adds to O709. A directory ending `Alt Translated` holds a translation other than the publisher's, and its files are called alt chapters here. Counts are from before the two renames below. The figures for O942, O943 and O945 were read again on 2026-12-22, when the same chapters stood in the same places.
 
 - **Files in two editions (O709).** 741 member paths stand in two editions each, all in directories whose accepted `edition-of` rules set a new key: Kaguya-sama's alt chapters 317 (`en-ch` and `alt-translated`; the chapter entry lists all 317 under `en-ch` beside 163 under `alt-translated`), Go-Toubun no Hanayome's alt chapters 135, Dungeon Meshi's 117, Bocchi the Rock!'s 94, Maoujou de Oyasumi's 56, `One Piece - Cover Stories - Digital Colored Comics` 19, `Parasyte - Full Color (Colored Cabinet)` 2, and `[Oshi no Ko] - Alt Translated/[Oshi no Ko] - v13.cbz` 1, which is also volume 13's `en` edition, the official volumes stopping at 12. Eleven other directories with accepted rules show none. The kept editions' rows are older than their rules' (edition 3878 against 6303 for Kaguya-sama's chapter entry, 3498 against 5901 for Oshi no Ko's volume 13).
 - **Oshi no Ko's chapters (O947).** `Manga/Chapters/[Oshi no Ko] - Alt Translated` (c131 to c166, 36 files) is its own series with one chapter entry, "Chapters 131–166". Proposal 34 (`[Oshi no Ko] - Alt Translated` is `[Oshi no Ko]`, accepted) wrote rule 12 with `root_id` 1, Volumes; series 181, its subject, is the series the Chapters directory reads again, and no other proposal names it.
@@ -45391,11 +45391,12 @@ neither of the file as first committed nor of `held_out_prediction.json` as it s
 - Before the run, 41 strings in it were put into the repository's aliases: the committed
   paths use aliases for some names. They hold 34 different names, the paths of the 7
   packs, each in its truth and in its prediction, and the names of their 27 parts.
-- After the run, one entry of `exposed` was reworded and the names of 14 parts were
+- After the run, one entry of `exposed` was reworded and the 41 strings were
   shortened.
 
 Neither changed a number or a predicted outcome. The run read a copy of the store whose
-file paths carry the names the prediction uses, and nothing else in the copy differs.
+file paths carried the names the prediction used then, and nothing else in the copy
+differs.
 
 **Exposure, corrected.** The message of the prediction's commit says that none of the
 files in `exposed` was opened to write it. Its writer had read this section of this

@@ -144,8 +144,8 @@ fn pairs_are_counted_once_with_their_classes() {
 fn awkward_names_read_their_numbers() {
     for (name, n) in [
         ("[眞藤雅興] ルリドラゴン 第05巻.cbz", 5),
-        ("DQRIM.NET-Ruri Dragon v01s.cbz", 1),
-        ("ルリドラゴン v02 DQ-Rim.Se.cbz", 2),
+        ("DQRIM-Ruri Dragon v01s.cbz", 1),
+        ("ルリドラゴン v02 DQ-Rim.cbz", 2),
         ("Yu Yu Hakusho - v04 - Colored (Colored Cabinet).cbz", 4),
         ("Parasyte - Full Color v10 (2021) (Colored Cabinet).cbz", 10),
         ("Hunter × Hunter (Official Colored) - v37.cbz", 37),
@@ -260,7 +260,7 @@ Hand-apply each, run the standing tests, see the named test fail, restore: drop 
 | True, an image directory against an archive | dev | `Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama Zunousen v01` | `Volumes/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - v01 (2018).cbz` |
 | True, colour | dev | `Volumes/Chainsaw Man/Chainsaw Man - v07 (2021).cbz` | `Volumes/Chainsaw Man - Digital Colored Comics/Chainsaw Man - Digital Colored Comics v07 (2022) (Colored Cabinet).cbz` |
 | True, alt | dev | `Volumes/[Oshi no Ko] - Alt Translated/[Oshi no Ko] - v01.cbz` | `Volumes/[Oshi no Ko]/[Oshi no Ko] - v01 (2023).cbz` |
-| True, which the solver refused | dev | `Raw/Kobayashi-san Chi no Meidoragon/DQRIM.TO_Kobayashi-san Maid Drago v04` | `Volumes/Kobayashi-san Chi no Meidoragon/Kobayashi-san Chi no Meidoragon - v04 (2017).cbz` |
+| True, which the solver refused | dev | `Raw/Kobayashi-san Chi no Meidoragon/DQRIM_Kobayashi-san Maid Drago v04` | `Volumes/Kobayashi-san Chi no Meidoragon/Kobayashi-san Chi no Meidoragon - v04 (2017).cbz` |
 | True, raw against English | held-out | `Volumes/The Legend of Zelda - Twilight Princess/The Legend of Zelda - Twilight Princess - v10 (2022).cbz` | `Raw/Zelda no Densetsu - Twilight Princess/v10.cbz` |
 | True, colour | held-out | `Volumes/Go-Toubun no Hanayome/Go-Toubun no Hanayome - v01 (2018).cbz` | `Volumes/Go-Toubun no Hanayome - Full Color Edition/Go-Toubun no Hanayome - Full Color Edition - v01 (2021).cbz` |
 

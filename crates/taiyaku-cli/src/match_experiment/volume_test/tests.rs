@@ -133,8 +133,8 @@ fn pairs_are_counted_once_with_their_classes() {
 fn awkward_names_read_their_numbers() {
     for (name, n) in [
         ("[眞藤雅興] ルリドラゴン 第05巻.cbz", 5),
-        ("DQRIM.NET-Ruri Dragon v01s.cbz", 1),
-        ("ルリドラゴン v02 DQ-Rim.Se.cbz", 2),
+        ("DQRIM-Ruri Dragon v01s.cbz", 1),
+        ("ルリドラゴン v02 DQ-Rim.cbz", 2),
         ("Yu Yu Hakusho - v04 - Colored (Colored Cabinet).cbz", 4),
         ("Parasyte - Full Color v10 (2021) (Colored Cabinet).cbz", 10),
         ("Hunter × Hunter (Official Colored) - v37.cbz", 37),

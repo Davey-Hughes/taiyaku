@@ -7,7 +7,7 @@ volume	Manga/Volumes/Bocchi the Rock!/Bocchi the Rock! - v01 (2023).cbz
 raw	Manga/Raw/[Oshi no Ko]/Oshinoko v01
 raw	Manga/Raw/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen/Kaguya-sama_Zunousen_v02
 raw	Manga/Raw/Monster/Monster v01
-raw	Manga/Raw/Kobayashi-san Chi no Meidoragon/DQRIM.TO_Kobayashi-san Maid Drago v02
+raw	Manga/Raw/Kobayashi-san Chi no Meidoragon/DQRIM_Kobayashi-san Maid Drago v02
 raw	Manga/Raw/[Oshi no Ko]/Oshinoko v01-03
 chapter	Manga/Chapters/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - Alt Translated/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - v16 c152.cbz
 chapter	Manga/Chapters/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - Alt Translated/Kaguya-sama wa Kokurasetai - Tensai-tachi no Ren'ai Zunosen - v16 c153.cbz

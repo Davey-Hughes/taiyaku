@@ -831,7 +831,7 @@ fn family_names_the_source_of_a_copy() {
             "Titletree/mangas/Mossyharbour (EN)/Sousou No Frieren/Chapter 120.cbz",
             "mossyharbour",
         ),
-        ("Raw/RuriDragon/DQRIM.NET-Ruri Dragon v01s.cbz", "raw"),
+        ("Raw/RuriDragon/DQRIM-Ruri Dragon v01s.cbz", "raw"),
         ("Volumes/RuriDragon/RuriDragon - v02 (2025).cbz", "volume"),
         (
             "Titletree/mangas/Mossyharbour (EN)/X/Official_Chapter 1.cbz",

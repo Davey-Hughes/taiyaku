@@ -1245,7 +1245,7 @@ fn names_parse_into_volumes_packs_chapters_and_copies() {
     assert_eq!(
         fields(&parsed(
             "Raw/Kobayashi-san Chi no Meidoragon",
-            "DQRIM.TO_Kobayashi-san_Maid_Drago_v01-07A"
+            "DQRIM_Kobayashi-san_Maid_Drago_v01-07A"
         )),
         (Pack, Some((1, 7)), Some("A"), None, None, None)
     );

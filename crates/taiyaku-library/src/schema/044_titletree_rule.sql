@@ -1,4 +1,4 @@
--- Titletree's download layout, mangas/<source (LANG)>/<title>/<file>, read
+-- Titletree's directory layout, mangas/<source (LANG)>/<title>/<file>, read
 -- wherever it sits under a root (the chapters design, §2): the title names
 -- the series, every file is a chapter, LANG gives the language where no
 -- other rule sets one, and thumbnails/ beside mangas/ is not read. Seeded,

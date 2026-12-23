@@ -80,15 +80,9 @@ const NAMES: [Case; 20] = [
         None,
         None,
     ),
+    ("Mossyharbour_Chapter 0.1.cbz", Some(0.1), true, None, None),
     (
-        "www.mossyharbour.gg_Chapter 0.1.cbz",
-        Some(0.1),
-        true,
-        None,
-        None,
-    ),
-    (
-        "www.mossyharbour.gg_Chapter 246_ The Oni Club and How To Use It.cbz",
+        "Mossyharbour_Chapter 246_ The Oni Club and How To Use It.cbz",
         Some(246.0),
         false,
         None,
@@ -145,7 +139,7 @@ const NAMES: [Case; 20] = [
         None,
     ),
     ("ch01-15", None, false, Some((1.0, 15.0)), None),
-    ("www.mossyharbour.gg_(1v0k).cbz", None, false, None, None),
+    ("Mossyharbour_(1v0k).cbz", None, false, None, None),
     ("(1v0k) f.cbz", None, false, None, None),
     ("Oshinoko v13A", None, false, None, Some(13)),
     (
@@ -1253,7 +1247,7 @@ fn copy_classes_by_example() {
             ),
             (
                 "spy-x-family",
-                format!("{KEYSITE}Spy X Family/www.mossyharbour.gg_Chapter 112.1.cbz"),
+                format!("{KEYSITE}Spy X Family/Mossyharbour_Chapter 112.1.cbz"),
             ),
             Unlabelled,
         ),
@@ -1268,11 +1262,11 @@ fn copy_classes_by_example() {
         (
             (
                 "dandadan",
-                format!("{KEYSITE}Dandadan/www.mossyharbour.gg_Chapter 100.cbz"),
+                format!("{KEYSITE}Dandadan/Mossyharbour_Chapter 100.cbz"),
             ),
             (
                 "spy-x-family",
-                format!("{KEYSITE}Spy X Family/www.mossyharbour.gg_Chapter 100.cbz"),
+                format!("{KEYSITE}Spy X Family/Mossyharbour_Chapter 100.cbz"),
             ),
             Wrong,
         ),
@@ -1291,11 +1285,11 @@ fn copy_classes_by_example() {
         (
             (
                 "dandadan",
-                format!("{KEYSITE}Dandadan/www.mossyharbour.gg_(1v0k).cbz"),
+                format!("{KEYSITE}Dandadan/Mossyharbour_(1v0k).cbz"),
             ),
             (
                 "dandadan",
-                format!("{KEYSITE}Dandadan/www.mossyharbour.gg_Chapter 5.cbz"),
+                format!("{KEYSITE}Dandadan/Mossyharbour_Chapter 5.cbz"),
             ),
             DifferentNumber,
         ),
