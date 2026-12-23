@@ -416,12 +416,14 @@ private extension Pixels {
 
 /// Shows and draws library views in a window, with covers taken from memory.
 @MainActor
-private final class Stage {
+final class Stage {
     nonisolated static let scale = 2
 
     struct Element {
         let label: String
         let traits: UIAccessibilityTraits
+        /// In the screen's coordinates.
+        let frame: CGRect
     }
 
     let environment: AppEnvironment
@@ -606,7 +608,13 @@ private final class Stage {
         defer { window.isHidden = true }
         func reachable(from object: NSObject) -> [Element] {
             if object.isAccessibilityElement {
-                return [Element(label: object.accessibilityLabel ?? "", traits: object.accessibilityTraits)]
+                return [
+                    Element(
+                        label: object.accessibilityLabel ?? "",
+                        traits: object.accessibilityTraits,
+                        frame: object.accessibilityFrame
+                    ),
+                ]
             }
             let children = object.accessibilityElements ?? (object as? UIView)?.subviews ?? []
             return children.compactMap { $0 as? NSObject }.flatMap(reachable)
