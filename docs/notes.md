@@ -44220,7 +44220,7 @@ measuring each pair on the device costs. The design is
 
   Measured on the first flip instead, a first flip took about 91 ms (125 to
   133), and a page turn in Compare editions about 81 ms (166 to 173).
-- **Not measured:** an iPad, the prototype in Firefox and WebKit, a real
+- **Not measured with the prototype:** an iPad, Firefox and WebKit, a real
   network, and the Two pages and scroll layouts.
 - **The owner's pick.** Having tried the three modes on 2026-12-21, the owner
   chose measuring ahead of time.
@@ -44288,8 +44288,175 @@ measuring each pair on the device costs. The design is
   jobs after it passed, except where they meet the same Rust failures (the
   default-features tests and the test count) and the browser tests, whose
   failures are all in files this branch does not touch.
-- **Not measured:** the built reader in Firefox and WebKit, over a real
-  network, and on an iPad.
+- **Today's times on the iPad**, before any iOS drawing changed: an optimised
+  debug build of the reader on a 13-inch iPad Pro (M5), landscape, 120 Hz, run
+  on 2026-12-22 by the reader's own bench (`TAIYAKU_PAINT_BENCH`,
+  `clients/ios/README.md`). The four volumes came from `taiyaku serve` on a Mac
+  over the home Wi-Fi. A press is the call that turns the page or switches the
+  edition, with instant page turns on. A paint is the display time of the
+  first frame in which the current place shows every page it has, in the right
+  edition. Typical, 90th percentile and worst, in ms, 146 presses a volume:
+
+  | Action | Round 1 | Round 2 | Presses |
+  | --- | --- | --- | --- |
+  | First flip to a page | 186, 408, 897 | 84, 161, 212 | 64 |
+  | Flip back | 17, 18, 18 | 17, 18, 18 | 128 |
+  | Repeat flip | 17, 18, 18 | 18, 18, 18 | 64 |
+  | Page turn | 20, 29, 29 | 19, 26, 28 | 64 |
+  | Fast page turning | 25, 59, 118 | 26, 67, 134 | 96 |
+  | Flip right after fast page turning | 334, 384, 384 | 217, 226, 226 | 8 |
+  | Page turn, Compare editions | 20, 29, 33 | 21, 29, 38 | 64 |
+  | Fast page turning, Compare editions | 126, 409, 542 | 51, 118, 151 | 96 |
+
+  Decoded pages are dropped before each round, but round 2 found the pages'
+  files already fetched once, so where a press waits for a page the two rounds
+  differ. Flips back, repeat flips and fast page turning are pressed right
+  after a paint, so their times move in whole frames, 8.3 ms. In 7 of the 64
+  page turns in Compare editions, all in one volume, the frame was read after
+  its display time, so those times are short by at least a frame. Other builds
+  kept the Mac at a load of 106 to 317; its server still sent a page in 4 to
+  7 ms typically, timed on the Mac itself.
+- **The iOS matcher on real pages**, checked on 2026-12-22 on an M2 Max with the
+  pages of the same four volumes. Of 160 pairs, 40 spread through each volume,
+  136 matched however their pages were made small. 3 had a blank page, 20 were
+  too unlike every time, and 1 sat at the score where a match begins. Each of
+  the 136 was measured with either page as the read one, 272 readings, against
+  a slower, finer comparison of the original pages. A page is measured from the
+  picture the reader holds (full: the server's 2200 px copy) or from the
+  server's 512 px copy (small). Error in the scale, typical and 90th
+  percentile, and the readings more than 0.005 off:
+
+  | Read page, other page | Medium quality | High quality |
+  | --- | --- | --- |
+  | Full, full | 0.0012, 0.0023, 4 | 0.0012, 0.0027, 5 |
+  | Small, small | 0.0012, 0.0021, 5 | 0.0012, 0.0022, 5 |
+  | Full, small | 0.0012, 0.0028, 4 | 0.0014, 0.0036, 7 |
+  | Small, full | 0.0011, 0.0021, 5 | 0.0013, 0.0031, 13 |
+
+  The design allows a size mismatch of 0.5% at the 90th percentile, and the
+  matcher's finest scale step is 0.0025. The worst reading, one pair of
+  Kaguya-sama v01, was 0.023 off on every row, so it comes from the search and
+  not from how the pages were drawn; at medium quality no other pair was more
+  than 0.0066 off. The shift was off by at most 0.0007 of a page's height at
+  the 90th percentile and 0.0041 at worst. 19 of the 20 pairs too unlike are in
+  Oshi no Ko v01, and for 18 of those another page within 6 of the one its
+  sidecar names scored 0.80 to 0.97: the alignment is wrong there, not the
+  measurement.
+- **Why iOS makes its grey at medium quality** and the web at high: at high
+  quality Core Graphics draws a strongly reduced page slightly too small, so a
+  full page and its own small copy measure differently. On 80 pages held
+  against their own 512 px copies, the scale came out 0.0013 off typically and
+  0.0018 at worst at high quality, and 0.00002 and 0.0002 at medium. Measuring
+  ahead in Single Page compares the full read page with a small copy of the
+  other edition's, the third row above.
+- **Where iOS differs from the web by design:**
+  - Only a page that will not decode is given up for the session. A fetch that
+    failed is tried again when the pair is next wanted, since one measurer
+    serves the app for as long as it runs; the web gives up both until the page
+    is loaded again.
+  - A flip that goes on without its pair leaves nothing queued, so that pairs
+    flipped past do not pile up and run into page turns. The web still measures
+    them.
+  - Measuring ahead waits for the read page to show, the one the reader waits
+    for, and not for the companion. The web waits for every page on screen.
+  - In Compare Editions each page shows as it loads. A companion that comes
+    before the read page is drawn as it is, unless the pair has matched or the
+    read page's shape is known, since the read page could be a wide one. The
+    web shows the two together.
+- **Kept as on the web:**
+  - The pairs of a place the reader has left are dropped before they start, so
+    that a page turn comes first.
+  - The page read before a flip stays the one to line up with on the way to a
+    third edition, even when it has no counterpart in the second. The second
+    and third are then not lined up with each other until a page turn.
+- **The iPad with matching off and on**, run on 2026-12-23 by the same bench on
+  the same iPad, with the same kind of build, Wi-Fi and four volumes as
+  "Today's times on the iPad". No build ran on the Mac that served the pages,
+  and its processors were at least 59% idle. Each layout had a round to warm
+  up, then off, on, off and on, 635 presses a volume with the cold first flips
+  below. Each round with matching on began with nothing measured. Fast page
+  turning and the flip after it came three times a round, not once as on
+  2026-12-22. The figures here and in the next two bullets are from the build
+  before the review's fixes. Typical and 90th percentile in ms, both rounds,
+  with the presses in each round:
+
+  | Action | Presses | Off, typical | On, typical | Off, 90th | On, 90th |
+  | --- | --- | --- | --- | --- | --- |
+  | First flip to a page | 32 | 86.2, 87.5 | 85.0, 77.7 | 137.0, 164.1 | 137.0, 114.3 |
+  | Flip back | 64 | 17.3, 17.3 | 17.3, 17.3 | 17.5, 17.5 | 17.5, 17.5 |
+  | Repeat flip | 32 | 17.4, 17.4 | 17.3, 17.3 | 17.4, 17.4 | 17.4, 17.4 |
+  | Page turn | 32 | 21.2, 17.6 | 20.9, 16.0 | 28.8, 28.8 | 28.6, 24.5 |
+  | Fast page turning | 144 | 17.5, 21.3 | 17.5, 17.5 | 49.9, 50.5 | 50.7, 42.5 |
+  | Flip right after fast page turning | 12 | 108.9, 117.2 | 108.8, 117.3 | 192.4, 175.8 | 142.5, 192.3 |
+  | Page turn, Compare editions | 32 | 21.4, 21.4 | 21.1, 21.2 | 28.8, 28.8 | 28.8, 28.8 |
+  | Fast page turning, Compare editions | 144 | 50.8, 50.8 | 50.8, 50.7 | 100.7, 84.0 | 75.7, 87.0 |
+
+  The plan's rule passed for all eight actions: in each round with matching on,
+  the typical time and the 90th percentile may be at most 4 ms above the higher
+  of the two rounds with it off. Nor did matching show as faster. Compared page
+  by page, the middle difference between on and off lies, for every action,
+  within the middle half of the differences between the two rounds with it off.
+
+  Every flip to the other edition in those rounds came lined up. The ones right
+  after fast page turning were not measured yet and took their files' usual
+  correction. The flips at 6 of the 8 other pages in Oshi no Ko v01 must have
+  taken it too, since the sidecar pairs those with pages too unlike to match.
+- **The cold first flip on the iPad**, reported and not judged: ten each way in
+  each volume, pressed as soon as the page was drawn, with nothing measured.
+  Off took 217.4 ms typically and 292.4 at the 90th percentile, from 75.5 to
+  384.0 in all. On took 225.6 and 367.3, from 109.0 to 392.3. With 40 presses
+  each way a single one moves the 90th percentile, which is the 37th of the
+  sorted times: the 36th is 292.4 with matching off and 308.9 with it on. The
+  two were made at different pages. The slowest took less than the 500 ms a
+  flip may wait for its pair, so none ran out of that. 34 of the 40 with
+  matching on came lined up. The app does not print why a page did not, so the
+  other six were looked up in the sidecars, and their pages measured on the Mac
+  with the web's matcher. All six are as designed. Pages are the English
+  edition's, counted from 0:
+  - RuriDragon v01, page 170: the page read is a wide one, 1920 by 1080, which
+    no single page lines up with, so the pair is never measured.
+  - Oshi no Ko v01, pages 106 and 155: the sidecar names no counterpart for the
+    page read. The flip then lands at about the same point in the volume, and
+    the pair is never measured. Page 106 was the right one all the same, and
+    154 would have been the other.
+  - Oshi no Ko v01, pages 168, 183 and 203: the sidecar names the wrong page.
+    The pairs score 0.28, 0.18 and 0.30, and a match begins at 0.45. Pages 169,
+    185 and 200 score 0.90, 0.93 and 0.82. With nothing else measured there was
+    no usual correction to draw them with either.
+- **What the iPad's figures leave out:**
+  - Presses made right after a paint move in whole frames, 8.3 ms, so the rule's
+    4 ms cannot show a smaller change in them. Only the table's first flips and
+    page turns, each made after a rest, are free of that.
+  - In 10 of the 984 judged presses with matching off and 6 of the 984 with it
+    on, the frame was read after its display time, so those times are short by
+    at least a frame. All 16 are in Compare editions in Oshi no Ko v01.
+  - The rounds with matching on keep their measurements in memory, so writing
+    them to the app's database is not timed. The warm-up round had the server
+    make most of the 512 px copies, so most of that work is not timed either.
+- **The check on the build with the review's fixes.** On 2026-12-23 that build
+  ran RuriDragon v01 alone, one of the four volumes, 635 presses, with no build
+  on the Mac and its processors at least 74% idle. All eight actions passed the
+  same rule. The first flip took 88.5 and 85.2 ms typically with matching off,
+  and 83.6 and 88.4 with it on. The cold first flip, ten each way, took 125.4
+  with it off and 125.7 with it on. One volume gives 3 to 36 presses of an
+  action in a round, so this can show a large change only.
+- **The owner's look on the iPad.** On 2026-12-23 the owner tried Compare
+  Editions in landscape, on the iPad and the build measured in the table, and
+  said that it feels really good overall. Later that day, on the build with the
+  review's fixes:
+  - Switching editions, asked for in portrait, "is fine".
+  - Going straight back from a page still loading, with Instant Page Turns on
+    and each full page held back 3 seconds by a proxy, showed no shift or
+    change of size.
+  - Two things looked wrong, neither traced to code this branch changes. The
+    reader's animation while the device rotates does not match the rotation
+    (O974), and the filmstrip's animations when editions are swapped are
+    distracting (O975).
+  - The owner did not say whether pages still lined up after a rotation. The
+    test `aLinedUpPageStaysLinedUpAfterTheWindowIsResized` covers a resize.
+- **Not measured:** the web's built reader in Firefox and WebKit, over a real
+  network, and on an iPad; the error in a browser's canvas, against the same
+  finer comparison; and the iOS matcher's error on an iPad.
 
 ## Reading progress on covers against a copy of a real library (O132, 2026-12-21)
 

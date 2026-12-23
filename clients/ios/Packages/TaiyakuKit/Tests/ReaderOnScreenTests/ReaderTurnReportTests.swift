@@ -223,7 +223,8 @@ extension ReaderOnScreenTests {
                 initialPage: 5,
                 initialPreferences: ReaderPreferences(readingDirection: .ltr, layoutMode: .vertical),
                 positionProbe: probe,
-                providerFactory: unmeasuredStrip()
+                providerFactory: unmeasuredStrip(),
+                pageMeasurer: nil
             ))
             let window = show(hosting)
             defer { window.isHidden = true }

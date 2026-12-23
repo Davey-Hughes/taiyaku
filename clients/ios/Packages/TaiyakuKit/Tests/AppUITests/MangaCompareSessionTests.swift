@@ -405,6 +405,43 @@ struct MangaCompareSessionTests {
         #expect(env.activeReaderSession?.editions.count == 1)
     }
 
+    @Test func aReaderMeasuresPagesOnlyWhilePageMatchingIsOn() throws {
+        let db = try DatabaseManager.inMemory()
+        let defaults = EphemeralUserDefaults(prefix: "compare.matching")
+        let env = AppEnvironment(database: db, userDefaults: defaults.defaults)
+        #expect(env.readerPageMeasurer === env.pageMeasurer)
+
+        env.preferences.pageMatching = false
+        #expect(env.readerPageMeasurer == nil)
+        let relaunched = AppEnvironment(database: db, userDefaults: defaults.defaults)
+        #expect(relaunched.readerPageMeasurer == nil)
+
+        env.preferences.pageMatching = true
+        #expect(env.readerPageMeasurer === env.pageMeasurer)
+    }
+
+    /// The store drops the pair of files used longest ago, which must not be the one the reader is at.
+    @Test func thePairOfFilesTheReaderIsAtEndsAsTheLastUsed() async throws {
+        let db = try DatabaseManager.inMemory()
+        let store = PageMatchStore(database: db)
+        let (own, older, newer) = (PageMatchFiles("aa", "bb"), PageMatchFiles("aa", "cc"), PageMatchFiles("aa", "dd"))
+        for files in [own, older, newer] {
+            try store.save(
+                .blank(aspectA: 0.7, aspectB: 0.7),
+                for: PageMatchPair(a: PageRef(sha256: files.low, page: 0), b: PageRef(sha256: files.high, page: 0))
+            )
+        }
+        let defaults = EphemeralUserDefaults(prefix: "compare.used")
+        let cache = AppEnvironment(database: db, userDefaults: defaults.defaults).pageMeasurer.cache
+        let volume: Set<String> = ["aa", "bb", "cc", "dd"]
+        await cache.load(among: volume, first: own)
+        #expect(try store.filePairs(among: volume) == [own, newer, older])
+
+        // Opened again at a page of another pair, when all of them are in memory.
+        await cache.load(among: volume, first: older)
+        #expect(try store.filePairs(among: volume) == [older, own, newer])
+    }
+
     @Test func layoutModeMenuMetadataAndCompareAvailabilityGating() {
         #expect(MangaReaderLayoutMenu.layoutModeTitle(.compare) == "Compare Editions")
         #expect(MangaReaderLayoutMenu.layoutModeIcon(.compare) == "rectangle.split.2x1")

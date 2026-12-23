@@ -1518,6 +1518,10 @@ public struct TaiyakuRemotePageProvider: PageProvider, Sendable {
         )
     }
 
+    public func smallPageData(at index: Int) async throws -> Data {
+        try await fetchPage(at: index, longEdge: 512)
+    }
+
     private func fetchPage(at index: Int, longEdge: Int?) async throws -> Data {
         guard index >= 0 && index < pageCount else {
             throw TaiyakuAPIError.pageOutOfBounds(index: index, pageCount: pageCount)

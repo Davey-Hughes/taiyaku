@@ -270,6 +270,28 @@ import Testing
     }
 }
 
+@Test func pageMatchingIsOnUnlessTurnedOff() throws {
+    #expect(ReaderPreferences.default.pageMatching)
+
+    let stored = """
+    {
+        "readingDirection": "rtl",
+        "layoutMode": "single",
+        "regroupPagesDefault": false,
+        "multiEditionDownloadPolicy": "prompt",
+        "imageCacheLimitMB": 512,
+        "instantPageTurns": true
+    }
+    """
+    let decoded = try JSONDecoder().decode(ReaderPreferences.self, from: Data(stored.utf8))
+    #expect(decoded.pageMatching)
+
+    let off = ReaderPreferences(pageMatching: false)
+    let roundTripped = try JSONDecoder().decode(ReaderPreferences.self, from: JSONEncoder().encode(off))
+    #expect(!roundTripped.pageMatching)
+    #expect(roundTripped == off)
+}
+
 @Test func readingProgressBookLocatorRoundTripsCodable() throws {
     let locator = BookLocator(chapterIndex: 4, chapterProgress: 0.375, bookProgress: 0.42)
     let progress = ReadingProgress(

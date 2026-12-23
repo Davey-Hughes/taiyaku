@@ -1040,6 +1040,9 @@ public final class AppEnvironment {
     public let catalogStore: CatalogStore
     public let progressStore: ProgressStore
     public let readerLayoutStore: ReaderLayoutStore
+    /// One for the app: what one reader measured is there for the next, and the next volume's reader, which opens before
+    /// the last one has closed, measures no second pair beside it.
+    public let pageMeasurer: PageMeasurer
     public let directionStore: DirectionStore
     public let directionCoordinator: DirectionCoordinator
     public let downloadStore: DownloadStore
@@ -1100,6 +1103,11 @@ public final class AppEnvironment {
                 directionCoordinator.notifyDeviceDefaultChanged()
             }
         }
+    }
+
+    /// The measurer a reader gets: none while page matching is turned off.
+    var readerPageMeasurer: PageMeasurer? {
+        preferences.pageMatching ? pageMeasurer : nil
     }
 
     public var librarySortOrder: LibrarySortOrder {
@@ -1594,6 +1602,7 @@ public final class AppEnvironment {
         self.catalogStore = catStore
         self.progressStore = ProgressStore(database: database)
         self.readerLayoutStore = ReaderLayoutStore(database: database)
+        self.pageMeasurer = PageMeasurer(cache: PageMatchCache(store: PageMatchStore(database: database)))
         let dirStore = DirectionStore(database: database)
         self.directionStore = dirStore
         let loadedPreferences = Self.loadPreferences(from: userDefaults)
@@ -11420,7 +11429,8 @@ private struct ReaderPresentationView: View {
             onDismiss: {
                 progressSession.close()
                 onCloseReader()
-            }
+            },
+            pageMeasurer: environment.readerPageMeasurer
         )
     }
 

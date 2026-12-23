@@ -2,6 +2,7 @@
 import ArchiveReader
 import CoreModels
 import Foundation
+import TaiyakuAPI
 import Testing
 import UIKit
 @testable import ReaderEngine
@@ -148,6 +149,7 @@ final class Reader {
         cache: PagePrefetchCache = PagePrefetchCache(),
         server: PageServer? = nil,
         isOtherEditionAvailable: Bool = true,
+        workDetail: TaiyakuWorkDetail? = nil,
         notificationCenter: NotificationCenter = .default,
         editionMapper: @escaping EditionPageMapper = { _, page, _ in page }
     ) async throws {
@@ -186,6 +188,7 @@ final class Reader {
             initialPage: initialPage,
             preferences: ReaderPreferences(readingDirection: readingDirection, layoutMode: layoutMode),
             initialLandscapePagesByEdition: initialLandscapePagesByEdition,
+            workDetail: workDetail,
             providerFactory: { edition in
                 guard edition.key == "en" else { return remoteProvider ?? rawProvider }
                 return isOtherEditionAvailable ? enProvider : nil

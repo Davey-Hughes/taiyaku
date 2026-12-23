@@ -36,6 +36,7 @@ public struct ReaderPreferences: Sendable, Hashable, Codable {
     public var multiEditionDownloadPolicy: MultiEditionDownloadPolicy
     public var imageCacheLimitMB: Int
     public var instantPageTurns: Bool
+    public var pageMatching: Bool
     public var bookPreferences: BookReaderPreferences
     public var continueStrip: ContinueStripMode
     public var readingProgress: Bool
@@ -49,6 +50,7 @@ public struct ReaderPreferences: Sendable, Hashable, Codable {
         case multiEditionDownloadPolicy
         case imageCacheLimitMB
         case instantPageTurns
+        case pageMatching
         case bookPreferences
         case continueStrip
         case readingProgress
@@ -61,6 +63,7 @@ public struct ReaderPreferences: Sendable, Hashable, Codable {
         multiEditionDownloadPolicy: MultiEditionDownloadPolicy = .prompt,
         imageCacheLimitMB: Int = 512,
         instantPageTurns: Bool = false,
+        pageMatching: Bool = true,
         bookPreferences: BookReaderPreferences = .default,
         continueStrip: ContinueStripMode = .progress,
         readingProgress: Bool = true
@@ -71,6 +74,7 @@ public struct ReaderPreferences: Sendable, Hashable, Codable {
         self.multiEditionDownloadPolicy = multiEditionDownloadPolicy
         self.imageCacheLimitMB = imageCacheLimitMB
         self.instantPageTurns = instantPageTurns
+        self.pageMatching = pageMatching
         self.bookPreferences = bookPreferences
         self.continueStrip = continueStrip
         self.readingProgress = readingProgress
@@ -87,6 +91,7 @@ public struct ReaderPreferences: Sendable, Hashable, Codable {
         )
         self.imageCacheLimitMB = try container.decode(Int.self, forKey: .imageCacheLimitMB)
         self.instantPageTurns = try container.decodeIfPresent(Bool.self, forKey: .instantPageTurns) ?? false
+        self.pageMatching = try container.decodeIfPresent(Bool.self, forKey: .pageMatching) ?? true
         self.bookPreferences = try container.decodeIfPresent(BookReaderPreferences.self, forKey: .bookPreferences) ?? .default
         self.continueStrip = try container.decodeIfPresent(ContinueStripMode.self, forKey: .continueStrip) ?? .progress
         self.readingProgress = try container.decodeIfPresent(Bool.self, forKey: .readingProgress) ?? true

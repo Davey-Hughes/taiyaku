@@ -51,10 +51,12 @@ public struct SettingsView: View {
                 Toggle("Regroup Spreads by Default", isOn: $env.preferences.regroupPagesDefault)
 
                 Toggle("Instant Page Turns", isOn: $env.preferences.instantPageTurns)
+
+                Toggle("Page Matching", isOn: $env.preferences.pageMatching)
             } header: {
                 Text("Reader Defaults")
             } footer: {
-                Text("Instant page turns disable slide animations when tapping to turn pages. Regrouping shifts 2-page spreads by one page so cover-less volumes pair spreads cleanly.")
+                Text("Instant page turns disable slide animations when tapping to turn pages. Regrouping shifts 2-page spreads by one page so cover-less volumes pair spreads cleanly. Page matching draws the other edition's page at the size and place of the page you are reading, when you switch editions in Single Page or compare them.")
             }
 
             Section {

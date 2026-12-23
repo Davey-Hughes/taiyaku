@@ -278,12 +278,29 @@ public final class MangaReaderViewController: UIViewController {
         return label
     }()
 
-    private var currentEdition: Edition
+    private var currentEdition: Edition {
+        didSet {
+            guard currentEdition.key != oldValue.key else { return }
+            linedUpPage = nil
+            noteChangeOfPlace()
+        }
+    }
     private var currentProvider: (any PageProvider)?
-    private var currentPageIndex: Int
+    private var currentPageIndex: Int {
+        didSet {
+            if currentPageIndex != oldValue { noteChangeOfPlace() }
+        }
+    }
     private var readingDirection: ReadingDirection
     private var preferredLayoutMode: PageLayoutMode
-    private var layoutMode: PageLayoutMode
+    private var layoutMode: PageLayoutMode {
+        didSet {
+            guard layoutMode != oldValue else { return }
+            flipAnchor = nil
+            linedUpPage = nil
+            companionInView = nil
+        }
+    }
     private var viewportWidth: Double
     private var lastSyncedViewWidth: CGFloat = 0
     private var preferredCompanionEditionKey: String?
@@ -363,6 +380,52 @@ public final class MangaReaderViewController: UIViewController {
     private var pendingLandAtEnd: Bool
     private var initialLoadTracker = InitialPageLoadFailureTracker()
 
+    // Lining up two editions: docs/superpowers/specs/2026-12-21-page-matching-design.md.
+
+    /// The page read before the flips in Single that led here, or `nil` when the page in view is the one read.
+    private(set) var flipAnchor: PagePlace?
+    /// The page last flipped to, where it was given a correction as it appeared. It keeps that one for as long as it
+    /// is on screen, since a page there must not move: not when its measurement lands late, and not when the reader
+    /// turns away and back before it has slid off, or while the turn cover still shows it.
+    private var linedUpPage: LinedUpPage?
+    /// The page beside the one read in Compare Editions, as it was drawn when it appeared, plain or lined up. It stays
+    /// so until it has left the screen, however often its cell is filled again: a page on screen must not move.
+    private var companionInView: ComparedPage?
+    /// The editions the cells of Compare Editions were last filled from.
+    private var comparedEditions: ComparedEditions?
+    /// By edition key, for measuring only. Kept until the editions or their detail change.
+    private var measuringProviders: [String: any PageProvider] = [:]
+    private var lastChangeOfPlace: ContinuousClock.Instant?
+    /// The longest a flip in Single waits for its pages to be measured.
+    var waitCap: Duration = .milliseconds(500)
+    /// A flip sooner than this after a turn or another flip does not wait.
+    var rapidPress: Duration = .milliseconds(350)
+    /// How long the reader stays at a place before the pages about it are measured.
+    var rest: Duration = .milliseconds(150)
+    private(set) var restAtPlace: Task<Void, Never>?
+    private var earlierMeasurements: Task<Void, Never>?
+    /// Measures the pages to line up, or `nil` to draw every page as it comes.
+    public var pageMeasurer: PageMeasurer? {
+        didSet {
+            #if DEBUG
+            if let divertMeasurer {
+                divertMeasurer(pageMeasurer)
+                pageMeasurer = oldValue
+                return
+            }
+            #endif
+            guard pageMeasurer !== oldValue else { return }
+            loadEarlierMeasurements()
+            measureAheadOnceAtRest()
+        }
+    }
+
+    #if DEBUG
+    /// Takes whatever is set as `pageMeasurer` while `PaintBench` has the reader measure with its own. SwiftUI sets the
+    /// app's at every change of state, in the middle of a flip too.
+    var divertMeasurer: ((PageMeasurer?) -> Void)?
+    #endif
+
     public var instantPageTurns: Bool = false
     public var isActiveSession: Bool = true {
         didSet {
@@ -415,7 +478,8 @@ public final class MangaReaderViewController: UIViewController {
         prefetchCache: PagePrefetchCache? = nil,
         initialCompanionEditionKey: String? = nil,
         initialViewportWidth: Double = 1024.0,
-        onCompanionEditionChange: (@MainActor (_ editionKey: String) -> Void)? = nil
+        onCompanionEditionChange: (@MainActor (_ editionKey: String) -> Void)? = nil,
+        pageMeasurer: PageMeasurer? = nil
     ) {
         self.volume = volume
         self.editions = editions
@@ -429,6 +493,7 @@ public final class MangaReaderViewController: UIViewController {
             config: PageDecodeConfig(preferences: preferences)
         )
         self.onCompanionEditionChange = onCompanionEditionChange
+        self.pageMeasurer = pageMeasurer
 
         let selectedEdition = editions.first(where: { $0.key == initialEditionKey })
             ?? editions.first(where: { $0.isDefault })
@@ -605,19 +670,23 @@ public final class MangaReaderViewController: UIViewController {
             object: nil
         )
 
+        loadEarlierMeasurements()
         updateEmptyStateVisibility()
         emitState()
     }
 
-    /// A suspended app loads nothing, so a page's wait for its partner begins again on the way back.
+    /// A suspended app loads nothing, so a page's wait for its partner begins again on the way back, and so does
+    /// measuring: a fetch cut short would count as one that failed.
     @objc private func handleLeavingApp() {
         isAppInBackground = true
         for cell in mangaCellsInView { cell.isInView = false }
+        stopMeasuring()
     }
 
     @objc private func handleReturnToApp() {
         isAppInBackground = false
         for cell in mangaCellsInView { cell.isInView = true }
+        measureAheadOnceAtRest()
         let cache = prefetchCache
         Task { await cache.retryAfterAppWasAway() }
     }
@@ -770,10 +839,17 @@ public final class MangaReaderViewController: UIViewController {
         let previousCompanionKey = companionEdition?.key
         let previousCompanionProviderWasNil = (companionProvider == nil)
         let previousSlots = slots
+        let isDetailNew = workDetail != self.workDetail
+        // SwiftUI passes the configuration again at every change of state, and mostly the same one.
+        if isDetailNew || editions != self.editions { measuringProviders = [:] }
 
         self.editions = editions
         self.workDetail = workDetail
         self.providerFactory = providerFactory
+        if isDetailNew {
+            loadEarlierMeasurements()
+            measureAheadOnceAtRest()
+        }
         self.editionMapper = editionMapper ?? ReaderEditionMapping.makeMapper(
             detail: workDetail,
             editions: editions
@@ -1058,6 +1134,8 @@ public final class MangaReaderViewController: UIViewController {
         swapTask?.cancel()
         swapTask = nil
         cancelCellLoadTasks()
+        stopMeasuring()
+        earlierMeasurements?.cancel()
         removeTurnCover()
         prefetchCache.close()
     }
@@ -1078,7 +1156,7 @@ public final class MangaReaderViewController: UIViewController {
         let clamped = min(max(pageIndex, 0), total - 1)
         saveUnsavedPage(beforeGoingTo: clamped)
         let isTurn = clamped != currentPageIndex
-        let contentsInView = cellInView?.contents
+        let pagesInView = self.pagesInView
         let needsSaving = isTurn || isCurrentPageUnsaved
         let wasEndOfVolumeOpen = isEndOfVolumeOpen
         if isTurn {
@@ -1086,7 +1164,7 @@ public final class MangaReaderViewController: UIViewController {
         }
         currentPageIndex = clamped
         scrollToSlotContaining(pageIndex: clamped, animated: animated)
-        cover(with: animated ? nil : contentsInView)
+        cover(with: animated ? nil : pagesInView)
         if !isTurn {
             // The finish that a step left open is still to be saved.
             isEndOfVolumeOpen = wasEndOfVolumeOpen
@@ -1273,6 +1351,8 @@ public final class MangaReaderViewController: UIViewController {
             return
         }
 
+        // Before anything that takes time of its own, as opening the other edition's archive can.
+        let patienceAtPress = isPressRapid ? .zero : waitCap
         guard let targetEdition = editions.first(where: { $0.key == editionKey }) else {
             onNotice?("Selected edition is unavailable.")
             return
@@ -1304,6 +1384,7 @@ public final class MangaReaderViewController: UIViewController {
             guard let self else { return }
             do {
                 var candidateLandscape = seededLandscape
+                var patience = patienceAtPress
                 var targetPage: Int
                 var primaryImage: UIImage
                 // The outgoing edition can be read on while this one loads. Once the page is in, a reader
@@ -1315,6 +1396,13 @@ public final class MangaReaderViewController: UIViewController {
                         edition: targetEdition,
                         provider: targetProvider,
                         landscapePages: &candidateLandscape
+                    )
+                    let target = PagePlace(editionKey: targetEdition.key, page: targetPage)
+                    self.noteShape(of: primaryImage, at: target)
+                    try await self.waitForMeasurement(
+                        of: target,
+                        provider: targetProvider,
+                        patience: &patience
                     )
                     try await self.waitForScrollingToEnd()
                 } while self.mappedPage(inEdition: targetEdition.key, pageCount: targetPageCount) != targetPage
@@ -1452,13 +1540,16 @@ public final class MangaReaderViewController: UIViewController {
         slots: [PageSlot],
         primaryAspectRatio: CGFloat?
     ) {
-        let contentsInView = cellInView?.contents
+        let pagesInView = self.pagesInView
+        let anchor = pageRead
         clearPendingDoubleSpreadRelayout()
         isUserScrollSessionActive = false
         isAnimatingHorizontalScroll = false
         cancelCellLoadTasks()
         let previousEdition = currentEdition
         let previousProvider = currentProvider
+        // The page read stays in this edition however many flips follow, and is measured against each.
+        if pageMeasurer != nil { measuringProviders[previousEdition.key] = previousProvider }
         let swappedWithCompanion = (edition.key == companionEdition?.key)
         let previousLandscape = landscapePagesByEdition[edition.key, default: []]
         currentEdition = edition
@@ -1482,6 +1573,13 @@ public final class MangaReaderViewController: UIViewController {
         if let ratio = primaryAspectRatio {
             pageAspectRatios[edition.key, default: [:]][targetPage] = ratio
         }
+        // After the change of place, which ends the flips before it. A flip back to the edition read ends them too,
+        // and can show another page than the one read: a page with no counterpart lands near where one would be.
+        if layoutMode == .single, anchor.editionKey != edition.key {
+            flipAnchor = anchor
+            linedUpPage = correction(anchor: anchor, shown: PagePlace(editionKey: edition.key, page: targetPage))
+                .map { LinedUpPage(page: targetPage, anchor: anchor, correction: $0) }
+        }
 
         updateEmptyStateVisibility()
         // A shorter edition makes UIKit clamp the old offset, which must not pass for the reader scrolling.
@@ -1492,7 +1590,7 @@ public final class MangaReaderViewController: UIViewController {
                 scrollToSlotContaining(pageIndex: targetPage, animated: false)
             }
         }
-        cover(with: contentsInView)
+        cover(with: pagesInView)
 
         prefetchAroundCurrentPage()
         if swappedWithCompanion {
@@ -1557,7 +1655,7 @@ public final class MangaReaderViewController: UIViewController {
 
     private func applyEffectiveLayoutModeTransition(to nextMode: PageLayoutMode, reloadIfLoaded: Bool) {
         // Before the mode changes, which decides where to look for them.
-        let contentsInView = cellInView?.contents
+        let pagesInView = self.pagesInView
         layoutMode = nextMode
         isUserScrollSessionActive = false
         isAnimatingHorizontalScroll = false
@@ -1573,7 +1671,7 @@ public final class MangaReaderViewController: UIViewController {
         let hasReachedEnd = isEndOfVolumeOpen && slots.last?.contains(page: currentPageIndex) == true
         if reloadIfLoaded {
             if isViewLoaded {
-                reloadKeepingCurrentPage(contentsInView: contentsInView)
+                reloadKeepingCurrentPage(pagesInView: pagesInView)
             }
             prefetchAroundCurrentPage()
             emitState()
@@ -1628,10 +1726,10 @@ public final class MangaReaderViewController: UIViewController {
     }
 
     private func reloadKeepingCurrentPage() {
-        reloadKeepingCurrentPage(contentsInView: cellInView?.contents)
+        reloadKeepingCurrentPage(pagesInView: pagesInView)
     }
 
-    private func reloadKeepingCurrentPage(contentsInView: MangaPageCell.Contents?) {
+    private func reloadKeepingCurrentPage(pagesInView: PagesInView?) {
         isUserScrollSessionActive = false
         isAnimatingHorizontalScroll = false
         suppressedInitialIndexPaths.removeAll()
@@ -1645,7 +1743,7 @@ public final class MangaReaderViewController: UIViewController {
                 scrollToSlotContaining(pageIndex: currentPageIndex, animated: false)
             }
         }
-        cover(with: contentsInView)
+        cover(with: pagesInView)
     }
 
     /// Runs `body` with scroll events ignored. Calls nest: an inner one must not end the outer one's cover.
@@ -1659,7 +1757,7 @@ public final class MangaReaderViewController: UIViewController {
     private func navigateToSlot(_ slotIndex: Int, animated: Bool) {
         guard slots.indices.contains(slotIndex) else { return }
         let page = slots[slotIndex].primaryPageIndex
-        let contentsInView = cellInView?.contents
+        let pagesInView = self.pagesInView
         saveUnsavedPage(beforeGoingTo: page)
         currentPageIndex = page
         currentPageBegan = turnClock.began
@@ -1670,7 +1768,7 @@ public final class MangaReaderViewController: UIViewController {
             mode: layoutMode
         )
         scrollToDisplayIndex(displayIdx, animated: animated)
-        cover(with: animated ? nil : contentsInView)
+        cover(with: animated ? nil : pagesInView)
         prefetchAroundCurrentPage()
         emitState()
         emitProgress()
@@ -1693,6 +1791,17 @@ public final class MangaReaderViewController: UIViewController {
         return collectionView.visibleCells.min { abs($0.frame.minX - offset) < abs($1.frame.minX - offset) } as? MangaPageCell
     }
 
+    /// What `cellInView` holds, for a turn cover to keep in view.
+    private struct PagesInView {
+        let contents: MangaPageCell.Contents
+        /// Whose pages they are in Compare Editions. The cells can be filled from others before the cover goes up.
+        let comparedEditions: ComparedEditions?
+    }
+
+    private var pagesInView: PagesInView? {
+        cellInView?.contents.map { PagesInView(contents: $0, comparedEditions: comparedEditions) }
+    }
+
     private var cellOfCurrentSlot: MangaPageCell? {
         guard layoutMode != .vertical,
               let slotIndex = SpreadLayoutCalculator.slotIndex(forPage: currentPageIndex, in: slots)
@@ -1706,18 +1815,22 @@ public final class MangaReaderViewController: UIViewController {
         return collectionView.cellForItem(at: IndexPath(item: displayIndex, section: 0)) as? MangaPageCell
     }
 
-    /// Called after every change that puts other pages in view at once, with what `cellInView` held before it.
+    /// Called after every change that puts other pages in view at once, with `pagesInView` as it was before it.
     /// Keeps that over the new pages until they have something to show. A cover there already stays, since the
     /// pages under it were never in view.
-    private func cover(with contents: MangaPageCell.Contents?) {
-        guard contents != nil || turnCover != nil else { return }
+    private func cover(with pages: PagesInView?) {
+        guard pages != nil || turnCover != nil else { return }
         guard layoutMode != .vertical, !isAnimatingHorizontalScroll, currentProvider != nil, !slots.isEmpty else {
             removeTurnCover()
             return
         }
         performProgrammaticScroll { collectionView.layoutIfNeeded() }
-        if turnCover == nil, let contents, cellOfCurrentSlot?.showsSomething != true {
-            let cover = TurnCoverView(frame: collectionView.frame, contents: contents)
+        if turnCover == nil, let pages, cellOfCurrentSlot?.showsSomething != true {
+            let cover = TurnCoverView(
+                frame: collectionView.frame,
+                contents: pages.contents,
+                comparedEditions: pages.comparedEditions
+            )
             view.insertSubview(cover, aboveSubview: collectionView)
             turnCover = cover
         }
@@ -2131,6 +2244,11 @@ public final class MangaReaderViewController: UIViewController {
     private func fireFirstContentReadyOnce() {
         guard !hasReportedFirstContentReady else { return }
         hasReportedFirstContentReady = true
+        #if DEBUG
+        if PaintBench.isRequested {
+            Task { await PaintBench(controller: self).run() }
+        }
+        #endif
         DispatchQueue.main.async { [weak self] in
             self?.onFirstContentReady?()
         }
@@ -2261,6 +2379,7 @@ public final class MangaReaderViewController: UIViewController {
             }
         }
         reportPagesOnScreen()
+        measureAheadOnceAtRest()
     }
 
     private func makeComparePrefetchWindow(
@@ -2953,11 +3072,21 @@ extension MangaReaderViewController: UICollectionViewDataSource, UICollectionVie
             }
         }
 
+        comparedEditions = compEdition.map { ComparedEditions(read: activeEditionKey, companion: $0.key) }
+        var corrections: [MangaPageSide: PageCorrection] = [:]
+        if let companionImage, let compEdition, let alignedCompanionPage {
+            let read = PagePlace(editionKey: activeEditionKey, page: activePage)
+            let shown = PagePlace(editionKey: compEdition.key, page: alignedCompanionPage)
+            if let activeImage { noteShape(of: activeImage, at: read) }
+            noteShape(of: companionImage, at: shown)
+            corrections[companionSide] = companionCorrection(shown, beside: read)
+        }
         let token = cell.configure(
             slot: slot,
             readingDirection: readingDirection,
             leadingImage: activeImage,
-            trailingImage: companionImage
+            trailingImage: companionImage,
+            corrections: corrections
         )
         if activeImage != nil {
             initialLoadTracker.markPageRendered()
@@ -3037,8 +3166,13 @@ extension MangaReaderViewController: UICollectionViewDataSource, UICollectionVie
                     defer { self?.removeTurnCoverIfLoaded() }
                     switch result {
                     case let .success(image):
-                        cell?.setImage(image, forSide: side, token: token)
+                        // Before the correction is chosen, since a wide page has none.
                         self?.recordDecodedImageMetrics(image, editionKey: editionKey, pageIndex: page)
+                        let correction = isActive ? nil : self?.companionCorrection(
+                            PagePlace(editionKey: editionKey, page: page),
+                            beside: PagePlace(editionKey: activeEditionKey, page: activePage)
+                        )
+                        cell?.setImage(image, forSide: side, token: token, correction: correction)
                         if isActive {
                             self?.initialLoadTracker.markPageRendered()
                             if let self, self.currentEdition.key == editionKey {
@@ -3085,6 +3219,7 @@ extension MangaReaderViewController: UICollectionViewDataSource, UICollectionVie
         }
 
         let isActive = (side == activePaneSide)
+        let activeEditionKey = currentEdition.key
         let editionKey: String
         let page: Int
         let provider: any PageProvider
@@ -3137,8 +3272,13 @@ extension MangaReaderViewController: UICollectionViewDataSource, UICollectionVie
             guard !Task.isCancelled else { return }
             switch result {
             case let .success(image):
-                cell?.setImage(image, forSide: side, token: cellToken)
+                // Before the correction is chosen, since a wide page has none.
                 self?.recordDecodedImageMetrics(image, editionKey: editionKey, pageIndex: page)
+                let correction = isActive ? nil : self?.companionCorrection(
+                    PagePlace(editionKey: editionKey, page: page),
+                    beside: PagePlace(editionKey: activeEditionKey, page: activePage)
+                )
+                cell?.setImage(image, forSide: side, token: cellToken, correction: correction)
                 if isActive {
                     self?.initialLoadTracker.markPageRendered()
                     if let self, self.currentEdition.key == editionKey {
@@ -3335,6 +3475,7 @@ extension MangaReaderViewController: UICollectionViewDelegateFlowLayout {
         {
             showPages(in: mangaCell, at: indexPath)
         }
+        updateCorrection(of: mangaCell, at: indexPath)
         showStripsAtHand(in: mangaCell)
     }
 
@@ -3550,4 +3691,348 @@ extension MangaReaderViewController: UICollectionViewDelegateFlowLayout {
         flushPendingDoubleSpreadRelayoutIfNeeded()
     }
 }
+
+// MARK: - Lining up two editions
+
+/// The page read is drawn as it always is, and the other edition's page is drawn to line up with it:
+/// docs/superpowers/specs/2026-12-21-page-matching-design.md.
+extension MangaReaderViewController {
+    struct PagePlace: Equatable {
+        let editionKey: String
+        let page: Int
+    }
+
+    /// A page of the edition in view, drawn to line up with `anchor`.
+    private struct LinedUpPage {
+        let page: Int
+        let anchor: PagePlace
+        let correction: PageCorrection
+    }
+
+    /// The keys of two editions beside each other in Compare Editions.
+    struct ComparedEditions {
+        let read: String
+        let companion: String
+    }
+
+    /// The page beside `read` in Compare Editions.
+    private struct ComparedPage {
+        let read: PagePlace
+        let companion: PagePlace
+        let correction: PageCorrection?
+    }
+
+    /// A place to measure ahead at: the page the reader is on, and the edition a flip or a comparison shows it in.
+    private struct PlaceToMeasure: Equatable {
+        let read: PagePlace
+        let otherEdition: String
+    }
+
+    /// What a flip lines another edition's page up with.
+    private var pageRead: PagePlace {
+        flipAnchor ?? PagePlace(editionKey: currentEdition.key, page: currentPageIndex)
+    }
+
+    private var isPressRapid: Bool {
+        lastChangeOfPlace.map { $0.duration(to: .now) < rapidPress } ?? false
+    }
+
+    /// Whatever brought the reader to another page, that page is now the one read. Only a page still on screen as its
+    /// flip drew it still stands for the one read before the flip.
+    private func noteChangeOfPlace() {
+        lastChangeOfPlace = .now
+        flipAnchor = linedUpPage.flatMap { isOnScreenLinedUp($0) ? $0.anchor : nil }
+        companionInView = companionAlreadyOnScreen
+    }
+
+    /// What the reader sees: the turn cover's pages alone, while it hides the cells.
+    private var cellsOnScreen: [MangaPageCell] {
+        turnCover.map { [$0.pagesView] } ?? mangaCellsInView
+    }
+
+    /// A page swiped to is on screen before it is the reader's. So is one turned back to before it has slid away, or
+    /// while the turn cover still shows it.
+    private var companionAlreadyOnScreen: ComparedPage? {
+        let editions = if let turnCover { turnCover.comparedEditions } else { comparedEditions }
+        guard let editions,
+              let companion = cellsOnScreen.first(where: { $0.pages == [currentPageIndex] })?.companion
+        else { return nil }
+        return ComparedPage(
+            read: PagePlace(editionKey: editions.read, page: currentPageIndex),
+            companion: PagePlace(editionKey: editions.companion, page: companion.page),
+            correction: companion.correction
+        )
+    }
+
+    private func isOnScreenLinedUp(_ linedUp: LinedUpPage) -> Bool {
+        linedUp.page == currentPageIndex && cellsOnScreen.contains {
+            $0.pages == [linedUp.page] && $0.correction(forSide: .left) == linedUp.correction
+        }
+    }
+
+    /// `nil` unless both are whole pages of one Taiyaku work, aligned with each other.
+    private func matchPair(anchor: PagePlace, shown: PagePlace) -> PageMatchPair? {
+        guard let pair = wholePages(anchor, shown), counterpart(of: anchor, in: shown.editionKey) == shown else {
+            return nil
+        }
+        return pair
+    }
+
+    /// The page aligned with this one in another edition. Resolves the alignment of the whole volume, so it is asked
+    /// once for a pair.
+    private func counterpart(of place: PagePlace, in editionKey: String) -> PagePlace? {
+        guard let workDetail,
+              case let .aligned(page) = EditionMapper.correspondence(
+                  fromEdition: place.editionKey,
+                  pageIndex: place.page,
+                  toEdition: editionKey,
+                  detail: workDetail
+              )
+        else { return nil }
+        return PagePlace(editionKey: editionKey, page: page)
+    }
+
+    /// `nil` unless both are whole pages of one Taiyaku work. Whether they are aligned is the caller's to know.
+    private func wholePages(_ anchor: PagePlace, _ shown: PagePlace) -> PageMatchPair? {
+        guard let workDetail,
+              anchor.editionKey != shown.editionKey,
+              let a = wholePage(at: anchor, in: workDetail),
+              let b = wholePage(at: shown, in: workDetail)
+        else { return nil }
+        return PageMatchPair(a: a, b: b)
+    }
+
+    /// `nil` for a joined spread or a wide page, which no single page lines up with.
+    private func wholePage(at place: PagePlace, in detail: TaiyakuWorkDetail) -> PageRef? {
+        guard landscapePagesByEdition[place.editionKey]?.contains(place.page) != true,
+              (pageAspectRatios[place.editionKey]?[place.page] ?? 0) < PageMatch.landscapeAspect
+        else { return nil }
+        return detail.editions[place.editionKey]?.pageRef(forPage: place.page)
+    }
+
+    /// Whether a page is a wide one has to be known before it is lined up with another, and the page cache's own report
+    /// of its size can come later.
+    private func noteShape(of image: UIImage, at place: PagePlace) {
+        pageAspectRatios[place.editionKey, default: [:]][place.page]
+            = pageAspectRatios[place.editionKey]?[place.page] ?? Self.aspectRatio(for: image)
+    }
+
+    /// `pair` is of these two pages. `nil` for an edition that cannot be read now.
+    func matchJob(for pair: PageMatchPair, anchor: PagePlace, shown: PagePlace) -> PageMatchJob? {
+        guard let a = pageSource(at: anchor), let b = pageSource(at: shown) else { return nil }
+        return PageMatchJob(pair: pair, a: a, b: b)
+    }
+
+    private func pageSource(at place: PagePlace) -> PageMatchJob.PageSource? {
+        guard let provider = measuringProvider(forEdition: place.editionKey) else { return nil }
+        // The measurer outlives the reader, whose decoded pages must not wait for a job to end.
+        return PageMatchJob.PageSource(pageIndex: place.page, provider: provider) { [weak prefetchCache] in
+            prefetchCache?.cachedPage(editionKey: place.editionKey, pageIndex: place.page)?.cgImage
+        }
+    }
+
+    /// The one the reader reads the edition with, where it has one. Any is kept for when the reader has gone on to
+    /// another edition, since making one can open an archive.
+    private func measuringProvider(forEdition key: String) -> (any PageProvider)? {
+        let inUse: (any PageProvider)? = switch key {
+        case currentEdition.key: currentProvider
+        case companionEdition?.key: companionProvider
+        default: nil
+        }
+        let provider = inUse
+            ?? measuringProviders[key]
+            ?? editions.first { $0.key == key }.flatMap { providerFactory($0) }
+        measuringProviders[key] = provider
+        return provider
+    }
+
+    /// How to draw `shown` so that its art lands on `anchor`'s, by what is known now. `nil` to draw it as it comes.
+    func correction(anchor: PagePlace, shown: PagePlace) -> PageCorrection? {
+        guard let pageMeasurer,
+              let pair = matchPair(anchor: anchor, shown: shown),
+              let fit = pageMeasurer.cache.fit(for: pair),
+              let aspect = pageAspectRatios[anchor.editionKey]?[anchor.page].map({ Double($0) }) ?? fit.aspectA
+        else { return nil }
+        return PageCorrection(fit: fit, anchorAspect: aspect)
+    }
+
+    /// Gives the pages a flip is about to line up time to be measured, out of the `patience` that is left. The cap
+    /// is the whole flip's, however many pages the reader turns meanwhile. While the app is away nothing is measured,
+    /// and a flip whose page still comes in does not wait.
+    private func waitForMeasurement(
+        of target: PagePlace,
+        provider: any PageProvider,
+        patience: inout Duration
+    ) async throws {
+        guard let pageMeasurer,
+              !isAppInBackground,
+              layoutMode == .single,
+              patience > .zero,
+              let pair = matchPair(anchor: pageRead, shown: target),
+              pageMeasurer.cache.measurement(for: pair) == nil
+        else { return }
+        // The flip has made one for its edition already, and a second could open the archive again.
+        measuringProviders[target.editionKey] = provider
+        guard let job = matchJob(for: pair, anchor: pageRead, shown: target) else { return }
+        let began = ContinuousClock.now
+        await pageMeasurer.ensure(job, for: self, upTo: patience)
+        patience -= began.duration(to: .now)
+        // The wait ends at once when the flip is taken back, and the flip must not go on then.
+        try Task.checkCancellation()
+    }
+
+    /// For a companion as it appears. The one beside the page being read is given what it was given first.
+    private func companionCorrection(_ companion: PagePlace, beside read: PagePlace) -> PageCorrection? {
+        if let companionInView, companionInView.read == read, companionInView.companion == companion {
+            return companionInView.correction
+        }
+        let correction = correction(anchor: read, shown: companion)
+        if read == PagePlace(editionKey: currentEdition.key, page: currentPageIndex) {
+            companionInView = ComparedPage(read: read, companion: companion, correction: correction)
+        }
+        return correction
+    }
+
+    private func corrections(of cell: MangaPageCell, for slot: PageSlot) -> [MangaPageSide: PageCorrection] {
+        switch slot {
+        case .single:
+            // Only the page flipped to is lined up, and only until it has left the screen.
+            guard flipAnchor != nil, slot == .single(currentPageIndex), let linedUpPage else { return [:] }
+            return [.left: linedUpPage.correction]
+        case let .compare(activePage, _):
+            // One yet to load is given its correction as it arrives.
+            guard let companionEdition, let companion = cell.companion else { return [:] }
+            let correction = companionCorrection(
+                PagePlace(editionKey: companionEdition.key, page: companion.page),
+                beside: PagePlace(editionKey: currentEdition.key, page: activePage)
+            )
+            return correction.map { [companionPaneSide: $0] } ?? [:]
+        case .pair:
+            return [:]
+        }
+    }
+
+    /// For every cell about to appear, rather than as it is filled: the collection view shows a cell it kept without
+    /// asking for it, and the page in it may have been left and come back to since.
+    private func updateCorrection(of cell: MangaPageCell, at indexPath: IndexPath) {
+        let slot = slotIndex(at: indexPath)
+        guard slots.indices.contains(slot) else { return }
+        let corrections = corrections(of: cell, for: slots[slot])
+        // A window that turns fills cells inside its own animation, and a page would slide to where it belongs.
+        UIView.performWithoutAnimation {
+            for side in [MangaPageSide.left, .right] where cell.correction(forSide: side) != corrections[side] {
+                cell.setCorrection(corrections[side], forSide: side)
+            }
+        }
+    }
+
+    /// `nil` where no page is lined up with another or there is none to read, while the app is away, and once the reader
+    /// has closed.
+    private var placeToMeasure: PlaceToMeasure? {
+        guard pageMeasurer != nil,
+              !prefetchCache.isClosed,
+              !isAppInBackground,
+              currentProvider != nil,
+              activePageCount > 0,
+              layoutMode == .single || layoutMode == .compare,
+              let companionEdition
+        else { return nil }
+        return PlaceToMeasure(
+            read: PagePlace(editionKey: currentEdition.key, page: currentPageIndex),
+            otherEdition: companionEdition.key
+        )
+    }
+
+    /// Whether the page being read is in view, or cannot be had. A companion that is in before it does not count.
+    private var hasReadPageSettled: Bool {
+        guard let cell = cellOfCurrentSlot else { return false }
+        return cell.image(forPage: currentPageIndex) != nil || cell.showsError(forPage: currentPageIndex)
+    }
+
+    /// Begins the rest anew at every change of place, so that turning quickly measures nothing. It also lasts until the
+    /// page is in view, since the reader waits for that one.
+    private func measureAheadOnceAtRest() {
+        restAtPlace?.cancel()
+        restAtPlace = nil
+        guard placeToMeasure != nil else { return }
+        restAtPlace = Task { [weak self, rest] in
+            try? await Task.sleep(for: rest)
+            while !Task.isCancelled, let self, !hasReadPageSettled {
+                try? await Task.sleep(for: .milliseconds(30))
+            }
+            guard !Task.isCancelled else { return }
+            self?.measureAhead()
+        }
+    }
+
+    private func measureAhead() {
+        guard let pageMeasurer, let place = placeToMeasure else { return }
+        var jobs: [PageMatchJob] = []
+        // The order the reader is likely to need them in.
+        for offset in [0, 1, 2, -1] {
+            let read = PagePlace(editionKey: place.read.editionKey, page: place.read.page + offset)
+            // Before the other edition is opened, which a place that is all measured has no need of.
+            guard let other = counterpart(of: read, in: place.otherEdition),
+                  let pair = wholePages(read, other),
+                  pageMeasurer.cache.measurement(for: pair) == nil
+            else { continue }
+            // An edition that cannot be read now has none of its pages to give.
+            guard let job = matchJob(for: pair, anchor: read, shown: other) else { return }
+            jobs.append(job)
+        }
+        guard !jobs.isEmpty else { return }
+        // The measurer outlives the reader.
+        pageMeasurer.ahead(jobs, for: self) { [weak self] in self?.placeToMeasure != place }
+    }
+
+    /// For a reader that closes, and while the app is away.
+    private func stopMeasuring() {
+        restAtPlace?.cancel()
+        pageMeasurer?.stop(for: self)
+    }
+
+    /// A flip takes a typical correction from memory, so what earlier sessions measured is read before the first one,
+    /// and that of the files it is most likely to need before the rest.
+    private func loadEarlierMeasurements() {
+        earlierMeasurements?.cancel()
+        guard isViewLoaded, !prefetchCache.isClosed, let cache = pageMeasurer?.cache, let workDetail else { return }
+        let files = Set(workDetail.editions.values.flatMap { $0.members.map(\.sha256) })
+        let read = PagePlace(editionKey: currentEdition.key, page: currentPageIndex)
+        let first = companionEdition
+            .flatMap { counterpart(of: read, in: $0.key) }
+            .flatMap { wholePages(read, $0) }
+            .map { PageMatchFiles($0) }
+        earlierMeasurements = Task { await cache.load(among: files, first: first) }
+    }
+}
+
+#if DEBUG
+extension MangaReaderViewController {
+    /// Whether the current slot's cell shows every page it has, `page` of this edition among them, with no turn
+    /// cover over it. A page that failed to load is not shown.
+    func hasPainted(editionKey: String, page: Int) -> Bool {
+        guard turnCover == nil,
+              currentEdition.key == editionKey,
+              let cell = cellOfCurrentSlot,
+              cell.pages.contains(page)
+        else { return false }
+        return !cell.showsError && !cell.isLoading(forSide: .left) && !cell.isLoading(forSide: .right)
+    }
+
+    /// Whether the two pages that a flip to `editionKey` would line up are measured. A flip back to the page read has
+    /// no such two.
+    func hasMeasuredFlip(to editionKey: String) -> Bool {
+        let page = editionMapper(currentEdition.key, currentPageIndex, editionKey)
+        guard let cache = pageMeasurer?.cache,
+              let pair = matchPair(anchor: pageRead, shown: PagePlace(editionKey: editionKey, page: page))
+        else { return false }
+        return cache.measurement(for: pair) != nil
+    }
+
+    /// Whether the page in view in Single is drawn lined up with another edition's.
+    var isPageLinedUp: Bool {
+        cellOfCurrentSlot?.correction(forSide: .left) != nil
+    }
+}
+#endif
 #endif

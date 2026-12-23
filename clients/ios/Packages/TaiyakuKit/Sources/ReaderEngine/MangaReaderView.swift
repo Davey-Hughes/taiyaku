@@ -262,6 +262,7 @@ private struct MangaReaderRepresentable: UIViewControllerRepresentable {
     let onReachVolumeBoundary: @MainActor (VolumeBoundaryDirection, VolumeBoundaryAnchor?, VolumeBoundaryInteraction) -> Void
     let onInitialPageLoadFailure: (@MainActor (String) -> Void)?
     let onFirstContentReady: (@MainActor () -> Void)?
+    let pageMeasurer: PageMeasurer?
 
     func makeCoordinator() -> Coordinator {
         Coordinator()
@@ -288,7 +289,8 @@ private struct MangaReaderRepresentable: UIViewControllerRepresentable {
             editionMapper: editionMapper,
             initialCompanionEditionKey: initialCompanionEditionKey,
             initialViewportWidth: initialViewportWidth ?? 0,
-            onCompanionEditionChange: onCompanionEditionChange
+            onCompanionEditionChange: onCompanionEditionChange,
+            pageMeasurer: pageMeasurer
         )
 
         controller.instantPageTurns = instantPageTurns
@@ -326,6 +328,7 @@ private struct MangaReaderRepresentable: UIViewControllerRepresentable {
 
     func updateUIViewController(_ uiViewController: MangaReaderViewController, context: Context) {
         uiViewController.instantPageTurns = instantPageTurns
+        uiViewController.pageMeasurer = pageMeasurer
         uiViewController.isActiveSession = isActiveSession
         uiViewController.onReachVolumeBoundary = onReachVolumeBoundary
         uiViewController.onInitialPageLoadFailure = onInitialPageLoadFailure
@@ -407,6 +410,7 @@ public struct MangaReaderView: View {
     private let onFirstContentReady: (@MainActor () -> Void)?
     private let onHUDVisibilityChange: (@MainActor (Bool) -> Void)?
     private let onDismiss: (@MainActor () -> Void)?
+    private let pageMeasurer: PageMeasurer?
 
     @State private var bridge: ReaderControllerBridge
     @State private var directionState: MangaReaderDirectionState
@@ -452,7 +456,9 @@ public struct MangaReaderView: View {
         onInitialPageLoadFailure: (@MainActor (String) -> Void)? = nil,
         onFirstContentReady: (@MainActor () -> Void)? = nil,
         onHUDVisibilityChange: (@MainActor (Bool) -> Void)? = nil,
-        onDismiss: (@MainActor () -> Void)? = nil
+        onDismiss: (@MainActor () -> Void)? = nil,
+        // No default: a caller that left it out would turn page matching off without a word.
+        pageMeasurer: PageMeasurer?
     ) {
         let resolvedChoice = directionChoice ?? DirectionChoice(
             override: nil,
@@ -502,6 +508,7 @@ public struct MangaReaderView: View {
         self.onFirstContentReady = onFirstContentReady
         self.onHUDVisibilityChange = onHUDVisibilityChange
         self.onDismiss = onDismiss
+        self.pageMeasurer = pageMeasurer
 
         let mountPlan = MangaReaderMountPlan.resolve(
             initialEditionKey: initialEditionKey,
@@ -656,7 +663,8 @@ public struct MangaReaderView: View {
                         }
                     },
                     onInitialPageLoadFailure: onInitialPageLoadFailure,
-                    onFirstContentReady: onFirstContentReady
+                    onFirstContentReady: onFirstContentReady,
+                    pageMeasurer: pageMeasurer
                 )
                 .ignoresSafeArea()
 
