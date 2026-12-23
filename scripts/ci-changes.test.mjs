@@ -26,7 +26,9 @@ describe('the jobs a path needs', () => {
   for (const [path, want] of [
     ['clients/ios/App/AppMain.swift', NONE],
     ['clients/ios/README.md', NONE],
-    ['clients/ios/Resources/AppIcon/shubun/light.svg', WEB],
+    ['clients/ios/Resources/AppIcon/shubun/light.svg', ALL],
+    ['clients/ios/scripts/render-app-icon.sh', RUST],
+    ['clients/ios/scripts/inject-build-info.sh', RUST],
     ['.forgejo/workflows/ios.yml', NONE],
     ['.forgejo/workflows/names-and-paths.yml', NONE],
     ['scripts/check-names-and-paths.mjs', NONE],

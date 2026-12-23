@@ -486,13 +486,15 @@ else
   run node --test scripts/forge-commit-message.test.mjs
 fi
 
-# --- the tests of the try server and its proxy ---
-# A step of CI's `test` job, mirrored here. Node and `ps` alone, stand-ins for the server and for
-# tailscale, so it needs none of the coverage tools and reaches no network.
+# --- the tests of the try server, its proxy and the try apps ---
+# A step of CI's `test` job, mirrored here. Node, git, bash and `ps` alone, stand-ins for the server, for
+# tailscale and for Xcode's programs, so it needs none of the coverage tools and reaches no network and no
+# device.
 if ! command -v node >/dev/null 2>&1; then
-  note_skip "the tests of the try server and its proxy (node not on PATH)"
+  note_skip "the tests of the try server, its proxy and the try apps (node not on PATH)"
 else
-  run node --test scripts/try-proxy.test.mjs scripts/try-server.test.mjs
+  run node --test scripts/try-proxy.test.mjs scripts/try-server.test.mjs \
+    scripts/try-app.test.mjs scripts/try-app-claims.test.mjs scripts/try-app-icons.test.mjs
 fi
 
 # --- the tests of the script that picks a pull request's jobs ---

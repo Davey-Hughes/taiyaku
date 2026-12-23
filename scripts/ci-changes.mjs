@@ -18,7 +18,9 @@ const RULES = [
   { pattern: /^docs\/contracts\//, rust: true, web: true },
   { pattern: /^docs\//, rust: false, web: false },
   { pattern: /^[^/]+\.md$/, rust: false, web: false },
-  { pattern: /^clients\/ios\/Resources\/AppIcon\//, rust: false, web: true },
+  // scripts/try-app-icons.test.mjs, which the `test` job runs, reads the icons and runs both scripts.
+  { pattern: /^clients\/ios\/Resources\/AppIcon\//, rust: true, web: true },
+  { pattern: /^clients\/ios\/scripts\//, rust: true, web: false },
   { pattern: /^clients\/ios\//, rust: false, web: false },
   { pattern: /^\.forgejo\/workflows\/ios\.yml$/, rust: false, web: false },
   // The `names-and-paths` workflow runs these scripts' tests itself, on every pull request.

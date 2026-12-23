@@ -157,6 +157,13 @@ struct AppAboutTests {
         #expect(whitespaceAndNonString.isDirty == false)
     }
 
+    @Test("A try build names its lane, and a blank or missing one is none")
+    func tryLane() {
+        #expect(AppBuildInfo(infoDictionary: ["TaiyakuTryLane": "ios-ebook-turns"]).tryLane == "ios-ebook-turns")
+        #expect(AppBuildInfo(infoDictionary: ["TaiyakuTryLane": "  "]).tryLane == nil)
+        #expect(AppBuildInfo(infoDictionary: nil).tryLane == nil)
+    }
+
     @Test("The privacy policy's address, and how About shows it")
     func privacyPolicyAddress() {
         #expect(AppBuildInfo.privacyPolicyURL == URL(string: "https://taiyaku.app/privacy"))
@@ -274,6 +281,61 @@ struct LicensedWorkTests {
 struct InjectBuildInfoScriptTests {
     private let explicitHash = "fedcba9876543210fedcba9876543210fedcba98"
     private let staleHash = "0123456789abcdef0123456789abcdef01234567"
+
+    @Test("A try build gains its lane and colours and claims no links; a regular one loses the try keys")
+    func tryBuildKeys() throws {
+        let workspace = try makeTempWorkspace()
+        defer { try? FileManager.default.removeItem(at: workspace) }
+
+        let plistURL = workspace.appending(path: "Info.plist", directoryHint: .notDirectory)
+        try writePlist(["CFBundleURLTypes": [["CFBundleURLSchemes": ["taiyaku"]]]], to: plistURL)
+        let tryKeys = ["TaiyakuTryLane", "TaiyakuTryAccent", "TaiyakuTryReaderAccent"]
+
+        try runInjectScript(plistURL: plistURL, repoURL: workspace)
+        var dict = try readPlist(at: plistURL)
+        #expect(tryKeys.allSatisfy { dict[$0] == nil })
+        #expect(dict["CFBundleURLTypes"] != nil)
+
+        try runInjectScript(
+            plistURL: plistURL,
+            repoURL: workspace,
+            extraEnv: [
+                "TAIYAKU_TRY_LANE": "ios-ebook-turns",
+                "TAIYAKU_TRY_ACCENT": "#14897d",
+                "TAIYAKU_TRY_READER_ACCENT": "#6fdccb",
+            ]
+        )
+        dict = try readPlist(at: plistURL)
+        #expect(dict["TaiyakuTryLane"] as? String == "ios-ebook-turns")
+        #expect(dict["TaiyakuTryAccent"] as? String == "#14897d")
+        #expect(dict["TaiyakuTryReaderAccent"] as? String == "#6fdccb")
+        #expect(dict["CFBundleURLTypes"] == nil)
+
+        try runInjectScript(plistURL: plistURL, repoURL: workspace)
+        dict = try readPlist(at: plistURL)
+        #expect(tryKeys.allSatisfy { dict[$0] == nil })
+    }
+
+    @Test("A lane PlistBuddy could not take is refused, and the plist is left alone")
+    func unusableLaneRefused() throws {
+        let workspace = try makeTempWorkspace()
+        defer { try? FileManager.default.removeItem(at: workspace) }
+
+        let plistURL = workspace.appending(path: "Info.plist", directoryHint: .notDirectory)
+        try writePlist(["TaiyakuTryLane": "earlier", "CFBundleURLTypes": [String]()], to: plistURL)
+        let original = try Data(contentsOf: plistURL)
+
+        for lane in ["ios-\"quoted", "ios-it's", "ios lane", "ios-lane\n"] {
+            let result = try launch(
+                injectScriptURL().path(),
+                arguments: ["--plist", plistURL.path(), "--repo", workspace.path()],
+                extraEnv: ["TAIYAKU_TRY_LANE": lane]
+            )
+            #expect(result.status == 1, "took \(lane)")
+            #expect(result.errText.hasPrefix("error: TAIYAKU_TRY_LANE"))
+            #expect(try Data(contentsOf: plistURL) == original)
+        }
+    }
 
     @Test("Explicit TAIYAKU_COMMIT overrides dirty git repo and forces dirty to false")
     func explicitTaiyakuCommitEnv() throws {
@@ -555,6 +617,19 @@ struct InjectBuildInfoScriptTests {
         arguments: [String],
         extraEnv: [String: String] = [:]
     ) throws -> String {
+        let result = try launch(executablePath, arguments: arguments, extraEnv: extraEnv)
+        try #require(
+            result.status == 0,
+            "\(executablePath) exited with \(result.status): \(result.errText)"
+        )
+        return result.outText
+    }
+
+    private func launch(
+        _ executablePath: String,
+        arguments: [String],
+        extraEnv: [String: String] = [:]
+    ) throws -> (status: Int32, outText: String, errText: String) {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executablePath)
         process.arguments = arguments
@@ -562,6 +637,9 @@ struct InjectBuildInfoScriptTests {
         var env = ProcessInfo.processInfo.environment
         for key in [
             "TAIYAKU_COMMIT",
+            "TAIYAKU_TRY_LANE",
+            "TAIYAKU_TRY_ACCENT",
+            "TAIYAKU_TRY_READER_ACCENT",
             "TARGET_BUILD_DIR",
             "INFOPLIST_PATH",
             "GIT_DIR",
@@ -588,11 +666,7 @@ struct InjectBuildInfoScriptTests {
 
         let outText = String(data: outData, encoding: .utf8) ?? ""
         let errText = String(data: errData, encoding: .utf8) ?? ""
-        try #require(
-            process.terminationStatus == 0,
-            "\(executablePath) exited with \(process.terminationStatus): \(errText)"
-        )
-        return outText
+        return (process.terminationStatus, outText, errText)
     }
 }
 #endif

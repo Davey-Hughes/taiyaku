@@ -1,4 +1,5 @@
 import CoreGraphics
+import Foundation
 import SwiftUI
 #if canImport(UIKit)
 import UIKit
@@ -14,6 +15,19 @@ public struct TaiyakuRGB: Sendable, Equatable {
         self.red = red
         self.green = green
         self.blue = blue
+    }
+
+    /// Reads `#rrggbb`, and nothing shorter, longer or signed.
+    public init?(hex: String) {
+        let digits = hex.dropFirst()
+        guard hex.first == "#",
+              digits.utf8.count == 6,
+              digits.allSatisfy(\.isHexDigit),
+              let value = Int(digits, radix: 16)
+        else {
+            return nil
+        }
+        self.init(red: value >> 16, green: (value >> 8) & 0xff, blue: value & 0xff)
     }
 
     /// Converts these 8-bit sRGB channels into a `SwiftUI.Color`.
@@ -76,8 +90,18 @@ public enum TaiyakuPalette: Sendable {
     public static let text = textRGB.color
     public static let muted = mutedRGB.color
     public static let line = lineRGB.color
-    public static let readerAccent = readerAccentRGB.color
-    public static let appAccent = Color(red: 0.85, green: 0.34, blue: 0.24)
+    private static let tryColors = TryAppColors(infoDictionary: Bundle.main.infoDictionary)
+    /// What views draw with. `readerAccentRGB` stays the contract's value in a try app too.
+    public static let readerAccent = readerColor(for: tryColors)
+    public static let appAccent = appColor(for: tryColors)
+
+    public static func readerColor(for tryColors: TryAppColors?) -> Color {
+        (tryColors?.readerAccent ?? readerAccentRGB).color
+    }
+
+    public static func appColor(for tryColors: TryAppColors?) -> Color {
+        tryColors?.accent.color ?? Color(red: 0.85, green: 0.34, blue: 0.24)
+    }
 }
 
 /// Shared editorial visual constants for the Taiyaku iOS interface.

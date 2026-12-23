@@ -46,6 +46,10 @@ comes next. This file adds the conventions and traps they leave out.
   them through a link.
 - Serve a branch for someone to try with `scripts/try-server.mjs`, and stop it
   by the pid it prints ([web/README.md](web/README.md#trying-a-branch-on-a-server)).
+- Put a branch on a device only with `scripts/try-app.mjs`, never `xcodebuild`
+  with the regular bundle ID: `--main` is the only way to the regular app.
+  `--release` the lane once the branch is merged or dropped
+  ([clients/ios/README.md](clients/ios/README.md#trying-a-branch-on-a-device)).
 - Before trusting a new test, apply the defect it names by hand and watch it
   fail (docs/ci.md, "Hand-mutation, and the two ways it lies").
 - `scripts/mutants.sh --since main` mutation-tests the branch and is not a

@@ -48,6 +48,7 @@ test('names a server after its branch', () => {
   assert.equal(nameFrom('Fix/O768 extras'), 'fix-o768-extras')
   assert.equal(nameFrom('--x--'), 'x')
   for (const none of ['HEAD', '', '..']) assert.throws(() => nameFrom(none), /give a name/)
+  assert.throws(() => nameFrom('HEAD', 'usage: another'), /give a name\nusage: another$/)
 })
 
 describe('the port', () => {

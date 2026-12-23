@@ -43,11 +43,42 @@ if [[ ! -f "${PLIST}" ]]; then
   exit 1
 fi
 
+# The lane goes into a PlistBuddy command, which drops a quoted value and still exits 0.
+# Checked before the plist is touched.
+if [[ -n "${TAIYAKU_TRY_LANE:-}" ]] && ! ( export LC_ALL=C; [[ "${TAIYAKU_TRY_LANE}" =~ ^[A-Za-z0-9._/-]+$ ]] ); then
+  echo "error: TAIYAKU_TRY_LANE may hold only A-Z, a-z, 0-9, '.', '_', '/' and '-': ${TAIYAKU_TRY_LANE}" >&2
+  exit 1
+fi
+
+# Xcode takes whatever PNGs are there, and a try render that was cut short leaves its colour, or a mix.
+# TARGET_BUILD_DIR is Xcode's: a plist given by hand comes with no icons.
+if [[ -n "${TARGET_BUILD_DIR:-}" ]]; then
+  APP="the regular app"
+  REPAIR="run clients/ios/scripts/render-app-icon.sh and build again"
+  if [[ -n "${TAIYAKU_TRY_LANE:-}" ]]; then
+    APP="a try app"
+    REPAIR="build it with scripts/try-app.mjs"
+  fi
+  COLOUR_FILE="${IOS_DIR}/.build/app-icon-colour"
+  ICONS="an unfinished or older render"
+  if [[ -f "${COLOUR_FILE}" ]]; then
+    ICONS="the regular app"
+    [[ -z "$(cat "${COLOUR_FILE}")" ]] || ICONS="a try app"
+  fi
+  if [[ "${ICONS}" != "${APP}" ]]; then
+    echo "error: this is a build of ${APP}, and the app icons are those of ${ICONS}; ${REPAIR}" >&2
+    exit 1
+  fi
+fi
+
 PLIST_BUDDY="/usr/libexec/PlistBuddy"
 
 # Clear stale metadata first so incremental builds never retain an old commit.
 "${PLIST_BUDDY}" -c "Delete :TaiyakuGitCommit" "${PLIST}" 2>/dev/null || true
 "${PLIST_BUDDY}" -c "Delete :TaiyakuGitDirty" "${PLIST}" 2>/dev/null || true
+"${PLIST_BUDDY}" -c "Delete :TaiyakuTryLane" "${PLIST}" 2>/dev/null || true
+"${PLIST_BUDDY}" -c "Delete :TaiyakuTryAccent" "${PLIST}" 2>/dev/null || true
+"${PLIST_BUDDY}" -c "Delete :TaiyakuTryReaderAccent" "${PLIST}" 2>/dev/null || true
 
 is_full_hash() {
   ( export LC_ALL=C; [[ "$1" =~ ^[0-9a-f]{40}$ ]] )
@@ -88,4 +119,12 @@ fi
 if [[ -n "${COMMIT_HASH}" ]]; then
   "${PLIST_BUDDY}" -c "Add :TaiyakuGitCommit string ${COMMIT_HASH}" "${PLIST}"
   "${PLIST_BUDDY}" -c "Add :TaiyakuGitDirty bool ${IS_DIRTY}" "${PLIST}"
+fi
+
+if [[ -n "${TAIYAKU_TRY_LANE:-}" ]]; then
+  "${PLIST_BUDDY}" -c "Add :TaiyakuTryLane string ${TAIYAKU_TRY_LANE}" "${PLIST}"
+  "${PLIST_BUDDY}" -c "Add :TaiyakuTryAccent string ${TAIYAKU_TRY_ACCENT:-}" "${PLIST}"
+  "${PLIST_BUDDY}" -c "Add :TaiyakuTryReaderAccent string ${TAIYAKU_TRY_READER_ACCENT:-}" "${PLIST}"
+  # A try app claims no links: two apps with one link scheme, and iOS opens either.
+  "${PLIST_BUDDY}" -c "Delete :CFBundleURLTypes" "${PLIST}" 2>/dev/null || true
 fi

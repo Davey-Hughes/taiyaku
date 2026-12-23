@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import SwiftUI
 import TaiyakuDesign
 import Testing
 
@@ -132,6 +133,38 @@ struct TaiyakuDesignTests {
         #expect(TaiyakuPalette.mutedRGB == (try rgbTuple(contract.muted)))
         #expect(TaiyakuPalette.lineRGB == (try rgbTuple(contract.line)))
         #expect(TaiyakuPalette.readerAccentRGB == (try rgbTuple(contract.readerAccent)))
+    }
+
+    @Test("A try colour is read only from #rrggbb")
+    func tryColourParsing() {
+        #expect(TaiyakuRGB(hex: "#14897d") == TaiyakuRGB(red: 20, green: 137, blue: 125))
+        for bad in ["14897d", "#14897", "#14897dd", "#14897g", "#+4897d", ""] {
+            #expect(TaiyakuRGB(hex: bad) == nil, "accepted \(bad)")
+        }
+    }
+
+    @Test("Try colours need both keys, and a build without them keeps the regular accents")
+    func tryAppColors() {
+        let both = ["TaiyakuTryAccent": "#14897d", "TaiyakuTryReaderAccent": "#6fdccb"]
+        #expect(TryAppColors(infoDictionary: both)?.accent == TaiyakuRGB(red: 20, green: 137, blue: 125))
+        #expect(TryAppColors(infoDictionary: both)?.readerAccent == TaiyakuRGB(red: 111, green: 220, blue: 203))
+        #expect(TryAppColors(infoDictionary: ["TaiyakuTryAccent": "#14897d"]) == nil)
+        #expect(TryAppColors(infoDictionary: ["TaiyakuTryReaderAccent": "#6fdccb"]) == nil)
+        #expect(TryAppColors(infoDictionary: nil) == nil)
+        // A test bundle has no try keys.
+        #expect(TaiyakuPalette.appAccent == Color(red: 0.85, green: 0.34, blue: 0.24))
+        #expect(TaiyakuPalette.readerAccent == TaiyakuPalette.readerAccentRGB.color)
+    }
+
+    @Test("The accents take a try app's colours when there are some")
+    func accentsFollowTryColours() throws {
+        let colors = try #require(
+            TryAppColors(infoDictionary: ["TaiyakuTryAccent": "#14897d", "TaiyakuTryReaderAccent": "#6fdccb"])
+        )
+        #expect(TaiyakuPalette.appColor(for: colors) == colors.accent.color)
+        #expect(TaiyakuPalette.readerColor(for: colors) == colors.readerAccent.color)
+        #expect(TaiyakuPalette.appColor(for: nil) == Color(red: 0.85, green: 0.34, blue: 0.24))
+        #expect(TaiyakuPalette.readerColor(for: nil) == TaiyakuPalette.readerAccentRGB.color)
     }
 
     @Test("Cover geometry matches docs/contracts/cover-geometry.json")

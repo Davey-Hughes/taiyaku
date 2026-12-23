@@ -38,9 +38,9 @@ const TAILSCALE_TIMEOUT = 20_000
 // `serve` gives itself under ten seconds to stop.
 const SERVE_TIMEOUT = 15_000
 
-export function nameFrom(branch) {
+export function nameFrom(branch, usage = USAGE) {
   const name = branch.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
-  if (branch === 'HEAD' || name === '') throw new Error(`"${branch}" names no branch; give a name\n${USAGE}`)
+  if (branch === 'HEAD' || name === '') throw new Error(`"${branch}" names no branch; give a name\n${usage}`)
   return name
 }
 
@@ -136,26 +136,26 @@ export async function claim(dir) {
 const aMoment = (signal) => sleep(50 + Math.random() * 200, undefined, { signal })
 
 // Waits until no other run holds `file`, and holds it.
-export async function turnOn(file, signal) {
+export async function turnOn(file, signal, waiting = 'waiting for another start to build this worktree') {
   for (let isFirst = true; ; isFirst = false) {
     const lock = await lockOn(file)
     if (lock !== null) return lock
-    if (isFirst) console.log('waiting for another start to build this worktree')
+    if (isFirst) console.log(waiting)
     await aMoment(signal)
   }
 }
 
 // What `taiyaku` runs with: a try server's settings come from its command line alone. With the caller's
 // TAIYAKU_STUMP_URL and its key, it would write beside the real archives as it starts.
-const withoutSettings = () =>
+export const withoutSettings = () =>
   Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('TAIYAKU_')))
 
-// Resolves with what a program printed. A program is started in a process group of its own, here and in
-// `launch`: Ctrl-C reaches a whole group, and this script has to choose what stops when.
-async function run(command, args, { input = '', shown = false, signal, env } = {}) {
+// Resolves with what a program printed, unless `output` sends that elsewhere: 'inherit', or an open file.
+// A program is started in a process group of its own, here and in `launch`: Ctrl-C reaches a whole group,
+// and this script has to choose what stops when.
+export async function run(command, args, { input = '', output = 'pipe', cwd = ROOT, signal, env } = {}) {
   signal?.throwIfAborted()
-  const output = shown ? ['inherit', 'inherit'] : ['pipe', 'pipe']
-  const child = spawn(command, args, { cwd: ROOT, detached: true, stdio: ['pipe', ...output], env })
+  const child = spawn(command, args, { cwd, detached: true, stdio: ['pipe', output, output], env })
   // The group, because a build is stopped with the compilers it started.
   const kill = () => {
     try {
@@ -169,10 +169,11 @@ async function run(command, args, { input = '', shown = false, signal, env } = {
   child.stdin.on('error', () => {})
   child.stdin.end(input)
   try {
-    const printed = shown ? ['', ''] : [text(child.stdout), text(child.stderr)]
+    const printed = output === 'pipe' ? [text(child.stdout), text(child.stderr)] : ['', '']
     const [[code, killed], stdout, stderr] = await Promise.all([once(child, 'close'), ...printed])
     if (code === 0) return stdout
-    throw new Error(`${command} ${args.join(' ')} failed (${code ?? killed}): ${(stdout + stderr).trim()}`)
+    const cause = code ?? killed
+    throw new Error(`${command} ${args.join(' ')} failed (${cause}): ${(stdout + stderr).trim()}`, { cause })
   } finally {
     signal?.removeEventListener('abort', kill)
   }
@@ -212,7 +213,7 @@ export async function buildWasm(root, signal) {
     if (error.code !== 'ENOENT') throw error
     throw new Error("the browser's WASM module has to be built, and wasm-pack is not installed")
   })
-  await run(join(root, 'scripts/build-wasm.sh'), [], { shown: true, signal })
+  await run(join(root, 'scripts/build-wasm.sh'), [], { output: 'inherit', signal })
   writeFileSync(builtFrom, sources)
 }
 
@@ -224,7 +225,7 @@ async function buildBranch({ name, dir, stop }) {
   // Until the web build is done, because it reads the module another start would empty and build again.
   using _turn = await turnOn(join(ROOT, 'web/node_modules/.try-server-lock'), stop)
   await buildWasm(ROOT, stop)
-  await run('cargo', ['build', '--release', '-p', 'taiyaku-cli'], { shown: true, signal: stop })
+  await run('cargo', ['build', '--release', '-p', 'taiyaku-cli'], { output: 'inherit', signal: stop })
   const metadata = await run('cargo', ['metadata', '--format-version', '1', '--no-deps'], { signal: stop })
   // A copy, because the next build would replace the one that is running.
   const binary = join(dir, 'taiyaku')

@@ -27,8 +27,28 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
+# A try app's icon: four colours that stand in for the four reds of the SVG sources, in the order
+# below. Unset or empty renders the regular icons.
+TRY_ICON="${TAIYAKU_TRY_ICON:-}"
+TRY_ICON_PATTERN='^#[0-9a-fA-F]{6}(,#[0-9a-fA-F]{6}){3}$'
+if [[ -n "${TRY_ICON}" && ! "${TRY_ICON}" =~ ${TRY_ICON_PATTERN} ]]; then
+  echo "error: TAIYAKU_TRY_ICON must be four #rrggbb colours joined by commas, got: ${TRY_ICON}" >&2
+  exit 2
+fi
+IFS=, read -r -a TRY_COLOURS <<<"${TRY_ICON}"
+
+# A colour change alters no source file, so the PNGs' ages cannot show it: the colour they are in is
+# kept here. No record counts as another colour, since a render cut short leaves none.
+COLOUR_FILE="${IOS_DIR}/.build/app-icon-colour"
+if [[ ! -f "${COLOUR_FILE}" || "$(cat "${COLOUR_FILE}")" != "${TRY_ICON}" ]]; then
+  FORCE=1
+fi
+
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/taiyaku-app-icon.XXXXXX")"
-trap 'rm -rf "${TMP_DIR:?}"' EXIT
+# The PNG being written, beside the one it replaces. Left behind, it would be a new file in the checkout,
+# and scripts/try-app.mjs builds the regular app from an unchanged one only.
+STAGED_PNG=""
+trap 'rm -rf "${TMP_DIR:?}"; [[ -z "${STAGED_PNG}" ]] || rm -f "${STAGED_PNG:?}"' EXIT
 
 rasterize_svg() {
   local svg_path="$1"
@@ -121,15 +141,21 @@ render_png() {
   stem="$(basename "${out_png}" .png)"
   local raw_png="${TMP_DIR}/${stem}-${size}-raw.png"
 
-  mkdir -p "${out_dir}"
-  local staged_png
-  staged_png="$(mktemp "${out_dir}/.${stem}.tmp.XXXXXX")"
-  rasterize_svg "${svg_path}" "${size}" "${raw_png}"
-  if ! strip_alpha "${raw_png}" "${staged_png}"; then
-    rm -f "${staged_png:?}"
-    return 1
+  if [[ -n "${TRY_ICON}" ]]; then
+    local recoloured="${TMP_DIR}/${stem}.svg"
+    sed -e "s/#bf3c21/${TRY_COLOURS[0]}/g" \
+      -e "s/#b0361d/${TRY_COLOURS[1]}/g" \
+      -e "s/#9b2c15/${TRY_COLOURS[2]}/g" \
+      -e "s/#ff9d88/${TRY_COLOURS[3]}/g" \
+      "${svg_path}" >"${recoloured}"
+    svg_path="${recoloured}"
   fi
-  mv -f "${staged_png}" "${out_png}"
+
+  mkdir -p "${out_dir}"
+  STAGED_PNG="$(mktemp "${out_dir}/.${stem}.tmp.XXXXXX")"
+  rasterize_svg "${svg_path}" "${size}" "${raw_png}"
+  strip_alpha "${raw_png}" "${STAGED_PNG}"
+  mv -f "${STAGED_PNG}" "${out_png}"
 }
 
 render_icon_set() {
@@ -163,6 +189,9 @@ render_fixed_icon_set() {
   render_png "${src_dir}/${fixed_variant}.svg" 192 "${preview_dir}/preview.png"
 }
 
+# Gone until the last PNG is written, so a mix of colours is never taken for one.
+rm -f "${COLOUR_FILE:?}"
+
 render_icon_set "shubun" "AppIcon"
 render_fixed_icon_set "shubun" "light" "AppIconShubunLight" "shubunLight"
 render_fixed_icon_set "shubun" "dark" "AppIconShubunDark" "shubunDark"
@@ -175,3 +204,6 @@ render_fixed_icon_set "shuhaku" "dark" "AppIconShuhakuDark" "shuhakuDark"
 render_icon_set "bookplate" "AppIconBookplate"
 render_fixed_icon_set "bookplate" "light" "AppIconBookplateLight" "bookplateLight"
 render_fixed_icon_set "bookplate" "dark" "AppIconBookplateDark" "bookplateDark"
+
+mkdir -p "$(dirname "${COLOUR_FILE}")"
+printf '%s\n' "${TRY_ICON}" >"${COLOUR_FILE}"
