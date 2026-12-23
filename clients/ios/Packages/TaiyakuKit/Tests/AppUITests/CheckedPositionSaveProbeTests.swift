@@ -42,7 +42,7 @@ private final class ProbeHarness {
         }
         self.database = try DatabaseManager.inMemory()
         self.suiteName = "taiyaku.probe.\(UUID().uuidString)"
-        self.userDefaults = try #require(UserDefaults(suiteName: suiteName))
+        self.userDefaults = InMemoryUserDefaults(suiteName: suiteName)
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [AppUITestURLProtocol.self]
         self.env = AppEnvironment(
@@ -927,7 +927,7 @@ struct LiveServerCheckedSaveTests {
 
         let database = try DatabaseManager.inMemory()
         let suiteName = "taiyaku.live.\(UUID().uuidString)"
-        let userDefaults = try #require(UserDefaults(suiteName: suiteName))
+        let userDefaults = InMemoryUserDefaults(suiteName: suiteName)
         let env = AppEnvironment(
             database: database,
             userDefaults: userDefaults,

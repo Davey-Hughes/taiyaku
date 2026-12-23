@@ -108,7 +108,7 @@ struct TaiyakuBookIntegrationTests {
         let session = URLSession(configuration: config)
 
         let suiteName = "dev.taiyaku.tests.bookint.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName) ?? .standard
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         let environment = AppEnvironment(
             database: database,
             downloadManager: downloadManager,

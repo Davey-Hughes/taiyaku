@@ -39,7 +39,10 @@ struct LibrarySearchTests {
     }
 
     @Test func allLibrariesIdentifiesSameTitleResultsByTheirOwnSource() throws {
-        let environment = AppEnvironment(database: try DatabaseManager.inMemory())
+        let environment = AppEnvironment(
+            database: try DatabaseManager.inMemory(),
+            userDefaults: InMemoryUserDefaults(suiteName: "taiyaku.test")
+        )
         let server = Source(id: "first", kind: .taiyaku, name: "Reading Room Taiyaku")
         let catalog = Source(id: "second", kind: .opds, name: "Reading Room Komga")
         let series = Series(id: "first:series:1", sourceID: "first", title: "Forest", volumeCount: 13)
@@ -68,7 +71,10 @@ struct LibrarySearchTests {
 
     @Test func expandingSearchKeepsTheBrowsingLibraryAndResetsOnClearOrNavigation() throws {
         let fixture = try Fixture()
-        let environment = AppEnvironment(database: try DatabaseManager.inMemory())
+        let environment = AppEnvironment(
+            database: try DatabaseManager.inMemory(),
+            userDefaults: InMemoryUserDefaults(suiteName: "taiyaku.test")
+        )
         environment.selectedLibraryScope = fixture.narrowed
         environment.librarySearchText = "Forest"
         let original = environment.librarySearchRequest
@@ -685,7 +691,7 @@ struct LibrarySearchTests {
 
     @Test func replacingCredentialsDropsDisplayedRemoteHitsForTheSameSource() async throws {
         let suite = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
+        let defaults = InMemoryUserDefaults(suiteName: suite)
         defer { defaults.removePersistentDomain(forName: suite) }
         let environment = AppEnvironment(
             database: try DatabaseManager.inMemory(),

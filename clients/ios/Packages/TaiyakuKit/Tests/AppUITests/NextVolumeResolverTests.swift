@@ -321,7 +321,7 @@ struct NextVolumeResolverTests {
     ) throws -> (env: AppEnvironment, cleanup: () -> Void) {
         let db = try DatabaseManager.inMemory()
         let suiteName = "taiyaku.nextvol.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         let env = AppEnvironment(
             database: db,
             userDefaults: defaults,

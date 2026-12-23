@@ -277,7 +277,7 @@ struct DirectionIdentityAppUITests {
         config.protocolClasses = [DirectionIdentityURLProtocol.self]
         let urlSession = URLSession(configuration: config)
         let suiteName = "taiyaku.dir.recovery.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let source = Source(id: sourceID, kind: .taiyaku, name: "Recovery Server", baseURL: baseURL)
@@ -464,7 +464,7 @@ struct DirectionIdentityAppUITests {
         config.protocolClasses = [DirectionIdentityURLProtocol.self]
         let urlSession = URLSession(configuration: config)
         let suiteName = "taiyaku.dir.opds.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(
@@ -663,7 +663,7 @@ struct DirectionIdentityAppUITests {
             downloadsDirectory: tempDir.appendingPathComponent("Downloads", isDirectory: true)
         )
         let suiteName = "taiyaku.dir.local.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(
@@ -816,7 +816,7 @@ struct DirectionIdentityAppUITests {
     @Test @MainActor func directionOnlineOpenDoesNotScanDownloads() async throws {
         let db = try DatabaseManager.inMemory()
         let suiteName = "taiyaku.dir.online-no-scan.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let env = AppEnvironment(database: db, userDefaults: defaults)

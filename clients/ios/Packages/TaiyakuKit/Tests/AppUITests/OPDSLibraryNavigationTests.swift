@@ -40,8 +40,7 @@ struct OPDSLibraryNavigationTests {
 
     @Test func sidebarExpansionDefaultsCollapseOnlyForLargeMultiSourceSetupsAndPersists() async throws {
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
 
         let database = try DatabaseManager.inMemory()
         let environment = AppEnvironment(database: database, userDefaults: defaults)
@@ -99,8 +98,7 @@ struct OPDSLibraryNavigationTests {
 
     @Test func completeCrawlRemovingLibraryFallsBackToSourcePartialCrawlKeepsSelectionAndDeleteFallsBackToAll() async throws {
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
-        defer { UserDefaults.standard.removePersistentDomain(forName: suiteName) }
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
 
         let server = CatalogServer()
         let environment = AppEnvironment(

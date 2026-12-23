@@ -1652,7 +1652,7 @@ public final class AppEnvironment {
         localStorageDirectory: URL? = nil,
         epubCacheDirectory: URL? = nil,
         epubCacheLimitBytes: Int64 = AppEnvironment.defaultEPUBCacheLimitBytes,
-        userDefaults: UserDefaults = .standard,
+        userDefaults: UserDefaults,
         urlSession: URLSession? = nil,
         progressSyncDebounceInterval: Duration = .milliseconds(450)
     ) {

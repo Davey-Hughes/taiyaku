@@ -1787,7 +1787,7 @@ final class MovingLibrary {
     init(_ move: Move = .host) async throws {
         self.move = move
         directory = FileManager.default.temporaryDirectory.appendingPathComponent(suiteName, isDirectory: true)
-        defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults = InMemoryUserDefaults(suiteName: suiteName)
         environment = try Self.launch(in: directory, defaults: defaults, credentials: credentials, transport: transport)
         source = try await environment.saveSource(
             kind: .opds, name: "Komga", baseURL: URL(string: "http://\(server.host):25600\(move.oldPath)/opds"),
@@ -1796,7 +1796,6 @@ final class MovingLibrary {
     }
 
     deinit {
-        UserDefaults.standard.removePersistentDomain(forName: suiteName)
         try? FileManager.default.removeItem(at: directory)
     }
 

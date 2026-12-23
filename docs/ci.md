@@ -299,6 +299,22 @@ two to that order. Tried without it, every build from empty still came out right
 and every rebuild ran the script first, after which Xcode wrote the file without
 the commit.
 
+### Test settings stay in memory
+
+An iOS test that needs its own settings opens `InMemoryUserDefaults(suiteName:)`,
+or `EphemeralUserDefaults`, which holds one. What a test writes to a suite from
+`UserDefaults(suiteName:)` is saved by macOS's settings service, `cfprefsd`, and
+`removePersistentDomain` does not undo that. Measured on macOS 27, each suite that
+was written and then removed left an empty 42-byte file in `~/Library/Preferences`
+and kept one more handle on that directory open in `cfprefsd` for a while. The files
+pile up over the runs on a Mac, and once `cfprefsd` has about 512 files open, no app
+on it can save its settings.
+
+`InMemoryUserDefaultsTests` fails on a call of `UserDefaults(suiteName:)` or
+`UserDefaults()`, and on `UserDefaults.standard`, in any file under the package's
+`Tests`, and names the line. `AppEnvironment` and `DirectionCoordinator` have no
+default for their settings, so a test that passes none does not compile.
+
 ## The local mirror, and the one thing it cannot mirror
 
 `scripts/check-all.sh` reproduces the five gate jobs above, in the same order with

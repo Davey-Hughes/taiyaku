@@ -420,7 +420,7 @@ private final class MutableBox<Value>: @unchecked Sendable {
 
 private func makeEphemeralDefaults() -> (defaults: UserDefaults, cleanup: () -> Void) {
     let suiteName = "taiyaku.direction.test.\(UUID().uuidString)"
-    let defaults = UserDefaults(suiteName: suiteName)!
+    let defaults = InMemoryUserDefaults(suiteName: suiteName)
     return (defaults, { defaults.removePersistentDomain(forName: suiteName) })
 }
 

@@ -71,7 +71,7 @@ struct DirectionSessionTests {
         suiteName: String,
         urlSession: URLSession? = nil
     ) throws -> (AppEnvironment, UserDefaults) {
-        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         defaults.removePersistentDomain(forName: suiteName)
         let db = try DatabaseManager.inMemory()
         let session: URLSession

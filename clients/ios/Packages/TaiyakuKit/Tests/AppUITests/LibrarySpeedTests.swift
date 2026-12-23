@@ -63,9 +63,9 @@ struct LibrarySpeedTests {
         db: DatabaseManager,
         downloadManager: DownloadManager? = nil,
         session: URLSession? = nil
-    ) async -> (env: AppEnvironment, suiteName: String) {
+    ) async -> AppEnvironment {
         let suiteName = "taiyaku.speed.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryUserDefaults(suiteName: suiteName)
         let env = AppEnvironment(
             database: db,
             downloadManager: downloadManager,
@@ -73,7 +73,7 @@ struct LibrarySpeedTests {
             urlSession: session
         )
         await env.storedPathRewrite?.value
-        return (env, suiteName)
+        return env
     }
 
     private static func seedLibrary(
@@ -185,8 +185,7 @@ struct LibrarySpeedTests {
             let session = URLSession(configuration: config)
 
             let db = try DatabaseManager.inMemory()
-            let (env, suiteName) = await Self.makeEphemeralEnvironment(db: db, session: session)
-            defer { defaultsCleanup(suiteName) }
+            let env = await Self.makeEphemeralEnvironment(db: db, session: session)
 
             let source = Source(id: "tyk-sync", kind: .taiyaku, name: "Sync", baseURL: URL(string: "https://\(server.host)")!)
             let (seededSeries, seededVolumes, _) = try Self.seedLibrary(
@@ -289,8 +288,7 @@ struct LibrarySpeedTests {
         let session = URLSession(configuration: config)
 
         let db = try DatabaseManager.inMemory()
-        let (env, suiteName) = await Self.makeEphemeralEnvironment(db: db, session: session)
-        defer { defaultsCleanup(suiteName) }
+        let env = await Self.makeEphemeralEnvironment(db: db, session: session)
 
         let source = Source(id: "tyk-offmain", kind: .taiyaku, name: "OffMain", baseURL: URL(string: "https://\(host)")!)
         try env.catalogStore.upsertSources([source])
@@ -316,8 +314,7 @@ struct LibrarySpeedTests {
         // Case 1: source deleted while catalog write is waiting for dbQueue.
         do {
             let db = try DatabaseManager.inMemory()
-            let (env, suiteName) = await Self.makeEphemeralEnvironment(db: db)
-            defer { defaultsCleanup(suiteName) }
+            let env = await Self.makeEphemeralEnvironment(db: db)
 
             let source = Source(id: "tyk-del-mid", kind: .taiyaku, name: "DelMid", baseURL: URL(string: "https://del.local")!)
             try env.catalogStore.upsertSources([source])
@@ -363,8 +360,7 @@ struct LibrarySpeedTests {
         // Case 2: source edited mid-write causes SQLite transaction rollback.
         do {
             let db = try DatabaseManager.inMemory()
-            let (env, suiteName) = await Self.makeEphemeralEnvironment(db: db)
-            defer { defaultsCleanup(suiteName) }
+            let env = await Self.makeEphemeralEnvironment(db: db)
 
             let source = Source(id: "tyk-edit-mid", kind: .taiyaku, name: "EditMid", baseURL: URL(string: "https://old.local")!)
             try env.catalogStore.upsertSources([source])
@@ -439,8 +435,7 @@ struct LibrarySpeedTests {
         let session = URLSession(configuration: config)
 
         let db = try DatabaseManager.inMemory()
-        let (env, suiteName) = await Self.makeEphemeralEnvironment(db: db, session: session)
-        defer { defaultsCleanup(suiteName) }
+        let env = await Self.makeEphemeralEnvironment(db: db, session: session)
 
         let source = Source(id: "tyk-overlap", kind: .taiyaku, name: "Overlap", baseURL: URL(string: "https://\(host)")!)
         try env.catalogStore.upsertSources([source])
@@ -534,8 +529,7 @@ struct LibrarySpeedTests {
         let session = URLSession(configuration: config)
 
         let db = try DatabaseManager.inMemory()
-        let (env, suiteName) = await Self.makeEphemeralEnvironment(db: db, session: session)
-        defer { defaultsCleanup(suiteName) }
+        let env = await Self.makeEphemeralEnvironment(db: db, session: session)
 
         let source = Source(id: "tyk-pull", kind: .taiyaku, name: "PullServer", baseURL: URL(string: "https://\(host)")!)
         try env.catalogStore.upsertSources([source])
@@ -609,8 +603,7 @@ struct LibrarySpeedTests {
     func testStandaloneBooksBatchLoadFixedQueriesAndParity() async throws {
         func runLoad(bookCount: Int) async throws -> Int {
             let db = try DatabaseManager.inMemory()
-            let (env, suiteName) = await Self.makeEphemeralEnvironment(db: db)
-            defer { defaultsCleanup(suiteName) }
+            let env = await Self.makeEphemeralEnvironment(db: db)
 
             let source = Source(id: "tyk-books", kind: .taiyaku, name: "Books", baseURL: URL(string: "https://books.local")!)
             let (seededSeries, seededVolumes, books) = try Self.seedLibrary(
@@ -675,8 +668,7 @@ struct LibrarySpeedTests {
         // No handler is registered for the server's host, so a mark stays on the device, as it does offline.
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [AppUITestURLProtocol.self]
-        let (env, suiteName) = await Self.makeEphemeralEnvironment(db: db, session: URLSession(configuration: config))
-        defer { defaultsCleanup(suiteName) }
+        let env = await Self.makeEphemeralEnvironment(db: db, session: URLSession(configuration: config))
 
         let source = Source(id: "tyk-line", kind: .taiyaku, name: "Books", baseURL: URL(string: "https://line.local")!)
         try env.catalogStore.upsertSources([source])
@@ -750,8 +742,7 @@ struct LibrarySpeedTests {
     @MainActor
     func testReturningToLibraryWithNoDataChangeDoesZeroDatabaseWork() async throws {
         let db = try DatabaseManager.inMemory()
-        let (env, suiteName) = await Self.makeEphemeralEnvironment(db: db)
-        defer { defaultsCleanup(suiteName) }
+        let env = await Self.makeEphemeralEnvironment(db: db)
 
         let source = Source(id: "tyk-ret", kind: .taiyaku, name: "Return", baseURL: URL(string: "https://ret.local")!)
         _ = try Self.seedLibrary(in: env.catalogStore, source: source, seriesCount: 20, volumesPerSeries: 1, bookCount: 20)
@@ -787,8 +778,7 @@ struct LibrarySpeedTests {
     func testDownloadsMetadataLoadFixedQueries() async throws {
         func runDownloadLabelLoad(seriesCount: Int) async throws -> Int {
             let db = try DatabaseManager.inMemory()
-            let (env, suiteName) = await Self.makeEphemeralEnvironment(db: db)
-            defer { defaultsCleanup(suiteName) }
+            let env = await Self.makeEphemeralEnvironment(db: db)
 
             let source = Source(id: "tyk-dlm", kind: .taiyaku, name: "DLM", baseURL: URL(string: "https://dlm.local")!)
             let (_, volumes, _) = try Self.seedLibrary(
@@ -1015,8 +1005,7 @@ struct LibrarySpeedTests {
         var extraQueriesAfterInit = 0
         for _ in 0..<10 {
             let db = try DatabaseManager.inMemory()
-            let (env, suiteName) = await Self.makeEphemeralEnvironment(db: db)
-            defer { defaultsCleanup(suiteName) }
+            let env = await Self.makeEphemeralEnvironment(db: db)
             let trace = try Self.makeTraceCounter(for: db)
             await env.storedPathRewrite?.value
             extraQueriesAfterInit += trace.count()
@@ -1028,8 +1017,7 @@ struct LibrarySpeedTests {
     @MainActor
     func testCancelledOrSupersededDownloadMetadataLoadDoesNotOverwrite() async throws {
         let db = try DatabaseManager.inMemory()
-        let (env, suiteName) = await Self.makeEphemeralEnvironment(db: db)
-        defer { defaultsCleanup(suiteName) }
+        let env = await Self.makeEphemeralEnvironment(db: db)
         await env.storedPathRewrite?.value
 
         let source = Source(id: "tyk-dl-race", kind: .taiyaku, name: "DLRace", baseURL: URL(string: "https://dlrace.local")!)
@@ -1106,10 +1094,6 @@ struct LibrarySpeedTests {
 
     private static func waitSynchronously(_ semaphore: DispatchSemaphore, timeout: DispatchTime) {
         _ = semaphore.wait(timeout: timeout)
-    }
-
-    private func defaultsCleanup(_ suiteName: String) {
-        UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
     }
 }
 
