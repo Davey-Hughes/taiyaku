@@ -1240,6 +1240,9 @@ public struct AuthenticatedCoverImage: View {
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .strokeBorder(TaiyakuTheme.coverBorder, lineWidth: 0.75)
         }
+        // Clipping cuts what is drawn, not what takes taps. Without a shape of its own, a cover would take those meant
+        // for the tiles around it when its image is wider or taller than 2:3, or its placeholder's text is too large.
+        .contentShape(Rectangle())
     }
 
     private func displayedImage(sizedKey: String?, legacyKey: String?, fallbackKey: String?) -> UIImage? {

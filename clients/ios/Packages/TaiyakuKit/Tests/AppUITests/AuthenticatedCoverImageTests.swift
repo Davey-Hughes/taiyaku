@@ -112,6 +112,43 @@ struct AuthenticatedCoverImageTests {
         #expect(cache.image(forKey: sizedKey) != nil)
     }
 
+    @Test(
+        "A button with a cover in it reaches no further than the cover, whatever shape the image is",
+        arguments: [
+            CGSize(width: 300, height: 200),
+            CGSize(width: 200, height: 300),
+            CGSize(width: 100, height: 300),
+        ]
+    )
+    func coversTakeTapsInsideTheirFrameOnly(imageSize: CGSize) throws {
+        let stage = try Stage()
+        let art = stage.cover("art", size: imageSize, color: .blue)
+        let button = try buttonAround(AuthenticatedCoverImage(url: art, title: "Tale"), width: 120, on: stage)
+        // The placeholder says the title, and would be as large as the cover it stands for.
+        #expect(!button.label.contains("Tale"))
+        #expect(abs(button.frame.width - 120) < 1 && abs(button.frame.height - 180) < 1, "\(button.frame)")
+    }
+
+    @Test(
+        "A button with a cover's placeholder in it reaches no further than the cover, however large the text",
+        arguments: [32, 40, 54, 112], [DynamicTypeSize.large, .accessibility5]
+    )
+    func placeholdersTakeTapsInsideTheirFrameOnly(width: CGFloat, textSize: DynamicTypeSize) throws {
+        let placeholder = AuthenticatedCoverImage(url: nil, title: "A Tale of Some Length", author: "Alice")
+            .environment(\.dynamicTypeSize, textSize)
+        let button = try buttonAround(placeholder, width: width, on: Stage())
+        #expect(button.label.contains("A Tale of Some Length"))
+        #expect(abs(button.frame.width - width) < 1 && abs(button.frame.height - width * 1.5) < 1, "\(button.frame)")
+    }
+
+    /// A package's tests have no app to send touches through, and `UIWindow.hitTest` does not see how far a SwiftUI
+    /// button reaches. The button's accessibility frame does: it spans all that takes its taps.
+    private func buttonAround(_ cover: some View, width: CGFloat, on stage: Stage) throws -> Stage.Element {
+        let elements = try stage.elements(in: Button {} label: { cover.frame(width: width) }.buttonStyle(.plain))
+        try #require(elements.count == 1)
+        return elements[0]
+    }
+
     private func renderCover(url: URL?, cache: CoverImageCache, title: String, author: String?, width: CGFloat) throws -> Data {
         let cover = AuthenticatedCoverImage(url: url, title: title, author: author, cache: cache)
             .frame(width: width, height: width * 1.5)
