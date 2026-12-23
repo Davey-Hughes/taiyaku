@@ -277,6 +277,15 @@ main actor. A suite's `.timeLimit`, a stub's held answer and the app's own
 they can run out before the test gets its turn, and the test fails with nothing
 wrong in the code.
 
+The app build runs twice into one derived data directory, and the step fails
+unless the second app's `Info.plist` holds `TAIYAKU_COMMIT` under
+`TaiyakuGitCommit`, the key Settings → About reads. Xcode writes that file and
+`clients/ios/scripts/inject-build-info.sh` then adds the commit to it. Only the
+`inputFiles` entry on that script's phase in `clients/ios/project.yml` holds the
+two to that order. Tried without it, every build from empty still came out right,
+and every rebuild ran the script first, after which Xcode wrote the file without
+the commit.
+
 ## The local mirror, and the one thing it cannot mirror
 
 `scripts/check-all.sh` reproduces the five gate jobs above, in the same order with
