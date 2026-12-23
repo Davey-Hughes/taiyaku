@@ -774,7 +774,7 @@ describe.each([1280, 390])('the scroll keeper at %i px', (width) => {
     const [landed, wanted] = await withoutAct(async () => {
       const landed = []
       const wanted = []
-      for (let round = 0; round < 8; round++) {
+      for (let round = 0; round < 3; round++) {
         const y = Math.round(top - 300 + round * 7)
         scroller.scrollTop = y
         await idle()

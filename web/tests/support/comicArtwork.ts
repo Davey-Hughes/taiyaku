@@ -1,6 +1,13 @@
 import { onTestFinished } from 'vitest'
 import { cdp } from 'vitest/browser'
 
+/**
+ * The limit for a wait on this artwork. Each image is answered from the test's
+ * own page through the test runner, there and back, which can outlast the 1 s
+ * that `expect.poll` allows by default.
+ */
+export const ARTWORK_WITHIN = { timeout: 10_000 }
+
 /** Serve distinct artwork at real page URLs, including URLs used by decode probes. */
 export async function serveComicArtwork(
   status: (page: number) => number | Promise<number> = () => 200,

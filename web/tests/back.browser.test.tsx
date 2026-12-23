@@ -1926,7 +1926,7 @@ describe('The history under the comic reader (O431)', () => {
         await idle()
       }
     })
-  })
+  }, 30_000)
 
   /**
    * In Firefox, opened from the Continue row by a click: the history stays as
@@ -2038,7 +2038,7 @@ describe('The history under the comic reader (O431)', () => {
         ])
       })
     }
-  })
+  }, 30_000)
 
   /**
    * Opened from the Continue row, a page turned, and the bar's link to the
@@ -2100,7 +2100,7 @@ describe('The history under the comic reader (O431)', () => {
         await idle()
       }
     })
-  })
+  }, 30_000)
 })
 
 /**
@@ -2317,7 +2317,7 @@ describe('The reader’s way back with no series known, after a reload, from the
         ).toEqual(['/', 0])
       }
     })
-  })
+  }, 30_000)
 
   /**
    * From the Continue row, the series page put under the reader, then a
@@ -2370,7 +2370,7 @@ describe('The reader’s way back with no series known, after a reload, from the
         ).toEqual(['/', 0])
       })
     }
-  })
+  }, 30_000)
 
   /**
    * In Firefox, from the Continue row, reloaded before the work's first

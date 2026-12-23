@@ -45460,3 +45460,45 @@ its own.
 
 This does not help a job that runs out of its 25 minutes, as at least three did
 in those three days (runs 6680, 6796 and 6819, whose logs say so).
+
+## Three more browser tests that failed now and then (2026-12-22)
+
+Three tests left over from "Browser tests that failed now and then (O225,
+2026-12-22)" had causes in the tests, not in the app.
+
+- **`restyle`** counted other test files' work. It reads Chromium's trace for the
+  most elements one style update restyled, and the trace covers every page the
+  browser has open, where Vitest runs other test files. In the failed runs whose
+  logs are kept, the count was between 625 and 1,683 against a limit of about
+  600, on any of the three writes the test makes. Beside a page that restyled
+  2,000 elements over and over, the old test failed in two runs of two, with
+  2,011 counted. The test now counts only the updates in its own page's frames,
+  and passed in two of two. With one of the costly `:has()` rules from "The seven
+  replacements" put back it still failed, at 60,021.
+- **`routeStability`, "slow path (>200 ms) waits cleanly and settles" on `/`**,
+  asks the test runner which covers the browser has requested, and gave up
+  after 1 s without one answer. Vitest's message says which: "function didn't
+  resolve in time" is no answer, and a count that stayed at 0 reads "expected 0
+  to be greater than 0". Why the answer took that long in the failed run is not
+  known. With each answer held 1.1 s, 12 tests failed in `routeStability`,
+  `document` and `Proposals`, the three files that waited on this answer with a
+  1 s limit. They now wait up to 10 s (`ASKED_WITHIN`), and all 68 tests of the
+  three files pass with the answers held. Run the whole file: with
+  `-t "slow path"` alone, `/proposals`, `/account` and sometimes `/about` fail,
+  as its first tests load the chunks they need. `positionSaves` and `comicEnd.scrollbars` waited 1 s
+  for artwork the test answers through the same runner, and now wait 10 s too
+  (`ARTWORK_WITHIN`): with it held 1.1 s, four of their 17 tests failed before
+  and none does now.
+- **`scrollKeeper`, "lands Back to the Library view at its scroll round after
+  round"**, took about 13 s by its own waits, against the 15 s Vitest gives a
+  browser test. With the scroll saved from a passive effect again, the defect it
+  is there for, every round failed: 48 of 48, over 8 rounds, two widths and three
+  runs. It now makes 3 rounds and takes about 5.5 s, and still fails on that
+  defect at both widths.
+
+`back` is as close to that 15 s: its longest test took 13.7 s in one green run
+and 11.7 s in another, and was stopped at the limit in a third run. Its five
+tests that take over 10 s now have 30 s each. No other test's limit changed.
+`bookLookup` and `bookPlace` each had a test stopped at it, both in one run on
+2026-12-20, but those take about 2 s, so a longer limit would only hide what
+held them up. That was not looked into.

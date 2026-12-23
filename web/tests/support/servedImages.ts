@@ -15,6 +15,13 @@ declare module 'vitest/browser' {
   }
 }
 
+/**
+ * The limit for a wait on `asked`. Each answer is a trip through the test
+ * runner, which can outlast the 1 s that `expect.poll` and `vi.waitFor` allow
+ * by default.
+ */
+export const ASKED_WITHIN = { timeout: 10_000 }
+
 export const servedImages = {
   /** `run`'s images answered from now on, the bytes of those `held` kept back. */
   serve: (run: string, held: number[]) =>

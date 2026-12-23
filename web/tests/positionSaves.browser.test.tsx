@@ -18,7 +18,7 @@ import { GateContext, type Gated } from '../src/gate'
 import '../src/index.css'
 import type { SeriesDetail, WorkDetail } from '../src/library'
 import { deferred } from './support/async'
-import { serveComicArtwork } from './support/comicArtwork'
+import { ARTWORK_WITHIN, serveComicArtwork } from './support/comicArtwork'
 import { fakeResolver, whole } from './support/fixtures'
 import { mount, unmount } from './support/mount'
 
@@ -361,6 +361,7 @@ describe('comic checked position saves', () => {
           document.querySelector<HTMLImageElement>(
             '.page-area img[src*="/en/pages/5?"]',
           )?.naturalWidth ?? 0,
+        ARTWORK_WITHIN,
       )
       .toBeGreaterThan(0)
     await new Promise((r) => setTimeout(r, 600))
@@ -455,8 +456,12 @@ describe('comic checked position saves', () => {
       for (const img of area.querySelectorAll('img')) img.loading = 'eager'
     })
     await expect
-      .poll(() =>
-        [...area.querySelectorAll('img')].every((img) => img.naturalWidth > 0),
+      .poll(
+        () =>
+          [...area.querySelectorAll('img')].every(
+            (img) => img.naturalWidth > 0,
+          ),
+        ARTWORK_WITHIN,
       )
       .toBe(true)
 
@@ -663,8 +668,12 @@ describe('comic checked position saves', () => {
       for (const img of area.querySelectorAll('img')) img.loading = 'eager'
     })
     await expect
-      .poll(() =>
-        [...area.querySelectorAll('img')].every((img) => img.naturalWidth > 0),
+      .poll(
+        () =>
+          [...area.querySelectorAll('img')].every(
+            (img) => img.naturalWidth > 0,
+          ),
+        ARTWORK_WITHIN,
       )
       .toBe(true)
 

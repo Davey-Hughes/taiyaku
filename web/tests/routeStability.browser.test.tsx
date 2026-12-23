@@ -55,7 +55,7 @@ import { withoutAct } from './support/act'
 import { deferred } from './support/async'
 import { frames } from './support/motion'
 import { serveFeed } from './support/scanFeed'
-import { servedImages } from './support/servedImages'
+import { ASKED_WITHIN, servedImages } from './support/servedImages'
 import {
   expectNoIntermediate,
   expectNoLayoutShift,
@@ -1209,7 +1209,10 @@ describe('first visit stability across all 12 top-level shell routes', () => {
           ]
           expect(imgs.length).toBeGreaterThan(0)
           await expect
-            .poll(async () => (await servedImages.asked(held.imageRun!)).length)
+            .poll(
+              async () => (await servedImages.asked(held.imageRun!)).length,
+              ASKED_WITHIN,
+            )
             .toBeGreaterThan(0)
           await Promise.all(
             held.imageIds.map((id) => servedImages.release(held.imageRun!, id)),
@@ -1327,7 +1330,10 @@ describe('first visit stability across all 12 top-level shell routes', () => {
         ]
         expect(imgs.length).toBeGreaterThan(0)
         await expect
-          .poll(async () => (await servedImages.asked(held.imageRun!)).length)
+          .poll(
+            async () => (await servedImages.asked(held.imageRun!)).length,
+            ASKED_WITHIN,
+          )
           .toBeGreaterThan(0)
         await Promise.all(
           held.imageIds.map((id) => servedImages.release(held.imageRun!, id)),
