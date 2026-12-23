@@ -29,6 +29,20 @@ export async function touchDown(x: number, y: number, at?: number) {
   })
 }
 
+/** How long after a lift Chromium can still set the hover back, and to spare. */
+const TAP_SETTLES = 200
+let lifted = -Infinity
+
+/**
+ * Waits until the last tap, if one was just made, can no longer move the
+ * hover. Chromium keeps what a short tap pressed looking pressed for 150 ms,
+ * and then sets the hover to that element, even one gone from the page: a
+ * mouse moved in between hovers nothing from then on, until it moves again.
+ */
+export async function tapSettled() {
+  while (performance.now() - lifted < TAP_SETTLES) await nextFrame()
+}
+
 /** The lift of `tapAt`. */
 export async function touchUp(at?: number) {
   await withoutAct(async () => {
@@ -37,6 +51,7 @@ export async function touchUp(at?: number) {
       touchPoints: [],
       ...(at === undefined ? {} : { timestamp: at }),
     })
+    lifted = performance.now()
     await nextFrame()
   })
 }

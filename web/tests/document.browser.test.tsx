@@ -9,6 +9,7 @@ import { deferred, flush, land, settleUntil } from './support/async'
 import { clipboardContext } from './support/clipboard'
 import { inProgress, seriesCard } from './support/continueRow'
 import { BROWSE_KEY, homePage } from './support/homePage'
+import { intercept } from './support/intercept'
 import { waitingLibrary, waitingLibraryScan } from './support/libraries'
 import { ASKED_WITHIN, servedImages } from './support/servedImages'
 import { expectNoLayoutShift, whileSettling } from './support/steady'
@@ -541,15 +542,12 @@ it('recovers a failed cover and keeps a loaded one-pixel cover on hydration', as
           }
         : { responseCode: 404 }),
     })
-  await session.send('Fetch.disable')
-  session.on('Fetch.requestPaused', answerCover)
-  onTestFinished(async () => {
-    session.off('Fetch.requestPaused', answerCover)
-    await session.send('Fetch.disable')
-  })
-  await session.send('Fetch.enable', {
-    patterns: [missing, pixel].map((path) => ({ urlPattern: `*${path}*` })),
-  })
+  onTestFinished(
+    await intercept(
+      [missing, pixel].map((path) => `*${path}*`),
+      answerCover,
+    ),
+  )
 
   const seed = {
     ...start,

@@ -1,5 +1,6 @@
 import { onTestFinished } from 'vitest'
 import { cdp } from 'vitest/browser'
+import { intercept } from './intercept'
 import { sceneGray, type Scene, type ScenePage } from './pageScenes'
 
 /**
@@ -111,17 +112,12 @@ export async function serveScenes(
     const answering = answer(event).finally(() => inFlight.delete(answering))
     inFlight.add(answering)
   }
-  await session.send('Fetch.disable')
-  session.on('Fetch.requestPaused', paused)
-  await session.send('Fetch.enable', {
-    patterns: [{ urlPattern: '*/api/works/*/pages/*' }],
-  })
-  onTestFinished(async () => {
-    session.off('Fetch.requestPaused', paused)
+  onTestFinished(
     // An answer still being made is sent first: once Fetch is off, fulfilling
     // its request fails, and fails the run with every test passed.
-    await Promise.allSettled(inFlight)
-    await session.send('Fetch.disable')
-  })
+    await intercept(['*/api/works/*/pages/*'], paused, () =>
+      Promise.allSettled(inFlight),
+    ),
+  )
   return asked
 }

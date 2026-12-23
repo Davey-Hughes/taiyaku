@@ -1,5 +1,6 @@
 import { onTestFinished } from 'vitest'
 import { cdp } from 'vitest/browser'
+import { intercept } from './intercept'
 
 /**
  * The limit for a wait on this artwork. Each image is answered from the test's
@@ -38,13 +39,5 @@ export async function serveComicArtwork(
       })
       .catch(() => {})
   }
-  await session.send('Fetch.disable')
-  session.on('Fetch.requestPaused', answer)
-  await session.send('Fetch.enable', {
-    patterns: [{ urlPattern: '*/api/works/*/pages/*' }],
-  })
-  onTestFinished(async () => {
-    session.off('Fetch.requestPaused', answer)
-    await session.send('Fetch.disable')
-  })
+  onTestFinished(await intercept(['*/api/works/*/pages/*'], answer))
 }

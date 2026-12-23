@@ -2,6 +2,7 @@
 // outside `act`, as the app meets its inputs.
 import { withoutAct } from './act'
 import { mouse } from './mouse'
+import { tapSettled } from './touch'
 
 export { withoutAct }
 
@@ -36,10 +37,11 @@ export async function until(what: string, holds: () => boolean) {
   }
 }
 
-/** The real mouse to the middle of `el`. */
-export function pointAt(el: Element) {
+/** The real mouse to the middle of `el`, once a tap just made has settled. */
+export async function pointAt(el: Element) {
+  await tapSettled()
   const box = el.getBoundingClientRect()
-  return mouse.moveTo(box.left + box.width / 2, box.top + box.height / 2)
+  await mouse.moveTo(box.left + box.width / 2, box.top + box.height / 2)
 }
 
 /** A real press and release of the mouse's button at the middle of `el`. */

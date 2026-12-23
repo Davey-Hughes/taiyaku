@@ -12,6 +12,7 @@ import {
   topOf,
 } from '../src/bookPages'
 import '../src/index.css'
+import { intercept } from './support/intercept'
 import { mouse } from './support/mouse'
 import { mount, rerender } from './support/mount'
 
@@ -177,12 +178,7 @@ async function holdTallFigure() {
   const paused = (event: { requestId: string }) => {
     requestId = event.requestId
   }
-  // Initialize the CDP handler before the fire-and-forget listener RPC.
-  await session.send('Fetch.disable')
-  session.on('Fetch.requestPaused', paused)
-  await session.send('Fetch.enable', {
-    patterns: [{ urlPattern: '*/held-book-figure.svg?*' }],
-  })
+  const dispose = await intercept(['*/held-book-figure.svg?*'], paused)
   return {
     /** Whether the browser has asked for the figure, and been held. */
     asked: () => requestId !== undefined,
@@ -199,10 +195,7 @@ async function holdTallFigure() {
         })
       })
     },
-    async dispose() {
-      await session.send('Fetch.disable')
-      session.off('Fetch.requestPaused', paused)
-    },
+    dispose,
   }
 }
 

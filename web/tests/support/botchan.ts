@@ -109,9 +109,22 @@ function sentences(text: string): [number, number][] {
   return found
 }
 
-/** *Botchan* as a one-edition Japanese book, with a cover set before its first block where `cover` asks. */
-export function botchan({ cover = false }: { cover?: boolean } = {}): Book {
-  const blocks = CHAPTERS.flatMap(({ heading, paragraphs }) => [
+/**
+ * *Botchan* as a one-edition Japanese book, with a cover set before its first
+ * block where `cover` asks, and its long chapter 一 left out where `short`
+ * does, for a case set so large that the whole text runs to sixty spreads.
+ */
+export function botchan({
+  cover = false,
+  short = false,
+}: {
+  cover?: boolean
+  short?: boolean
+} = {}): Book {
+  const chapters = short
+    ? CHAPTERS.filter(({ heading }) => heading !== '一')
+    : CHAPTERS
+  const blocks = chapters.flatMap(({ heading, paragraphs }) => [
     block(heading, true),
     ...paragraphs.map((paragraph) => block(paragraph, false)),
   ])

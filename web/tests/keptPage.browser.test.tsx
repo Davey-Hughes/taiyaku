@@ -11,6 +11,7 @@ import { AppRoutes } from '../src/Routes'
 import { scroller } from '../src/scrollKeeper'
 import { ABOUT } from './support/about'
 import { withoutAct } from './support/act'
+import { intercept } from './support/intercept'
 import { mount, rerender } from './support/mount'
 import { landRouteChunks } from './support/routeChunks'
 import { topLevel } from './support/arrangement'
@@ -121,21 +122,10 @@ async function serveCovers() {
         responseHeaders: [{ name: 'Content-Type', value: 'image/png' }],
         body: PNG,
       })
-      // A request paused as the test ends is answered after `Fetch.disable`,
-      // which refuses it: unheard, that refusal fails the whole run.
+      // Chromium refuses the answer to a request the page has dropped:
+      // unheard, that refusal fails the whole run.
       .catch(() => {})
-  onTestFinished(async () => {
-    await session.send('Fetch.disable')
-    session.off('Fetch.requestPaused', answer)
-  })
-  // The first `send` sets up the server's CDP session for this frame: an
-  // `on`, which is not awaited, sent beside it can be given a session of its
-  // own, which `Fetch.enable` never reaches, and no cover would load.
-  await session.send('Fetch.disable')
-  session.on('Fetch.requestPaused', answer)
-  await session.send('Fetch.enable', {
-    patterns: [{ urlPattern: `*${SERVED}*` }],
-  })
+  onTestFinished(await intercept([`*${SERVED}*`], answer))
 }
 
 const volume = (n: number): library.WorkCard => ({

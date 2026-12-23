@@ -1662,6 +1662,9 @@ describe('an image loading after a vertical text is drawn, scrolled', () => {
     )
     const text = textOf(host)
     expect(text.dataset.vertical).toBe('true')
+    // A face that lands later can set the text at another length, and the
+    // reader then goes back to its place from before the scroll.
+    await fontsLanded()
     await act(async () => {
       text.scrollBy({ left: -120 })
     })

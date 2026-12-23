@@ -10,6 +10,7 @@ import '../src/index.css'
 import type { SeriesDetail, WorkDetail } from '../src/library'
 import { AppRoutes } from '../src/Routes'
 import { deferred, settleUntil } from './support/async'
+import { intercept } from './support/intercept'
 import { mouse } from './support/mouse'
 import { mount } from './support/mount'
 import { landRouteChunks } from './support/routeChunks'
@@ -323,13 +324,7 @@ async function artwork(
       .catch(() => {})
     answered.resolve()
   }
-  await session.send('Fetch.disable')
-  session.on('Fetch.requestPaused', respond)
-  await session.send('Fetch.enable', { patterns: [{ urlPattern: pattern }] })
-  onTestFinished(async () => {
-    session.off('Fetch.requestPaused', respond)
-    await session.send('Fetch.disable')
-  })
+  onTestFinished(await intercept([pattern], respond))
   return { answered: answered.promise }
 }
 

@@ -45798,3 +45798,56 @@ With the change, on the same iPad on 2026-12-23:
   next looked at, about every 25 seconds.
 - 1.2 gives the page count of every book, 2.0 gave it for 1,088. 1.2 gives no
   volume number, and the app found one in the title of only 346 books.
+
+## A request lost as a test ends, and other browser tests (2026-12-23)
+
+Five more browser tests failed now and then in gates of branches that had not
+touched them. All five are fixed in the tests. The figures are from this
+desktop at a load of 31 to 85; a fresh page is a copy of the test file run with
+`-t`, since a face, an image or a stored setting is met once per page.
+
+- **`volumeBoundary`, "opens the comic in a mixed neighbor with saved edition
+  translated"**, waited 4 s for an image that never came. Chromium loses a
+  request it is still pausing when `Fetch.disable` arrives: the request is
+  neither handed to the test nor sent, and a later image of its address in that
+  page waits on it for ever. In a script of Playwright alone, with one image
+  asked for just before each `Fetch.disable`, five runs lost 44 to 85 requests
+  of 4,000 each (Chromium 151). The case before it asks for that same image just
+  as it ends. The eight places that intercepted requests over the DevTools
+  session now end through `support/intercept.ts`: it takes no request but one
+  more of its own, and once that one is held, so is every request before it. The
+  script then lost none of 16,000. The old ending failed with the gate's own
+  error on 1 fresh page of 150, the new one on none of 150.
+
+  Tests that answer through Playwright's `page.route`
+  (`web/browserCommands.ts`) still end with `page.unroute`, which sends
+  `Fetch.disable` once no route is left: in the script that lost 119 and 95
+  requests of 4,000. In both runs a later image of a lost address did load, and
+  no failure has been traced to it, so those are unchanged.
+- **`CoverSelect`, "Series can enter empty by touch and exits on the final
+  tap"**, moved the mouse over a tile and found it not hovered. Chromium keeps
+  what a short tap pressed looking pressed for 150 ms, then sets the hover to
+  that element, even one gone from the page, and the case before ends on a tap.
+  A mouse moved 0 or 60 ms after a tap had lost its hover 300 ms later in 40
+  tries of 40, and moved 200 or 300 ms after it in none of 40. `pointAt` now
+  waits until a tap just made has settled (`tapSettled`). 4 fresh pages of 100
+  failed before, none of 100 after.
+- **`bookPages`, "an image loading after a vertical text is drawn, scrolled"**,
+  scrolled before the book's face had landed. A face that lands between a scroll
+  and its event makes the reader put the text back where it was, and one that
+  lands later moves the text the test has just measured. The test now waits for
+  the fonts. With the CPU slowed six times, 47 fresh pages of 140 failed without
+  the wait and none of 140 with it. That the reader undoes such a scroll is a
+  defect in the app, O976, not changed here.
+- **`bookVertical`, "turned in lines, as Firefox sends it"**, drew a paged book
+  where it expected a scrolled one. Vitest runs a page's files one after another
+  in one browser context, so each finds what the ones before it stored; the
+  readers save their settings as they open, and which files share a page changes
+  from run to run. In one whole run two files left a paged layout behind. With
+  one stored by hand, the test fails by the 86.390625 px it failed by in gates.
+  `browser-setup.ts` now empties the storage as each file starts.
+- **`bookVerticalTwoPages`, "lays every line of every spread…" at 40 px text**,
+  ran past 15 s in WebKit. It walked all of the test's text, 61 spreads there,
+  and each turn waits three frames, so frames four times slower than usual are
+  enough. It now leaves out the longest chapter, and the lines of a spread are
+  measured once, not three times: 2.2 and 2.7 s, against 6.2 to 10.2 s before.

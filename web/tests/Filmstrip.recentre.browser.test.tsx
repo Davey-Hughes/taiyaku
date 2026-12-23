@@ -7,6 +7,7 @@ import '../src/index.css'
 import { Filmstrip, type FilmstripProps } from '../src/Filmstrip'
 import type { Group } from '../src/pairing'
 import type { Position } from '../src/resolver'
+import { intercept } from './support/intercept'
 import { mount, rerender } from './support/mount'
 
 /**
@@ -49,15 +50,9 @@ async function serveWideThumb(work = WORK) {
         body: WIDE_PNG,
       })
       .catch(() => {})
-  onTestFinished(async () => {
-    await session.send('Fetch.disable')
-    session.off('Fetch.requestPaused', answer)
-  })
-  await session.send('Fetch.disable')
-  session.on('Fetch.requestPaused', answer)
-  await session.send('Fetch.enable', {
-    patterns: [{ urlPattern: `*/api/works/${work}/e/pages/${WIDE}/thumb*` }],
-  })
+  onTestFinished(
+    await intercept([`*/api/works/${work}/e/pages/${WIDE}/thumb*`], answer),
+  )
 }
 
 function props(overrides: Partial<FilmstripProps> = {}): FilmstripProps {
