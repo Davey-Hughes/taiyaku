@@ -18,7 +18,8 @@ struct OPDSRefreshRecord: Codable, Equatable {
         let reason: String
     }
 
-    /// When the last refresh began, or `nil` when it did not reach the catalog.
+    /// When the last refresh began, or when the app was last back if it left during that refresh. It is `nil` when the
+    /// refresh did not reach the catalog.
     private(set) var crawledAt: Date?
     /// How long after it the next one can run by itself.
     private(set) var wait: TimeInterval = 0
@@ -68,8 +69,10 @@ struct OPDSRefreshRecord: Codable, Equatable {
 
     /// `wasAskedFor` is for a person who is waiting for the answer, and hears it again.
     mutating func note(_ index: OPDSLibraryIndex, startedAt date: Date, wasAskedFor: Bool) {
+        // The short wait is not for lists that were only read late. A server that is late every time would be read in
+        // full every half hour.
         waitAfterCrawl(of: index.feedCount, startedAt: date, hadFailures: index.gaps.failedFeeds > 0)
-        if index.isComplete {
+        if index.gaps.hidesNothing {
             problem = nil
             closed = []
         } else {

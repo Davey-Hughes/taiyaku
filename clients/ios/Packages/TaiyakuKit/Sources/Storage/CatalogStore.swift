@@ -1920,6 +1920,17 @@ public struct CatalogStore: Sendable {
         return String(decoding: data, as: UTF8.self)
     }
 
+    /// Whether a source has any series, those with only EPUBs included.
+    public func hasSeries(sourceID: String) throws -> Bool {
+        try database.dbQueue.read { db in
+            try Bool.fetchOne(
+                db,
+                sql: "SELECT EXISTS (SELECT 1 FROM series WHERE sourceID = ?)",
+                arguments: [sourceID]
+            ) ?? false
+        }
+    }
+
     /// Fetches series optionally filtered by `sourceID`, `taiyakuLibraryID`, `opdsLibraryID`,
     /// EPUB visibility, and `statusFilter`, ordered deterministically by `sortOrder`.
     public func fetchSeries(

@@ -1538,6 +1538,8 @@ struct OPDSClientTests {
         var next: String?
         var groups = "[]"
         var status = 200
+        /// The address that this one redirects to. The rest is then that of the feed there.
+        var redirect: String?
 
         var json: String {
             let publications = books.map { id in
@@ -1563,20 +1565,8 @@ struct OPDSClientTests {
         maxDepth: Int = 8,
         maxPagesPerFeed: Int = 2_000
     ) async throws -> (index: OPDSLibraryIndex, requestCount: Int) {
-        let requestCount = LockedBox(0)
-        let (session, host, cleanup) = makeMockSession { request in
-            requestCount.modify { $0 += 1 }
-            let url = try #require(request.url)
-            let feed = feeds[url.path + (url.query.map { "?\($0)" } ?? "")] ?? StubFeed(status: 404)
-            let headers = ["Content-Type": "application/opds+json"]
-            let response = HTTPURLResponse(url: url, statusCode: feed.status, httpVersion: nil, headerFields: headers)!
-            return (response, Data(feed.json.utf8))
-        }
-        defer { cleanup() }
-        let adapter = OPDSAdapter(session: session, maxDepth: maxDepth, maxPagesPerFeed: maxPagesPerFeed)
-        let root = URL(string: "https://\(host)/opds")!
-        let index = try await adapter.buildLibraryIndex(rootURL: root, sourceID: "s", authHeader: nil)
-        return (index, requestCount.get())
+        let (index, requests) = try await crawl(feeds, maxDepth: maxDepth, maxPagesPerFeed: maxPagesPerFeed) { _, _ in nil }
+        return (index, requests.values.map(\.tries).reduce(0, +))
     }
 
     @Test func testCrawlCountsFeedsThatFail() async throws {
@@ -1802,6 +1792,30 @@ struct OPDSClientTests {
         #expect(ContinuousClock.now - started < .seconds(15))
     }
 
+    @Test func testCancellationEndsThePauseBeforeAnotherTry() async throws {
+        let requests = LockedBox(0)
+        let (isAsked, asked) = AsyncStream<Void>.makeStream()
+        let (session, host, cleanup) = makeMockSession { _ in
+            requests.modify { $0 += 1 }
+            asked.yield()
+            throw URLError(.timedOut)
+        }
+        defer { cleanup() }
+        let crawl = Task {
+            try await OPDSAdapter(session: session, patience: .standard).buildLibraryIndex(
+                rootURL: URL(string: "https://\(host)/opds")!, sourceID: "s", authHeader: nil
+            )
+        }
+        for await _ in isAsked { break }
+        // Time for the failure to reach the crawl, which then pauses for two seconds.
+        try await Task.sleep(for: .milliseconds(300))
+        let cancelled = ContinuousClock.now
+        crawl.cancel()
+        await #expect(throws: CancellationError.self) { try await crawl.value }
+        #expect(ContinuousClock.now - cancelled < .seconds(1))
+        #expect(requests.get() == 1)
+    }
+
     @Test func testCrawlAsksABusyServerOnceMoreAtMost() async throws {
         let attempts = LockedBox<[String: Int]>([:])
         let (session, host, cleanup) = makeMockSession { request in
@@ -1924,6 +1938,36 @@ struct OPDSClientTests {
         for error in [URLError(.httpTooManyRedirects), OPDSError.unauthorized, OPDSError.httpStatus(503, "")] as [any Error] {
             #expect(!OPDSCrawlGaps.isLostConnection(error))
         }
+        func caused(by error: any Error) -> NSError {
+            NSError(domain: "kCFErrorDomainCFNetwork", code: 1, userInfo: [NSUnderlyingErrorKey: error])
+        }
+        for code in [POSIXError.Code.ECONNABORTED, .ECONNRESET, .ENOTCONN, .ETIMEDOUT] {
+            for error in [POSIXError(code), caused(by: POSIXError(code)), caused(by: caused(by: POSIXError(code)))] as [any Error] {
+                #expect(OPDSCrawlGaps.isLostConnection(error))
+                #expect(OPDSCrawlGaps.isLostConnection(error, isLinkedServer: true))
+            }
+            // What the system says of the request decides, and not the cause.
+            let isGone = URLError(.cannotConnectToHost, userInfo: [NSUnderlyingErrorKey: POSIXError(code)])
+            #expect(OPDSCrawlGaps.isLostConnection(isGone))
+            #expect(!OPDSCrawlGaps.isLostConnection(isGone, isLinkedServer: true))
+        }
+        let sameNumber = NSError(domain: NSCocoaErrorDomain, code: Int(POSIXError.Code.ECONNABORTED.rawValue))
+        for error in [POSIXError(.ENOENT), caused(by: POSIXError(.ENOENT)), sameNumber] as [any Error] {
+            #expect(!OPDSCrawlGaps.isLostConnection(error))
+        }
+    }
+
+    /// The system can tell a connection that it dropped as the error of a socket.
+    @Test func testADroppedSocketCountsAsNoAnswer() async throws {
+        let (once, requests) = try await crawl(Self.catalog(ofSeries: 2)) { path, requests in
+            path == "/s/1" && requests[path]!.tries == 1 ? .droppedSocket : nil
+        }
+        #expect(once.isComplete)
+        #expect(requests["/s/1"]?.tries == 2)
+
+        let (silent, asked) = try await crawl(Self.catalog(ofSeries: 40)) { path, _ in path == "/opds" ? nil : .droppedSocket }
+        #expect(silent.gaps.failedFeeds == 40)
+        #expect(asked.count <= 1 + 17)
     }
 
     @Test(arguments: [
@@ -1998,8 +2042,12 @@ struct OPDSClientTests {
         let attempts = LockedBox<[String: Int]>([:])
         let (session, host, cleanup) = makeMockSession { request in
             let url = try #require(request.url)
-            attempts.modify { $0[url.path, default: 0] += 1 }
-            if url.path == "/lost" || attempts.get()[url.path] == 1 {
+            var attempt = 0
+            attempts.modify {
+                $0[url.path, default: 0] += 1
+                attempt = $0[url.path, default: 0]
+            }
+            if url.path == "/lost" || attempt < (url.path == "/opds" ? 3 : 2) {
                 throw URLError(.networkConnectionLost)
             }
             let feed = url.path == "/opds"
@@ -2010,12 +2058,1273 @@ struct OPDSClientTests {
             return (response, Data(feed.json.utf8))
         }
         defer { cleanup() }
-        let index = try await OPDSAdapter(session: session).buildLibraryIndex(
+        let index = try await OPDSAdapter(session: session, patience: .withoutPauses).buildLibraryIndex(
             rootURL: URL(string: "https://\(host)/opds")!, sourceID: "s", authHeader: nil
         )
         #expect(index.volumes.map(\.title) == ["a1"])
         #expect(index.gaps.failedFeeds == 1)
-        #expect(attempts.get() == ["/opds": 2, "/a": 2, "/lost": 2])
+        #expect(attempts.get() == ["/opds": 3, "/a": 2, "/lost": 4])
+    }
+
+    @Test func testARequestWithoutAnAnswerIsAskedAgain() async throws {
+        let limits = LockedBox<[String: [TimeInterval]]>([:])
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            let path = url.path + (url.query.map { "?\($0)" } ?? "")
+            var attempt = 0
+            limits.modify {
+                $0[path, default: []].append(request.timeoutInterval)
+                attempt = $0[path, default: []].count
+            }
+            if attempt < (path == "/a" ? 2 : 3) { throw URLError(.timedOut) }
+            let feed: StubFeed
+            switch path {
+            case "/opds": feed = StubFeed(links: [("A", "/a"), ("Libraries", "/libraries")], next: "/opds?page=2")
+            case "/a": feed = StubFeed(books: ["a1"])
+            default: feed = StubFeed()
+            }
+            let headers = ["Content-Type": "application/opds+json"]
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers)!
+            return (response, Data(feed.json.utf8))
+        }
+        defer { cleanup() }
+        let index = try await OPDSAdapter(session: session, patience: .withoutPauses).buildLibraryIndex(
+            rootURL: URL(string: "https://\(host)/opds")!, sourceID: "s", authHeader: nil
+        )
+        #expect(index.isComplete)
+        #expect(limits.get() == [
+            "/opds": [12, 30, 30], "/opds?page=2": [12, 30, 30], "/libraries": [12, 30, 30], "/a": [12, 30],
+        ])
+    }
+
+    @Test func testOneSlowRequestLeavesNoGap() async throws {
+        let attempts = LockedBox<[String: Int]>([:])
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            var attempt = 0
+            attempts.modify {
+                $0[url.path, default: 0] += 1
+                attempt = $0[url.path, default: 0]
+            }
+            if attempt == 1 { throw URLError(.timedOut) }
+            let feed = url.path == "/opds" ? StubFeed(links: [("A", "/a")]) : StubFeed(books: ["a1"])
+            let headers = ["Content-Type": "application/opds+json"]
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers)!
+            return (response, Data(feed.json.utf8))
+        }
+        defer { cleanup() }
+        let index = try await OPDSAdapter(session: session, patience: .withoutPauses).buildLibraryIndex(
+            rootURL: URL(string: "https://\(host)/opds")!, sourceID: "s", authHeader: nil
+        )
+        #expect(index.isComplete)
+        #expect(index.volumes.count == 1)
+    }
+
+    @Test(arguments: [401, 404, 500, 503])
+    func testAnAnswerIsBelieved(status: Int) async throws {
+        let attempts = LockedBox<[String: Int]>([:])
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            attempts.modify { $0[url.path, default: 0] += 1 }
+            let code = url.path == "/opds" ? 200 : status
+            let headers = ["Content-Type": "application/opds+json"]
+            let response = HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: headers)!
+            return (response, Data(StubFeed(links: [("A", "/a")]).json.utf8))
+        }
+        defer { cleanup() }
+        let index = try await OPDSAdapter(session: session, patience: .withoutPauses).buildLibraryIndex(
+            rootURL: URL(string: "https://\(host)/opds")!, sourceID: "s", authHeader: nil
+        )
+        #expect(index.gaps.failedFeeds == 1)
+        #expect(attempts.get()["/a"] == 1)
+    }
+
+    @Test func testAfterSixListsWithoutAnAnswerTheNextGetOneTry() async throws {
+        let attempts = LockedBox<[String: Int]>([:])
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            guard url.path == "/opds" else {
+                attempts.modify { $0[url.path, default: 0] += 1 }
+                throw URLError(.timedOut)
+            }
+            let headers = ["Content-Type": "application/opds+json"]
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers)!
+            return (response, Data(StubFeed(links: (0..<40).map { ("S\($0)", "/s/\($0)") }).json.utf8))
+        }
+        defer { cleanup() }
+        let index = try await OPDSAdapter(session: session, patience: .withoutPauses).buildLibraryIndex(
+            rootURL: URL(string: "https://\(host)/opds")!, sourceID: "s", authHeader: nil
+        )
+        #expect(index.gaps.failedFeeds == 40)
+        #expect(attempts.get().count <= 17)
+        #expect(attempts.get().values.contains(1))
+        #expect(attempts.get().values.contains(2))
+    }
+
+    /// A try that got no answer uses up no wait that the server asked for, and the other way round.
+    @Test(arguments: [[true, false], [false, true]])
+    func testTriesWithoutAnAnswerAndAskedWaitsAreCountedApart(isBusy: [Bool]) async throws {
+        let limits = LockedBox<[TimeInterval]>([])
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            var headers = ["Content-Type": "application/opds+json"]
+            var status = 200
+            if url.path == "/a" {
+                var attempt = 0
+                limits.modify {
+                    $0.append(request.timeoutInterval)
+                    attempt = $0.count
+                }
+                if attempt <= isBusy.count {
+                    guard isBusy[attempt - 1] else { throw URLError(.timedOut) }
+                    headers["Retry-After"] = "0"
+                    status = 429
+                }
+            }
+            let feed = url.path == "/opds" ? StubFeed(links: [("A", "/a")]) : StubFeed(books: ["a1"])
+            let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: headers)!
+            return (response, Data(feed.json.utf8))
+        }
+        defer { cleanup() }
+        let index = try await OPDSAdapter(session: session, patience: .withoutPauses).buildLibraryIndex(
+            rootURL: URL(string: "https://\(host)/opds")!, sourceID: "s", authHeader: nil
+        )
+        #expect(index.isComplete)
+        #expect(limits.get() == [12, 30, 30])
+    }
+
+    @Test func testPauses() {
+        let standard = OPDSCrawlPatience.standard
+        #expect(standard.pauses(isNeeded: true, unansweredInARow: 5) == [.seconds(2), .seconds(5)])
+        #expect(standard.pauses(isNeeded: false, unansweredInARow: 5) == [.seconds(1)])
+        #expect(standard.pauses(isNeeded: true, unansweredInARow: 6).isEmpty)
+        #expect(standard.pauses(isNeeded: false, unansweredInARow: 6).isEmpty)
+        #expect(OPDSCrawlPatience.waitForTheNetwork == .seconds(15))
+    }
+
+    // MARK: - Lists That Are Read Again
+
+    /// How often a crawl asked for a list.
+    private struct RequestCount: Sendable {
+        var tries = 0
+        /// In its place, and once more in each round that reads lists again. Only the first try of a read has
+        /// the shorter time limit.
+        var reads = 0
+    }
+
+    private enum StubFailure {
+        case noAnswer
+        /// What a server that is gone gives.
+        case noServer
+        /// What every request gets while the device has no network.
+        case noNetwork
+        /// The system drops the connection, and tells it as the error of a socket.
+        case droppedSocket
+        /// The server asks for a pause of so many seconds.
+        case busy(seconds: Int)
+        case status(Int)
+    }
+
+    /// Crawls a catalog made of these feeds, whose root is at "/opds" and in which "<host>" stands for its host.
+    /// "<linked>" stands for the host of a linked server, which has the same feeds.
+    /// `failure` says how a request for a list fails, from all requests up to and including this one.
+    private func crawl(
+        _ feeds: [String: StubFeed],
+        maxDepth: Int = 8,
+        maxFeeds: Int = 20_000,
+        maxPagesPerFeed: Int = 2_000,
+        patience: OPDSCrawlPatience = .withoutPauses,
+        awaitForeground: @escaping @Sendable () async throws -> Int = { 0 },
+        failure: @escaping @Sendable (_ path: String, _ requests: [String: RequestCount]) -> StubFailure?
+    ) async throws -> (index: OPDSLibraryIndex, requests: [String: RequestCount]) {
+        let requests = LockedBox<[String: RequestCount]>([:])
+        let linkedHost = "linked-\(UUID().uuidString.lowercased()).local"
+        let answer: OPDSMockURLProtocol.Handler = { request in
+            let url = try #require(request.url)
+            let path = url.path + (url.query.map { "?\($0)" } ?? "")
+            var soFar: [String: RequestCount] = [:]
+            requests.modify {
+                $0[path, default: RequestCount()].tries += 1
+                if request.timeoutInterval == OPDSAdapter.defaultMetadataTimeout {
+                    $0[path, default: RequestCount()].reads += 1
+                }
+                soFar = $0
+            }
+            var feed = feeds[path] ?? StubFeed(status: 404)
+            var headers = ["Content-Type": "application/opds+json"]
+            switch failure(path, soFar) {
+            case .noAnswer: throw URLError(.timedOut)
+            case .noServer: throw URLError(.cannotFindHost)
+            case .noNetwork: throw URLError(.notConnectedToInternet)
+            case .droppedSocket: throw POSIXError(.ECONNABORTED)
+            case .busy(let seconds):
+                feed.status = 429
+                headers["Retry-After"] = String(seconds)
+            case .status(let status): feed.status = status
+            case nil: break
+            }
+            var address = url
+            if let redirect = feed.redirect {
+                address = try #require(URL(string: redirect, relativeTo: url)).absoluteURL
+                feed = feeds[redirect] ?? StubFeed(status: 404)
+            }
+            let json = feed.json.replacingOccurrences(of: "<host>", with: url.host ?? "")
+                .replacingOccurrences(of: "<linked>", with: linkedHost)
+            let response = HTTPURLResponse(url: address, statusCode: feed.status, httpVersion: nil, headerFields: headers)!
+            return (response, Data(json.utf8))
+        }
+        let (session, host, cleanup) = makeMockSession(handler: answer)
+        defer { cleanup() }
+        OPDSMockURLProtocol.register(host: linkedHost, handler: answer)
+        defer { OPDSMockURLProtocol.unregister(host: linkedHost) }
+        let adapter = OPDSAdapter(
+            session: session, maxDepth: maxDepth, maxFeeds: maxFeeds, maxPagesPerFeed: maxPagesPerFeed, patience: patience
+        )
+        let root = URL(string: "https://\(host)/opds")!
+        let index = try await adapter.buildLibraryIndex(
+            rootURL: root, sourceID: "s", authHeader: nil, awaitForeground: awaitForeground
+        )
+        return (index, requests.get())
+    }
+
+    /// What a crawl says that missed nothing, and read a list late.
+    private static let readLate = OPDSCrawlGaps(readOutOfTurn: true)
+
+    /// The titles of the volumes by that of their series.
+    private func titles(in index: OPDSLibraryIndex) -> [String: Set<String>] {
+        let series = Dictionary(uniqueKeysWithValues: index.series.map { ($0.id, $0.title) })
+        return Dictionary(grouping: index.volumes) { series[$0.seriesID] ?? "" }.mapValues { Set($0.map(\.title)) }
+    }
+
+    /// A catalog of series "S1", "S2" and so on, each with one book.
+    private static func catalog(ofSeries count: Int) -> [String: StubFeed] {
+        var feeds = ["/opds": StubFeed(links: (1...count).map { ("S\($0)", "/s/\($0)") })]
+        for number in 1...count {
+            feeds["/s/\(number)"] = StubFeed(books: ["b\(number)"])
+        }
+        return feeds
+    }
+
+    /// The fifth and later lists of `catalog(ofSeries:)`, which fail together.
+    ///
+    /// An answer that came after one of them had failed would start the count of failures in a row anew. Six lists
+    /// are asked for at once, so the tenth is asked for only when the first four answers are counted, and the
+    /// fifth to the ninth wait for that.
+    private final class FromTheFifthOn: @unchecked Sendable {
+        private let condition = NSCondition()
+        private var isTenthAskedFor = false
+
+        func contains(_ path: String) -> Bool {
+            guard path.hasPrefix("/s/"), let number = Int(path.dropFirst(3)), number >= 5 else { return false }
+            condition.lock()
+            defer { condition.unlock() }
+            if number >= 10 {
+                isTenthAskedFor = true
+                condition.broadcast()
+            }
+            // The limit is for a crawl that never asks for the tenth, which would hang the test.
+            let deadline = Date(timeIntervalSinceNow: 10)
+            while !isTenthAskedFor, condition.wait(until: deadline) {}
+            return true
+        }
+    }
+
+    /// The crawl must not count as complete then, because that would move and remove books by what it found.
+    @Test func testAListReadLateHidesNothingButLeavesTheCrawlIncomplete() {
+        func isComplete(_ gaps: OPDSCrawlGaps) -> Bool {
+            OPDSLibraryIndex(series: [], volumes: [], editions: [], feedCount: 1, gaps: gaps).isComplete
+        }
+        #expect(isComplete(OPDSCrawlGaps()))
+        #expect(OPDSCrawlGaps().hidesNothing)
+        #expect(!isComplete(Self.readLate))
+        #expect(Self.readLate.hidesNothing)
+        #expect(!OPDSCrawlGaps(failedFeeds: 1, readOutOfTurn: true).hidesNothing)
+        #expect(!OPDSCrawlGaps(reachedLimit: true).hidesNothing)
+    }
+
+    /// Read again after the main lists, and once more after the lists set aside.
+    @Test(arguments: ["/s/2", "/s/2/part"], [1, 2])
+    func testAListWithoutAnAnswerIsReadAgain(lost: String, reads: Int) async throws {
+        let feeds = [
+            "/opds": StubFeed(links: [("Series", "/series"), ("More", "/more")]),
+            "/series": StubFeed(links: [("One", "/s/1"), ("Two", "/s/2"), ("Three", "/s/3")]),
+            "/s/1": StubFeed(books: ["b1"]),
+            "/s/2": StubFeed(books: ["b2"], links: [("", "/s/2/part")]),
+            "/s/2/part": StubFeed(books: ["b2 part"]),
+            "/s/3": StubFeed(books: ["b3"]),
+            // Set aside, and with other names for the same books.
+            "/more": StubFeed(books: ["b2", "b2 part"], links: [("Elsewhere", "/elsewhere")]),
+            "/elsewhere": StubFeed(books: ["b2", "b2 part"]),
+        ]
+        let (index, requests) = try await crawl(feeds) { path, requests in
+            path == lost && requests[path]!.reads <= reads ? .noAnswer : nil
+        }
+        #expect(index.gaps == Self.readLate)
+        #expect(!index.isComplete)
+        // Read last, its books can be in the series that a list set aside has named.
+        if reads == 1 {
+            #expect(titles(in: index) == ["One": ["b1"], "Two": ["b2", "b2 part"], "Three": ["b3"]])
+        }
+        #expect(Set(index.volumes.map(\.title)) == ["b1", "b2", "b2 part", "b3"])
+        #expect(requests[lost]?.tries == 2 * reads + 1)
+        // The wait until the next refresh follows from this, and is not longer because a list came late.
+        #expect(index.feedCount == feeds.count)
+    }
+
+    @Test(arguments: [("Series", "/series"), ("Works", "/works")])
+    func testANextPageWithoutAnAnswerIsReadAgain(title: String, address: String) async throws {
+        let feeds = [
+            "/opds": StubFeed(links: [(title, address)]),
+            address: StubFeed(links: [("One", "/s/1"), ("Two", "/s/2")], next: "/next/2"),
+            // Only in a list of series is one of this name a series.
+            "/next/2": StubFeed(links: [("Books", "/s/3")], next: "/next/3"),
+            "/next/3": StubFeed(links: [("Four", "/s/4")]),
+            "/s/1": StubFeed(books: ["b1"], next: "/s/1?page=2"),
+            "/s/1?page=2": StubFeed(books: ["b1 later"], next: "/s/1?page=3"),
+            "/s/1?page=3": StubFeed(books: ["b1 last"]),
+            "/s/2": StubFeed(books: ["b2"]), "/s/3": StubFeed(books: ["b3"]), "/s/4": StubFeed(books: ["b4"]),
+        ]
+        let whole = try await crawl(feeds) { _, _ in nil }.index
+        let (index, requests) = try await crawl(feeds) { path, requests in
+            ["/next/2", "/s/1?page=2"].contains(path) && requests[path]!.reads == 1 ? .noAnswer : nil
+        }
+        #expect(index.gaps == Self.readLate)
+        #expect(titles(in: index) == [
+            "One": ["b1", "b1 later", "b1 last"], "Two": ["b2"], "Books": ["b3"], "Four": ["b4"],
+        ])
+        #expect(titles(in: index) == titles(in: whole))
+        #expect(Set(index.volumes.map(\.id)) == Set(whole.volumes.map(\.id)))
+        #expect(requests["/next/2"]?.tries == 4)
+        #expect(requests["/s/1?page=2"]?.tries == 4)
+    }
+
+    /// What is on the pages behind it depends on a page, so it gets three tries each time that it is read.
+    @Test func testANextPageThatIsReadAgainGetsThreeTries() async throws {
+        let feeds = [
+            "/opds": StubFeed(links: [("One", "/s/1")]),
+            "/s/1": StubFeed(books: ["b1"], next: "/s/1?page=2"),
+            "/s/1?page=2": StubFeed(books: ["b2"], next: "/s/1?page=3"),
+            "/s/1?page=3": StubFeed(books: ["b3"]),
+        ]
+        let (index, requests) = try await crawl(feeds) { path, requests in
+            path == "/s/1?page=2" && requests[path]!.tries <= 5 ? .noAnswer : nil
+        }
+        #expect(index.gaps == Self.readLate)
+        #expect(requests["/s/1?page=2"]?.tries == 6)
+        #expect(titles(in: index) == ["One": ["b1", "b2", "b3"]])
+    }
+
+    /// The other pages of a list can tell whether there are libraries, and which link is a series. A group can go on
+    /// on the next page, also in a list of series.
+    @Test(arguments: ["/opds?page=2", "/shop?page=2", "/series?page=2"])
+    func testAPageThatIsJudgedWithTheOthersIsNotReadAgain(lost: String) async throws {
+        func group(_ title: String, _ address: String) -> String {
+            #"[{"metadata":{"title":"More","numberOfItems":2},"navigation":[{"title":"\#(title)","href":"\#(address)"}]}]"#
+        }
+        let feeds = [
+            "/opds": StubFeed(links: [("Shop", "/shop")], next: "/opds?page=2"),
+            "/opds?page=2": StubFeed(links: [("Libraries", "/libraries")]),
+            "/libraries": StubFeed(links: [("Manga", "/libraries/a")]),
+            "/libraries/a": StubFeed(books: ["a1"]),
+            "/shop": StubFeed(links: [("All series", "/series")], next: "/shop?page=2"),
+            "/shop?page=2": StubFeed(links: [("Staff picks", "/staff")]),
+            "/staff": StubFeed(books: ["b1", "b4"]),
+            "/series": StubFeed(links: [("One", "/s/1")], next: "/series?page=2", groups: group("Two", "/s/2")),
+            "/series?page=2": StubFeed(groups: group("Three", "/s/3")),
+            "/s/1": StubFeed(books: ["b1"]), "/s/2": StubFeed(books: ["b2"]), "/s/3": StubFeed(books: ["b3"]),
+        ]
+        let whole = try await crawl(feeds) { _, _ in nil }.index
+        #expect(whole.isComplete)
+        #expect(whole.libraries.count == 1)
+        #expect(titles(in: whole) == ["a1": ["a1"], "One": ["b1"], "Two": ["b2"], "Three": ["b3"], "b4": ["b4"]])
+        let (index, requests) = try await crawl(feeds) { path, requests in
+            path == lost && requests[path]!.reads == 1 ? .noAnswer : nil
+        }
+        #expect(requests[lost]?.tries == 3)
+        #expect(!index.isComplete)
+        #expect(index.gaps.failedFeeds == 1)
+        // Without the page behind it, the group on the first one shows only one of its two entries.
+        #expect(index.gaps.passedOverLists == (lost == "/series?page=2"))
+        #expect(titles(in: index)["Staff picks"] == nil)
+    }
+
+    /// The lists beside the libraries are chosen from all pages of the first one, and how all else is read
+    /// follows from the libraries.
+    @Test(arguments: ["/opds?page=2", "/libraries", "/libraries?page=2"])
+    func testAListThatOthersAreChosenByIsNotReadAgain(lost: String) async throws {
+        var feeds = [
+            "/opds": StubFeed(links: [("Libraries", "/libraries"), ("More", "/more")], next: "/opds?page=2"),
+            "/opds?page=2": StubFeed(links: [("Latest", "/latest")]),
+            "/libraries": StubFeed(links: [("Manga", "/libraries/a")], next: "/libraries?page=2"),
+            "/libraries?page=2": StubFeed(links: [("Comics", "/libraries/b")]),
+            "/libraries/a": StubFeed(books: ["a1"]), "/libraries/b": StubFeed(books: ["b1"]),
+            "/more": StubFeed(books: ["a1", "b1"]), "/latest": StubFeed(books: ["b1"]),
+        ]
+        // A page of any other list is read again when those before it link to nothing.
+        if lost.hasSuffix("?page=2") { feeds[String(lost.dropLast("?page=2".count))]?.links = [] }
+        let (index, requests) = try await crawl(feeds) { path, _ in path == lost ? .noAnswer : nil }
+        #expect(index.gaps.failedFeeds == 1)
+        #expect(index.gaps.failureReason == URLError(.timedOut).localizedDescription)
+        #expect(requests[lost]?.tries == 3)
+    }
+
+    @Test(arguments: ["/s/shared", "/s/shared?page=2", "/s/extra", "/beside", "/beside?page=2"])
+    func testAListReadAgainKeepsBothItsLibraries(lost: String) async throws {
+        let feeds = [
+            "/opds": StubFeed(links: [("Libraries", "/libraries")]),
+            "/libraries": StubFeed(links: [("Manga", "/libraries/a"), ("Comics", "/libraries/b")]),
+            "/libraries/a": StubFeed(links: [("Series", "/libraries/a/series"), ("Beside", "/beside")]),
+            "/libraries/b": StubFeed(links: [("Series", "/libraries/b/series"), ("Beside", "/beside")]),
+            "/libraries/a/series": StubFeed(links: [("Shared", "/s/shared")]),
+            "/libraries/b/series": StubFeed(links: [("Shared", "/s/shared")]),
+            "/s/shared": StubFeed(books: ["x1"], next: "/s/shared?page=2"),
+            "/s/shared?page=2": StubFeed(links: [("Extra", "/s/extra")]),
+            "/s/extra": StubFeed(books: ["x2"]),
+            "/beside": StubFeed(books: ["x3"], next: "/beside?page=2"),
+            "/beside?page=2": StubFeed(books: ["x4"]),
+        ]
+        let (index, requests) = try await crawl(feeds) { path, requests in
+            path == lost && requests[path]!.reads == 1 ? .noAnswer : nil
+        }
+        #expect(index.gaps == Self.readLate)
+        #expect(requests[lost]?.reads == 2)
+        #expect(titles(in: index) == ["Shared": ["x1"], "Extra": ["x2"], "x3": ["x3"], "x4": ["x4"]])
+        let libraries = Set(["a", "b"].map { OPDSLibrary.makeID(sourceID: "s", remoteKey: $0) })
+        #expect(Set(index.libraries.map(\.id)) == libraries)
+        #expect(index.seriesLibraryIDs.count == 4)
+        #expect(index.seriesLibraryIDs.allSatisfy { $0.value == libraries })
+    }
+
+    /// Until its turn comes, no other link may read a list, whether in its place or while others are read again.
+    @Test func testAListToReadAgainIsNotReadUnderAnotherName() async throws {
+        let feeds = [
+            "/opds": StubFeed(links: [("A", "/a"), ("B", "/b"), ("C", "/c")]),
+            "/a": StubFeed(links: [("Wrong", "/right")]),
+            "/b": StubFeed(links: [("Right", "/right")]),
+            "/c": StubFeed(links: [("Wrong too", "/right")]),
+            "/right": StubFeed(books: ["b1"]),
+        ]
+        let (index, requests) = try await crawl(feeds) { path, requests in
+            ["/a", "/right"].contains(path) && requests[path]!.reads == 1 ? .noAnswer : nil
+        }
+        #expect(index.gaps == Self.readLate)
+        #expect(titles(in: index) == ["Right": ["b1"]])
+        #expect(requests["/right"]?.reads == 2)
+    }
+
+    /// The list that is read late redirects to the other one, or that one to it. In the second case the other link
+    /// is followed first, and names the book.
+    @Test(arguments: [("/s/1", "/s/1/moved", "One"), ("/s/1/moved", "/s/1", "One again")])
+    func testAListReadAgainCanRedirectOrBeRedirectedTo(lost: String, other: String, title: String) async throws {
+        let feeds = [
+            "/opds": StubFeed(links: [("One", lost), ("Two", "/s/2"), ("Again", "/again")]),
+            "/s/1": StubFeed(redirect: "/s/1/moved"),
+            "/s/1/moved": StubFeed(books: ["b1"]),
+            "/s/2": StubFeed(books: ["b2"]),
+            "/again": StubFeed(links: lost == "/s/1" ? [] : [("One again", other)]),
+        ]
+        let (index, requests) = try await crawl(feeds) { path, requests in
+            path == lost && requests[path]!.reads == 1 ? .noAnswer : nil
+        }
+        #expect(index.gaps == Self.readLate)
+        #expect(titles(in: index) == [title: ["b1"], "Two": ["b2"]])
+        #expect(requests[lost]?.reads == 2)
+    }
+
+    /// Whether the one list that is asked for then is still there or not.
+    @Test(arguments: [false, true])
+    func testACrawlGoesOnWhenTheServerComesBack(isListGone: Bool) async throws {
+        let fromTheFifthOn = FromTheFifthOn()
+        let askedForBefore = LockedBox(0)
+        let atOnce = LockedBox((now: 0, most: 0))
+        let (index, _) = try await crawl(Self.catalog(ofSeries: 30)) { path, requests in
+            // Nothing is read a second time before the app has given up on the server.
+            guard requests.values.contains(where: { $0.reads > 1 }) else {
+                askedForBefore.set(requests.count)
+                return fromTheFifthOn.contains(path) ? .noAnswer : nil
+            }
+            atOnce.modify { $0 = ($0.now + 1, max($0.most, $0.now + 1)) }
+            Thread.sleep(forTimeInterval: 0.02)
+            atOnce.modify { $0.now -= 1 }
+            return isListGone && path == "/s/5" ? .status(404) : nil
+        }
+        #expect(askedForBefore.get() < 30)
+        #expect(index.feedCount == 1 + 30)
+        #expect((2...6).contains(atOnce.get().most))
+        #expect(index.volumes.count == (isListGone ? 29 : 30))
+        #expect(Set(index.series.map(\.title)).count == index.volumes.count)
+        #expect(index.gaps == (isListGone
+            ? OPDSCrawlGaps(failedFeeds: 1, failureReason: "The server answered with error 404.", readOutOfTurn: true)
+            : Self.readLate))
+    }
+
+    @Test func testPagesNotAskedForAreReadWhenTheServerComesBack() async throws {
+        var feeds = Self.catalog(ofSeries: 20)
+        for number in 1...20 {
+            feeds["/s/\(number)"]?.next = "/later/\(number)"
+            feeds["/later/\(number)"] = StubFeed(books: ["b\(number) later"])
+        }
+        let askedForBefore = LockedBox(0)
+        let (index, _) = try await crawl(feeds) { path, requests in
+            if requests.values.contains(where: { $0.reads > 1 }) { return nil }
+            askedForBefore.set(requests.count)
+            return path.hasPrefix("/later/") ? .noAnswer : nil
+        }
+        #expect(askedForBefore.get() == 1 + 20 + 12)
+        #expect(index.gaps == Self.readLate)
+        let expected = (1...20).map { ("S\($0)", Set(["b\($0)", "b\($0) later"])) }
+        #expect(titles(in: index) == Dictionary(uniqueKeysWithValues: expected))
+    }
+
+    @Test func testACrawlOfAServerThatStaysSilentEnds() async throws {
+        let fromTheFifthOn = FromTheFifthOn()
+        let (index, requests) = try await crawl(Self.catalog(ofSeries: 40)) { path, _ in
+            fromTheFifthOn.contains(path) ? .noAnswer : nil
+        }
+        #expect(index.volumes.count == 4)
+        #expect(index.gaps == OPDSCrawlGaps(
+            failedFeeds: 36, failureReason: URLError(.timedOut).localizedDescription
+        ))
+        // The lists asked for in their place are the twelve that got no answer and those on their way beside them.
+        #expect(requests.count <= 1 + 4 + 17)
+        #expect(index.feedCount == requests.count)
+        // Then one more, and none at the very end, where nothing was asked for in between.
+        #expect(requests.values.map { $0.reads - 1 }.reduce(0, +) == 1)
+    }
+
+    /// The lists that were not asked for are missing too, for the same reason.
+    @Test func testAServerThatRefusesTheSignInMidwayIsNamedAsTheReason() async throws {
+        let fromTheFifthOn = FromTheFifthOn()
+        let refused = LockedBox(0)
+        let (index, _) = try await crawl(Self.catalog(ofSeries: 40)) { path, _ in
+            guard fromTheFifthOn.contains(path) else { return nil }
+            refused.modify { $0 += 1 }
+            return .status(401)
+        }
+        #expect(index.volumes.count == 4)
+        #expect(index.gaps == OPDSCrawlGaps(failedFeeds: 36, failureReason: "The server refused access."))
+        #expect((13...19).contains(refused.get()))
+    }
+
+    /// After one answer the others are not asked for again, and that answer is the reason the person gets.
+    @Test func testListsThatGotNoAnswerCountAsFailedWhenTheServerIsBusyLater() async throws {
+        let fromTheFifthOn = FromTheFifthOn()
+        let (index, requests) = try await crawl(Self.catalog(ofSeries: 40)) { path, requests in
+            guard fromTheFifthOn.contains(path) else { return nil }
+            return requests.values.contains { $0.reads > 1 } ? .status(503) : .noAnswer
+        }
+        #expect(index.volumes.count == 4)
+        #expect(index.gaps == OPDSCrawlGaps(
+            failedFeeds: 36, failureReason: "The server answered with error 503."
+        ))
+        #expect(requests.values.map { $0.reads - 1 }.reduce(0, +) == 1)
+    }
+
+    @Test func testCancellationEndsTheReadingAgain() async throws {
+        let requests = LockedBox(0)
+        let crawl = LockedBox<Task<OPDSLibraryIndex, any Error>?>(nil)
+        let (isReady, ready) = AsyncStream<Void>.makeStream()
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            guard url.path == "/lost" else {
+                let headers = ["Content-Type": "application/opds+json"]
+                let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: headers)!
+                return (response, Data(StubFeed(links: [("Lost", "/lost")]).json.utf8))
+            }
+            var count = 0
+            requests.modify {
+                $0 += 1
+                count = $0
+            }
+            // The first two are the tries in its place.
+            if count == 3 { crawl.get()?.cancel() }
+            throw URLError(.timedOut)
+        }
+        defer { cleanup() }
+        let task = Task {
+            for await _ in isReady { break }
+            return try await OPDSAdapter(session: session, patience: .withoutPauses).buildLibraryIndex(
+                rootURL: URL(string: "https://\(host)/opds")!, sourceID: "s", authHeader: nil
+            )
+        }
+        crawl.set(task)
+        ready.yield()
+        // Which error it is depends on whether the request was still on its way.
+        await #expect(throws: (any Error).self) { try await task.value }
+        #expect(requests.get() == 3)
+    }
+
+    @Test func testLimitReachedWhileReadingAgainIsReported() async throws {
+        let feeds = [
+            "/opds": StubFeed(links: [("A", "/a"), ("Lost", "/lost")]),
+            "/a": StubFeed(books: ["a1"]), "/lost": StubFeed(books: ["b1"]),
+        ]
+        let (index, requests) = try await crawl(feeds, maxFeeds: 3) { path, _ in path == "/lost" ? .noAnswer : nil }
+        #expect(index.volumes.map(\.title) == ["a1"])
+        #expect(index.gaps == OPDSCrawlGaps(reachedLimit: true))
+        #expect(requests["/lost"]?.tries == 2)
+    }
+
+    /// Else a server that answers now and then could get far more requests than the limit says.
+    @Test func testTheLimitCountsEachTimeThatAListIsRead() async throws {
+        let feeds = [
+            "/opds": StubFeed(links: [("A", "/a"), ("Late", "/late")]),
+            "/a": StubFeed(books: ["a1"]),
+            "/late": StubFeed(books: ["b1"], links: [("Later", "/later")]),
+            "/later": StubFeed(books: ["b2"]),
+        ]
+        let (index, requests) = try await crawl(feeds, maxFeeds: 4) { path, requests in
+            path == "/late" && requests[path]!.reads == 1 ? .noAnswer : nil
+        }
+        #expect(Set(index.volumes.map(\.title)) == ["a1", "b1"])
+        #expect(index.gaps == OPDSCrawlGaps(reachedLimit: true, readOutOfTurn: true))
+        #expect(requests["/later"] == nil)
+        #expect(index.feedCount == 3)
+    }
+
+    /// The lists that a linked server was not asked for, because it has had all its requests, cost nothing.
+    @Test func testListsBeyondTheLimitOfALinkedServerAreNotCounted() async throws {
+        var feeds = Self.catalog(ofSeries: 220)
+        feeds["/opds"]?.links = (1...220).map { ("S\($0)", "https://<linked>/s/\($0)") }
+        let (index, requests) = try await crawl(feeds) { _, _ in nil }
+        #expect(index.gaps.limitedServers.count == 1)
+        #expect(requests.count == 1 + 200)
+        #expect(index.feedCount == 1 + 200)
+    }
+
+    /// What a list leads to is only known once it is read, and can get no answer either.
+    @Test(arguments: [false, true])
+    func testAListFoundWhileReadingAgainIsReadAgainToo(staysSilent: Bool) async throws {
+        let feeds = [
+            "/opds": StubFeed(links: [("A", "/a"), ("Late", "/late")]),
+            "/a": StubFeed(books: ["a1"]),
+            "/late": StubFeed(links: [("Later", "/later")]),
+            "/later": StubFeed(books: ["b1"]),
+        ]
+        let (index, requests) = try await crawl(feeds) { path, requests in
+            guard path.hasPrefix("/late") else { return nil }
+            return requests[path]!.reads == 1 || (staysSilent && path == "/later") ? .noAnswer : nil
+        }
+        #expect(titles(in: index) == (staysSilent ? ["A": ["a1"]] : ["A": ["a1"], "Later": ["b1"]]))
+        #expect(index.gaps == (staysSilent
+            ? OPDSCrawlGaps(
+                failedFeeds: 1, failureReason: URLError(.timedOut).localizedDescription, readOutOfTurn: true
+            )
+            : Self.readLate))
+        #expect(requests["/later"]?.reads == 2)
+    }
+
+    /// A list set aside is read after all others, and can set more lists aside when it is read again.
+    @Test func testAListSetAsideWhileReadingAgainIsRead() async throws {
+        let feeds = [
+            "/opds": StubFeed(links: [("Series", "/series"), ("More", "/more")]),
+            "/series": StubFeed(links: [("One", "/s/1")]),
+            "/s/1": StubFeed(books: ["b1"]),
+            "/more": StubFeed(links: [("Series", "/more/series"), ("Extra", "/extra")]),
+            "/more/series": StubFeed(links: [("Two", "/s/2")]),
+            "/s/2": StubFeed(books: ["b2"]),
+            "/extra": StubFeed(books: ["b3"]),
+        ]
+        let (index, requests) = try await crawl(feeds) { path, requests in
+            path == "/more" && requests[path]!.reads == 1 ? .noAnswer : nil
+        }
+        #expect(requests["/extra"]?.reads == 1)
+        #expect(Set(index.volumes.map(\.title)) == ["b1", "b2", "b3"])
+        #expect(index.gaps == Self.readLate)
+    }
+
+    /// The books of these libraries get their series from the list of all series, which comes after them. When a
+    /// library answers last of all, that list comes after those set aside, which can have named its books by then.
+    @Test(arguments: [("/series", 1), ("/catalog?libraryId=1", 2)])
+    func testAListOfSeriesReadAgainNamesTheBooksOfTheLibraries(lost: String, reads: Int) async throws {
+        let feeds = [
+            "/opds": StubFeed(links: [("Libraries", "/libraries"), ("Series", "/series"), ("More", "/more")]),
+            "/libraries": StubFeed(links: [("Comics", "/catalog?libraryId=1")]),
+            "/catalog?libraryId=1": StubFeed(books: ["b1"]),
+            "/series": StubFeed(links: [("Saga", "/series/saga")]),
+            "/series/saga": StubFeed(books: ["b1"]),
+            "/more": StubFeed(links: [("Elsewhere", "/elsewhere")]),
+            "/elsewhere": StubFeed(books: ["b1"]),
+        ]
+        let (index, requests) = try await crawl(feeds) { path, requests in
+            path == lost && requests[path]!.reads <= reads ? .noAnswer : nil
+        }
+        #expect(index.gaps == Self.readLate)
+        #expect(!index.isComplete)
+        #expect(requests[lost]?.reads == reads + 1)
+        #expect(titles(in: index) == [lost == "/series" ? "Saga" : "Elsewhere": ["b1"]])
+    }
+
+    /// Only then does the crawl know that the list of all series is needed. A list set aside can have named a book
+    /// of the library before that.
+    @Test(arguments: ["m1", "b1"])
+    func testTheListOfAllSeriesIsReadWhenALibraryAnswersLastOfAll(elsewhere: String) async throws {
+        let feeds = [
+            "/opds": StubFeed(links: [("Libraries", "/libraries"), ("Series", "/series"), ("More", "/more")]),
+            "/libraries": StubFeed(links: [("Comics", "/catalog?libraryId=1")]),
+            "/catalog?libraryId=1": StubFeed(books: ["b1"]),
+            "/series": StubFeed(links: [("Saga", "/series/saga")]),
+            "/series/saga": StubFeed(books: ["b1", "b2"]),
+            "/more": StubFeed(links: [("Elsewhere", "/elsewhere")]),
+            "/elsewhere": StubFeed(books: [elsewhere]),
+        ]
+        let (index, requests) = try await crawl(feeds) { path, requests in
+            switch path {
+            case "/catalog?libraryId=1": requests[path]!.reads <= 2 ? .noAnswer : nil
+            // What is still missing after the last library is read again too.
+            case "/series", "/series/saga": requests[path]!.reads == 1 ? .noAnswer : nil
+            default: nil
+            }
+        }
+        #expect(index.gaps == Self.readLate)
+        #expect(titles(in: index) == ["Elsewhere": [elsewhere], "Saga": elsewhere == "b1" ? ["b2"] : ["b1", "b2"]])
+        #expect(requests["/series"]?.reads == 2)
+    }
+
+    /// With no list read late, the libraries are judged once, before the lists set aside. One of those redirects here
+    /// to a library that never answers, and to which another library leads.
+    @Test func testTheListOfAllSeriesIsNotReadLastWhenNoListWasLate() async throws {
+        let feeds = [
+            "/opds": StubFeed(links: [("Libraries", "/libraries"), ("Series", "/series"), ("More", "/more")]),
+            "/libraries": StubFeed(links: [("Manga", "/libraries/a"), ("Comics", "/libraries/b")]),
+            "/libraries/a": StubFeed(books: ["a1"]),
+            "/libraries/b": StubFeed(links: [("Manga", "/libraries/a")]),
+            "/series": StubFeed(links: [("Saga", "/series/saga")]),
+            "/series/saga": StubFeed(books: ["a1"]),
+            "/more": StubFeed(redirect: "/libraries/a"),
+        ]
+        let (index, requests) = try await crawl(feeds) { path, _ in path == "/libraries/a" ? .noAnswer : nil }
+        #expect(index.gaps.failedFeeds == 1)
+        #expect(!index.gaps.readOutOfTurn)
+        #expect(index.volumes.map(\.title) == ["a1"])
+        #expect(index.seriesLibraryIDs.values.contains { !$0.isEmpty })
+        #expect(requests["/series"] == nil)
+    }
+
+    /// Only the libraries tell whether the list of all series is needed for the names of their books.
+    @Test func testALibraryIsReadAgainBeforeTheListOfAllSeries() async throws {
+        let feeds = [
+            "/opds": StubFeed(links: [("Libraries", "/libraries"), ("Series", "/series")]),
+            "/libraries": StubFeed(links: [("Manga", "/libraries/a"), ("Comics", "/libraries/b")]),
+            "/libraries/a": StubFeed(links: [("Series", "/libraries/a/series")]),
+            "/libraries/a/series": StubFeed(links: [("One", "/s/1")]),
+            "/s/1": StubFeed(books: ["a1"]),
+            "/libraries/b": StubFeed(books: ["b1"]),
+            "/series": StubFeed(links: [("Not needed", "/series/b")]),
+            "/series/b": StubFeed(books: ["b1"]),
+        ]
+        let (index, requests) = try await crawl(feeds) { path, requests in
+            path == "/libraries/a" && requests[path]!.reads == 1 ? .noAnswer : nil
+        }
+        #expect(index.gaps == Self.readLate)
+        #expect(titles(in: index) == ["One": ["a1"], "b1": ["b1"]])
+        #expect(requests["/series"] == nil)
+    }
+
+    /// Behind a proxy, a server can write some of its links with another scheme, and be given up on only there.
+    @Test func testAServerIsAskedAgainThoughTheFirstListIsNotOnIt() async throws {
+        var feeds = Self.catalog(ofSeries: 20)
+        feeds["/opds"]?.links = [("Lost", "/lost")] + (1...20).map { ("S\($0)", "http://<host>/s/\($0)") }
+        let (index, _) = try await crawl(feeds) { path, requests in
+            let isBack = requests.contains { $0.key.hasPrefix("/s/") && $0.value.reads > 1 }
+            return path == "/lost" || (path != "/opds" && !isBack) ? .noAnswer : nil
+        }
+        #expect(index.volumes.count == 20)
+        #expect(index.gaps.failedFeeds == 1)
+    }
+
+    /// Of these two, the one that stays silent is the first that the crawl has given up on.
+    @Test func testEachServerGivenUpOnIsAskedAgain() async throws {
+        var feeds = Self.catalog(ofSeries: 40)
+        feeds["/opds"]?.links = (1...40).map { ("S\($0)", $0 <= 20 ? "/s/\($0)" : "http://<host>/s/\($0)") }
+        let (index, _) = try await crawl(feeds) { path, requests in
+            guard let number = Int(path.dropFirst(3)) else { return nil }
+            let isBack = number > 20 && requests.values.contains { $0.reads > 1 }
+            return isBack ? nil : .noAnswer
+        }
+        #expect(index.volumes.count == 20)
+        #expect(index.gaps.failedFeeds == 20)
+    }
+
+    /// Notes each wait for the network in place of waiting. `meanwhile` is what happens during it.
+    private func patience(
+        noting waits: LockedBox<Int>, meanwhile: @escaping @Sendable () -> Void = {}
+    ) -> OPDSCrawlPatience {
+        OPDSCrawlPatience { duration in
+            // The other pauses are those between the tries for one list.
+            guard duration == OPDSCrawlPatience.waitForTheNetwork else { return }
+            waits.modify { $0 += 1 }
+            meanwhile()
+        }
+    }
+
+    /// Without a reason, the wait would hold up each refresh that reads a slow list again after others have answered.
+    @Test func testACrawlWaitsForTheNetworkOnlyAfterAFailure() async throws {
+        let waits = LockedBox(0)
+        let (slow, _) = try await crawl(Self.catalog(ofSeries: 20), patience: patience(noting: waits)) { path, requests in
+            path == "/s/2" && requests[path]!.reads == 1 ? .noAnswer : nil
+        }
+        #expect(slow.gaps == Self.readLate)
+        #expect(waits.get() == 0)
+
+        // Two servers, for which one wait is enough.
+        var feeds = Self.catalog(ofSeries: 40)
+        feeds["/opds"]?.links = (1...40).map { ("S\($0)", $0 <= 20 ? "/s/\($0)" : "http://<host>/s/\($0)") }
+        let (lost, _) = try await crawl(feeds, patience: patience(noting: waits)) { path, _ in
+            path == "/opds" || waits.get() > 0 ? nil : .noAnswer
+        }
+        #expect(lost.volumes.count == 40)
+        #expect(lost.gaps == Self.readLate)
+        #expect(waits.get() == 1)
+    }
+
+    /// With so few lists the server is not given up on before the round. It would be during one that begins without the
+    /// network, and then not be asked for the list set aside, which comes after it.
+    @Test(arguments: [1, 8, 11])
+    func testACrawlWaitsForTheNetworkWithFewListsLeft(lists: Int) async throws {
+        let waits = LockedBox(0)
+        var feeds = Self.catalog(ofSeries: lists)
+        feeds["/series"] = feeds["/opds"]
+        feeds["/opds"] = StubFeed(links: [("Series", "/series"), ("More", "/more")])
+        feeds["/more"] = StubFeed(links: [("Extra", "/extra")])
+        feeds["/extra"] = StubFeed(books: ["extra"])
+        let (index, requests) = try await crawl(feeds, patience: patience(noting: waits)) { path, _ in
+            ["/opds", "/series"].contains(path) || waits.get() > 0 ? nil : .noNetwork
+        }
+        #expect(index.volumes.count == lists + 1)
+        #expect(index.gaps == Self.readLate)
+        #expect(requests["/extra"]?.reads == 1)
+        #expect(waits.get() == 1)
+    }
+
+    /// After each wait the server gives so many answers, and then none again. A server that gives one in each round
+    /// would else get a round for each list.
+    @Test(arguments: [(answers: 30, waits: 2, volumes: 60), (answers: 1, waits: 1, volumes: 1)])
+    func testAServerThatIsLostAgainGetsAnotherRoundOnlyAfterEnoughAnswers(
+        answers: Int, waits expected: Int, volumes: Int
+    ) async throws {
+        let waits = LockedBox(0)
+        let answersLeft = LockedBox(0)
+        let patience = patience(noting: waits) { answersLeft.set(answers) }
+        let (index, _) = try await crawl(Self.catalog(ofSeries: 60), patience: patience) { path, _ in
+            guard path != "/opds" else { return nil }
+            var isAnswered = false
+            answersLeft.modify {
+                isAnswered = $0 > 0
+                if isAnswered { $0 -= 1 }
+            }
+            return isAnswered ? nil : .noAnswer
+        }
+        #expect(waits.get() == expected)
+        #expect(index.volumes.count == volumes)
+        #expect(index.gaps == (volumes == 60 ? Self.readLate : OPDSCrawlGaps(
+            failedFeeds: 60 - volumes, failureReason: URLError(.timedOut).localizedDescription, readOutOfTurn: true
+        )))
+    }
+
+    /// The first round reads one of these lists, and a second one would read them all.
+    @Test(arguments: [(lists: 2, isEnough: true), (lists: 3, isEnough: false)])
+    func testHalfOfTheListsOfARoundAreEnoughForAnother(lists: Int, isEnough: Bool) async throws {
+        let (index, _) = try await crawl(Self.catalog(ofSeries: lists)) { path, requests in
+            path != "/opds" && requests[path]!.reads <= (path == "/s/1" ? 1 : 2) ? .noAnswer : nil
+        }
+        #expect(index.volumes.count == (isEnough ? lists : 1))
+        #expect(index.gaps.failedFeeds == (isEnough ? 0 : lists - 1))
+    }
+
+    /// Each list without an answer is asked for once more, and these were asked for in their place only.
+    @Test func testListsFoundInARoundDoNotCountAgainstIt() async throws {
+        let feeds = [
+            "/opds": StubFeed(links: [("Late", "/late")]),
+            "/late": StubFeed(links: [("One", "/s/1"), ("Two", "/s/2"), ("Three", "/s/3")]),
+            "/s/1": StubFeed(books: ["b1"]), "/s/2": StubFeed(books: ["b2"]), "/s/3": StubFeed(books: ["b3"]),
+        ]
+        let (index, _) = try await crawl(feeds) { path, requests in
+            path != "/opds" && requests[path]!.reads == 1 ? .noAnswer : nil
+        }
+        #expect(index.gaps == Self.readLate)
+        #expect(titles(in: index) == ["One": ["b1"], "Two": ["b2"], "Three": ["b3"]])
+    }
+
+    // MARK: - While the App Is Not in Front
+
+    /// The app, which a test takes from the front and brings back.
+    private final class AppInFront: Sendable {
+        private let state = LockedBox((isAway: false, departures: 0, waiting: 0))
+
+        var isAway: Bool { state.get().isAway }
+        /// How many requests wait for it.
+        var waiting: Int { state.get().waiting }
+
+        func leave() {
+            state.modify {
+                if !$0.isAway { $0.departures += 1 }
+                $0.isAway = true
+            }
+        }
+
+        func comeBack() {
+            state.modify { $0.isAway = false }
+        }
+
+        /// What a crawl waits on.
+        func wait() async throws -> Int {
+            var now = state.get()
+            guard now.isAway else { return now.departures }
+            state.modify { $0.waiting += 1 }
+            defer { state.modify { $0.waiting -= 1 } }
+            while now.isAway {
+                try await Task.sleep(for: .milliseconds(2))
+                now = state.get()
+            }
+            return now.departures
+        }
+
+        /// Returns once so many requests wait, and any that does not would have been sent.
+        func keepsWaiting(_ count: Int) async throws {
+            let deadline = ContinuousClock.now + .seconds(10)
+            while waiting < count {
+                try #require(ContinuousClock.now < deadline, "Too few requests wait for the app")
+                try await Task.sleep(for: .milliseconds(2))
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+
+        /// Brings the app back each time that a request waits for it, until the task is cancelled.
+        func comingBackWhenAwaited() -> Task<Void, any Error> {
+            Task {
+                while true {
+                    try await Task.sleep(for: .milliseconds(2))
+                    if waiting > 0 { comeBack() }
+                }
+            }
+        }
+    }
+
+    /// The first six requests for the lists of `catalog(ofSeries:)`. The app leaves once all of them are on their
+    /// way. Then the first two get their answers, and the others none.
+    private final class SixRequestsLeftBehind: @unchecked Sendable {
+        private let app: AppInFront
+        private let condition = NSCondition()
+        private var arrived = 0
+
+        init(app: AppInFront) {
+            self.app = app
+        }
+
+        func failure(of path: String, tries: Int?) -> StubFailure? {
+            guard let number = Int(path.dropFirst(3)), number <= 6, tries == 1 else { return nil }
+            condition.lock()
+            defer { condition.unlock() }
+            arrived += 1
+            if arrived == 6 {
+                app.leave()
+                condition.broadcast()
+            }
+            // The limit is for a crawl that sends fewer at once, which would hang the test.
+            let deadline = Date(timeIntervalSinceNow: 10)
+            while arrived < 6, condition.wait(until: deadline) {}
+            return number <= 2 ? nil : .noAnswer
+        }
+    }
+
+    @Test(.timeLimit(.minutes(1))) func testACrawlWaitsForTheAppAndThenReadsAllItsLists() async throws {
+        let app = AppInFront()
+        let six = SixRequestsLeftBehind(app: app)
+        let sent = LockedBox(0)
+        let atOnce = LockedBox((now: 0, most: 0))
+        async let crawled = crawl(Self.catalog(ofSeries: 40), awaitForeground: { try await app.wait() }) { path, requests in
+            sent.modify { $0 += 1 }
+            atOnce.modify { $0 = ($0.now + 1, max($0.most, $0.now + 1)) }
+            defer { atOnce.modify { $0.now -= 1 } }
+            // Time for the others that are sent at once with this one to arrive.
+            Thread.sleep(forTimeInterval: 0.01)
+            return six.failure(of: path, tries: requests[path]?.tries)
+        }
+        // Four that got no answer, and the next two lists after those that did.
+        try await app.keepsWaiting(6)
+        #expect(sent.get() == 1 + 6)
+        app.comeBack()
+        let (index, requests) = try await crawled
+        #expect(index.isComplete)
+        #expect(index.volumes.count == 40)
+        #expect(requests.filter { $0.value.tries > 1 }.mapValues(\.tries) == ["/s/3": 2, "/s/4": 2, "/s/5": 2, "/s/6": 2])
+        #expect(atOnce.get().most == 6)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func testCancellationEndsTheWaitForTheApp() async throws {
+        let app = AppInFront()
+        let six = SixRequestsLeftBehind(app: app)
+        let sent = LockedBox(0)
+        let crawl = Task {
+            try await crawl(Self.catalog(ofSeries: 40), awaitForeground: { try await app.wait() }) { path, requests in
+                sent.modify { $0 += 1 }
+                return six.failure(of: path, tries: requests[path]?.tries)
+            }
+        }
+        try await app.keepsWaiting(6)
+        crawl.cancel()
+        // A crawl that waits all the same would hang the test, so the app comes back in the end.
+        let end = Task {
+            try await Task.sleep(for: .seconds(5))
+            app.comeBack()
+        }
+        defer { end.cancel() }
+        await #expect(throws: CancellationError.self) { try await crawl.value }
+        #expect(app.isAway)
+        #expect(sent.get() == 1 + 6)
+    }
+
+    /// The app is in front again before the device has found its network, so that all requests fail at once and the
+    /// server is given up on. The network is there when the crawl has waited for it.
+    @Test(.timeLimit(.minutes(1))) func testACrawlWaitsForTheNetworkWhenTheAppIsBack() async throws {
+        let app = AppInFront()
+        let six = SixRequestsLeftBehind(app: app)
+        let hasNetwork = LockedBox(true)
+        let waits = LockedBox(0)
+        let patience = patience(noting: waits) { hasNetwork.set(true) }
+        async let crawled = crawl(
+            Self.catalog(ofSeries: 40), patience: patience, awaitForeground: { try await app.wait() }
+        ) { path, requests in
+            hasNetwork.get() ? six.failure(of: path, tries: requests[path]?.tries) : .noNetwork
+        }
+        try await app.keepsWaiting(6)
+        hasNetwork.set(false)
+        app.comeBack()
+        let (index, _) = try await crawled
+        #expect(index.volumes.count == 40)
+        #expect(index.gaps == Self.readLate)
+        #expect(waits.get() == 1)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func testNoRequestIsSentAfterTheWaitForTheNetworkWhileTheAppIsAway() async throws {
+        let app = AppInFront()
+        let waits = LockedBox(0)
+        let sent = LockedBox(0)
+        let sentBefore = LockedBox(0)
+        let patience = patience(noting: waits) {
+            guard waits.get() == 1 else { return }
+            sentBefore.set(sent.get())
+            app.leave()
+        }
+        let crawl = Task {
+            try await crawl(
+                Self.catalog(ofSeries: 40), patience: patience, awaitForeground: { try await app.wait() }
+            ) { path, _ in
+                sent.modify { $0 += 1 }
+                return path == "/opds" || waits.get() > 0 ? nil : .noNetwork
+            }
+        }
+        defer { crawl.cancel() }
+        try await app.keepsWaiting(1)
+        #expect(sent.get() == sentBefore.get())
+        app.comeBack()
+        #expect(try await crawl.value.index.volumes.count == 40)
+    }
+
+    /// A device can lose its network again while the app is away, so only a wait without an absence is long enough.
+    @Test(.timeLimit(.minutes(1))) func testTheWaitForTheNetworkBeginsAgainAfterEachAbsence() async throws {
+        let app = AppInFront()
+        let waits = LockedBox(0)
+        let patience = patience(noting: waits) {
+            guard waits.get() <= 2 else { return }
+            app.leave()
+            app.comeBack()
+        }
+        let (index, _) = try await crawl(
+            Self.catalog(ofSeries: 40), patience: patience, awaitForeground: { try await app.wait() }
+        ) { path, _ in
+            path == "/opds" || waits.get() > 2 ? nil : .noNetwork
+        }
+        #expect(index.volumes.count == 40)
+        #expect(index.gaps == Self.readLate)
+        #expect(waits.get() == 3)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func testCancellationEndsTheWaitForTheNetwork() async throws {
+        let (isWaiting, waiting) = AsyncStream<Void>.makeStream()
+        let sent = LockedBox(0)
+        let patience = OPDSCrawlPatience { duration in
+            guard duration == OPDSCrawlPatience.waitForTheNetwork else { return }
+            waiting.yield()
+            try await OPDSCrawlPatience.standard.pause(duration)
+        }
+        let crawl = Task {
+            // Ends the test also when the crawl does not wait.
+            defer { waiting.finish() }
+            return try await crawl(Self.catalog(ofSeries: 40), patience: patience) { path, _ in
+                sent.modify { $0 += 1 }
+                return path == "/opds" ? nil : .noNetwork
+            }
+        }
+        for await _ in isWaiting { break }
+        let sentBefore = sent.get()
+        let cancelled = ContinuousClock.now
+        crawl.cancel()
+        await #expect(throws: CancellationError.self) { try await crawl.value }
+        #expect(ContinuousClock.now - cancelled < .seconds(5))
+        #expect(sent.get() == sentBefore)
+    }
+
+    /// The app leaves while the crawl pauses, so that only a look at the end of the pause can find it away. Every
+    /// later request gets no answer, so how many are sent shows which tries counted.
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func testNoRequestIsSentAfterAPauseWhileTheAppIsAway(isAskedFor: Bool) async throws {
+        let app = AppInFront()
+        let sent = LockedBox(0)
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            var count = 0
+            sent.modify {
+                $0 += 1
+                count = $0
+            }
+            guard count == 1, isAskedFor else { throw URLError(.timedOut) }
+            let headers = ["Retry-After": "1"]
+            let response = HTTPURLResponse(url: url, statusCode: 429, httpVersion: nil, headerFields: headers)!
+            return (response, Data())
+        }
+        defer { cleanup() }
+        let crawl = Task {
+            try await OPDSAdapter(session: session, patience: .withoutPauses).buildLibraryIndex(
+                rootURL: URL(string: "https://\(host)/opds")!, sourceID: "s", authHeader: nil,
+                awaitForeground: {
+                    let departures = try await app.wait()
+                    // The first look after the request, behind which the pause comes.
+                    if sent.get() == 1, departures == 0 { app.leave() }
+                    return departures
+                }
+            )
+        }
+        defer { crawl.cancel() }
+        try await app.keepsWaiting(1)
+        #expect(sent.get() == 1)
+        app.comeBack()
+        await #expect(throws: URLError.self) { try await crawl.value }
+        // The root's first try and two further ones, and before them the one turned away, if any.
+        #expect(sent.get() == (isAskedFor ? 4 : 3))
+    }
+
+    /// The seventh list waits for the app already when the second one is told to come back later.
+    @Test(.timeLimit(.minutes(1))) func testAPauseThatAServerAsksForWhileTheAppIsAwayHoldsForAllThatWait() async throws {
+        let app = AppInFront()
+        let six = SixRequestsLeftBehind(app: app)
+        let sent = LockedBox(0)
+        let crawl = Task {
+            try await crawl(Self.catalog(ofSeries: 8), awaitForeground: { try await app.wait() }) { path, requests in
+                sent.modify { $0 += 1 }
+                let failure = six.failure(of: path, tries: requests[path]?.tries)
+                guard path == "/s/2", requests[path]?.tries == 1 else { return failure }
+                // The limit is for a crawl in which fewer wait, which would hang the test.
+                let deadline = Date(timeIntervalSinceNow: 5)
+                while app.waiting < 5, Date() < deadline { Thread.sleep(forTimeInterval: 0.002) }
+                // A pause that does not end during this test.
+                return .busy(seconds: 30)
+            }
+        }
+        defer { crawl.cancel() }
+        // The second one is the sixth to wait, which it does only once its pause is noted.
+        try await app.keepsWaiting(6)
+        app.comeBack()
+        let deadline = ContinuousClock.now + .seconds(10)
+        while app.waiting > 0 {
+            try #require(ContinuousClock.now < deadline, "Requests go on waiting for the app")
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        // Time for a request that does not heed the pause to be sent.
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(sent.get() == 1 + 6)
+        crawl.cancel()
+        await #expect(throws: CancellationError.self) { try await crawl.value }
+    }
+
+    /// After three such tries, all the tries of a list are still left, with the time limit of the first one.
+    @Test(.timeLimit(.minutes(1)), arguments: [("/opds", 2), ("/a", 1), ("/a?page=2", 2), ("/linked", 0)])
+    func testATryLostWhileTheAppWasAwayDoesNotCount(lost: String, furtherTries: Int) async throws {
+        let app = AppInFront()
+        let returns = app.comingBackWhenAwaited()
+        defer { returns.cancel() }
+        let feeds = [
+            "/opds": StubFeed(links: [("A", "/a"), ("Linked", "https://<linked>/linked")]),
+            "/a": StubFeed(books: ["a1"], next: "/a?page=2"),
+            "/a?page=2": StubFeed(books: ["a2"]),
+            "/linked": StubFeed(books: ["l1"]),
+        ]
+        let (index, requests) = try await crawl(feeds, awaitForeground: { try await app.wait() }) { path, requests in
+            guard path == lost, let tries = requests[path]?.tries, tries <= 3 + furtherTries else { return nil }
+            if tries <= 3 { app.leave() }
+            return .noAnswer
+        }
+        #expect(index.isComplete)
+        #expect(index.volumes.count == 3)
+        #expect(requests[lost]?.tries == 3 + furtherTries + 1)
+        #expect(requests[lost]?.reads == 3 + 1)
+    }
+
+    /// Eighteen in a row are more than the crawl takes before it gives up on a server.
+    @Test(.timeLimit(.minutes(1))) func testTriesLostWhileTheAppWasAwayDoNotAddUp() async throws {
+        let app = AppInFront()
+        let returns = app.comingBackWhenAwaited()
+        defer { returns.cancel() }
+        let (index, requests) = try await crawl(
+            Self.catalog(ofSeries: 40), awaitForeground: { try await app.wait() }
+        ) { path, requests in
+            guard let number = Int(path.dropFirst(3)), let tries = requests[path]?.tries else { return nil }
+            if number <= 6, tries <= 3 {
+                app.leave()
+                return .noAnswer
+            }
+            // It gets its second try in its place only while the server counts as one that answers.
+            return number == 40 && tries == 1 ? .noAnswer : nil
+        }
+        #expect(index.isComplete)
+        #expect(index.volumes.count == 40)
+        #expect(requests["/s/40"]?.tries == 2)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func testATryLostWhileTheAppWasAwayUsesUpNoRequestToALinkedServer() async throws {
+        let app = AppInFront()
+        let returns = app.comingBackWhenAwaited()
+        defer { returns.cancel() }
+        // As many lists as a crawl asks a linked server for.
+        var feeds = Self.catalog(ofSeries: 200)
+        feeds["/opds"]?.links = (1...200).map { ("S\($0)", "https://<linked>/s/\($0)") }
+        let (index, _) = try await crawl(feeds, awaitForeground: { try await app.wait() }) { path, requests in
+            guard path == "/s/1", requests[path]?.tries == 1 else { return nil }
+            app.leave()
+            return .noAnswer
+        }
+        #expect(index.isComplete)
+        #expect(index.volumes.count == 200)
+    }
+
+    /// Nothing is left to ask for then, so the crawl ends without the return of the app.
+    @Test(.timeLimit(.minutes(1)), arguments: [200, 404, 500, 503])
+    func testAnAnswerThatComesWhileTheAppIsAwayIsBelieved(status: Int) async throws {
+        let app = AppInFront()
+        let feeds = ["/opds": StubFeed(links: [("A", "/a")]), "/a": StubFeed(books: ["a1"], status: status)]
+        let (index, requests) = try await crawl(feeds, awaitForeground: { try await app.wait() }) { path, _ in
+            if path == "/a" { app.leave() }
+            return nil
+        }
+        #expect(app.isAway)
+        #expect(requests["/a"]?.tries == 1)
+        #expect(index.volumes.count == (status == 200 ? 1 : 0))
+        #expect(index.gaps.failedFeeds == (status == 200 ? 0 : 1))
+    }
+
+    /// The system does not take a server away, so it would be gone the next time too.
+    @Test(.timeLimit(.minutes(1))) func testALinkedServerThatIsGoneIsNotAskedAgainWhenTheAppLeft() async throws {
+        let app = AppInFront()
+        let feeds = ["/opds": StubFeed(links: [("Linked", "https://<linked>/linked")])]
+        let (index, requests) = try await crawl(feeds, awaitForeground: { try await app.wait() }) { path, _ in
+            guard path == "/linked" else { return nil }
+            app.leave()
+            return .noServer
+        }
+        #expect(app.isAway)
+        #expect(requests["/linked"]?.tries == 1)
+        #expect(index.gaps.failedFeeds == 1)
     }
 
     // MARK: - Malformed Entries

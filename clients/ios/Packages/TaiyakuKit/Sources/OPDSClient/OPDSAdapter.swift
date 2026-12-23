@@ -1,5 +1,6 @@
 import Foundation
 import ImageIO
+import os
 import ArchiveReader
 import CoreModels
 
@@ -16,6 +17,9 @@ public struct OPDSAdapter: Sendable {
     /// A linked catalog can be a public one, whose server is not the person's to read from end to end.
     private static let maxRequestsToALinkedServer = 200
     private static let maxPause: TimeInterval = 60
+    /// A server that was too slow once may need longer than `defaultMetadataTimeout`.
+    private static let laterTryTimeout: TimeInterval = 30
+    private static let crawlLog = Logger(subsystem: "dev.taiyaku", category: "OPDSCrawl")
     /// What OPDS Authentication 1.0 and its drafts call a sign-in document.
     private static let signInTypes: Set<String> = [
         "application/opds-authentication+json", "application/vnd.opds.authentication.v1.0+json",
@@ -29,6 +33,7 @@ public struct OPDSAdapter: Sendable {
     /// How long a crawl waits in all for servers that ask it to slow down.
     private let maxPauseInAll: TimeInterval
     private let metadataTimeout: TimeInterval
+    private let patience: OPDSCrawlPatience
     private let v2Parser = OPDS2Parser()
     private let v1Parser = OPDS1Parser()
 
@@ -41,7 +46,8 @@ public struct OPDSAdapter: Sendable {
         maxFeeds: Int = 20_000,
         maxPagesPerFeed: Int = 2_000,
         maxPauseInAll: TimeInterval = 600,
-        metadataTimeout: TimeInterval = OPDSAdapter.defaultMetadataTimeout
+        metadataTimeout: TimeInterval = OPDSAdapter.defaultMetadataTimeout,
+        patience: OPDSCrawlPatience = .standard
     ) {
         self.session = session
         self.sessions = sessions
@@ -50,15 +56,17 @@ public struct OPDSAdapter: Sendable {
         self.maxPagesPerFeed = maxPagesPerFeed
         self.maxPauseInAll = maxPauseInAll
         self.metadataTimeout = metadataTimeout
+        self.patience = patience
     }
 
-    private func effectiveMetadataTimeout() -> TimeInterval {
+    private func effectiveMetadataTimeout(_ timeout: TimeInterval? = nil) -> TimeInterval {
+        let timeout = timeout ?? metadataTimeout
         guard let sessionTimeout = session?.configuration.timeoutIntervalForRequest,
               sessionTimeout > 0
         else {
-            return metadataTimeout
+            return timeout
         }
-        return min(metadataTimeout, sessionTimeout)
+        return min(timeout, sessionTimeout)
     }
 
     /// Detects OPDS 2.0 vs OPDS 1.2 from `Content-Type` with body-sniffing fallback, preferring OPDS 2.0.
@@ -126,11 +134,12 @@ public struct OPDSAdapter: Sendable {
     private func requestFeed(
         url: URL,
         authHeader: SourceAuthorization?,
-        allowCookies: Bool
+        allowCookies: Bool,
+        timeout: TimeInterval? = nil
     ) async throws -> (Data, HTTPURLResponse) {
         var request = URLRequest(url: url, authorization: authHeader)
         request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.timeoutInterval = effectiveMetadataTimeout()
+        request.timeoutInterval = effectiveMetadataTimeout(timeout)
         if !allowCookies {
             request.httpShouldHandleCookies = false
         }
@@ -212,26 +221,44 @@ public struct OPDSAdapter: Sendable {
     /// into unified `Series` -> `Volume` + `Edition` models.
     ///
     /// Throws when the root cannot be read. Any other feed that fails leaves a gap in the result.
+    ///
+    /// - Parameter awaitForeground: Returns once the app is in front, with how often it has left. The crawl calls it
+    ///   before each request, and a try without an answer during which that number changed does not count.
     public func buildLibraryIndex(
         rootURL: URL,
         sourceID: String,
-        authHeader: SourceAuthorization?
+        authHeader: SourceAuthorization?,
+        awaitForeground: @escaping @Sendable () async throws -> Int = { 0 }
     ) async throws -> OPDSLibraryIndex {
         var state = CrawlState(traffic: CrawlTraffic(
-            maxRequestsToALinkedServer: Self.maxRequestsToALinkedServer, maxPauseInAll: maxPauseInAll
+            maxRequestsToALinkedServer: Self.maxRequestsToALinkedServer,
+            maxPauseInAll: maxPauseInAll,
+            awaitForeground: awaitForeground
         ))
         state.addOwnServer(of: rootURL)
+        let times = state.traffic.times
+        var isFinished = false
+        defer {
+            times.logSummary(
+                outcome: isFinished ? "finished" : Task.isCancelled ? "cancelled" : "failed",
+                missing: isFinished ? state.gaps.failedFeeds : nil
+            )
+        }
         let rootKey = Self.canonicalURLKey(rootURL)
         state.noteVisited(rootKey)
-        state.fetchedFeedCount = 1
+        state.noteRequest(for: rootURL)
         let root = try await fetchFeed(
-            url: rootURL, isOnOwnServer: true, authHeader: authHeader, traffic: state.traffic
+            url: rootURL,
+            isOnOwnServer: true,
+            pauses: pauses(for: rootURL, isNeeded: true, state: state),
+            authHeader: authHeader,
+            traffic: state.traffic
         ).get()
         state.addOwnServer(of: root.baseURL)
         let rootBaseKey = Self.canonicalURLKey(root.baseURL)
         state.rootURLKeys = [rootKey, rootBaseKey]
         state.record(root, seriesContext: nil)
-        let links = try await crawlNextPages(after: root, seriesContext: nil, authHeader: authHeader, state: &state)
+        let links = try await crawlNextPages(after: root, of: nil, authHeader: authHeader, state: &state)
         let discovered = try await discoverRootLibraries(
             rootURL: rootURL,
             links: links,
@@ -239,8 +266,9 @@ public struct OPDSAdapter: Sendable {
             authHeader: authHeader,
             state: &state
         )
+        var deferredSeriesHubs: [NavigationTarget] = []
         if !discovered.libraries.isEmpty {
-            let deferredSeriesHubs = setAsideRootListsAfterLibraryDiscovery(
+            deferredSeriesHubs = setAsideRootListsAfterLibraryDiscovery(
                 navigation: links.navigation,
                 groups: links.groups,
                 librariesGroupIndices: discovered.librariesGroupIndices,
@@ -255,11 +283,11 @@ public struct OPDSAdapter: Sendable {
                 authHeader: authHeader,
                 state: &state
             )
+            // A list that is still to be read can have the series that the next check looks for.
+            try await readUnansweredAgain(authHeader: authHeader, state: &state)
             // When libraries only expose flat books (e.g. BookLore), crawl deferred root series hubs
             // to attach series grouping without dropping library membership.
-            let hasFlatLibraryBooksWithoutSeries = !state.hasLibrarySeriesStructure
-                && state.collected.contains { !$0.libraryIDs.isEmpty && $0.seriesContext == nil && $0.publication.series == nil }
-            if hasFlatLibraryBooksWithoutSeries, !deferredSeriesHubs.isEmpty {
+            if state.hasFlatLibraryBooksWithoutSeries {
                 try await crawl(
                     deferredSeriesHubs,
                     depth: 0,
@@ -268,6 +296,7 @@ public struct OPDSAdapter: Sendable {
                     authHeader: authHeader,
                     state: &state
                 )
+                deferredSeriesHubs = []
             }
         } else if !discovered.fallbackHubFeeds.isEmpty,
                   !links.navigation.contains(where: {
@@ -318,17 +347,29 @@ public struct OPDSAdapter: Sendable {
             )
         }
 
-        // Last, because a series that such a list leads to is then already read under its own name.
-        while let (depth, lists) = state.nextListsSetAside() {
-            try await crawl(
-                lists,
-                depth: depth,
-                parentSeriesContext: nil,
-                parentFeedURLKeys: [],
-                authHeader: authHeader,
-                state: &state
-            )
-        }
+        // Before the lists set aside, for the same reason that those come last.
+        try await readUnansweredAgain(authHeader: authHeader, state: &state)
+        repeat {
+            // Last, because a series that such a list leads to is then already read under its own name.
+            while let (depth, lists) = state.nextListsSetAside() {
+                try await crawl(
+                    lists,
+                    depth: depth,
+                    parentSeriesContext: nil,
+                    parentFeedURLKeys: [],
+                    authHeader: authHeader,
+                    state: &state
+                )
+            }
+            try await readUnansweredAgain(authHeader: authHeader, state: &state)
+            // The first library with flat books can be one that was read only now.
+            if state.gaps.readOutOfTurn, state.hasFlatLibraryBooksWithoutSeries {
+                deferredSeriesHubs.forEach { state.setAside($0, depth: 0) }
+                deferredSeriesHubs = []
+            }
+            // What was read again can have set more lists aside.
+        } while state.hasListsSetAside
+        state.countUnansweredAsFailed()
 
         // Another way may have led to a feed that was left out at first.
         state.gaps.reachedLimit = !state.beyondLimit.isSubset(of: state.visitedURLs)
@@ -337,11 +378,12 @@ public struct OPDSAdapter: Sendable {
         let catalog = normalize(collected: state.collected, sourceID: sourceID)
         let lists = state.visitedURLs.union(state.beyondLimit).subtracting([rootKey, rootBaseKey])
         let addresses = lists.compactMap(URL.init(string:)).map { authHeader?.address(for: $0) ?? $0 }
+        isFinished = true
         return OPDSLibraryIndex(
             series: catalog.series,
             volumes: catalog.volumes,
             editions: catalog.editions,
-            feedCount: state.fetchedFeedCount,
+            feedCount: state.requestedFeedCount,
             gaps: state.gaps,
             servers: Set(addresses.compactMap(WebOrigin.init)),
             libraries: discovered.libraries,
@@ -398,28 +440,107 @@ public struct OPDSAdapter: Sendable {
         var fallbackHubFeeds: [(navigation: [OPDSLink], groups: [OPDSGroup], url: URL)] = []
     }
 
+    /// How long the lists of one crawl took. No name, address or host goes into the log in the clear.
+    private final class CrawlTimes: Sendable {
+        private let started = ContinuousClock.now
+        private let reads = OSAllocatedUnfairLock<(answered: [TimeInterval], unanswered: Int)>(initialState: ([], 0))
+        /// The first and the last number of departures that the crawl has been told.
+        private let departures = OSAllocatedUnfairLock<ClosedRange<Int>?>(initialState: nil)
+
+        func noteDepartures(_ count: Int) {
+            departures.withLock {
+                $0 = min($0?.lowerBound ?? count, count)...max($0?.upperBound ?? count, count)
+            }
+        }
+
+        func noteTry(_ url: URL, took: Duration, bytes: Int, number: Int) {
+            OPDSAdapter.crawlLog.debug("""
+                List \(url.path, privacy: .private(mask: .hash)), try \(number): \
+                \(took / .seconds(1), format: .fixed(precision: 2)) s, \(bytes) bytes
+                """)
+        }
+
+        func noteTryThatDoesNotCount(_ url: URL, number: Int) {
+            OPDSAdapter.crawlLog.debug("""
+                List \(url.path, privacy: .private(mask: .hash)), try \(number) does not count: the app left during it
+                """)
+        }
+
+        /// Called once for each time that a list is read. `took` is the time of the last try, or `nil` when that
+        /// got no answer.
+        func noteRead(took: Duration?) {
+            reads.withLock {
+                if let took {
+                    $0.answered.append(took / .seconds(1))
+                } else {
+                    $0.unanswered += 1
+                }
+            }
+        }
+
+        /// - Parameter missing: How many lists could not be read, each counted once. `nil` for a crawl that did not
+        ///   get to its end, where nobody knows.
+        func logSummary(outcome: String, missing: Int?) {
+            let (answered, unanswered) = reads.withLock { $0 }
+            let sorted = answered.sorted()
+            let whole = started.duration(to: .now) / .seconds(1)
+            // The time of the whole crawl includes waiting for the app, so say how often it left to explain a long one.
+            let left = departures.withLock { $0.map { $0.upperBound - $0.lowerBound } ?? 0 }
+            let end = missing.map { ", \($0) lists missing in the end" } ?? ""
+            OPDSAdapter.crawlLog.notice("""
+                Crawl \(outcome, privacy: .public): \(sorted.count + unanswered) reads took \(whole, format: .fixed(precision: 1)) s, \
+                median \(sorted.isEmpty ? 0 : sorted[sorted.count / 2], format: .fixed(precision: 2)) s, \
+                slowest \(sorted.last ?? 0, format: .fixed(precision: 2)) s, \(unanswered) reads without an answer, \
+                the app left \(left) times\(end, privacy: .public)
+                """)
+        }
+    }
+
     /// The requests of one crawl, server by server.
     private actor CrawlTraffic {
+        nonisolated let times = CrawlTimes()
+        private nonisolated let foreground: @Sendable () async throws -> Int
         private let maxRequestsToALinkedServer: Int
         private var requestCounts: [String: Int] = [:]
         private var pauses: CrawlPauses
 
-        init(maxRequestsToALinkedServer: Int, maxPauseInAll: TimeInterval) {
+        init(
+            maxRequestsToALinkedServer: Int,
+            maxPauseInAll: TimeInterval,
+            awaitForeground: @escaping @Sendable () async throws -> Int
+        ) {
+            foreground = awaitForeground
             self.maxRequestsToALinkedServer = maxRequestsToALinkedServer
             pauses = CrawlPauses(maxInAll: maxPauseInAll)
         }
 
-        /// Waits while the server has asked for a pause. Throws `ServerLimitReached` when it has had all
-        /// the requests it may get.
-        func admitRequest(to url: URL, isOnOwnServer: Bool) async throws {
+        /// Returns once the app is in front, with how often it has left.
+        nonisolated func awaitForeground() async throws -> Int {
+            let departures = try await foreground()
+            times.noteDepartures(departures)
+            return departures
+        }
+
+        /// Waits while the app is not in front or the server has asked for a pause, and returns how often the app
+        /// has left. Throws `ServerLimitReached` when the server has had all the requests it may get.
+        func admitRequest(to url: URL, isOnOwnServer: Bool) async throws -> Int {
+            var departures = try await awaitForeground()
+            // The app can leave during a pause, and a server can ask for one while the app is away.
             while let end = pauses.end(for: WebOrigin(url)), end > .now {
                 try await Task.sleep(until: end, clock: .continuous)
+                departures = try await awaitForeground()
             }
             let host = OPDSAdapter.host(of: url)
             guard isOnOwnServer || requestCounts[host, default: 0] < maxRequestsToALinkedServer else {
                 throw ServerLimitReached()
             }
             requestCounts[host, default: 0] += 1
+            return departures
+        }
+
+        /// For a request that is sent again because the app left.
+        func takeBackRequest(to url: URL) {
+            requestCounts[OPDSAdapter.host(of: url), default: 0] -= 1
         }
 
         /// Returns whether the crawl can wait that long.
@@ -430,6 +551,48 @@ public struct OPDSAdapter: Sendable {
 
     private struct ServerLimitReached: Error {}
 
+    /// A list was not asked for, because the crawl had given up on its server.
+    private struct ServerGivenUp: Error {}
+
+    /// A list that got no answer, with its place in the catalog.
+    private struct UnansweredList {
+        /// Its series context is the one it had there, also when that came from the list above it.
+        let target: NavigationTarget
+        let level: Level
+
+        /// What `crawl` needs to know of a list besides its target. Those that share it can be read together.
+        struct Level: Hashable {
+            let depth: Int
+            let parentFeedURLKeys: [String]
+        }
+    }
+
+    /// One time that the lists without an answer are read again, and whether another is worth its requests.
+    ///
+    /// Only the lists that it began with count. One that it finds is asked for in its place, and tells nothing yet of
+    /// whether reading it again helps. The first list that a server given up on is asked for counts like any other. If
+    /// the server is given up on again, the lists that it is not asked for cost nothing and do not count.
+    private struct Round {
+        private let lists: Set<String>
+        private var asked = 0
+        private(set) var read = 0
+
+        init(lists: Set<String> = []) {
+            self.lists = lists
+        }
+
+        mutating func noteAnswer(from list: String, isRead: Bool) {
+            guard lists.contains(list) else { return }
+            asked += 1
+            if isRead { read += 1 }
+        }
+
+        /// A server that gives fewer than half of the lists would get many requests for each one that it gives.
+        var isWorthAnother: Bool {
+            read > 0 && 2 * read >= asked
+        }
+    }
+
     private struct CrawlState {
         let traffic: CrawlTraffic
         /// Behind a proxy, a server can write its own links with another scheme or port than the person
@@ -438,7 +601,12 @@ public struct OPDSAdapter: Sendable {
         var visitedURLs: Set<String> = []
         private var visitedBasePaths: Set<String> = []
         var rootURLKeys: Set<String> = []
-        var fetchedFeedCount = 0
+        /// How often the crawl has asked for a feed, for `maxFeeds`. A feed that is read again counts again, because
+        /// the limit is there to end any crawl.
+        private(set) var fetchedFeedCount = 0
+        /// The feeds asked for, each once, for `OPDSLibraryIndex.feedCount`. The wait until the next crawl follows from
+        /// that, and a server that was slow this time does not make the catalog larger.
+        private var requestedURLs: Set<String> = []
         var collected: [CollectedPublication] = []
         var collectedIndexByID: [String: Int] = [:]
         private var publicationIDsByFeedURL: [String: Set<String>] = [:]
@@ -457,9 +625,27 @@ public struct OPDSAdapter: Sendable {
         private var listsSetAside: [Int: [NavigationTarget]] = [:]
         private var unnamedListsSetAside: [Int: [NavigationTarget]] = [:]
         private var unansweredInARow: [WebOrigin?: Int] = [:]
+        /// Lists of the source's own server to read again, in the order in which the crawl came to them.
+        private(set) var unanswered: [UnansweredList] = []
+        /// The addresses of those not yet being read again. They count as visited until then, so that no other
+        /// link reads such a list under another name.
+        private var unansweredURLs: Set<String> = []
+        /// Why each of them got no answer the last time that it was asked for. One that never was has none.
+        private var lostErrors: [String: any Error] = [:]
+        /// The round of `readUnansweredAgain` that is under way, or else the last one.
+        private(set) var round = Round()
+        /// How many feeds were asked for when `readUnansweredAgain` last ended.
+        private var feedCountAfterReadingAgain: Int?
 
         init(traffic: CrawlTraffic) {
             self.traffic = traffic
+        }
+
+        var requestedFeedCount: Int { requestedURLs.count }
+
+        mutating func noteRequest(for url: URL) {
+            fetchedFeedCount += 1
+            requestedURLs.insert(OPDSAdapter.canonicalURLKey(url))
         }
 
         mutating func addOwnServer(of url: URL) {
@@ -530,10 +716,80 @@ public struct OPDSAdapter: Sendable {
                         }
                     }
                 }
+                if unansweredURLs.contains(key) {
+                    pendingLibraryIDsByFeedURL[key, default: []].insert(libraryID)
+                }
                 if let children = childFeedURLsByFeedURL[key] {
                     stack.append(contentsOf: children)
                 }
             }
+        }
+
+        /// Keeps a list of the source's own server that got no answer, or was not asked for because the crawl
+        /// had given up on that server. Returns `false` for any other result, which is final.
+        mutating func keepIfUnanswered(
+            _ list: NavigationTarget,
+            depth: Int,
+            parentFeedURLKeys: [String],
+            result: Result<OPDSFeed, any Error>
+        ) -> Bool {
+            guard case .failure(let error) = result, isOnOwnServer(list.url) else { return false }
+            let isSkipped = error is ServerGivenUp
+            guard isSkipped || OPDSCrawlGaps.isLostConnection(error) else { return false }
+            let key = OPDSAdapter.canonicalURLKey(list.url)
+            if !isSkipped { lostErrors[key] = error }
+            unanswered.append(UnansweredList(
+                target: list,
+                level: UnansweredList.Level(depth: depth, parentFeedURLKeys: parentFeedURLKeys)
+            ))
+            unansweredURLs.insert(key)
+            // A library that leads to the list above has to reach this one too.
+            recordChildFeed(childKeys: [key], underParentKeys: parentFeedURLKeys)
+            return true
+        }
+
+        func isUnanswered(_ key: String) -> Bool {
+            unansweredURLs.contains(key)
+        }
+
+        /// The caller has to hand each of these lists to `crawl`, which keeps or counts it again.
+        mutating func beginRound() -> [UnansweredList] {
+            defer { unanswered = [] }
+            round = Round(lists: Set(unanswered.map { OPDSAdapter.canonicalURLKey($0.target.url) }))
+            return unanswered
+        }
+
+        /// Lets `crawl` read these lists though it came to them before.
+        mutating func reopen(_ lists: [NavigationTarget]) {
+            let keys = lists.map { OPDSAdapter.canonicalURLKey($0.url) }
+            visitedURLs.subtract(keys)
+            unansweredURLs.subtract(keys)
+        }
+
+        mutating func countUnansweredAsFailed() {
+            gaps.failedFeeds += unanswered.count
+            // One that was never asked for can be missing because of what the server answered to others.
+            if let error = unanswered.compactMap({ lostErrors[OPDSAdapter.canonicalURLKey($0.target.url)] }).first {
+                gaps.failureReason = gaps.failureReason ?? OPDSCrawlGaps.reason(for: error)
+            }
+            unanswered = []
+            unansweredURLs = []
+        }
+
+        /// Whether the libraries list books and no series, so that only the lists of all series can tell those.
+        ///
+        /// Such a book can have a series context all the same, from a list set aside that was read before its library.
+        var hasFlatLibraryBooksWithoutSeries: Bool {
+            !hasLibrarySeriesStructure && collected.contains { !$0.libraryIDs.isEmpty && $0.publication.series == nil }
+        }
+
+        /// Whether a list was asked for since `readUnansweredAgain` last ended.
+        var hasAskedSinceReadingAgain: Bool {
+            fetchedFeedCount != feedCountAfterReadingAgain
+        }
+
+        mutating func noteEndOfReadingAgain() {
+            feedCountAfterReadingAgain = fetchedFeedCount
         }
 
         mutating func record(
@@ -563,6 +819,10 @@ public struct OPDSAdapter: Sendable {
             }
         }
 
+        var hasListsSetAside: Bool {
+            !listsSetAside.isEmpty || !unnamedListsSetAside.isEmpty
+        }
+
         /// Those that name a series come first, for the same reason that all of these come last.
         mutating func nextListsSetAside() -> (depth: Int, lists: [NavigationTarget])? {
             if let depth = listsSetAside.keys.min() {
@@ -581,31 +841,49 @@ public struct OPDSAdapter: Sendable {
                 return feed
             case .failure(is ServerLimitReached):
                 return nil
+            case .failure(is ServerGivenUp):
+                gaps.failedFeeds += 1
+                return nil
             case .failure(let error):
                 gaps.failedFeeds += 1
                 let linkedServer = isOnOwnServer(url) ? nil : WebOrigin(url)
                 gaps.failureReason = gaps.failureReason ?? OPDSCrawlGaps.reason(for: error, linkedServer: linkedServer)
-                if OPDSCrawlGaps.isLostConnection(error, isLinkedServer: linkedServer != nil) {
-                    gaps.lostConnection = true
-                }
                 return nil
             }
         }
 
         /// Counts by server, so that a linked catalog that is down does not end the crawl of the source.
         mutating func noteAnswer(_ result: Result<OPDSFeed, any Error>, from url: URL) {
+            let key = OPDSAdapter.canonicalURLKey(url)
             if case .failure(is ServerLimitReached) = result {
                 fetchedFeedCount -= 1
+                requestedURLs.remove(key)
                 serversAtLimit.insert(OPDSAdapter.host(of: url))
             } else if case .failure(let error) = result, OPDSAdapter.isServerUnavailable(error) {
                 unansweredInARow[WebOrigin(url), default: 0] += 1
             } else {
                 unansweredInARow[WebOrigin(url)] = 0
             }
+            if case .success = result {
+                lostErrors[key] = nil
+                round.noteAnswer(from: key, isRead: true)
+            } else {
+                round.noteAnswer(from: key, isRead: false)
+            }
+        }
+
+        /// Lets the crawl ask a server that it has given up on for one list, with one try. If that fails in a way
+        /// that `isServerUnavailable` counts, such as no answer, 401 or 503, the server is given up on again.
+        mutating func allowOneMoreList(on url: URL) {
+            unansweredInARow[WebOrigin(url)] = OPDSAdapter.maxUnansweredInARow - 1
+        }
+
+        func unansweredInARow(on url: URL) -> Int {
+            unansweredInARow[WebOrigin(url), default: 0]
         }
 
         func hasGivenUp(on url: URL) -> Bool {
-            unansweredInARow[WebOrigin(url), default: 0] >= OPDSAdapter.maxUnansweredInARow
+            unansweredInARow(on: url) >= OPDSAdapter.maxUnansweredInARow
         }
 
         func isAtLimit(_ url: URL) -> Bool {
@@ -690,37 +968,82 @@ public struct OPDSAdapter: Sendable {
         }
     }
 
+    /// The pauses before each further try for a list, chosen as it is reserved. A linked server gets no
+    /// further try, so that it keeps no list of the source's own waiting.
+    private func pauses(for url: URL, isNeeded: Bool, state: CrawlState) -> [Duration] {
+        guard state.isOnOwnServer(url) else { return [] }
+        return patience.pauses(isNeeded: isNeeded, unansweredInARow: state.unansweredInARow(on: url))
+    }
+
     /// Fetches a feed for the crawl, which can go on without it. Throws only when the crawl is cancelled.
+    ///
+    /// Tries that got no answer and waits that the server asked for are counted apart, so that neither
+    /// uses up the other. A try that got no answer because the app left counts as none.
     private func fetchFeed(
         url: URL,
         isOnOwnServer: Bool,
+        pauses: [Duration],
         authHeader: SourceAuthorization?,
         traffic: CrawlTraffic
     ) async throws -> Result<OPDSFeed, any Error> {
         var tries = 0
+        var unanswered = 0
+        var turnedAway = 0
         while true {
             try Task.checkCancellation()
             tries += 1
-            // A linked server may keep no list of the source's own waiting.
-            let canTryAgain = isOnOwnServer && tries == 1
+            var started = ContinuousClock.now
+            var departures = 0
             do {
-                try await traffic.admitRequest(to: url, isOnOwnServer: isOnOwnServer)
-                let (data, response) = try await requestFeed(url: url, authHeader: authHeader, allowCookies: true)
+                departures = try await traffic.admitRequest(to: url, isOnOwnServer: isOnOwnServer)
+                started = .now
+                let (data, response) = try await requestFeed(
+                    url: url,
+                    authHeader: authHeader,
+                    allowCookies: true,
+                    timeout: tries == 1 ? metadataTimeout : max(metadataTimeout, Self.laterTryTimeout)
+                )
+                let took = started.duration(to: .now)
+                traffic.times.noteTry(url, took: took, bytes: data.count, number: tries)
                 if isOnOwnServer, let seconds = Self.pause(askedForBy: response) {
                     let canWait = await traffic.pause(url, for: seconds)
-                    // The second try can come too early, because the server rounds or wants more than `maxPause`.
-                    let cameTooEarly = tries == 2 && seconds > 0
-                    if canWait, canTryAgain || cameTooEarly { continue }
+                    turnedAway += 1
+                    // The try after the first wait can come too early, because the server rounds or wants more than `maxPause`.
+                    if canWait, turnedAway == 1 || (turnedAway == 2 && seconds > 0) { continue }
                 }
+                traffic.times.noteRead(took: took)
                 return .success(try readFeed(data, response: response, requestedURL: url).feed)
             } catch is CancellationError {
                 throw CancellationError()
             } catch let error as URLError where error.code == .cancelled {
                 throw error
             } catch {
-                // The system drops the connections of a suspended app. A long crawl is often
-                // suspended, and the server itself is fine.
-                if canTryAgain, (error as? URLError)?.code == .networkConnectionLost { continue }
+                // A linked server that is gone would be so the next time too.
+                let isLost = OPDSCrawlGaps.isLostConnection(error, isLinkedServer: !isOnOwnServer)
+                if isLost || error is URLError {
+                    traffic.times.noteTry(url, took: started.duration(to: .now), bytes: 0, number: tries)
+                    if isLost {
+                        // The system drops the connections of a suspended app, which says nothing about the server.
+                        if try await traffic.awaitForeground() != departures {
+                            traffic.times.noteTryThatDoesNotCount(url, number: tries)
+                            await traffic.takeBackRequest(to: url)
+                            tries -= 1
+                            continue
+                        }
+                        // A slow server may answer the next time. A linked one has no pauses.
+                        if unanswered < pauses.count {
+                            try await patience.pause(pauses[unanswered])
+                            unanswered += 1
+                            continue
+                        }
+                    }
+                    traffic.times.noteRead(took: nil)
+                } else if error is ForeignServerRefusal {
+                    // The server answered, only with a refusal.
+                    let took = started.duration(to: .now)
+                    traffic.times.noteTry(url, took: took, bytes: 0, number: tries)
+                    traffic.times.noteRead(took: took)
+                }
                 return .failure(error)
             }
         }
@@ -748,9 +1071,12 @@ public struct OPDSAdapter: Sendable {
     }
 
     /// Reads the pages after the first one of a feed, and returns what all of its pages link to.
+    ///
+    /// - Parameter list: The list that these are pages of, as whose part a page without an answer can be read
+    ///   again. `nil` when all else depends on what the pages link to, so that such a page counts as failed.
     private func crawlNextPages(
         after firstPage: OPDSFeed,
-        seriesContext: SeriesContext?,
+        of list: (target: NavigationTarget, depth: Int)?,
         libraryIDs: Set<String> = [],
         attributingToFeedKeys feedKeys: [String] = [],
         authHeader: SourceAuthorization?,
@@ -769,24 +1095,39 @@ public struct OPDSAdapter: Sendable {
             }
             let pageKey = Self.canonicalURLKey(pageURL)
             state.noteVisited(pageKey)
+            let result: Result<OPDSFeed, any Error>
             if state.hasGivenUp(on: pageURL) {
-                state.gaps.failedFeeds += 1
-                break
+                result = .failure(ServerGivenUp())
+            } else {
+                if state.isAtLimit(pageURL) { break }
+                state.noteRequest(for: pageURL)
+                pagesFetched += 1
+                result = try await fetchFeed(
+                    url: pageURL,
+                    isOnOwnServer: state.isOnOwnServer(pageURL),
+                    pauses: pauses(for: pageURL, isNeeded: true, state: state),
+                    authHeader: authHeader,
+                    traffic: state.traffic
+                )
+                state.noteAnswer(result, from: pageURL)
             }
-            if state.isAtLimit(pageURL) { break }
-            state.fetchedFeedCount += 1
-            pagesFetched += 1
-
-            let result = try await fetchFeed(
-                url: pageURL,
-                isOnOwnServer: state.isOnOwnServer(pageURL),
-                authHeader: authHeader,
-                traffic: state.traffic
-            )
-            state.noteAnswer(result, from: pageURL)
+            // Read by itself, a page is judged without the others. That makes no difference after pages that link to
+            // nothing, nor for the links in a list of series, where each is one. Only a group that is a shelf can then
+            // be read, which the links of the other pages would rule out. After a group it does make a difference,
+            // because a group can continue on this page.
+            if case (var target, let depth)? = list, groups.isEmpty, target.holdsSeries || navigation.isEmpty {
+                target.url = pageURL
+                target.isLaterPage = true
+                if state.keepIfUnanswered(target, depth: depth, parentFeedURLKeys: feedKeys, result: result) { break }
+            }
             guard let page = state.unlessFailed(result, from: pageURL) else { break }
             let pageFeedKeys = feedKeys + [pageKey, Self.canonicalURLKey(page.baseURL)]
-            state.record(page, seriesContext: seriesContext, libraryIDs: libraryIDs, attributingToFeedKeys: pageFeedKeys)
+            state.record(
+                page,
+                seriesContext: list?.target.seriesContext,
+                libraryIDs: libraryIDs,
+                attributingToFeedKeys: pageFeedKeys
+            )
             navigation.append(contentsOf: page.navigation)
             groups.append(contentsOf: page.groups)
             nextURL = page.nextURL
@@ -820,17 +1161,23 @@ public struct OPDSAdapter: Sendable {
                 guard let next = reserveNextChild(
                     children: children,
                     nextIndex: &nextChildIndex,
+                    results: &fetchedByIndex,
                     state: &state
                 ) else {
                     return
                 }
                 let url = next.target.url
                 let isOnOwnServer = state.isOnOwnServer(url)
+                let pauses = pauses(for: url, isNeeded: next.target.isLaterPage, state: state)
                 group.addTask {
                     (
                         next.index,
                         try await self.fetchFeed(
-                            url: url, isOnOwnServer: isOnOwnServer, authHeader: authHeader, traffic: traffic
+                            url: url,
+                            isOnOwnServer: isOnOwnServer,
+                            pauses: pauses,
+                            authHeader: authHeader,
+                            traffic: traffic
                         )
                     )
                 }
@@ -851,19 +1198,29 @@ public struct OPDSAdapter: Sendable {
             try Task.checkCancellation()
             let target = children[index]
             let targetKey = Self.canonicalURLKey(target.url)
-            guard let result = fetchedByIndex.removeValue(forKey: index),
-                  let firstPage = state.unlessFailed(result, from: target.url)
-            else {
+            let childSeriesContext = target.namesSeries ? target.seriesContext ?? parentSeriesContext : nil
+            var list = target
+            list.seriesContext = childSeriesContext
+            let result = fetchedByIndex.removeValue(forKey: index)
+            if let result,
+               state.keepIfUnanswered(list, depth: depth, parentFeedURLKeys: parentFeedURLKeys, result: result)
+            {
+                continue
+            }
+            guard let result, let firstPage = state.unlessFailed(result, from: target.url) else {
+                // Another way led to a list that is still to be read, and it keeps its libraries until then.
+                if state.isUnanswered(targetKey) { continue }
                 _ = state.takePendingLibraryIDs(for: [targetKey])
                 state.markFeedRecorded([targetKey])
                 continue
             }
-            let childSeriesContext = target.namesSeries ? target.seriesContext ?? parentSeriesContext : nil
             let baseKey = Self.canonicalURLKey(firstPage.baseURL)
             let childFeedKeys = targetKey == baseKey ? [targetKey] : [targetKey, baseKey]
             let initialPending = state.takePendingLibraryIDs(for: childFeedKeys)
             let effectiveLibraryIDs = (target.activeLibraryID.map { [$0] } ?? Set<String>()).union(initialPending)
             let grandchildLibraryID = target.activeLibraryID ?? initialPending.sorted().first
+            list.holdsSeries = target.holdsSeries || CatalogList.holdsSeries(at: target.url)
+            list.activeLibraryID = grandchildLibraryID
             if !effectiveLibraryIDs.isEmpty, !parentFeedURLKeys.isEmpty {
                 state.recordChildFeed(childKeys: childFeedKeys, underParentKeys: parentFeedURLKeys)
             }
@@ -876,7 +1233,7 @@ public struct OPDSAdapter: Sendable {
             )
             let links = try await crawlNextPages(
                 after: firstPage,
-                seriesContext: childSeriesContext,
+                of: (list, depth),
                 libraryIDs: effectiveLibraryIDs,
                 attributingToFeedKeys: childFeedKeys,
                 authHeader: authHeader,
@@ -887,7 +1244,7 @@ public struct OPDSAdapter: Sendable {
                 groups: links.groups,
                 depth: depth + 1,
                 namesSeries: target.namesSeries,
-                holdsSeries: target.holdsSeries || CatalogList.holdsSeries(at: target.url),
+                holdsSeries: list.holdsSeries,
                 activeLibraryID: grandchildLibraryID,
                 isLibraryRoot: target.isLibraryRoot,
                 state: &state
@@ -912,9 +1269,79 @@ public struct OPDSAdapter: Sendable {
         }
     }
 
+    /// Reads the lists again that got no answer, each in its place, for as long as a round of that is worth another.
+    private func readUnansweredAgain(authHeader: SourceAuthorization?, state: inout CrawlState) async throws {
+        // With nothing asked since the last round, nothing tells that the server is back.
+        guard state.hasAskedSinceReadingAgain else { return }
+        var goesOn = true
+        while goesOn, !state.unanswered.isEmpty {
+            let lists = state.beginRound()
+            // With no answer from a server since a failure, nothing tells that the network is there.
+            let isNetworkInDoubt = lists.contains { state.unansweredInARow(on: $0.target.url) > 0 }
+            // One for each server that was given up on, so that one that is still down holds up no other.
+            var firstLists: [UnansweredList] = []
+            var otherLists: [UnansweredList] = []
+            for list in lists {
+                if state.hasGivenUp(on: list.target.url) {
+                    state.allowOneMoreList(on: list.target.url)
+                    firstLists.append(list)
+                } else {
+                    otherLists.append(list)
+                }
+            }
+            // One wait is enough for all servers, because what it waits for is the network of this device.
+            if isNetworkInDoubt { try await waitForTheNetwork(traffic: state.traffic) }
+            // If the server is given up on again, `crawl` asks for none of its other lists, and keeps them all.
+            for (level, targets) in Self.groupedByLevel(firstLists) + Self.groupedByLevel(otherLists) {
+                state.reopen(targets)
+                try await crawl(
+                    targets,
+                    depth: level.depth,
+                    parentSeriesContext: nil,
+                    parentFeedURLKeys: level.parentFeedURLKeys,
+                    authHeader: authHeader,
+                    state: &state
+                )
+            }
+            if state.round.read > 0 { state.gaps.readOutOfTurn = true }
+            goesOn = state.round.isWorthAnother
+        }
+        state.noteEndOfReadingAgain()
+    }
+
+    /// Ends only after a whole wait with the app in front, because the device can lose its network in an absence.
+    private func waitForTheNetwork(traffic: CrawlTraffic) async throws {
+        var departures = try await traffic.awaitForeground()
+        while true {
+            try await patience.pause(OPDSCrawlPatience.waitForTheNetwork)
+            let departuresAfter = try await traffic.awaitForeground()
+            if departuresAfter == departures { return }
+            departures = departuresAfter
+        }
+    }
+
+    /// The lists that `crawl` can read together, in the order in which it first came to each level.
+    private static func groupedByLevel(
+        _ lists: [UnansweredList]
+    ) -> [(level: UnansweredList.Level, targets: [NavigationTarget])] {
+        var groups: [(level: UnansweredList.Level, targets: [NavigationTarget])] = []
+        var indices: [UnansweredList.Level: Int] = [:]
+        for list in lists {
+            if let index = indices[list.level] {
+                groups[index].targets.append(list.target)
+            } else {
+                indices[list.level] = groups.count
+                groups.append((list.level, [list.target]))
+            }
+        }
+        return groups
+    }
+
+    /// Chooses the next child to ask for. One whose server was given up on gets that as its result.
     private func reserveNextChild(
         children: [NavigationTarget],
         nextIndex: inout Int,
+        results: inout [Int: Result<OPDSFeed, any Error>],
         state: inout CrawlState
     ) -> (index: Int, target: NavigationTarget)? {
         while nextIndex < children.count, state.fetchedFeedCount < maxFeeds {
@@ -933,19 +1360,19 @@ public struct OPDSAdapter: Sendable {
                 continue
             }
             if state.hasGivenUp(on: target.url) {
-                state.gaps.failedFeeds += 1
+                results[index] = .failure(ServerGivenUp())
                 continue
             }
             if state.isAtLimit(target.url) { continue }
-            state.fetchedFeedCount += 1
+            state.noteRequest(for: target.url)
             return (index, target)
         }
         return nil
     }
 
     private struct NavigationTarget {
-        let url: URL
-        let seriesContext: SeriesContext?
+        var url: URL
+        var seriesContext: SeriesContext?
         /// Whether what is found below takes the name of its list as that of its series. Below a list by
         /// author or genre those names are no series.
         let namesSeries: Bool
@@ -955,6 +1382,8 @@ public struct OPDSAdapter: Sendable {
         var activeLibraryID: String? = nil
         /// Whether this target is the top-level feed of a discovered OPDS library.
         var isLibraryRoot = false
+        /// Whether this is a later page of a list, read by itself. The pages behind it depend on it.
+        var isLaterPage = false
     }
 
     private func discoverRootLibraries(
@@ -1052,11 +1481,12 @@ public struct OPDSAdapter: Sendable {
             return nil
         }
         if state.isAtLimit(hubURL) { return nil }
-        state.fetchedFeedCount += 1
+        state.noteRequest(for: hubURL)
 
         let fetched = try await fetchFeed(
             url: hubURL,
             isOnOwnServer: state.isOnOwnServer(hubURL),
+            pauses: pauses(for: hubURL, isNeeded: true, state: state),
             authHeader: authHeader,
             traffic: state.traffic
         )
@@ -1067,7 +1497,7 @@ public struct OPDSAdapter: Sendable {
         let hubBaseKey = Self.canonicalURLKey(hubFeed.baseURL)
         hubURLKeys.insert(hubBaseKey)
         state.record(hubFeed, seriesContext: nil)
-        return try await crawlNextPages(after: hubFeed, seriesContext: nil, authHeader: authHeader, state: &state)
+        return try await crawlNextPages(after: hubFeed, of: nil, authHeader: authHeader, state: &state)
     }
 
     private func buildDiscoveredLibraries(
@@ -1750,7 +2180,7 @@ public struct OPDSAdapter: Sendable {
         case OPDSError.httpStatus(let code, _):
             return [429, 502, 503, 504].contains(code)
         default:
-            return false
+            return OPDSCrawlGaps.isLostConnection(error)
         }
     }
 

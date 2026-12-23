@@ -319,6 +319,50 @@ struct OPDSRefreshTests {
         #expect(library.series("a")?.volumeCount == 1)
     }
 
+    @Test("A refresh that reads a list late adds what is new and says nothing, and leaves the rest to the next one")
+    func listReadLate() async throws {
+        let library = try await OPDSLibrary()
+        library.serveSeries(["a", "b", "c"])
+        library.server["/series/a"] = .feed(CatalogServer.volumes(["a-1", "a-2"]))
+        library.server["/series/b"] = .feed(CatalogServer.volumes(["b-1", "b-2"]))
+        try await library.refresh()
+        library.server["/series/b"] = .feed(CatalogServer.volumes(["b-1"]))
+        try await library.refresh()
+        #expect(try library.volumeIDs(inSeries: "b") == ["b-1", "b-2"])
+
+        // The series that lists a book first is the one it belongs to, and "b" is read before "a" now.
+        library.server["/series/a"] = .feed(CatalogServer.volumes(["a-1", "a-3"]))
+        library.server["/series/b"] = .feed(CatalogServer.volumes(["b-1", "a-1"]))
+        library.server["/series/c"] = .feed(CatalogServer.volumes(["c-1", "a-2"]))
+        library.server.dropRequests(for: "/series/a", count: 2)
+        let requestCount = library.server.requests.count
+        try await library.refresh()
+        #expect(library.server.requests.count == requestCount + 4 + 2)
+        #expect(try library.volumeIDs(inSeries: "a") == ["a-1", "a-2", "a-3"])
+        #expect(try library.volumeIDs(inSeries: "b") == ["b-1", "b-2"])
+        #expect(try library.volumeIDs(inSeries: "c") == ["c-1"])
+        #expect(library.environment.refreshProblem(of: library.source) == nil)
+        #expect(library.environment.lastErrorMessage == nil)
+
+        try await library.refresh()
+        #expect(try library.volumeIDs(inSeries: "a") == ["a-1", "a-3"])
+        #expect(try library.volumeIDs(inSeries: "b") == ["b-1"])
+        #expect(try library.volumeIDs(inSeries: "c") == ["a-2", "c-1"])
+    }
+
+    @Test("A catalog that lists nothing is told, also when one of its lists was read late")
+    func emptyCatalogReadLate() async throws {
+        let library = try await OPDSLibrary()
+        library.serveSeries(["a"])
+        try await library.refresh()
+        library.server["/series/a"] = .feed(CatalogServer.volumes([]))
+        library.server.dropRequests(for: "/series/a", count: 2)
+        try await library.refresh()
+        #expect(library.seriesTitles == ["a"])
+        let notice = try #require(library.environment.refreshNotices(for: .all).first)
+        #expect(notice.message.contains("The server listed no books or comics, so nothing was removed."))
+    }
+
     // MARK: - What two complete refreshes in a row did not find
 
     @Test("What the server dropped goes with the second complete refresh that misses it")
@@ -1462,7 +1506,8 @@ struct OPDSRefreshTests {
             server["/api/library/status"] = .status(404)
             server["/api/library/series"] = .feed(#"{"series":[\#(card)],"unfiled":[]}"#)
             server["/api/library/series/1"] = detailFails ? .status(500) : .feed(#"{"series":\#(card),"works":[]}"#)
-            let environment = try await OPDSLibrary().environment
+            let library = try await OPDSLibrary()
+            let environment = library.environment
             let source = try await environment.saveSource(
                 kind: .taiyaku, name: "Home", baseURL: server.url(""), sourceCredentials: .apiKey("tyk_old")
             )
@@ -1500,7 +1545,8 @@ struct OPDSRefreshTests {
     func taiyakuSourceMovesWhileProgressIsSent() async throws {
         let server = CatalogServer()
         let gate = server.hold("/api/works/w1")
-        let environment = try await OPDSLibrary().environment
+        let library = try await OPDSLibrary()
+        let environment = library.environment
         let source = try await environment.saveSource(
             kind: .taiyaku, name: "Home", baseURL: server.url(""), sourceCredentials: .apiKey("tyk_old")
         )
@@ -1525,7 +1571,8 @@ struct OPDSRefreshTests {
         let server = CatalogServer()
         server["/api/library/series"] = .status(500)
         let gate = server.hold("/api/me")
-        let environment = try await OPDSLibrary().environment
+        let library = try await OPDSLibrary()
+        let environment = library.environment
         let source = try await environment.saveSource(
             kind: .taiyaku, name: "Home", baseURL: server.url(""), sourceCredentials: .apiKey("tyk_old")
         )
@@ -1674,129 +1721,914 @@ struct OPDSRefreshTests {
         #expect(notice?.message.hasSuffix("One entry could not be read.") == true)
     }
 
-    @Test("A refresh that the app left behind says nothing and is done again on return", arguments: [
-        "/opds", "/series/a",
-    ])
-    func interruptedRefresh(path: String) async throws {
+    // MARK: - A refresh that the app leaves
+
+    @Test(
+        "A refresh that the app left goes on when it is back, and reads nothing twice",
+        .timeLimit(.minutes(1)), arguments: [("/opds", 1), ("/series/a", 3)]
+    )
+    func interruptedRefresh(path: String, requestsBefore: Int) async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        library.serveSeries(["a", "b"])
+        library.server.dropRequests(for: path, count: 1)
+        let gate = library.server.hold(path)
+        let refresh = RefreshUnderWay { try await library.refresh() }
+        await gate.reached()
+        try await eventually("Too few requests arrive") { library.server.requests.count == requestsBefore }
+        environment.didEnterBackground()
+        gate.open()
+        try await library.waitsForTheApp()
+        #expect(library.server.requests.count == requestsBefore)
+        #expect(refresh.result == nil)
+        #expect(environment.refreshNotices(for: .all).isEmpty)
+
+        try await library.comeBack()
+        try await refresh.end().get()
+        #expect(library.seriesTitles == ["a", "b"])
+        #expect(library.server.requests.count == 4)
+        #expect(environment.refreshNotices(for: .all).isEmpty)
+        #expect(environment.lastErrorMessage == nil)
+    }
+
+    @Test("Two series lost in the background are read when the app is back", .timeLimit(.minutes(1)))
+    func twoSeriesLostInTheBackground() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        library.serveSeries(["a", "b"])
+        let gates = ["/series/a", "/series/b"].map { path in
+            library.server.dropRequests(for: path, count: 1)
+            return library.server.hold(path)
+        }
+        let refresh = RefreshUnderWay { try await library.refresh() }
+        for gate in gates { await gate.reached() }
+        environment.didEnterBackground()
+        gates.forEach { $0.open() }
+        try await library.waitsForTheApp(requests: 2)
+
+        try await library.comeBack()
+        try await refresh.end().get()
+        #expect(library.seriesTitles == ["a", "b"])
+        #expect(environment.refreshNotices(for: .all).isEmpty)
+        let paths = library.server.requests.compactMap(\.url?.path).sorted()
+        #expect(paths == ["/opds", "/series/a", "/series/a", "/series/b", "/series/b"])
+    }
+
+    @Test("A return while the first activation still runs lets its refresh go on", .timeLimit(.minutes(1)))
+    func returnDuringTheFirstActivation() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        library.serveSeries(["a"])
+        library.server.dropRequests(for: "/series/a", count: 1)
+        let gate = library.server.hold("/series/a")
+        let first = RefreshUnderWay { await environment.handleForegroundActivation() }
+        await gate.reached()
+        environment.didEnterBackground()
+        gate.open()
+        try await library.waitsForTheApp()
+        #expect(first.result == nil)
+
+        try await library.comeBack()
+        try await first.end().get()
+        #expect(library.seriesTitles == ["a"])
+        #expect(library.server.requests.count == 3)
+        #expect(environment.refreshNotices(for: .all).isEmpty)
+    }
+
+    /// Begins an activation, or a refresh that a person asks for, that refreshes the Taiyaku library and then has one
+    /// list of the OPDS library left. That list gets no answer when the gate opens, and is asked for again.
+    private func refreshWithOneListLeft(
+        in library: OPDSLibrary, _ taiyaku: CatalogServer, now: Date, isAskedFor: Bool = false
+    ) async throws -> (refresh: RefreshUnderWay, gate: CatalogServer.Gate) {
+        taiyaku.listTaiyakuSeries("Before")
+        library.serveSeries(["a"])
+        library.server.dropRequests(for: "/series/a", count: 1)
+        let gate = library.server.hold("/series/a")
+        let refresh = RefreshUnderWay {
+            if isAskedFor {
+                await library.environment.refreshAllSources()
+            } else {
+                await library.environment.handleForegroundActivation(now: now)
+            }
+        }
+        await gate.reached()
+        try await eventually("The Taiyaku library is not refreshed") { library.seriesTitles == ["Before"] }
+        return (refresh, gate)
+    }
+
+    @Test(
+        "A return refreshes the Taiyaku library while the refresh that waited goes on, and once within the minute",
+        .timeLimit(.minutes(1)), arguments: [false, true]
+    )
+    func returnRefreshesTheTaiyakuLibrary(isAskedFor: Bool) async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        let taiyaku = try await library.addTaiyakuSource().server
+        let start = Date()
+        let (first, gate) = try await refreshWithOneListLeft(
+            in: library, taiyaku, now: start, isAskedFor: isAskedFor
+        )
+        environment.didEnterBackground()
+        gate.open()
+        try await library.waitsForTheApp()
+
+        taiyaku.listTaiyakuSeries("After")
+        let secondGate = library.server.hold("/series/a")
+        let morning = start.addingTimeInterval(8 * 3600)
+        let onReturn = RefreshUnderWay { await environment.handleForegroundActivation(now: morning) }
+        try await eventually("The Taiyaku library is as it was before the absence") {
+            library.seriesTitles == ["After"] && environment.lastAutoRefreshDate == morning
+        }
+        #expect(first.result == nil)
+
+        environment.didEnterBackground()
+        let onNextReturn = RefreshUnderWay {
+            await environment.handleForegroundActivation(now: morning.addingTimeInterval(59))
+        }
+        try await eventually("The return is not noted") { environment.foregroundGate.isOpen }
+        secondGate.open()
+        for activation in [first, onReturn, onNextReturn] { try await activation.end().get() }
+        #expect(taiyaku.requestCount(for: "/api/library/series") == 2)
+        #expect(library.server.requests.count == 3)
+        #expect(library.seriesTitles == ["After", "a"])
+    }
+
+    @Test(
+        "A return within the minute, or without an absence, leaves the Taiyaku library to the activation under way",
+        .timeLimit(.minutes(1)), arguments: [(true, 59.0), (false, 120)]
+    )
+    func returnThatRefreshesNoTaiyakuLibrary(hasLeft: Bool, seconds: TimeInterval) async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        let taiyaku = try await library.addTaiyakuSource().server
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        let (first, gate) = try await refreshWithOneListLeft(in: library, taiyaku, now: start)
+        if hasLeft {
+            environment.didEnterBackground()
+            gate.open()
+            try await library.waitsForTheApp()
+        }
+        let onReturn = RefreshUnderWay {
+            await environment.handleForegroundActivation(now: start.addingTimeInterval(seconds))
+        }
+        await Task.yield()
+        gate.open()
+        for activation in [first, onReturn] { try await activation.end().get() }
+        #expect(taiyaku.requestCount(for: "/api/library/series") == 1)
+        #expect(library.server.requests.count == 3)
+        #expect(environment.lastAutoRefreshDate == (hasLeft ? start.addingTimeInterval(seconds) : start))
+    }
+
+    @Test(
+        "Returns wait for a Taiyaku refresh that is still under way, and do it again once if it fails",
+        .timeLimit(.minutes(1)), arguments: [(lostRequests: 0, reads: 1), (lostRequests: 1, reads: 2), (lostRequests: 100, reads: 2)]
+    )
+    func returnDuringATaiyakuRefresh(lostRequests: Int, reads: Int) async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        let taiyaku = try await library.addTaiyakuSource().server
+        taiyaku.listTaiyakuSeries("Taiyaku")
+        taiyaku.dropRequests(for: "/api/library/series", count: lostRequests)
+        library.serveSeries(["a"])
+        let (taiyakuGate, gate) = (taiyaku.hold("/api/library/series"), library.server.hold("/series/a"))
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        var activations = [RefreshUnderWay { await environment.handleForegroundActivation(now: start) }]
+        await taiyakuGate.reached()
+        await gate.reached()
+        for hours in 1...2 {
+            environment.didEnterBackground()
+            activations.append(RefreshUnderWay {
+                await environment.handleForegroundActivation(now: start.addingTimeInterval(Double(hours) * 3600))
+            })
+            try await eventually("The return is not noted") { environment.foregroundGate.isOpen }
+        }
+        gate.open()
+        try await eventually("The OPDS refresh does not end") { library.seriesTitles == ["a"] }
+        taiyakuGate.open()
+        for activation in activations { try await activation.end().get() }
+        #expect(taiyaku.requestCount(for: "/api/library/series") == reads)
+        #expect(library.seriesTitles == (lostRequests < reads ? ["Taiyaku", "a"] : ["a"]))
+        #expect(environment.lastAutoRefreshDate == start.addingTimeInterval(2 * 3600))
+        #expect(environment.lastErrorMessage == nil)
+    }
+
+    @Test(
+        "A return leaves a failed Taiyaku refresh alone when its source was edited or deleted meanwhile",
+        .timeLimit(.minutes(1)), arguments: [false, true]
+    )
+    func sourceChangesWhileAReturnWaitsForItsRefresh(isDeleted: Bool) async throws {
+        let library = try await OPDSLibrary()
+        let (environment, newServer) = (library.environment, CatalogServer())
+        let (source, oldServer) = try await library.addTaiyakuSource()
+        for server in [oldServer, newServer] { server.listTaiyakuSeries("Taiyaku") }
+        oldServer.dropRequests(for: "/api/library/series", count: 1)
+        library.serveSeries(["a"])
+        let (taiyakuGate, gate) = (oldServer.hold("/api/library/series"), library.server.hold("/series/a"))
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        let first = RefreshUnderWay { await environment.handleForegroundActivation(now: start) }
+        await taiyakuGate.reached()
+        await gate.reached()
+        environment.didEnterBackground()
+        let onReturn = RefreshUnderWay {
+            await environment.handleForegroundActivation(now: start.addingTimeInterval(3600))
+        }
+        try await eventually("The return is not noted") { environment.foregroundGate.isOpen }
+        gate.open()
+        try await eventually("The OPDS refresh does not end") { library.seriesTitles == ["a"] }
+
+        if isDeleted {
+            try environment.deleteSource(source)
+        } else {
+            try await environment.saveSource(
+                existingID: source.id, kind: .taiyaku, name: "Taiyaku", baseURL: newServer.url(""), sourceCredentials: nil
+            )
+        }
+        taiyakuGate.open()
+        for activation in [first, onReturn] { try await activation.end().get() }
+        #expect(oldServer.requestCount(for: "/api/library/series") == 1)
+        // The app reads an edited source by itself, as part of the edit.
+        #expect(newServer.requestCount(for: "/api/library/series") == 0)
+        #expect(library.seriesTitles == ["a"])
+    }
+
+    @Test("Returns send progress again once when what was sent before the absence got no answer", .timeLimit(.minutes(1)))
+    func returnWhileProgressIsSent() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        let (source, taiyaku) = try await library.addTaiyakuSource()
+        taiyaku.listTaiyakuSeries("Taiyaku")
+        try environment.progressStore.saveProgress(
+            ReadingProgress(volumeID: "\(source.id):work:w1", editionKey: "raw", pageIndex: 1, totalPages: 10),
+            needsSync: true
+        )
+        taiyaku.dropRequests(for: "/api/works/w1", count: 100)
+        let progressGate = taiyaku.hold("/api/works/w1")
+        let start = Date()
+        var activations = [RefreshUnderWay { await environment.handleForegroundActivation(now: start) }]
+        await progressGate.reached()
+        // Within the minute, so that no refresh sends it as well.
+        for seconds in [20.0, 40] {
+            environment.didEnterBackground()
+            activations.append(RefreshUnderWay {
+                await environment.handleForegroundActivation(now: start.addingTimeInterval(seconds))
+            })
+            try await eventually("The return is not noted") { environment.foregroundGate.isOpen }
+        }
+        progressGate.open()
+        for activation in activations { try await activation.end().get() }
+        #expect(taiyaku.requestCount(for: "/api/works/w1") == 2)
+    }
+
+    @Test("A return leaves out a Taiyaku source that has been asked for since the app was last away", .timeLimit(.minutes(1)))
+    func returnDuringATaiyakuReadThatWasAskedFor() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        let (source, taiyaku) = try await library.addTaiyakuSource()
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        let (first, gate) = try await refreshWithOneListLeft(in: library, taiyaku, now: start)
+        environment.didEnterBackground()
+        gate.open()
+        try await library.waitsForTheApp()
+
+        let (secondGate, taiyakuGate) = (library.server.hold("/series/a"), taiyaku.hold("/api/library/series"))
+        // Within the minute, so that this return leaves the source to the person.
+        var refreshes = [first, RefreshUnderWay {
+            await environment.handleForegroundActivation(now: start.addingTimeInterval(30))
+        }]
+        await secondGate.reached()
+        refreshes.append(RefreshUnderWay { try await environment.refreshSource(source) })
+        await taiyakuGate.reached()
+        // The app has not left since, as when the person looked at their notifications.
+        refreshes.append(RefreshUnderWay {
+            await environment.handleForegroundActivation(now: start.addingTimeInterval(3600))
+        })
+        secondGate.open()
+        try await first.end().get()
+        taiyakuGate.open()
+        for refresh in refreshes { _ = try await refresh.end() }
+        #expect(taiyaku.requestCount(for: "/api/library/series") == 2)
+    }
+
+    @Test("A Taiyaku refresh that lasted through a second absence is as recent as the return", .timeLimit(.minutes(1)))
+    func secondAbsenceDuringATaiyakuRefresh() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        let taiyaku = try await library.addTaiyakuSource().server
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        let (first, gate) = try await refreshWithOneListLeft(in: library, taiyaku, now: start)
+        environment.didEnterBackground()
+        gate.open()
+        try await library.waitsForTheApp()
+
+        let taiyakuGate = taiyaku.hold("/api/library/series")
+        let returnDate = start.addingTimeInterval(3600)
+        let onReturn = RefreshUnderWay { await environment.handleForegroundActivation(now: returnDate) }
+        await taiyakuGate.reached()
+        try await first.end().get()
+        #expect(environment.lastAutoRefreshDate == returnDate)
+
+        environment.didEnterBackground()
+        // Within the minute, so that only the refresh under way can note this return.
+        let nextReturnDate = returnDate.addingTimeInterval(30)
+        await environment.refreshOnForegroundIfNeeded(now: nextReturnDate)
+        #expect(onReturn.result == nil)
+        #expect(environment.lastAutoRefreshDate == returnDate)
+        taiyakuGate.open()
+        try await onReturn.end().get()
+        #expect(taiyaku.requestCount(for: "/api/library/series") == 2)
+        #expect(environment.lastAutoRefreshDate == nextReturnDate)
+    }
+
+    @Test("A Taiyaku refresh on return leaves the time that a later refresh noted", .timeLimit(.minutes(1)))
+    func laterRefreshDuringATaiyakuRefresh() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        let taiyaku = try await library.addTaiyakuSource().server
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        let (first, gate) = try await refreshWithOneListLeft(in: library, taiyaku, now: start)
+        environment.didEnterBackground()
+        gate.open()
+        try await library.waitsForTheApp()
+
+        let taiyakuGate = taiyaku.hold("/api/library/series")
+        let onReturn = RefreshUnderWay {
+            await environment.handleForegroundActivation(now: start.addingTimeInterval(3600))
+        }
+        await taiyakuGate.reached()
+        try await first.end().get()
+        try await library.refresh()
+        let later = try #require(environment.lastAutoRefreshDate)
+        #expect(later > start.addingTimeInterval(3600))
+        #expect(onReturn.result == nil)
+        taiyakuGate.open()
+        try await onReturn.end().get()
+        #expect(environment.lastAutoRefreshDate == later)
+    }
+
+    @Test("A Taiyaku refresh on return is noted though the clock was set back", .timeLimit(.minutes(1)))
+    func taiyakuRefreshAfterTheClockWasSetBack() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        let taiyaku = try await library.addTaiyakuSource().server
+        taiyaku.listTaiyakuSeries("Tomorrow")
+        let start = Date()
+        let tomorrow = start.addingTimeInterval(24 * 3600)
+        await environment.refreshOnForegroundIfNeeded(now: tomorrow)
+        #expect(environment.lastAutoRefreshDate == tomorrow)
+        let (first, gate) = try await refreshWithOneListLeft(in: library, taiyaku, now: start)
+        environment.didEnterBackground()
+        gate.open()
+        try await library.waitsForTheApp()
+
+        let secondGate = library.server.hold("/series/a")
+        let returnDate = start.addingTimeInterval(120)
+        let onReturn = RefreshUnderWay { await environment.handleForegroundActivation(now: returnDate) }
+        try await eventually("The refresh is not noted") { environment.lastAutoRefreshDate == returnDate }
+        #expect(first.result == nil)
+        secondGate.open()
+        for activation in [first, onReturn] { try await activation.end().get() }
+    }
+
+    @Test("An activation that the app has left before it begins leaves the refresh to the next return", .timeLimit(.minutes(1)))
+    func appLeavesBeforeTheActivationBegins() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        library.serveSeries(["a"])
+        let activation = RefreshUnderWay { await environment.handleForegroundActivation() }
+        // Its turn on the main actor is after the call above, and before the task that this call starts.
+        await Task { environment.didEnterBackground() }.value
+        try await activation.end().get()
+        #expect(library.server.requests.isEmpty)
+        #expect(environment.lastAutoRefreshDate == nil)
+
+        let returnDate = Date().addingTimeInterval(3600)
+        try await library.comeBack(now: returnDate)
+        #expect(library.seriesTitles == ["a"])
+        #expect(library.server.requests.count == 2)
+        #expect(environment.lastAutoRefreshDate == returnDate)
+    }
+
+    @Test(
+        "A return makes up for the refresh of an activation that is still sending progress and left it out",
+        .timeLimit(.minutes(1))
+    )
+    func returnToAnActivationThatLeftOutItsRefresh() async throws {
+        let library = try await OPDSLibrary()
+        let (environment, taiyaku) = (library.environment, CatalogServer())
+        let source = try await environment.saveSource(
+            kind: .taiyaku, name: "Home", baseURL: taiyaku.url(""), sourceCredentials: .apiKey("tyk")
+        )
+        try environment.progressStore.saveProgress(
+            ReadingProgress(volumeID: "\(source.id):work:w1", editionKey: "raw", pageIndex: 1, totalPages: 10),
+            needsSync: true
+        )
+        library.serveSeries(["a"])
+        let progressGate = taiyaku.hold("/api/works/w1")
+        let activation = RefreshUnderWay { await environment.handleForegroundActivation() }
+        // Its turn on the main actor is after the call above, and before the task that this call starts.
+        await Task { environment.didEnterBackground() }.value
+        await progressGate.reached()
+        try await eventually("The refresh is not left out") {
+            environment.activeForegroundActivation?.skippedRefresh == true
+        }
+        #expect(library.server.requests.isEmpty)
+
+        let onReturn = RefreshUnderWay {
+            await environment.handleForegroundActivation(now: Date().addingTimeInterval(3600))
+        }
+        try await eventually("The source is not read") { library.seriesTitles == ["a"] }
+        #expect(activation.result == nil)
+        #expect(environment.activeForegroundActivation?.skippedRefresh == false)
+        progressGate.open()
+        for refresh in [activation, onReturn] { try await refresh.end().get() }
+        #expect(library.server.requests.count == 2)
+    }
+
+    @Test("A refresh of all leaves the time that a later refresh noted", .timeLimit(.minutes(1)))
+    func laterRefreshDuringARefreshOfAll() async throws {
+        let library = try await OPDSLibrary()
+        let (environment, other) = (library.environment, CatalogServer())
+        library.serveSeries(["a"])
+        other["/opds"] = .feed(CatalogServer.volumes(["other"]))
+        let gate = library.server.hold("/series/a")
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        let all = RefreshUnderWay { await environment.refreshOnForegroundIfNeeded(now: start) }
+        await gate.reached()
+        let source = try await environment.saveSource(
+            kind: .opds, name: "Other", baseURL: other.url("/opds"), sourceCredentials: nil
+        )
+        try await environment.refreshSource(source)
+        let later = try #require(environment.lastAutoRefreshDate)
+        gate.open()
+        try await all.end().get()
+        #expect(environment.lastAutoRefreshDate == later)
+    }
+
+    @Test("A refresh of all is noted though the clock was set back")
+    func refreshOfAllAfterTheClockWasSetBack() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        library.serveSeries(["a"])
+        let now = Date()
+        await environment.refreshOnForegroundIfNeeded(now: now.addingTimeInterval(24 * 3600))
+        await environment.refreshOnForegroundIfNeeded(now: now)
+        #expect(environment.lastAutoRefreshDate == now)
+    }
+
+    @Test(
+        "A return asks the new server of a Taiyaku source that was edited, though the old one has not answered",
+        .timeLimit(.minutes(1))
+    )
+    func returnAfterAnEditDuringATaiyakuRefresh() async throws {
+        let library = try await OPDSLibrary()
+        let (environment, newServer) = (library.environment, CatalogServer())
+        let (source, oldServer) = try await library.addTaiyakuSource()
+        oldServer.listTaiyakuSeries("Old")
+        newServer.listTaiyakuSeries("New")
+        library.serveSeries(["a"])
+        let (oldGate, gate) = (oldServer.hold("/api/library/series"), library.server.hold("/series/a"))
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        let first = RefreshUnderWay { await environment.handleForegroundActivation(now: start) }
+        await oldGate.reached()
+        await gate.reached()
+        try await environment.saveSource(
+            existingID: source.id, kind: .taiyaku, name: "Taiyaku", baseURL: newServer.url(""), sourceCredentials: nil
+        )
+        environment.didEnterBackground()
+        let onReturn = RefreshUnderWay {
+            await environment.handleForegroundActivation(now: start.addingTimeInterval(3600))
+        }
+        try await eventually("The new server is not asked") { library.seriesTitles == ["New"] }
+        oldGate.open()
+        gate.open()
+        for activation in [first, onReturn] { try await activation.end().get() }
+        #expect(library.seriesTitles == ["New", "a"])
+    }
+
+    @Test("A refresh that lasted through a long absence is as recent as the return", .timeLimit(.minutes(1)))
+    func refreshThroughALongAbsence() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        library.serveSeries((1...99).map { "s\($0)" })
+        library.server.dropRequests(for: "/series/s99", count: 1)
+        let gate = library.server.hold("/series/s99")
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        let first = RefreshUnderWay { await environment.handleForegroundActivation(now: start) }
+        await gate.reached()
+        try await eventually("Too few requests arrive") { library.server.requests.count == 100 }
+        environment.didEnterBackground()
+        gate.open()
+        try await library.waitsForTheApp()
+
+        let morning = start.addingTimeInterval(8 * 3600)
+        try await library.comeBack(now: morning)
+        try await first.end().get()
+        #expect(environment.lastAutoRefreshDate == morning)
+        try await library.comeBack(now: morning.addingTimeInterval(120))
+        #expect(library.server.requests.count == 101)
+    }
+
+    @Test("A refresh that is done again after a long absence is as recent as the return", .timeLimit(.minutes(1)))
+    func refreshDoneAgainAfterALongAbsence() async throws {
+        let library = try await OPDSLibrary()
+        let (environment, otherServer) = (library.environment, CatalogServer())
+        try await environment.saveSource(
+            kind: .opds, name: "Other", baseURL: otherServer.url("/opds"), sourceCredentials: nil
+        )
+        library.serveSeries((1...99).map { "s\($0)" })
+        otherServer["/opds"] = .feed(CatalogServer.volumes(["b"]))
+        otherServer.dropRequests(for: "/opds", count: 1)
+        let (gate, otherGate) = (library.server.hold("/series/s99"), otherServer.hold("/opds"))
+        let refresh = RefreshUnderWay { try await library.refresh() }
+        await gate.reached()
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        let activation = RefreshUnderWay { await environment.handleForegroundActivation(now: start) }
+        await otherGate.reached()
+        try await eventually("Too few requests arrive") { library.server.requests.count == 100 }
+        try await library.failSaves(true)
+        environment.didEnterBackground()
+        gate.open()
+        let result = try await refresh.end()
+        #expect(throws: CancellationError.self) { try result.get() }
+        otherGate.open()
+        try await library.waitsForTheApp()
+
+        try await library.failSaves(false)
+        let morning = start.addingTimeInterval(8 * 3600)
+        try await library.comeBack(now: morning)
+        try await activation.end().get()
+        #expect(environment.lastAutoRefreshDate == morning)
+        #expect(library.server.requests.count == 200)
+        try await library.comeBack(now: morning.addingTimeInterval(120))
+        #expect(library.server.requests.count == 200)
+    }
+
+    @Test(
+        "A return within the minute does an interrupted refresh again, though it waits for a refresh of all first",
+        .timeLimit(.minutes(1))
+    )
+    func interruptedRefreshInARefreshOfAll() async throws {
+        let library = try await OPDSLibrary()
+        let (environment, otherServer) = (library.environment, CatalogServer())
+        try await environment.saveSource(
+            kind: .opds, name: "Other", baseURL: otherServer.url("/opds"), sourceCredentials: nil
+        )
+        library.serveSeries(["a"])
+        otherServer["/opds"] = .feed(CatalogServer.volumes(["other"]))
+        let start = Date()
+        await environment.refreshOnForegroundIfNeeded(now: start)
+        #expect(library.server.requests.count == 2)
+
+        library.serveSeries(["a", "b"])
+        otherServer.dropRequests(for: "/opds", count: 1)
+        let (gate, otherGate) = (library.server.hold("/series/b"), otherServer.hold("/opds"))
+        let all = RefreshUnderWay { await environment.refreshAllSources() }
+        await gate.reached()
+        await otherGate.reached()
+        try await eventually("Too few requests arrive") { library.server.requests.count == 2 + 3 }
+        try await library.failSaves(true)
+        environment.didEnterBackground()
+        gate.open()
+        try await eventually("The refresh does not end") { !environment.isRefreshing(library.source) }
+        otherGate.open()
+        try await library.waitsForTheApp()
+
+        try await library.failSaves(false)
+        try await library.comeBack(now: start.addingTimeInterval(30))
+        try await all.end().get()
+        #expect(library.seriesTitles.contains("b"))
+        #expect(library.server.requests.count == 2 + 3 + 3)
+        #expect(otherServer.requests.count == 1 + 2)
+    }
+
+    @Test(
+        "A source that is deleted, or edited, while its refresh waits ends the wait",
+        .timeLimit(.minutes(1)), arguments: [false, true]
+    )
+    func sourceChangesWhileItsRefreshWaits(isDeleted: Bool) async throws {
+        let library = try await OPDSLibrary()
+        let (environment, newServer) = (library.environment, CatalogServer())
+        library.serveSeries(["old"])
+        newServer["/opds"] = .feed(CatalogServer.navigation(["new"]))
+        newServer["/series/new"] = .feed(CatalogServer.volumes(["new-1"]))
+        library.server.dropRequests(for: "/series/old", count: 1)
+        let gate = library.server.hold("/series/old")
+        let refresh = RefreshUnderWay { try await library.refresh() }
+        await gate.reached()
+        environment.didEnterBackground()
+        gate.open()
+        try await library.waitsForTheApp()
+
+        if isDeleted {
+            try environment.deleteSource(library.source)
+        } else {
+            try await environment.saveSource(
+                existingID: library.source.id, kind: .opds, name: "Komga", baseURL: newServer.url("/opds"),
+                sourceCredentials: .basic(username: "new", password: "new")
+            )
+        }
+        let result = try await refresh.end()
+        #expect(throws: CancellationError.self) { try result.get() }
+        #expect(try environment.catalogStore.fetchSeries(sourceID: library.source.id).isEmpty)
+        let records = library.defaults.data(forKey: "dev.taiyaku.opdsRefreshes.v1") ?? Data("{}".utf8)
+        #expect(String(decoding: records, as: UTF8.self) == "{}")
+
+        try await library.comeBack()
+        #expect(library.server.requests.count == 2)
+        #expect(library.seriesTitles == (isDeleted ? [] : ["new"]))
+        #expect(environment.refreshNotices(for: .all).isEmpty)
+    }
+
+    @Test("A linked server's list that the app left behind is asked again", .timeLimit(.minutes(1)))
+    func linkedListLostInTheBackground() async throws {
+        let library = try await OPDSLibrary()
+        let (environment, partner) = (library.environment, CatalogServer())
+        partner["/opds"] = .feed(CatalogServer.volumes(["partner-1"]))
+        library.serveSeries(["a", "old"])
+        try await library.refresh()
+        library.server["/opds"] = .feed(CatalogServer.navigation(
+            ["a"], links: [("Partner", partner.url("/opds").absoluteString)]
+        ))
+        try await library.refresh()
+        #expect(library.seriesTitles == ["Partner", "a", "old"])
+
+        partner.dropRequests(for: "/opds", count: 1)
+        let gate = partner.hold("/opds")
+        let requestsBefore = library.server.requests.count
+        let refresh = RefreshUnderWay { try await library.refresh() }
+        await gate.reached()
+        try await eventually("Too few requests arrive") { library.server.requests.count == requestsBefore + 2 }
+        environment.didEnterBackground()
+        gate.open()
+        try await library.waitsForTheApp()
+
+        try await library.comeBack()
+        try await refresh.end().get()
+        #expect(partner.requests.count == 3)
+        #expect(environment.refreshNotices(for: .all).isEmpty)
+        // What the server dropped goes only with a complete refresh, the second one that misses it.
+        #expect(library.seriesTitles == ["Partner", "a"])
+    }
+
+    @Test(
+        "A refresh whose save failed after the app left is done again on return",
+        .timeLimit(.minutes(1)), arguments: [false, true]
+    )
+    func saveFailsInTheBackground(isAutomatic: Bool) async throws {
         let library = try await OPDSLibrary()
         let environment = library.environment
         library.serveSeries(["a"])
         try await library.refresh()
 
         library.serveSeries(["a", "b"])
-        let answer = library.server[path]
-        library.server[path] = .failure(.timedOut)
-        let gate = library.server.hold(path)
-        let refresh = Task { try await environment.refreshSource(library.source) }
+        let gate = library.server.hold("/series/b")
+        let refresh = RefreshUnderWay {
+            if isAutomatic {
+                await environment.refreshOnForegroundIfNeeded(now: Date().addingTimeInterval(1000))
+            } else {
+                await #expect(throws: CancellationError.self) { try await library.refresh() }
+            }
+        }
+        await gate.reached()
+        try await eventually("Too few requests arrive") { library.server.requests.count == 2 + 3 }
+        try await library.failSaves(true)
+        environment.didEnterBackground()
+        gate.open()
+        try await refresh.end().get()
+        #expect(environment.refreshNotices(for: .all).isEmpty)
+        #expect(library.seriesTitles == ["a"])
+
+        try await library.failSaves(false)
+        // Within the minute in which no refresh runs by itself.
+        for _ in 1...2 {
+            try await library.comeBack()
+            #expect(library.seriesTitles == ["a", "b"])
+            #expect(library.server.requests.count == 2 + 3 + 3)
+        }
+    }
+
+    @Test("A refresh that the app left during its save, which then failed, is done again on return", .timeLimit(.minutes(1)))
+    func appLeavesDuringTheSave() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        library.serveSeries(["a"])
+        let gate = CatalogServer.Gate()
+        try await library.failSaves(true, after: gate)
+        let refresh = RefreshUnderWay { try await library.refresh() }
         await gate.reached()
         environment.didEnterBackground()
         gate.open()
-        await #expect(throws: CancellationError.self) { try await refresh.value }
+        let result = try await refresh.end()
+        #expect(throws: CancellationError.self) { try result.get() }
         #expect(environment.refreshNotices(for: .all).isEmpty)
-        #expect(environment.refreshProblem(of: library.source) == nil)
-        #expect(environment.lastErrorMessage == nil)
-        #expect(library.seriesTitles == (path == "/opds" ? ["a"] : ["a", "b"]))
 
-        // Within the minute in which no refresh runs by itself.
-        library.server[path] = answer
-        await environment.refreshOnForegroundIfNeeded()
-        #expect(library.seriesTitles == ["a", "b"])
-        let requestCount = library.server.requests.count
-        await environment.refreshOnForegroundIfNeeded()
-        #expect(library.server.requests.count == requestCount)
+        try await library.failSaves(false)
+        try await library.comeBack()
+        #expect(library.seriesTitles == ["a"])
+        #expect(library.server.requests.count == 2 + 2)
     }
 
-    @Test("On return within the minute the directions are synced, and what the app left behind is done again")
+    @Test(
+        "A refresh that cannot be saved after the return is told, though the app had left during it",
+        .timeLimit(.minutes(1))
+    )
+    func saveFailsAfterTheReturn() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        library.serveSeries(["a"])
+        library.server.dropRequests(for: "/series/a", count: 1)
+        let gate = library.server.hold("/series/a")
+        let refresh = RefreshUnderWay { try await library.refresh() }
+        await gate.reached()
+        environment.didEnterBackground()
+        gate.open()
+        try await library.waitsForTheApp()
+
+        try await library.failSaves(true)
+        let morning = Date().addingTimeInterval(8 * 3600)
+        try await library.comeBack(now: morning)
+        let result = try await refresh.end()
+        #expect(throws: DatabaseError.self) { try result.get() }
+        let notice = environment.refreshNotices(for: .all).first
+        #expect(notice?.message.contains("It could not be saved.") == true)
+        #expect(library.server.requests.count == 3)
+        try await library.comeBack(now: morning.addingTimeInterval(2))
+        #expect(library.server.requests.count == 3)
+    }
+
+    @Test("A refresh that cannot be saved while the app is in front is told, also when the app had left before it")
+    func saveFailsInFront() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        library.serveSeries(["a"])
+        try await library.failSaves(true)
+        environment.didEnterBackground()
+        try await library.comeBack()
+        let notice = environment.refreshNotices(for: .all).first
+        #expect(notice?.message.contains("It could not be saved.") == true)
+        #expect(library.server.requests.count == 2)
+    }
+
+    @Test(
+        "On return within the minute the directions are synced, and the refresh that waited goes on",
+        .timeLimit(.minutes(1))
+    )
     func interruptedRefreshBesideATaiyakuSource() async throws {
         let library = try await OPDSLibrary()
-        let (environment, taiyaku) = (library.environment, CatalogServer())
-        _ = try await environment.saveSource(
-            kind: .taiyaku, name: "Taiyaku", baseURL: taiyaku.url(""), sourceCredentials: nil
-        )
+        let environment = library.environment
+        let taiyaku = try await library.addTaiyakuSource().server
+        taiyaku.listTaiyakuSeries("Taiyaku")
         library.serveSeries(["a"])
         let start = Date()
         await environment.refreshOnForegroundIfNeeded(now: start)
-        let answer = library.server["/opds"]
-        library.server["/opds"] = .failure(.timedOut)
+        #expect(library.server.requests.count == 2)
+        library.server.dropRequests(for: "/opds", count: 1)
         let gate = library.server.hold("/opds")
-        let refresh = Task { try await environment.refreshSource(library.source) }
+        let refresh = RefreshUnderWay { try await library.refresh() }
         await gate.reached()
         environment.didEnterBackground()
         gate.open()
-        _ = await refresh.result
+        try await library.waitsForTheApp()
 
-        library.server["/opds"] = answer
-        for isInterrupted in [true, false] {
-            let (askedBefore, refreshedBefore) = (taiyaku.requests.count, library.server.requests.count)
-            await environment.refreshOnForegroundIfNeeded(now: start.addingTimeInterval(30))
+        for _ in 1...2 {
+            let askedBefore = taiyaku.requests.count
+            let onReturn = RefreshUnderWay {
+                await environment.refreshOnForegroundIfNeeded(now: start.addingTimeInterval(30))
+            }
+            try await onReturn.end().get()
             #expect(taiyaku.requests.dropFirst(askedBefore).map(\.url?.path) == ["/api/me"])
-            #expect(library.server.requests.count - refreshedBefore == (isInterrupted ? 2 : 0))
+            try await refresh.end().get()
+            #expect(library.server.requests.count == 2 + 3)
         }
     }
 
-    @Test("On return within the minute an interrupted OPDS refresh does not wait for Taiyaku direction sync")
+    @Test(
+        "On return within the minute the refresh that waited does not wait for Taiyaku direction sync",
+        .timeLimit(.minutes(1))
+    )
     func interruptedRefreshDoesNotWaitForTaiyakuSync() async throws {
         let library = try await OPDSLibrary()
-        let (environment, taiyaku) = (library.environment, CatalogServer())
-        _ = try await environment.saveSource(
-            kind: .taiyaku, name: "Taiyaku", baseURL: taiyaku.url(""), sourceCredentials: nil
-        )
+        let environment = library.environment
+        let taiyaku = try await library.addTaiyakuSource().server
+        taiyaku.listTaiyakuSeries("Taiyaku")
         library.serveSeries(["a"])
         let start = Date()
         await environment.refreshOnForegroundIfNeeded(now: start)
-        let answer = library.server["/opds"]
-        library.server["/opds"] = .failure(.timedOut)
-        let interruptGate = library.server.hold("/opds")
-        let interrupted = Task { try await environment.refreshSource(library.source) }
-        await interruptGate.reached()
+        library.server.dropRequests(for: "/opds", count: 1)
+        let gate = library.server.hold("/opds")
+        let refresh = RefreshUnderWay { try await library.refresh() }
+        await gate.reached()
         environment.didEnterBackground()
-        interruptGate.open()
-        _ = await interrupted.result
+        gate.open()
+        try await library.waitsForTheApp()
 
-        library.server["/opds"] = answer
         let taiyakuGate = taiyaku.hold("/api/me")
-        let opdsGate = library.server.hold("/opds")
-        let foreground = Task { await environment.refreshOnForegroundIfNeeded(now: start.addingTimeInterval(30)) }
-        await taiyakuGate.reached()
-
-        let reachedOPDS = await withTaskGroup(of: Bool.self) { group in
-            group.addTask {
-                await opdsGate.reached()
-                return true
-            }
-            group.addTask {
-                try? await Task.sleep(for: .milliseconds(500))
-                return false
-            }
-            let first = await group.next() ?? false
-            group.cancelAll()
-            return first
+        let onReturn = RefreshUnderWay {
+            await environment.refreshOnForegroundIfNeeded(now: start.addingTimeInterval(30))
         }
-        opdsGate.open()
+        await taiyakuGate.reached()
+        try await refresh.end().get()
+        #expect(onReturn.result == nil)
         taiyakuGate.open()
-        await foreground.value
-        #expect(reachedOPDS)
+        try await onReturn.end().get()
     }
 
-    @Test("A failure after the app returned is told, though the refresh began before it left")
+    @Test(
+        "On return within the minute the refresh that could not be saved does not wait for Taiyaku direction sync",
+        .timeLimit(.minutes(1))
+    )
+    func refreshDoneAgainDoesNotWaitForTaiyakuSync() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        let taiyaku = try await library.addTaiyakuSource().server
+        taiyaku.listTaiyakuSeries("Taiyaku")
+        library.serveSeries(["a"])
+        let start = Date()
+        await environment.refreshOnForegroundIfNeeded(now: start)
+        library.serveSeries(["a", "b"])
+        let gate = library.server.hold("/series/b")
+        let refresh = RefreshUnderWay { try await library.refresh() }
+        await gate.reached()
+        try await eventually("Too few requests arrive") { library.server.requests.count == 2 + 3 }
+        try await library.failSaves(true)
+        environment.didEnterBackground()
+        gate.open()
+        let result = try await refresh.end()
+        #expect(throws: CancellationError.self) { try result.get() }
+
+        try await library.failSaves(false)
+        let taiyakuGate = taiyaku.hold("/api/me")
+        let onReturn = RefreshUnderWay {
+            await environment.refreshOnForegroundIfNeeded(now: start.addingTimeInterval(30))
+        }
+        await taiyakuGate.reached()
+        try await eventually("The refresh is not done again") { library.seriesTitles == ["Taiyaku", "a", "b"] }
+        #expect(onReturn.result == nil)
+        taiyakuGate.open()
+        try await onReturn.end().get()
+    }
+
+    @Test(
+        "A pull ends when the app leaves, and its refresh goes on to the end",
+        .timeLimit(.minutes(1)), arguments: [false, true]
+    )
+    func pullThatTheAppLeaves(ofOneSource: Bool) async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        if ofOneSource { environment.selectedLibraryScope = .source(sourceID: library.source.id) }
+        library.serveSeries(["a", "b"])
+        let gate = library.server.hold("/series/b")
+        let pull = RefreshUnderWay { await environment.refreshCurrentScopeForPull() }
+        await gate.reached()
+        environment.didEnterBackground()
+        try await pull.end().get()
+        #expect(environment.isRefreshing)
+        #expect(environment.isRefreshing(library.source))
+        gate.open()
+        try await library.comeBack()
+        try await eventually("The refresh does not end") { !environment.isRefreshing }
+        #expect(library.seriesTitles == ["a", "b"])
+    }
+
+    @Test("A pull lasts as long as its refresh while the app stays in front", .timeLimit(.minutes(1)))
+    func pullInFront() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        library.serveSeries(["a"])
+        let gate = library.server.hold("/series/a")
+        let pull = RefreshUnderWay { await environment.refreshCurrentScopeForPull() }
+        await gate.reached()
+        for _ in 0..<50 { await Task.yield() }
+        #expect(pull.result == nil)
+        gate.open()
+        try await pull.end().get()
+        #expect(!environment.isRefreshing)
+        #expect(library.seriesTitles == ["a"])
+    }
+
+    @Test("A failure after the app returned is told, though the refresh began before it left", .timeLimit(.minutes(1)))
     func returnDuringInterruptedRefresh() async throws {
         let library = try await OPDSLibrary()
         let environment = library.environment
         library.server["/opds"] = .failure(.timedOut)
         let gate = library.server.hold("/opds")
-        let refresh = Task { await environment.refreshOnForegroundIfNeeded() }
+        let refresh = RefreshUnderWay { await environment.refreshOnForegroundIfNeeded() }
         await gate.reached()
         environment.didEnterBackground()
-        let onReturn = Task { await environment.refreshOnForegroundIfNeeded() }
-        await Task.yield()
+        let onReturn = RefreshUnderWay { await environment.refreshOnForegroundIfNeeded() }
+        try await eventually("The return is not noted") { environment.foregroundGate.isOpen }
         gate.open()
-        await refresh.value
-        await onReturn.value
-        #expect(library.server.requests.count == 2)
+        try await refresh.end().get()
+        try await onReturn.end().get()
+        // One that does not count, because the app left during it, and the three tries of the root.
+        #expect(library.server.requests.count == 1 + 3)
         #expect(environment.refreshNotices(for: .all).count == 1)
     }
 
-    @Test("A malformed entry in a refresh that the app left behind is told, and starts no other refresh")
+    @Test(
+        "A malformed entry in a refresh that the app left behind is told, and starts no other refresh",
+        .timeLimit(.minutes(1))
+    )
     func interruptedRefreshWithAMalformedEntry() async throws {
         let library = try await OPDSLibrary()
         let environment = library.environment
@@ -1804,67 +2636,80 @@ struct OPDSRefreshTests {
         library.server["/series/b"] = .feed(CatalogServer.feed(volumes: [CatalogServer.volume("b-1"), "7"]))
         let start = Date(timeIntervalSince1970: 1_000_000)
         let gate = library.server.hold("/series/b")
-        let refresh = Task { await environment.refreshOnForegroundIfNeeded(now: start) }
+        let refresh = RefreshUnderWay { await environment.refreshOnForegroundIfNeeded(now: start) }
         await gate.reached()
+        // One that is not sent yet would wait for the app.
+        try await eventually("Too few requests arrive") { library.server.requests.count == 3 }
         environment.didEnterBackground()
         gate.open()
-        await refresh.value
+        try await refresh.end().get()
         #expect(environment.refreshNotices(for: .all).count == 1)
-        await environment.refreshOnForegroundIfNeeded(now: start.addingTimeInterval(2))
+        try await library.comeBack(now: start.addingTimeInterval(2))
         #expect(library.server.requests.count == 3)
     }
 
-    @Test("What a server answers in a refresh that the app left behind is told, and starts no other refresh", arguments: [
-        CatalogServer.Answer.status(404), .status(500), .status(401), .feed(CatalogServer.signIn), .feed("Not a feed"),
-        .failure(.badServerResponse),
-    ])
+    @Test(
+        "What a server answers in a refresh that the app left behind is told, and starts no other refresh",
+        .timeLimit(.minutes(1)),
+        arguments: [
+            CatalogServer.Answer.status(404), .status(500), .status(401), .feed(CatalogServer.signIn),
+            .feed("Not a feed"), .failure(.badServerResponse),
+        ]
+    )
     func interruptedRefreshWithAListThatFails(answer: CatalogServer.Answer) async throws {
         let library = try await OPDSLibrary()
         let environment = library.environment
         library.serveSeries(["a", "b"])
         library.server["/series/b"] = answer
         let start = Date(timeIntervalSince1970: 1_000_000)
-        let gate = library.server.hold("/series/a")
-        let refresh = Task { await environment.refreshOnForegroundIfNeeded(now: start) }
+        let gate = library.server.hold("/series/b")
+        let refresh = RefreshUnderWay { await environment.refreshOnForegroundIfNeeded(now: start) }
         await gate.reached()
+        try await eventually("Too few requests arrive") { library.server.requests.count == 3 }
         environment.didEnterBackground()
         gate.open()
-        await refresh.value
+        try await refresh.end().get()
         #expect(library.seriesTitles == ["a"])
         #expect(environment.refreshNotices(for: .all).count == 1)
-        await environment.refreshOnForegroundIfNeeded(now: start.addingTimeInterval(5))
+        try await library.comeBack(now: start.addingTimeInterval(5))
         #expect(library.server.requests.count == 3)
     }
 
-    @Test("A linked server that cannot be reached starts no other refresh either")
+    @Test("A linked server that cannot be reached starts no other refresh either", .timeLimit(.minutes(1)))
     func interruptedRefreshWithALinkedServerThatIsGone() async throws {
         let library = try await OPDSLibrary()
-        let environment = library.environment
+        let (environment, gone) = (library.environment, CatalogServer())
         library.serveSeries(["a"])
-        library.server["/opds"] = .feed(CatalogServer.navigation(["a"], links: [("Gone", "https://gone.invalid/opds")]))
+        library.server["/opds"] = .feed(CatalogServer.navigation(
+            ["a"], links: [("Gone", gone.url("/opds").absoluteString)]
+        ))
+        gone["/opds"] = .failure(.cannotFindHost)
         let start = Date(timeIntervalSince1970: 1_000_000)
-        let gate = library.server.hold("/series/a")
-        let refresh = Task { await environment.refreshOnForegroundIfNeeded(now: start) }
+        let gate = gone.hold("/opds")
+        let refresh = RefreshUnderWay { await environment.refreshOnForegroundIfNeeded(now: start) }
         await gate.reached()
+        try await eventually("Too few requests arrive") { library.server.requests.count == 2 }
         environment.didEnterBackground()
         gate.open()
-        await refresh.value
+        try await refresh.end().get()
         #expect(environment.refreshNotices(for: .all).count == 1)
-        await environment.refreshOnForegroundIfNeeded(now: start.addingTimeInterval(5))
+        try await library.comeBack(now: start.addingTimeInterval(5))
         #expect(library.server.requests.count == 2)
+        #expect(gone.requests.count == 1)
     }
 
-    @Test("A catalog that answers with an error in a refresh that the app left behind is told")
+    @Test("A catalog that answers with an error in a refresh that the app left behind is told", .timeLimit(.minutes(1)))
     func interruptedRefreshOfACatalogThatFails() async throws {
         let library = try await OPDSLibrary()
         let environment = library.environment
         library.server["/opds"] = .status(503)
         let gate = library.server.hold("/opds")
-        let refresh = Task { try await environment.refreshSource(library.source) }
+        let refresh = RefreshUnderWay { try await library.refresh() }
         await gate.reached()
         environment.didEnterBackground()
         gate.open()
-        await #expect(throws: OPDSError.self) { try await refresh.value }
+        let result = try await refresh.end()
+        #expect(throws: OPDSError.self) { try result.get() }
         #expect(environment.refreshNotices(for: .all).count == 1)
     }
 
@@ -1902,6 +2747,9 @@ struct OPDSRefreshTests {
         #expect(wait(feedCount: 5000, gaps: OPDSCrawlGaps()) == 20_000)
         #expect(wait(feedCount: 5000, gaps: OPDSCrawlGaps(failedFeeds: 1)) == 1800)
         #expect(wait(feedCount: 100, gaps: OPDSCrawlGaps(failedFeeds: 1)) == 400)
+        // A list read late is no failure, and with the short wait a server that is late every time would be read in
+        // full every half hour.
+        #expect(wait(feedCount: 5000, gaps: OPDSCrawlGaps(readOutOfTurn: true)) == 20_000)
         // These are there again the next time.
         #expect(wait(feedCount: 5000, gaps: OPDSCrawlGaps(unreadableItems: 1, reachedLimit: true)) == 20_000)
     }
@@ -1923,7 +2771,8 @@ struct OPDSRefreshTests {
     func clockSetBack() async throws {
         let library = try await OPDSLibrary()
         library.serveSeries(["a"])
-        let start = Date(timeIntervalSince1970: 1_000_000)
+        // A clock that was set back leaves the time noted ahead of it.
+        let start = Date().addingTimeInterval(24 * 3600)
         await library.environment.refreshOnForegroundIfNeeded(now: start)
         for (offset, count) in [(-7200.0, 4), (-7141, 4), (-7000, 6)] {
             await library.environment.refreshOnForegroundIfNeeded(now: start.addingTimeInterval(offset))
@@ -2047,6 +2896,7 @@ final class OPDSLibrary {
             userDefaults: defaults,
             urlSession: CatalogServer.session()
         )
+        environment.opdsCrawlPatience = .withoutPauses
         source = try await environment.saveSource(
             kind: .opds,
             name: "Komga",
@@ -2061,14 +2911,47 @@ final class OPDSLibrary {
 
     /// A root that lists these series, with one volume in each.
     func serveSeries(_ names: [String], next: String? = nil) {
-        server["/opds"] = .feed(CatalogServer.navigation(names, next: next))
-        for name in names {
-            server["/series/\(name)"] = .feed(CatalogServer.volumes(["\(name)-1"]))
-        }
+        server.listOPDSSeries(names, next: next)
     }
 
     func refresh() async throws {
         try await environment.refreshSource(source)
+    }
+
+    /// Adds a Taiyaku source, whose server is a stub as well.
+    func addTaiyakuSource() async throws -> (source: Source, server: CatalogServer) {
+        let taiyaku = CatalogServer()
+        let source = try await environment.saveSource(
+            kind: .taiyaku, name: "Taiyaku", baseURL: taiyaku.url(""), sourceCredentials: nil
+        )
+        return (source, taiyaku)
+    }
+
+    /// Makes each refresh that finds a series fail when it is saved, or lets them be saved again. With a gate the save
+    /// fails only when that opens.
+    func failSaves(_ fails: Bool, after gate: CatalogServer.Gate? = nil) async throws {
+        try await environment.database.dbQueue.write { db in
+            db.add(function: DatabaseFunction("pass_gate", argumentCount: 0) { _ in
+                gate?.pass()
+                return nil
+            })
+            try db.execute(sql: fails
+                ? "CREATE TRIGGER fail BEFORE INSERT ON series BEGIN SELECT pass_gate(); SELECT RAISE(ABORT, 'no'); END"
+                : "DROP TRIGGER fail")
+        }
+    }
+
+    /// Returns once this many requests of a refresh wait for the app to come back.
+    func waitsForTheApp(requests count: Int = 1, sourceLocation: SourceLocation = #_sourceLocation) async throws {
+        try await eventually("The refresh does not wait for the app", sourceLocation: sourceLocation) {
+            environment.foregroundGate.waiterCount == count
+        }
+    }
+
+    /// Brings the app back to the front, and returns once all that it does then has ended.
+    func comeBack(now: Date = Date()) async throws {
+        let activation = RefreshUnderWay { [environment] in await environment.handleForegroundActivation(now: now) }
+        try await activation.end().get()
     }
 
     var seriesTitles: [String] {
@@ -2089,6 +2972,41 @@ final class OPDSLibrary {
         return try environment.catalogStore.fetchVolumes(seriesID: id, includeEPUB: true)
             .map { String($0.id.dropFirst(volumeID("").count)) }
             .sorted()
+    }
+}
+
+/// A refresh whose end a test looks for. To await one that waits for the app for good would hang the test, and no time
+/// limit could end it.
+@MainActor
+final class RefreshUnderWay {
+    /// What it has ended with, if it has.
+    private(set) var result: Result<Void, any Error>?
+
+    init(_ refresh: @escaping @MainActor () async throws -> Void) {
+        Task {
+            do {
+                result = .success(try await refresh())
+            } catch {
+                result = .failure(error)
+            }
+        }
+    }
+
+    func end(sourceLocation: SourceLocation = #_sourceLocation) async throws -> Result<Void, any Error> {
+        try await eventually("The refresh does not end", sourceLocation: sourceLocation) { result != nil }
+        return try #require(result)
+    }
+}
+
+/// Returns once the condition holds, and fails when it does not within ten seconds.
+@MainActor
+func eventually(
+    _ failure: Comment, sourceLocation: SourceLocation = #_sourceLocation, _ condition: () -> Bool
+) async throws {
+    let deadline = ContinuousClock.now + .seconds(10)
+    while !condition() {
+        try #require(ContinuousClock.now < deadline, failure, sourceLocation: sourceLocation)
+        try await Task.sleep(for: .milliseconds(2))
     }
 }
 
@@ -2116,7 +3034,8 @@ final class CatalogServer: @unchecked Sendable {
 
         fileprivate func pass() {
             arrivals.continuation.yield()
-            _ = exit.wait(timeout: .now() + 10)
+            // Longer than `eventually` waits, so that a test that needs the answer held back cannot pass without it.
+            _ = exit.wait(timeout: .now() + 30)
         }
     }
 
@@ -2124,6 +3043,7 @@ final class CatalogServer: @unchecked Sendable {
     private let lock = NSLock()
     private var answers: [String: Answer] = [:]
     private var gates: [String: Gate] = [:]
+    private var requestsToDrop: [String: Int] = [:]
     private var received: [URLRequest] = []
 
     init() {
@@ -2155,11 +3075,41 @@ final class CatalogServer: @unchecked Sendable {
         return gate
     }
 
+    /// Answers with a root that lists these series, with one volume in each.
+    func listOPDSSeries(_ names: [String], next: String? = nil) {
+        self["/opds"] = .feed(Self.navigation(names, next: next))
+        for name in names {
+            self["/series/\(name)"] = .feed(Self.volumes(["\(name)-1"]))
+        }
+    }
+
+    /// Answers as a Taiyaku server whose library has one series.
+    func listTaiyakuSeries(_ title: String) {
+        self["/api/library/status"] = .feed(#"{"libraries":[],"restricted":false}"#)
+        self["/api/library/series"] = .feed(#"""
+        {"series":[{"id":1,"title":"\#(title)","works":1,"editions":1,"aligned":0,"added":1,"unread":1}],"unfiled":[]}
+        """#)
+    }
+
+    /// How often it was asked for this address.
+    func requestCount(for path: String) -> Int {
+        requests.filter { $0.url?.path == path }.count
+    }
+
+    /// Gives the next requests for one address no answer.
+    func dropRequests(for path: String, count: Int) {
+        lock.withLock { requestsToDrop[path] = count }
+    }
+
     fileprivate func answer(_ request: URLRequest) -> Answer {
         let url = request.url!
         let path = url.path + (url.query.map { "?\($0)" } ?? "")
-        let (gate, answer) = lock.withLock {
+        let (gate, answer): (Gate?, Answer?) = lock.withLock {
             received.append(request)
+            if let count = requestsToDrop[path], count > 0 {
+                requestsToDrop[path] = count - 1
+                return (gates[path], .failure(.timedOut))
+            }
             return (gates[path], answers[path])
         }
         gate?.pass()

@@ -100,6 +100,9 @@ final class AppDependencies {
         environment.downloadManager.handleWillEnterForeground()
         environment.downloadManager.drainQueue()
         Task { @MainActor [weak self] in
+            // The app can have left again before this runs. The refreshes that wait for it would then go on while it is
+            // away, until the next time it leaves.
+            guard UIApplication.shared.applicationState != .background else { return }
             await self?.environment?.handleForegroundActivation()
         }
     }

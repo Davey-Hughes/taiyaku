@@ -6,7 +6,8 @@ public struct OPDSLibraryIndex: Sendable {
     public let series: [Series]
     public let volumes: [Volume]
     public let editions: [Edition]
-    /// The feeds the crawl asked for: what it cost the server and the device.
+    /// The feeds the crawl asked for, each counted once however often it was asked for, so that it tells how large the
+    /// catalog is.
     public let feedCount: Int
     public var gaps: OPDSCrawlGaps
     /// The servers of the lists that the first one leads to, whether the crawl could read them or not.
@@ -36,21 +37,18 @@ public struct OPDSLibraryIndex: Sendable {
         self.seriesLibraryIDs = seriesLibraryIDs
     }
 
-    /// Otherwise an entry that is missing here may still be in the catalog.
+    /// Otherwise an entry that is missing here may still be in the catalog, and a book may belong to another series.
     public var isComplete: Bool {
         gaps == OPDSCrawlGaps()
     }
 }
 
-/// What a crawl knows it did not see.
+/// What a crawl knows it did not see, and whether it read its lists in order.
 public struct OPDSCrawlGaps: Sendable, Equatable {
     /// Feeds that could not be fetched or read.
     public var failedFeeds = 0
     /// Why the first of them failed, in a sentence for the person.
     public var failureReason: String?
-    /// Whether one of them failed because a connection was lost, as when the system suspends the app. What
-    /// a server answers, or that a linked one is gone, would be the same the next time.
-    public var lostConnection = false
     /// Entries left out because they are malformed.
     public var unreadableItems = 0
     /// Whether the catalog goes on past the number or depth of feeds a crawl reads.
@@ -61,6 +59,16 @@ public struct OPDSCrawlGaps: Sendable, Equatable {
     public var passedOverLists = false
     /// Whether the catalog listed nothing, though the library has volumes of it.
     public var foundNothing = false
+    /// Whether a list may have been read after others that come behind it. A book can then be in another series than
+    /// in a crawl in order, and a series can lack one of its libraries.
+    public var readOutOfTurn = false
+
+    /// Whether there is nothing to tell the person, because the crawl knows of nothing that it did not see.
+    public var hidesNothing: Bool {
+        var inOrder = self
+        inOrder.readOutOfTurn = false
+        return inOrder == OPDSCrawlGaps()
+    }
 
     /// Whether a request failed on the way to a server, and not through what the server answered.
     public static func isLostConnection(_ error: any Error, isLinkedServer: Bool = false) -> Bool {
@@ -71,7 +79,15 @@ public struct OPDSCrawlGaps: Sendable, Equatable {
         case .cannotFindHost, .dnsLookupFailed, .cannotConnectToHost, .secureConnectionFailed:
             return !isLinkedServer
         default:
-            return false
+            return isLostSocket(error)
+        }
+    }
+
+    /// Whether the system tells of a lost connection as the error of a socket, alone or as the cause of another error.
+    private static func isLostSocket(_ error: any Error) -> Bool {
+        let causes = sequence(first: error as NSError) { $0.userInfo[NSUnderlyingErrorKey] as? NSError }
+        return causes.contains {
+            $0.domain == NSPOSIXErrorDomain && [ECONNABORTED, ECONNRESET, ENOTCONN, ETIMEDOUT].contains(Int32($0.code))
         }
     }
 
