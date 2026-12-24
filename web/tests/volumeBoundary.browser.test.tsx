@@ -425,8 +425,7 @@ async function clickAt(x: number, y: number) {
   window.addEventListener('pointerup', heard, { capture: true, once: true })
   await act(async () => {
     await mouse.moveTo(x, y)
-    await mouse.press()
-    await mouse.release()
+    await mouse.click()
   })
   window.removeEventListener('pointerup', heard, true)
   return releaseY
@@ -834,9 +833,8 @@ it('hands off without finishing an EPUB with a broken trailing illustration', as
     ],
   })
   const area = view.active()!
-  await act(() => {
-    area.scrollTop = area.scrollHeight
-  })
+  // Scrolled only once it is broken: its alternative text then takes a line,
+  // which moves the end.
   await settleUntil(
     'ending image is broken',
     () => {
@@ -845,6 +843,9 @@ it('hands off without finishing an EPUB with a broken trailing illustration', as
     },
     4000,
   )
+  await act(() => {
+    area.scrollTop = area.scrollHeight
+  })
   await press('ArrowDown')
   await click(view.armed()!)
   await settleUntil(

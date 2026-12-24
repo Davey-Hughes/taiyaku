@@ -46090,3 +46090,64 @@ with and without the change on this store.
   edition with what was set by hand on it, and its rows then wait under the old
   key. With nothing set by hand they follow
   (`chapters_parted_between_their_volumes_take_a_new_key_in_any_order`).
+
+## Browser tests that a slow machine or a fast screen broke (2026-12-23)
+
+Six tests failed in one local gate, five of them in the first 25 seconds of
+its browser run, and one in a later gate. Two more failed on the Mac alone.
+For the first four below, the wait named was made longer by hand: the old test
+then failed with the gate's message, and the changed one passed. The rest say
+what was seen.
+
+- **`App.browser`, "observes deliberate hand scroll to the end…".** It turned
+  the wheel once page 2 had loaded. With page 5 landing 20 ms or more after
+  that, the wheel stopped at the end the area had before, one page short, in 8
+  tries of 8. With no page held it reached the end in 6 of 6. It now waits for
+  all six pages and turns the wheel again where it stops short. "allows a
+  no-motion wheel…" set its place before pages 3 and 4 had landed, and waits
+  for all six too.
+- **`volumeBoundary`, "hands off without finishing an EPUB with a broken
+  trailing illustration".** It went to the end before the picture's 404 came.
+  The alternative text then takes 29 px, so the area is no longer at its end
+  and `ArrowDown` scrolls. It failed 4 times of 4 with the 404 held 100 ms or
+  more. It now goes to the end once the picture is broken.
+- **`bookTaps`, "keeps open the note its tap on a reference opened…".** The
+  lift of a tap goes through the test runner, and came 118 ms after the press
+  on a page at rest. 500 ms after it (`TAP_HOLD`) the reader takes the press
+  for a hold. `tapAt` now stamps every lift 20 ms after its press. So do
+  `mouse.click` and `pen.click`, which the reader tests that sent a press and
+  a lift themselves now use, and the mouse's double-click in `bookTaps`.
+- **`bookCharacters`, "moves nothing drawn when the cards come in time".** The
+  reader waits 300 ms for a name's cards (`CARDS_WAIT_MS`) and drops later
+  ones. The test gave them only once the press had returned from the runner: a
+  return of 280 ms passed and one of 320 ms failed. It now holds that wait
+  off. A font landing in the middle also moved the entry by 1 px, so the book
+  is opened with its fonts landed.
+- **`SideBySide.scrollbars`, "draws an account…" and "draws a directory…".**
+  After a resize they waited 120 ms, and `ResizeObserver` is heard only as a
+  frame is drawn. Slowing the page's processor up to 40 times never failed
+  them, since it slows the timer as well. Pausing the browser's GPU process
+  for 250 ms about once a second did, in 3 runs of 6 (the change landed in the
+  second they watch for one), and once before that with the gate's message.
+  `resize` now waits for two frames as well, and passed 6 of 6.
+- **`bookVerticalTwoPages.spread`, "lays every line…, 1180 by 820", in WebKit:
+  not explained, and not changed.** It ran past its 15 s limit and ended after
+  19.4 s, while the run was starting. Alone it takes 2.3 s: 1.3 s to draw the
+  book with its 101 font files, and 0.9 s for 15 turns. In two more starts of
+  the whole browser run it took 4.7 s and 2.9 s, so a start alone does not
+  explain it. The turns wait for frames, not for a set time, and no race was
+  found.
+- **`bookLazyFigures`, "leave the cover, the opening page's…", in WebKit on
+  the Mac.** The window's `resize` was heard 67 ms after the reader mounted. A
+  compared book then goes back to its row's start, as its spec says, which
+  there is a page before the words opened at. `opened` now waits for the
+  resize before it mounts the reader. The last run there before the change
+  failed, and 3 of 3 passed after it.
+- **`reseat`, "after the scroller swap put the place back…", on the Mac.** It
+  asks for a new size in the very next frame, and `dragged` sets a size in a
+  task between two frames. The Mac draws 120 frames a second and the first
+  size takes about 15 ms, so the next frame is due before the task runs and
+  the size is drawn twice. A timer, a posted message and a `user-blocking`
+  task lost to it in 55 tries of 60. `sizedInFrames` sets the size inside the
+  frame, from the page around the test's. The file failed 1 test of 34 there
+  before the change, and passed 3 runs of 3 after it.

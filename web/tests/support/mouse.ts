@@ -54,6 +54,24 @@ async function send(
   })
 }
 
+/**
+ * The button pressed, and let go 20 ms later by the times the two are stamped
+ * with. Unstamped, it is down for as long as the runner takes to send the
+ * release, which the readers take for a hold past `TAP_HOLD`.
+ */
+async function click(kind: Kind) {
+  const kept = clock
+  const { since, ms } = kept ?? { since: Date.now() / 1000, ms: 0 }
+  clock = { since, ms }
+  pointer.down = true
+  pointer.by = kind
+  await send('mousePressed', kind)
+  clock = { since, ms: ms + 20 }
+  pointer.down = false
+  await send('mouseReleased', kind)
+  clock = kept
+}
+
 export const mouse = {
   /** To a place in the test's own frame, in its own pixels. */
   async moveTo(x: number, y: number) {
@@ -71,6 +89,8 @@ export const mouse = {
     pointer.down = false
     await send('mouseReleased', 'mouse')
   },
+  /** A click where the pointer is, never long enough to be a hold. */
+  click: () => click('mouse'),
   /**
    * Turns the wheel `deltaY` px down and `deltaX` px right, where the
    * pointer is.
@@ -131,6 +151,8 @@ export const pen = {
     pointer.down = false
     await send('mouseReleased', 'pen')
   },
+  /** `mouse.click`, by the pen's tip. */
+  click: () => click('pen'),
 }
 
 // A case that fails with the button down would leave it down for the next,

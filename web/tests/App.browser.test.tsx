@@ -305,6 +305,8 @@ describe('comic progress follows the presented end', () => {
       `.page-area img[src*="/raw/pages/${index}?"]`,
     )
   const loaded = (index: number) => (image(index)?.naturalWidth ?? 0) > 0
+  /** A page that lands makes the area taller, which moves its end. */
+  const everyPageLoaded = () => until(() => [0, 1, 2, 3, 4, 5].every(loaded))
   const finalAt = { sha256: 'raw', nth: 0, page: 5 }
   const finished = {
     edition: 'raw',
@@ -381,10 +383,9 @@ describe('comic progress follows the presented end', () => {
       JSON.stringify({ mode: 'scroll' }),
     )
     await reader(800, 600)
-    await until(() => loaded(2))
+    await everyPageLoaded()
     expect(ports.putProgress).not.toHaveBeenCalled()
-    await wheel(9000)
-    await until(() => loaded(5))
+    await wheelToEnd(document.querySelector<HTMLElement>('.page-area')!)
     await until(() => ports.putProgress.mock.calls.length === 1)
     expect(ports.putProgress).toHaveBeenLastCalledWith(
       WORK,
@@ -417,7 +418,7 @@ describe('comic progress follows the presented end', () => {
     ])
     await reader(800, 600)
     const area = document.querySelector<HTMLElement>('.page-area')!
-    await until(() => loaded(5))
+    await everyPageLoaded()
     area.scrollTop = area.scrollHeight
     const top = area.scrollTop
     act(() => window.dispatchEvent(new Event('pagehide')))
@@ -436,7 +437,7 @@ describe('comic progress follows the presented end', () => {
     act(() => {
       for (const img of area.querySelectorAll('img')) img.loading = 'eager'
     })
-    await until(() => [0, 1, 2, 3, 4, 5].every(loaded))
+    await everyPageLoaded()
     await act(async () => {
       area.scrollTop = area.scrollHeight
       await scrollFrame()

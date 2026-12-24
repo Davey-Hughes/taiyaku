@@ -78,12 +78,12 @@ export function sizeFrame(size: { width?: number; height?: number }): void {
 /**
  * Drags the test's frame through `sizes` as a drag's sizes arrive: each
  * sizes it (`sizeFrame`) from the page around it, in a task between two
- * frames, so each frame lays a new size, and a step that leaves out a side
- * keeps it. Not `page.viewport`: at a new size it goes to Playwright, which
- * resizes the browser's window as well as the frame and answers when that
- * is done, not a frame at a time, so it cannot pace one size a frame. Gives
- * the size each frame was drawn at, from the first to the one that drew
- * the last.
+ * frames, so each frame lays a new size unless the next is due before the
+ * task runs (`sizedInFrames`), and a step that leaves out a side keeps it.
+ * Not `page.viewport`: at a new size it goes to Playwright, which resizes the
+ * browser's window as well as the frame and answers when that is done, not a
+ * frame at a time, so it cannot pace one size a frame. Gives the size each
+ * frame was drawn at, from the first to the one that drew the last.
  */
 export async function dragged(
   sizes: readonly { width?: number; height?: number }[],
@@ -111,6 +111,39 @@ export async function dragged(
     requestAnimationFrame(step)
   })
   done = true
+  return seen
+}
+
+/**
+ * Gives each frame the next of `sizes`, for a case that needs a change in the
+ * very next frame. `dragged` sets a size in a task between two frames, which
+ * can lose to the second where the first's work outlasts it, as at 120 frames
+ * a second: a size is then drawn twice. Here it is set in the frame, by the
+ * page around it, whose animation frame runs before any of the test's. Every
+ * `resize` is then heard a frame after its size is laid. In `dragged` only the
+ * first is, and from the second on it is heard before the size is laid, so
+ * `dragged` is for every other case. Gives what `dragged` gives.
+ */
+export async function sizedInFrames(
+  sizes: readonly { width?: number; height?: number }[],
+): Promise<{ width: number; height: number }[]> {
+  const outer = window.parent
+  const seen: { width: number; height: number }[] = []
+  await new Promise<void>((resolve) => {
+    let sent = 0
+    const step = () => {
+      sizeFrame(sizes[sent])
+      sent += 1
+      if (sent < sizes.length) outer.requestAnimationFrame(step)
+    }
+    const watch = () => {
+      seen.push({ width: window.innerWidth, height: window.innerHeight })
+      if (sent === sizes.length) return resolve()
+      if (seen.length === 1) outer.requestAnimationFrame(step)
+      requestAnimationFrame(watch)
+    }
+    requestAnimationFrame(watch)
+  })
   return seen
 }
 

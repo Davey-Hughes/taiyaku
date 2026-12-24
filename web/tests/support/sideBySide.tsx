@@ -136,12 +136,15 @@ export const settle = (ms = 120) =>
 /**
  * The window at `width` × `height` under what is mounted, and the wait for
  * what the layout makes of it, both inside one `act`: `useFitsPair` sets its
- * state when the new width is measured, a frame or more after the window
- * changes.
+ * state when the new width is measured, while the next frame is being drawn.
+ * Frames are waited for as well as time: a busy machine can draw none in 120 ms.
  */
 export async function resize(width: number, height: number) {
   await act(async () => {
     await page.viewport(width, height)
+    for (let i = 0; i < 2; i++) {
+      await new Promise((r) => requestAnimationFrame(r))
+    }
     await new Promise((r) => setTimeout(r, 120))
   })
 }
