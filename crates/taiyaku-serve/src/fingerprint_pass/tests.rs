@@ -14,6 +14,7 @@ use serde_json::json;
 
 use super::priority::tests::{io_class, stat_field};
 use super::*;
+use crate::download::{CHANNEL_DEPTH, CHUNK_SIZE};
 use crate::scan_jobs::{Job, JobEnded, JobKind};
 use crate::test_support::{
     self, Fixture, HeldPass, POLL, SETTLE, digest_at, gate, hooked, one_worker,
@@ -894,24 +895,46 @@ async fn each_reading_route_marks_a_reader() {
     assert_eq!(mark.load(SeqCst), 0, "the series list marks no reader");
 }
 
+/// Rewrites the fixture work's member 1, `c2.cbz`, with a `b2.jpg` of `bytes`
+/// bytes, and answers the file's new length. Stored rather than compressed: a
+/// run of one byte would otherwise shrink to fit one chunk of a download.
+fn grow_member_1(root: &Path, bytes: usize) -> u64 {
+    use std::io::Write as _;
+    let path = root.join("c2.cbz");
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&path).expect("rewrites the cbz"));
+    let stored =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (name, page) in [
+        ("b1.jpg", b"b1.jpg".to_vec()),
+        ("b2.jpg", vec![b'b'; bytes]),
+    ] {
+        zip.start_file(name, stored).expect("starts an entry");
+        zip.write_all(&page).expect("writes an entry");
+    }
+    zip.finish().expect("finishes the cbz");
+    std::fs::metadata(&path).expect("the cbz").len()
+}
+
 /// A download's body is sent after its handler has returned, so each chunk the
 /// client takes marks a reader: the handler's mark, cleared here, is not what
-/// holds the pass back while an edition or a member is still being sent. The
-/// edition route's generated zip comes in many frames, so more than its first
-/// is held to it.
+/// holds the pass back while an edition or a member is still being sent. Each
+/// route sends more than one frame, so more than its first is held to it. The
+/// member route comes first, so a stream that stops marking after its first
+/// item fails there rather than on the edition route.
 #[tokio::test]
 async fn a_download_marks_a_reader_with_each_chunk_it_sends() {
     use futures_core::Stream as _;
     let tmp = Fixture::new("pass-download-chunks");
     let state = Arc::new(test_support::state(&tmp));
+    grow_member_1(&tmp, 2 * CHUNK_SIZE);
     let router = test_support::authenticating(
         crate::routes::build_router(Arc::clone(&state)),
         &state.library,
     );
     let mark = &state.fingerprints.reader;
     for (route, at_least) in [
+        ("/api/works/t/raw/members/1/download", 2),
         ("/api/works/t/raw/download", 2),
-        ("/api/works/t/raw/members/1/download", 1),
     ] {
         let response = test_support::get(&router, route).await;
         assert_eq!(response.status(), StatusCode::OK, "{route}");
@@ -973,6 +996,71 @@ async fn a_download_still_sending_after_the_quiet_holds_the_pass_back() {
         waits(&state.fingerprints, false, Instant::now()),
         Some(Wait::Reader)
     );
+}
+
+/// A client that stops reading stops holding the pass back once the quiet has
+/// passed, though its download has not ended. The body goes unpolled for longer
+/// than the quiet, and the chunks counted after that show the producer still
+/// had some to send: the channel holds [`CHANNEL_DEPTH`] at most.
+#[tokio::test]
+async fn a_download_nobody_reads_lets_the_pass_go_after_the_quiet() {
+    use futures_core::Stream as _;
+    let tmp = Fixture::new("pass-download-stalled");
+    let state = state_of(
+        test_support::library(),
+        &tmp,
+        PassSettings {
+            quiet: Duration::from_millis(300),
+            ..PassSettings::default()
+        },
+    );
+    let length = grow_member_1(&tmp, (CHANNEL_DEPTH + 4) * CHUNK_SIZE);
+    let router = test_support::authenticating(
+        crate::routes::build_router(Arc::clone(&state)),
+        &state.library,
+    );
+    let mark = &state.fingerprints.reader;
+
+    let response = test_support::get(&router, "/api/works/t/raw/members/1/download").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = std::pin::pin!(response.into_body().into_data_stream());
+    mark.store(0, SeqCst);
+    let before = Instant::now();
+    let first = std::future::poll_fn(|cx| body.as_mut().poll_next(cx)).await;
+    let Some(Ok(first)) = first else {
+        panic!("a first frame: {first:?}");
+    };
+    assert_eq!(
+        waits(&state.fingerprints, false, before),
+        Some(Wait::Reader),
+        "the frame the client took marked no reader"
+    );
+    let marked = mark.load(SeqCst);
+
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        mark.load(SeqCst),
+        marked,
+        "a reader was marked while nobody read the body"
+    );
+    assert_eq!(
+        waits(&state.fingerprints, false, Instant::now()),
+        None,
+        "a download nobody reads still held the pass back after the quiet"
+    );
+
+    let mut sent = first.len();
+    let mut still_to_come = 0usize;
+    while let Some(frame) = std::future::poll_fn(|cx| body.as_mut().poll_next(cx)).await {
+        sent += frame.expect("the rest of the member").len();
+        still_to_come += 1;
+    }
+    assert!(
+        still_to_come > CHANNEL_DEPTH,
+        "{still_to_come} frames were still to come, which the channel could have held: \
+         the producer may have finished before the pass was asked"
+    );
+    assert_eq!(sent as u64, length, "the whole member was sent");
 }
 
 /// One worker, so the second volume is taken once the first is stored, and a

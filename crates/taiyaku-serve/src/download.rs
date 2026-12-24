@@ -339,7 +339,7 @@ fn type_for(extension: &str) -> &'static str {
 /// Color Walk art books (`taiyaku-read`'s `MAX_ENTRY_CAPACITY_HINT`): eight of
 /// those queued at once would be 3.4 GB, larger than the 1.49 GB volume this
 /// channel exists to keep out of memory.
-const CHANNEL_DEPTH: usize = 8;
+pub(crate) const CHANNEL_DEPTH: usize = 8;
 
 /// The size of one piece of output, for both download shapes.
 ///
@@ -347,7 +347,7 @@ const CHANNEL_DEPTH: usize = 8;
 /// Below this a fast local disk pays more syscalls for no benefit a bounded
 /// channel does not already provide; above it a slow client's queue holds more
 /// per slot than [`CHANNEL_DEPTH`] was chosen to bound.
-const CHUNK_SIZE: usize = 64 * 1024;
+pub(crate) const CHUNK_SIZE: usize = 64 * 1024;
 
 /// How long the producer waits for one send to be accepted before treating
 /// the client as gone rather than merely slow.

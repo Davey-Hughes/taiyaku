@@ -1341,46 +1341,6 @@ it mutates only changed code and takes minutes.
   `auth::tests::the_forwarded_warning_fires_only_when_a_header_is_being_ignored`
   covers it. What is left is the once-ness, which is the part that is genuinely
   about the process rather than about the request.
-- `crates/taiyaku-serve/src/auth.rs:781:26: replace || with && in from_basic`
-  **Equivalent in practice, and it is worth saying why rather than asserting it.**
-  The expression is `pair.is_err() || address.is_err()` over two
-  `account::note_failure` calls made back to back on one connection, against one
-  table, with the same statement and different key strings. `||` and `&&` differ
-  only when exactly one of them errors, and no realistic failure does that: the
-  errors reachable here are `SQLITE_BUSY` on the shared connection and the table
-  being gone, both of which take out both calls.
-
-  **This became equivalent by being fixed.** It was
-  `note_failure(&conn, &key).is_err() || note_failure(&conn, &wide).is_err()`,
-  where `||` short-circuits — so a pair-key failure skipped the wide key
-  entirely, dropping the counter that bounds the denial of service on the path
-  that most needs it. Both calls are now made unconditionally and the decision is
-  taken afterwards, which is what removed the difference the mutant was pointing
-  at.
-
-  It stops being equivalent if the two counters ever move to different tables or
-  different connections. `session::tests::a_failure_the_limiter_cannot_record_is_answered_as_a_lockout`
-  and its `Basic` twin cover the case where both fail.
-- `crates/taiyaku-serve/src/auth.rs:797:26: replace || with && in from_basic`
-  **Equivalent in practice, and it is worth saying why rather than asserting it.**
-  The expression is `pair.is_err() || address.is_err()` over two
-  `account::note_failure` calls made back to back on one connection, against one
-  table, with the same statement and different key strings. `||` and `&&` differ
-  only when exactly one of them errors, and no realistic failure does that: the
-  errors reachable here are `SQLITE_BUSY` on the shared connection and the table
-  being gone, both of which take out both calls.
-
-  **This became equivalent by being fixed.** It was
-  `note_failure(&conn, &key).is_err() || note_failure(&conn, &wide).is_err()`,
-  where `||` short-circuits — so a pair-key failure skipped the wide key
-  entirely, dropping the counter that bounds the denial of service on the path
-  that most needs it. Both calls are now made unconditionally and the decision is
-  taken afterwards, which is what removed the difference the mutant was pointing
-  at.
-
-  It stops being equivalent if the two counters ever move to different tables or
-  different connections. `session::tests::a_failure_the_limiter_cannot_record_is_answered_as_a_lockout`
-  and its `Basic` twin cover the case where both fail.
 
 ### `crates/taiyaku-serve/src/book.rs`
 
@@ -1491,49 +1451,6 @@ it mutates only changed code and takes minutes.
   and prints the total on every run for exactly that reason. Triaging one means
   deciding which of three it is: an equivalent mutant, a decision inside output
   nobody asserts on, or a missing assertion. Only the third is work on the tests.
-
-### `crates/taiyaku-serve/src/session.rs`
-
-- `crates/taiyaku-serve/src/session.rs:541:30: replace || with && in login`
-  **Equivalent in practice, and it is worth saying why rather than asserting it.**
-  The expression is `pair.is_err() || address.is_err()` over two
-  `account::note_failure` calls made back to back on one connection, against one
-  table, with the same statement and different key strings. `||` and `&&` differ
-  only when exactly one of them errors, and no realistic failure does that: the
-  errors reachable here are `SQLITE_BUSY` on the shared connection and the table
-  being gone, both of which take out both calls.
-
-  **This became equivalent by being fixed.** It was
-  `note_failure(&conn, &key).is_err() || note_failure(&conn, &wide).is_err()`,
-  where `||` short-circuits — so a pair-key failure skipped the wide key
-  entirely, dropping the counter that bounds the denial of service on the path
-  that most needs it. Both calls are now made unconditionally and the decision is
-  taken afterwards, which is what removed the difference the mutant was pointing
-  at.
-
-  It stops being equivalent if the two counters ever move to different tables or
-  different connections. `session::tests::a_failure_the_limiter_cannot_record_is_answered_as_a_lockout`
-  and its `Basic` twin cover the case where both fail.
-- `crates/taiyaku-serve/src/session.rs:558:30: replace || with && in login`
-  **Equivalent in practice, and it is worth saying why rather than asserting it.**
-  The expression is `pair.is_err() || address.is_err()` over two
-  `account::note_failure` calls made back to back on one connection, against one
-  table, with the same statement and different key strings. `||` and `&&` differ
-  only when exactly one of them errors, and no realistic failure does that: the
-  errors reachable here are `SQLITE_BUSY` on the shared connection and the table
-  being gone, both of which take out both calls.
-
-  **This became equivalent by being fixed.** It was
-  `note_failure(&conn, &key).is_err() || note_failure(&conn, &wide).is_err()`,
-  where `||` short-circuits — so a pair-key failure skipped the wide key
-  entirely, dropping the counter that bounds the denial of service on the path
-  that most needs it. Both calls are now made unconditionally and the decision is
-  taken afterwards, which is what removed the difference the mutant was pointing
-  at.
-
-  It stops being equivalent if the two counters ever move to different tables or
-  different connections. `session::tests::a_failure_the_limiter_cannot_record_is_answered_as_a_lockout`
-  and its `Basic` twin cover the case where both fail.
 
 ### `crates/taiyaku-serve/src/volume_match.rs`
 

@@ -292,7 +292,7 @@ pub(crate) fn verify_holding(permit: &mut VerifyPermit, password: &str, phc: &st
 /// [`alarm_line`] when that brings its window to the ceiling.
 ///
 /// **It refuses nothing and is never read before a verify**, so O57's bound
-/// holds and O215's reads that can fail open gain none. Tried once without
+/// holds and no read is added that could fail open. Tried once without
 /// waiting (O272): a wrong password during a derive's lock goes uncounted. A
 /// success does not clear it; it lapses with its window.
 pub(crate) fn count_wrong_password(

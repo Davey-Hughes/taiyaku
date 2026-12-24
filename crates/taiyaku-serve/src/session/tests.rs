@@ -938,19 +938,14 @@ async fn a_cross_site_page_cannot_claim_the_server() {
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
 }
 
-/// **The fail-closed claims on the login path.**
+/// The 401 is the one answer that cannot be true here: the password was right
+/// and the session write lost to a busy writer, so telling the client "that
+/// name and password did not match" leaves a reader retyping a correct password
+/// forever.
 ///
-/// Each is a documented decision that the code comments argue for at length.
-///
-/// The 401 is the one answer that cannot be true in this case: the password was
-/// right and the session write lost to a busy writer, so telling the client
-/// "that name and password did not match" leaves a reader retyping a correct
-/// password forever.
-///
-/// Reachable by taking the tables away, which is the same error class the
-/// comments reason about — `serve` and `library import` share one file, so a
-/// write can lose to a busy writer — reproduced deterministically rather than by
-/// racing anything.
+/// Dropping the `session` table gives the same class of error without racing
+/// anything: `serve` and `library import` share one file, so a write can lose
+/// to a busy writer.
 #[tokio::test]
 async fn a_login_that_cannot_be_recorded_is_not_answered_as_a_wrong_password() {
     let tmp = crate::test_support::Fixture::new("login-unrecordable");
@@ -986,79 +981,90 @@ async fn a_login_that_cannot_be_recorded_is_not_answered_as_a_wrong_password() {
     );
 }
 
-/// The other half: a **failure to record the failure** answers 429 rather than
-/// 401, because an unrecordable failure is an unbounded one and the safe
-/// reading of "the limiter is not working" is to stop.
-///
-/// Argued for in comments across `login` and `from_basic`.
-#[tokio::test]
-async fn a_failure_the_limiter_cannot_record_is_answered_as_a_lockout() {
-    let tmp = crate::test_support::Fixture::new("login-unrecordable-failure");
-    let state = Arc::new(crate::test_support::state(&tmp));
-    {
-        let conn = state.library.conn();
-        conn.execute("DROP TABLE login_attempt", []).expect("drops");
-    }
-
-    let response = build_router(state)
-        .oneshot(
-            Request::post("/api/session")
-                .header("content-type", "application/json")
-                .header("host", "test")
-                .header("origin", "http://test")
-                // The real account with the wrong password, so this exercises
-                // the failed-verify branch rather than the unknown-name one
-                // beside it — both call `note_failure`, and naming an account
-                // that does not exist would have tested the wrong arm while
-                // passing for the right reason.
-                .body(Body::from(format!(
-                    r#"{{"name":"{}","password":"not the password"}}"#,
-                    crate::test_support::FIXTURE_NAME
-                )))
-                .unwrap(),
-        )
-        .await
-        .expect("answers");
-
-    assert_eq!(
-        response.status(),
-        StatusCode::TOO_MANY_REQUESTS,
-        "a wrong password the limiter could not count must stop rather than \
-         continue: unrecorded failures are unlimited ones"
-    );
+/// Refuses every write of a failure under `key`, and leaves the table and every
+/// other key as they are, so the lockout is still read.
+fn refuse_to_record(state: &ServeState, key: &str) {
+    state
+        .library
+        .conn()
+        .execute_batch(&format!(
+            "CREATE TRIGGER a_record_fault BEFORE INSERT ON login_attempt
+             WHEN NEW.key = '{key}'
+             BEGIN SELECT RAISE(ABORT, 'a planted store fault'); END;"
+        ))
+        .expect("plants the fault");
 }
 
-/// And the same on the `Authorization: Basic` path, which reaches the identical
-/// reasoning through `from_basic` rather than through `login`.
+/// Asserts that a wrong password is answered as a lockout where one of its two
+/// failures cannot be recorded, and that the other is recorded all the same.
+///
+/// Four cases, each on a server of its own: the fixture account and a name
+/// nobody holds, which are verified and recorded apart, each with its pair's
+/// key refused and then its address's. The working memory says a verify ran,
+/// so it was not a lockout read that answered.
+async fn assert_an_unrecorded_failure_is_a_lockout(tag: &str, wrong: fn(&str) -> Request<Body>) {
+    let address = account::address_key(NO_PEER);
+    for name in [crate::test_support::FIXTURE_NAME, "nobody-at-all"] {
+        let pair = account::attempt_key(NO_PEER, name);
+        for (which, refused, recorded) in [("pair", &pair, &address), ("address", &address, &pair)]
+        {
+            let tmp = crate::test_support::Fixture::new(tag);
+            let state = Arc::new(crate::test_support::state(&tmp));
+            refuse_to_record(&state, refused);
+
+            let told = answer_to(&state, wrong(name)).await.status();
+
+            assert_eq!(
+                told,
+                StatusCode::TOO_MANY_REQUESTS,
+                "{name}, the {which}'s failure refused: a wrong password the limiter could \
+                 not count must stop rather than continue, as unrecorded failures are \
+                 unlimited ones"
+            );
+            assert_verified_in_one_memory(&state);
+            assert_eq!(
+                (count_under(&state, refused), count_under(&state, recorded)),
+                (0, 1),
+                "{name}, the {which}'s failure refused: (its count, the other key's count)"
+            );
+        }
+    }
+}
+
+/// **A failure to record the failure** answers 429 rather than 401, because an
+/// unrecordable failure is an unbounded one and the safe reading of "the
+/// limiter is not working" is to stop.
+#[tokio::test]
+async fn a_failure_the_limiter_cannot_record_is_answered_as_a_lockout() {
+    assert_an_unrecorded_failure_is_a_lockout("login-unrecordable-failure", wrong_login).await;
+}
+
+/// And the same on the `Authorization: Basic` path, which records its failures
+/// in `verify_basic` rather than in `login`.
 #[tokio::test]
 async fn a_basic_failure_the_limiter_cannot_record_is_answered_as_a_lockout() {
-    let tmp = crate::test_support::Fixture::new("basic-unrecordable");
-    let state = Arc::new(crate::test_support::state(&tmp));
-    {
-        let conn = state.library.conn();
-        conn.execute("DROP TABLE login_attempt", []).expect("drops");
-    }
+    assert_an_unrecorded_failure_is_a_lockout("basic-unrecordable", wrong_basic).await;
+}
 
-    use base64::Engine as _;
-    let wrong = base64::engine::general_purpose::STANDARD
-        .encode(format!("{}:not the password", crate::test_support::FIXTURE_NAME).as_bytes());
-    let response = build_router(state)
-        .oneshot(
-            Request::get("/api/works")
-                .header("host", "test")
-                .header("authorization", format!("Basic {wrong}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .expect("answers");
+/// The same on the password change, which counts under one key of its own and
+/// answers a wrong guess it could count 403.
+#[tokio::test]
+async fn a_password_change_failure_the_limiter_cannot_record_is_answered_as_a_lockout() {
+    let tmp = crate::test_support::Fixture::new("change-unrecordable");
+    let state = Arc::new(crate::test_support::state(&tmp));
+    let cookie = crate::test_support::fixture_session_cookie(&state.library);
+    refuse_to_record(&state, &change_key());
+
+    let told = answer_to(&state, wrong_change(&cookie)).await.status();
 
     assert_eq!(
-        response.status(),
+        told,
         StatusCode::TOO_MANY_REQUESTS,
-        "the guard's own comment calls this the control that bounds both the \
-         dictionary attack and the denial of service; nothing checked it"
+        "a wrong current password the limiter could not count was answered as an \
+         ordinary one"
     );
+    assert_verified_in_one_memory(&state);
+    assert_eq!(count_under(&state, &change_key()), 0);
 }
 
 /// **`admin_exists` and `unclaimed` disagree about what "claimed" means, and
@@ -2414,6 +2420,30 @@ async fn a_locked_out_login_is_refused_while_every_permit_is_held() {
     );
 }
 
+/// The same for a login whose pair is locked out from an address that is not:
+/// the read before the wait asks about both keys.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_login_whose_pair_is_locked_out_is_refused_while_every_permit_is_held() {
+    let tmp = crate::test_support::Fixture::new("verify-permit-login-pair-locked");
+    let state = Arc::new(crate::test_support::state(&tmp));
+    wind(
+        &state,
+        &account::attempt_key(NO_PEER, crate::test_support::FIXTURE_NAME),
+        account::LOCKOUT_AFTER,
+    );
+
+    let told =
+        told_while_every_permit_is_held(&state, wrong_login(crate::test_support::FIXTURE_NAME))
+            .await;
+
+    assert_eq!(
+        told,
+        Some(StatusCode::TOO_MANY_REQUESTS),
+        "a login from a pair already locked out waited for a verify permit before it \
+         was refused"
+    );
+}
+
 /// A burst of names nobody holds, against an address one failure under its
 /// ceiling: the decoy verify, and the wide key that bounds it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2565,6 +2595,28 @@ async fn a_locked_out_basic_request_is_refused_while_every_permit_is_held() {
     );
 }
 
+/// The same for a Basic request from an address that is locked out, under a
+/// name that is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_basic_request_whose_address_is_locked_out_is_refused_while_every_permit_is_held() {
+    let tmp = crate::test_support::Fixture::new("verify-permit-basic-address-locked");
+    let state = Arc::new(crate::test_support::state(&tmp));
+    wind(
+        &state,
+        &account::address_key(NO_PEER),
+        account::ADDRESS_LOCKOUT_AFTER,
+    );
+
+    let told = told_while_every_permit_is_held(&state, wrong_basic("nobody-at-all")).await;
+
+    assert_eq!(
+        told,
+        Some(StatusCode::TOO_MANY_REQUESTS),
+        "a Basic request from an address already locked out waited for a verify permit \
+         before it was refused"
+    );
+}
+
 /// The same on the password change.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_locked_out_password_change_is_refused_while_every_permit_is_held() {
@@ -2667,6 +2719,45 @@ async fn only_a_password_verify_waits_for_a_permit() {
              cookie, or the route that hashes a new account's password"
         ),
         [StatusCode::OK, StatusCode::OK, StatusCode::OK]
+    );
+}
+
+/// **Claiming the server waits for no permit.** The route hashes the new
+/// password while it holds the library's connection, so if it also waited for
+/// a permit it would be waiting on the verifying paths while they wait on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claim_is_served_while_every_permit_is_held() {
+    let tmp = crate::test_support::Fixture::new("verify-permit-claim");
+    let state = unclaimed(&tmp, true);
+
+    let told = told_while_every_permit_is_held(&state, claim_request("davey", "a password")).await;
+
+    assert_eq!(
+        told,
+        Some(StatusCode::NO_CONTENT),
+        "the claim waited for a verify permit, holding the library's connection"
+    );
+}
+
+/// The same for an administrator setting another account's password.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_password_reset_is_served_while_every_permit_is_held() {
+    let tmp = crate::test_support::Fixture::new("verify-permit-reset");
+    let (state, administrator, _, other) = two_accounts(&tmp);
+    let resetting = Request::patch(format!("/api/library/users/{other}"))
+        .header("cookie", &administrator)
+        .header("host", "test")
+        .header("origin", "http://test")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"password":"a new one"}"#))
+        .unwrap();
+
+    let told = told_while_every_permit_is_held(&state, resetting).await;
+
+    assert_eq!(
+        told,
+        Some(StatusCode::OK),
+        "the reset waited for a verify permit, holding the library's connection"
     );
 }
 
@@ -3228,6 +3319,39 @@ async fn a_password_change_records_its_failure_holding_its_permit() {
     );
 }
 
+/// Sends `request` with one permit free and every commit waiting for one, and
+/// answers what it was told, or `None` if it had not answered within
+/// [`LIMIT`]: a request still holding the last permit when it commits waits
+/// there for itself.
+async fn told_while_each_commit_takes_the_last_permit(
+    state: &Arc<ServeState>,
+    request: Request<Body>,
+) -> Option<StatusCode> {
+    let mut held = state.auth.verifies.hold_all();
+    drop(held.pop());
+    assert_eq!(
+        held.len(),
+        MAX_CONCURRENT_VERIFIES - 1,
+        "exactly one permit must be free: with two, a commit would be granted one whether \
+         or not the request still held the other"
+    );
+    let limit = state.auth.verifies.clone();
+    state
+        .library
+        .conn()
+        .commit_hook(Some(move || {
+            drop(limit.permit_blocking());
+            false
+        }))
+        .expect("installs the hook");
+
+    let answered = answers(send_all(state, vec![request])).await;
+    // Before the caller asserts, so a commit waiting for a permit gets one and
+    // the runtime can shut down.
+    drop(held);
+    answered.map(|statuses| statuses[0])
+}
+
 /// **A password change gives its permit back before it hashes the new
 /// password.** `set_password` hashes while it holds the library's connection,
 /// and its commit is where this sees the permit: a change still holding the
@@ -3238,37 +3362,70 @@ async fn a_password_change_hashes_the_new_password_holding_no_permit() {
     let state = Arc::new(crate::test_support::state(&tmp));
     let cookie = crate::test_support::fixture_session_cookie(&state.library);
 
-    // All but one permit are this test's, so the change's is the last one.
-    let mut held = state.auth.verifies.hold_all();
-    drop(held.pop());
-    assert_eq!(
-        held.len(),
-        MAX_CONCURRENT_VERIFIES - 1,
-        "exactly one permit must be free: with two, the commit hook's own permit would be \
-         granted whether or not the change still held one, and the test would see nothing"
-    );
-    {
-        let limit = state.auth.verifies.clone();
-        state
-            .library
-            .conn()
-            .commit_hook(Some(move || {
-                drop(limit.permit_blocking());
-                false
-            }))
-            .expect("installs the hook");
-    }
-
-    let sent = send_all(
+    let told = told_while_each_commit_takes_the_last_permit(
         &state,
-        vec![change_with(&cookie, crate::test_support::FIXTURE_PASSWORD)],
-    );
-    let answered = answers(sent).await;
-    drop(held);
+        change_with(&cookie, crate::test_support::FIXTURE_PASSWORD),
+    )
+    .await;
 
     assert_eq!(
-        answered.expect("the change was still holding its permit when it wrote the new hash"),
-        [StatusCode::NO_CONTENT]
+        told,
+        Some(StatusCode::NO_CONTENT),
+        "the change was still holding its permit when it wrote the new hash"
+    );
+}
+
+/// **A login gives its permit back once its password verifies**, before it
+/// opens the session, whose commit is where this sees the permit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_login_opens_its_session_holding_no_permit() {
+    let tmp = crate::test_support::Fixture::new("verify-login-session");
+    let state = Arc::new(crate::test_support::state(&tmp));
+
+    let told = told_while_each_commit_takes_the_last_permit(
+        &state,
+        login_as(
+            crate::test_support::FIXTURE_NAME,
+            crate::test_support::FIXTURE_PASSWORD,
+        ),
+    )
+    .await;
+
+    assert_eq!(
+        told,
+        Some(StatusCode::NO_CONTENT),
+        "the login was still holding its permit when it opened its session"
+    );
+}
+
+/// The same over `Authorization: Basic`, whose only commit once the password
+/// verifies forgets the pair's failures. The one failure is what gives it
+/// something to commit: with none, nothing here would see the permit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_basic_request_forgets_its_failures_holding_no_permit() {
+    let tmp = crate::test_support::Fixture::new("verify-basic-clear");
+    let state = Arc::new(crate::test_support::state(&tmp));
+    let pair = account::attempt_key(NO_PEER, crate::test_support::FIXTURE_NAME);
+    wind(&state, &pair, 1);
+
+    let told = told_while_each_commit_takes_the_last_permit(
+        &state,
+        basic_as(
+            crate::test_support::FIXTURE_NAME,
+            crate::test_support::FIXTURE_PASSWORD,
+        ),
+    )
+    .await;
+
+    assert_eq!(
+        told,
+        Some(StatusCode::OK),
+        "the request was still holding its permit when it forgot the pair's failures"
+    );
+    assert_eq!(
+        failures_of(&state, &pair),
+        0,
+        "the request forgot nothing, so it made no commit to see the permit at"
     );
 }
 
@@ -3368,6 +3525,65 @@ async fn a_password_change_whose_lockout_cannot_be_read_is_answered_as_a_lockout
     );
 }
 
+/// Puts a count that cannot be read under `key`, inside the current window, and
+/// leaves every other key's readable: the table is not `STRICT`, so it takes
+/// text where the reader wants a number.
+fn garble_count(state: &ServeState, key: &str) {
+    wind(state, key, 1);
+    let garbled = state
+        .library
+        .conn()
+        .execute(
+            "UPDATE login_attempt SET count = 'unreadable' WHERE key = ?1",
+            [key],
+        )
+        .expect("garbles the count");
+    assert_eq!(garbled, 1, "the row to garble");
+}
+
+/// Asserts that a request with the right password is answered as a lockout
+/// where one of the two counts it is held against cannot be read: the
+/// pair's, then the address's, each on a server of its own.
+///
+/// Dropping the table, as the tests above do, breaks both reads at once, so a
+/// server on which one of them failed open would still refuse.
+async fn assert_each_unreadable_count_is_a_lockout(
+    tag: &str,
+    right: fn(&str, &str) -> Request<Body>,
+) {
+    let name = crate::test_support::FIXTURE_NAME;
+    for (which, key) in [
+        ("pair", account::attempt_key(NO_PEER, name)),
+        ("address", account::address_key(NO_PEER)),
+    ] {
+        let tmp = crate::test_support::Fixture::new(tag);
+        let state = Arc::new(crate::test_support::state(&tmp));
+        garble_count(&state, &key);
+
+        let told = answer_to(&state, right(name, crate::test_support::FIXTURE_PASSWORD))
+            .await
+            .status();
+
+        assert_eq!(
+            told,
+            StatusCode::TOO_MANY_REQUESTS,
+            "the {which}'s count could not be read, and was read as not locked out"
+        );
+    }
+}
+
+/// **Each of the two lockout reads fails closed alone**, on the login route.
+#[tokio::test]
+async fn a_login_with_one_count_unreadable_is_answered_as_a_lockout() {
+    assert_each_unreadable_count_is_a_lockout("verify-failclosed-login-one", login_as).await;
+}
+
+/// The same over `Authorization: Basic`.
+#[tokio::test]
+async fn a_basic_request_with_one_count_unreadable_is_answered_as_a_lockout() {
+    assert_each_unreadable_count_is_a_lockout("verify-failclosed-basic-one", basic_as).await;
+}
+
 /// What `request` is answered, sent on its own and waited for.
 async fn answer_to(state: &Arc<ServeState>, request: Request<Body>) -> Response {
     build_router(state.clone())
@@ -3401,6 +3617,41 @@ fn assert_verified_in_one_memory(state: &ServeState) {
         format!("{:?}", WorkingMemory::new()),
         "the working memory this server made holds what a new one holds, so its verifies \
          ran somewhere else"
+    );
+}
+
+/// **A permit gives back its memory before its place**, on which there being
+/// no more memories than permits rests: the next holder finds this one's
+/// memory spare, and makes none.
+///
+/// With the spare memories locked, a permit dropped on another thread gets no
+/// further than giving its memory back, so its place stays taken. A thread
+/// too slow to get there within [`SETTLE`] leaves it taken as well: only the
+/// other order frees it.
+#[test]
+fn a_permit_gives_back_its_memory_before_its_place() {
+    let limit = VerifyLimit::default();
+    let mut held = limit.hold_all();
+    let permit = held.pop().expect("a permit");
+    let spare = limit.0.spare.lock().expect("the spare memories");
+
+    let dropping = std::thread::spawn(move || drop(permit));
+    std::thread::sleep(SETTLE);
+    assert_eq!(
+        limit.0.permits.available_permits(),
+        0,
+        "a permit's place was given back while its memory was still its own"
+    );
+
+    drop(spare);
+    dropping.join().expect("the permit drops");
+    assert_eq!(
+        (
+            limit.0.permits.available_permits(),
+            limit.spare_memories().len()
+        ),
+        (1, 1),
+        "(the places free, the memories spare) once the permit had dropped"
     );
 }
 
