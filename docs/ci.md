@@ -378,6 +378,24 @@ and the full script when waiting on CI would be slower.
 It closes with `local checks green, CI's jobs not run` and never with `all green`,
 so a report that quotes the closing line says which of the two ran.
 
+### When only the browser tests are red
+
+The browser tests sometimes fail over something the branch did not touch. A branch
+may be pushed on such a run when all of this is true:
+
+1. Every other step of `scripts/check-all.sh --local-only` passes. The run stops
+   at the browser tests, so with `TAIYAKU_CORPUS` set, run it again with
+   `--no-web` for the corpus checks that come after them.
+2. The branch changes neither the failing tests nor the code they cover. Read
+   that strictly: a test that draws the whole app covers whatever the app draws.
+3. Each failing test passes three times out of three when its file is run again
+   on that branch: `pnpm -C web run test:browser tests/<file>`.
+4. The pull request's text names each one.
+
+CI must still be green before the merge. It has no browsers, so a fault that only
+those tests catch would reach `main`: when in doubt whether a test covers what the
+branch changes, ask. Any other red run needs the maintainer's word before the push.
+
 ## Two profiles, and the gate that took an hour
 
 **Setting `TAIYAKU_CORPUS` used to cost far more than the corpus job itself.**

@@ -19,7 +19,8 @@ names-and-paths check, the lockfile, and web's lint and typecheck, with the wasm
 package rebuilt for the typecheck to read. Clippy, the test suites and coverage
 are left to the PR's five CI jobs, less any that read nothing it changes. They are required checks, so a failure there
 holds the merge. Run the tests for what you change while you work on it. See
-`docs/ci.md`, "What to run before a push".
+`docs/ci.md`, "What to run before a push", and, for a run red on the browser
+tests alone, "When only the browser tests are red".
 
 The full run mirrors all five CI jobs, for when waiting on CI would be slower:
 
