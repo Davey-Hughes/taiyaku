@@ -582,10 +582,31 @@ fn a_page_that_stops_one_helper_leaves_another_files_helper_alive() {
 
 /// Whether process `pid` has exited and waits to be reaped: a zombie.
 fn zombie(pid: u32) -> bool {
-    std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+    in_state(&Path::new("/proc").join(pid.to_string()), 'Z')
+}
+
+/// Whether the process or thread whose `/proc` directory is `dir` is in
+/// `state`, as its `stat` names it.
+fn in_state(dir: &Path, state: char) -> bool {
+    std::fs::read_to_string(dir.join("stat")).is_ok_and(|stat| {
         stat.rsplit_once(')')
-            .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
+            .is_some_and(|(_, rest)| rest.trim_start().starts_with(state))
     })
+}
+
+/// Stops process `pid` where it is, and returns once each of its threads has
+/// stopped: it answers nothing more, and only a kill ends it.
+fn freeze(pid: u32) {
+    let stopped = Command::new("kill")
+        .args(["-STOP", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(stopped.success(), "kill -STOP {pid}");
+    until("each of the helper's threads has stopped", || {
+        std::fs::read_dir(format!("/proc/{pid}/task")).is_ok_and(|mut threads| {
+            threads.all(|thread| thread.is_ok_and(|thread| in_state(&thread.path(), 'T')))
+        })
+    });
 }
 
 /// A helper killed between jobs, as the host's out-of-memory killer may kill
@@ -919,7 +940,8 @@ fn the_count_and_the_layout_take_one_helper() {
 
 /// A layout job stopped at its deadline makes the count one to try later, in
 /// the job's words, and leaves nothing remembered: the next count reads the
-/// file's layout from a fresh helper.
+/// file's layout from a fresh helper. The first helper is frozen before its
+/// job, since a deadline of zero still takes a reply that has already come.
 #[test]
 fn a_count_whose_layout_job_stops_is_one_to_try_later() {
     let dir = TempDir::new("count-layout-stopped");
@@ -929,8 +951,13 @@ fn a_count_whose_layout_job_stops_is_one_to_try_later() {
         page_deadline: Duration::ZERO,
         ..Limits::DEFAULT
     });
+    let start_frozen = |path: &Path, stamp: FileStamp, limits: &Limits, known: Option<usize>| {
+        let reader = start_reader(path, stamp, limits, known)?;
+        freeze(reader.pid().expect("colours.pdf's helper"));
+        Ok(reader)
+    };
     assert_eq!(
-        cache.count(&path, stamp, &start_reader),
+        cache.count(&path, stamp, &start_frozen),
         Err(OpenFailure::TryLater(format!(
             "{}: reading its page sizes and reading direction took longer than 0 s, so taiyaku stopped it",
             path.display()
