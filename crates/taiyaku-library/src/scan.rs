@@ -2168,24 +2168,22 @@ pub fn removal_cost(
 /// transaction above has committed. Twice over unchanged facts `derive_with`
 /// "writes the same rows a second time rather than a second set of rows", so
 /// the rows are right; but this pass counts 0 for an event the first made, a
-/// rekey say, and the answer takes only the marks from the first (O271). A
-/// `Reconcile` pass inside the transaction `Nested` opens below would rename
-/// documents while that transaction is open, and `write_work`'s own comment on
-/// the rename says what that risks: "A rollback that left the file renamed
-/// would strand it under a key the database never adopted."
+/// rekey say, so the answer takes the first's count of each. A `Reconcile` pass
+/// inside the transaction `Nested` opens below would rename documents while
+/// that transaction is open, and `write_work`'s own comment on the rename says
+/// what that risks: "A rollback that left the file renamed would strand it
+/// under a key the database never adopted."
 ///
-/// The returned [`crate::derive::DeriveReport`] is this second, real pass's
-/// own — the one whose findings actually reached the library, unlike
-/// [`apply_removal`]'s own `Skip`-mode report from inside the transaction,
-/// which this function does not return: every field the read-back into
-/// `librarydoc::apply` can populate (`unreadable_hand` among them) does not
-/// depend on `documents` and so agrees between the two passes; every field
-/// that does depend on it — `repaired_documents`, `unwritable_documents`,
-/// `orphan_documents`, `declined_documents`, `stale_documents` — is `Skip`'s
-/// own report, and reporting it dropped and reporting nothing would say
-/// the removal reconciled documents. Its `orphan_documents` ends with each
-/// document the carry left in a `.taiyaku` no root holds now, which no
-/// `reconcile` reads; its marks count the first pass's ([`with_marks_of`]).
+/// The returned [`crate::derive::DeriveReport`] is this second pass's, with the
+/// first's count of each change the removal made ([`with_changes_of`]), so each
+/// [`removal_cost`] counted is counted here; one the second pass makes adds to
+/// it unless it is a rekey. What a derive finds standing is the second's alone,
+/// as both find it. So are the fields only a `Reconcile` pass fills —
+/// `repaired_documents`, `unwritable_documents`, `orphan_documents`,
+/// `declined_documents`, `stale_documents` — which a dry run leaves empty;
+/// `orphan_documents` ends with each document the carry left in a `.taiyaku` no
+/// root holds now, which no `reconcile` reads. Five fields that may mix the two
+/// kinds are the second's too, and can say less than the dry run did (O271).
 ///
 /// **[`crate::Nested`], not `unchecked_transaction` directly** — see
 /// [`removal_cost`]'s own doc for why.
@@ -2215,20 +2213,112 @@ pub fn remove_root(
     let mut derived = crate::derive::derive(conn)
         .map_err(|e| format!("reconciling documents after removing root {id}: {e}"))?;
     derived.orphan_documents.extend(left);
-    Ok((removal, with_marks_of(derived, &within)))
+    Ok((removal, with_changes_of(derived, Some(&within))))
 }
 
-/// `after`, a removal's reconciling derive, counting the works `within`, the
-/// derive inside its transaction, marked missing and found again. That pass
-/// made the marks, so `after` finds them made and counts none: answered alone,
-/// it would tell the administrator that nothing went missing while the
-/// removal hid works, and contradict the dry run, which answers `within`.
-fn with_marks_of(
+/// `after`, a removal's reconciling derive, with the changes `within`, the
+/// derive inside its transaction, counted as it made them. `after` finds them
+/// made and counts none: answered alone, it would tell the administrator that
+/// nothing moved, was lost or went missing where the removal did any of them,
+/// and contradict the dry run, which answers `within`. `None` is a removal that
+/// only unlinks, which derives once, after its commit: `after` stands.
+///
+/// **Destructured with no `..`**, so a field added to the report does not
+/// compile until someone says here which pass answers it.
+fn with_changes_of(
     mut after: crate::derive::DeriveReport,
-    within: &crate::derive::DeriveReport,
+    within: Option<&crate::derive::DeriveReport>,
 ) -> crate::derive::DeriveReport {
-    after.marked_missing += within.marked_missing;
-    after.found_again += within.found_again;
+    let Some(crate::derive::DeriveReport {
+        // Each counted with the write that ends it, so one counted by `after`
+        // is another event, and the two add.
+        emptied_works,
+        moved_positions,
+        lost_positions,
+        moved_notes,
+        dropped_notes,
+        read_through,
+        moved_truth_pages,
+        moved_truth_collisions,
+        discarded_rows,
+        uncarried_alignments,
+        raised,
+        marked_missing,
+        found_again,
+        moved_editions,
+        retired_editions,
+        dropped_page_flags,
+        // Not added: where two works share an address, as after one volume's
+        // file replaces another's, every derive can count the same work again,
+        // so a sum would count it twice.
+        rekeyed,
+        // Counted afresh by every derive, so `after` holds them and a sum would
+        // double them.
+        series: _,
+        works: _,
+        editions: _,
+        members: _,
+        chapters_in_entries: _,
+        between_volumes: _,
+        chapters_by_pages: _,
+        chapters_by_hand: _,
+        chapters_by_name: _,
+        folded_series: _,
+        titletree_thumbnails: _,
+        unreadable: _,
+        suppressed: _,
+        kept_editions: _,
+        series_holding_no_work: _,
+        merged: _,
+        spares: _,
+        copy_editions: _,
+        unrecognised_kinds: _,
+        joined: _,
+        followed: _,
+        ranged: _,
+        unwritten_alignments: _,
+        unretired_editions: _,
+        kept_seed_rule: _,
+        // Read again by `after`, which names a carried document where it is now.
+        unreadable_hand: _,
+        // Filled only under `Documents::Reconcile`, which `within` never is.
+        repaired_documents: _,
+        unwritable_documents: _,
+        orphan_documents: _,
+        declined_documents: _,
+        stale_documents: _,
+        // `within` read the directories inside the removal's own transaction,
+        // so none went under it.
+        root_removed_mid_derive: _,
+        // Not settled (O271): each may hold a count that `after` makes again
+        // beside one that only `within` makes, so neither a sum nor one pass
+        // alone is known to be right. They are `after`'s.
+        waiting_rows: _,
+        unfolded_works: _,
+        unmoved_editions: _,
+        unfoldable: _,
+        dropped_alignments: _,
+    }) = within
+    else {
+        return after;
+    };
+    after.emptied_works += emptied_works;
+    after.moved_positions += moved_positions;
+    after.lost_positions += lost_positions;
+    after.moved_notes += moved_notes;
+    after.dropped_notes += dropped_notes;
+    after.read_through += read_through;
+    after.moved_truth_pages += moved_truth_pages;
+    after.moved_truth_collisions += moved_truth_collisions;
+    after.discarded_rows += discarded_rows;
+    after.uncarried_alignments += uncarried_alignments;
+    after.raised += raised;
+    after.marked_missing += marked_missing;
+    after.found_again += found_again;
+    after.moved_editions += moved_editions;
+    after.retired_editions += retired_editions;
+    after.dropped_page_flags += dropped_page_flags;
+    after.rekeyed = *rekeyed;
     after
 }
 
@@ -2361,9 +2451,8 @@ pub fn library_removal_cost(
 /// holds too, and the library, which migration 19 deletes with its last link.
 /// Where a directory went or was unlinked, as links decide which copies are
 /// spares (copies spec §5), derive again with documents reconciled, after the
-/// commit, for [`remove_root`]'s reason, end its `orphan_documents` with what
-/// the carry left and count the first pass's marks, as that does, and the
-/// pages taken as the dry run does; else the report is empty.
+/// commit, answering its report and any first pass's changes as [`remove_root`]
+/// does, and count the pages taken as the dry run does; else the report is empty.
 ///
 /// # Errors
 ///
@@ -2392,7 +2481,7 @@ pub fn remove_library(
         (removal.positions_page_gone, removal.notes_page_gone) =
             crate::state::resolving(conn)?.lost_since(&before);
     }
-    Ok((removal, with_marks_of(derived, &within.unwrap_or_default())))
+    Ok((removal, with_changes_of(derived, within.as_ref())))
 }
 
 // --- exclusion -------------------------------------------------------------

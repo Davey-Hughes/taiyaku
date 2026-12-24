@@ -12015,6 +12015,112 @@ fn a_removal_counts_the_works_its_own_transaction_marks_and_finds_again() {
     }
 }
 
+/// A removal's answer counts the proposal its own transaction reopened, as its
+/// dry run does. Manga holds Foo and Kids its colour edition, whose proposal is
+/// accepted; the rule accepting it wrote is scoped to Kids' directory and goes
+/// with it, so the first derive reopens the proposal and the second finds it open.
+#[test]
+fn a_removal_counts_the_proposal_its_own_transaction_reopens() {
+    for whole_library in [false, true] {
+        let top = crate::tests::tempdir(&format!("removal-counts-raised-{whole_library}"));
+        write_archive(&top.path().join("a/Foo/Foo v01.cbz"), 3);
+        write_archive(
+            &top.path()
+                .join("b/Foo - Full Color Edition/Foo - Full Color Edition v01.cbz"),
+            4,
+        );
+        let library = Library::open_in_memory().expect("open");
+        let conn = library.conn();
+        let [_, kids] = [("a", "Manga"), ("b", "Kids")].map(|(dir, name)| {
+            let root = add_root_in(&conn, &top.path().join(dir), InLibrary::Named(name))
+                .expect("adds a directory");
+            scan_root(&conn, &root).expect("scans it");
+            root
+        });
+        crate::derive::derive(&conn).expect("derives");
+        let open = || crate::proposals::open(&conn, 0.0).expect("lists the open proposals");
+        let [proposal] = &open()[..] else {
+            panic!("the fixture: one proposal, not {:?}", open());
+        };
+        let proposal = proposal.id;
+        crate::proposals::accept(&conn, proposal).expect("accepts it");
+        crate::derive::derive(&conn).expect("derives under its rule");
+        assert_eq!(open(), Vec::new(), "the fixture: accepted, so none is open");
+
+        let (cost, removed) = remove_rehearsed(&conn, &kids, whole_library);
+        assert_eq!(
+            (
+                cost.1.raised,
+                removed.1.raised,
+                open().iter().map(|p| p.id).collect::<Vec<_>>()
+            ),
+            (1, 1, vec![proposal]),
+            "whole_library={whole_library}: (the dry run's raised, the removal's, the \
+             proposals open after)"
+        );
+    }
+}
+
+/// A removal counts a work once where both its derives rekey it. Alpha's file
+/// is replaced with Beta's bytes and Beta's goes, as
+/// `a_volume_replaced_by_a_copy_of_another_does_not_fail_the_derive` does the
+/// other way round, so Beta's work, found by content, joins Alpha's stale one
+/// at Alpha's address. The stale one has the lower id, so every derive finds it
+/// there first and counts a rekey, a removal's two among them.
+#[test]
+fn a_removal_counts_once_a_rekey_that_every_derive_counts() {
+    for whole_library in [false, true] {
+        let top = crate::tests::tempdir(&format!("removal-recounted-rekey-{whole_library}"));
+        for (rel, pages) in [
+            ("a/Alpha/Alpha v01.cbz", 3),
+            ("a/Beta/Beta v01.cbz", 5),
+            ("b/Gamma/Gamma v01.cbz", 4),
+        ] {
+            write_archive(&top.path().join(rel), pages);
+        }
+        let library = Library::open_in_memory().expect("open");
+        let conn = library.conn();
+        let [manga, kids] = [("a", "Manga"), ("b", "Kids")].map(|(dir, name)| {
+            let root = add_root_in(&conn, &top.path().join(dir), InLibrary::Named(name))
+                .expect("adds a directory");
+            scan_root(&conn, &root).expect("scans it");
+            root
+        });
+        crate::derive::derive(&conn).expect("derives");
+        let [alpha, beta] =
+            ["Alpha/Alpha v01.cbz", "Beta/Beta v01.cbz"].map(|rel| manga.path.join(rel));
+        assert!(
+            work_of(&conn, &alpha) < work_of(&conn, &beta),
+            "the fixture: Alpha's work has the lower id"
+        );
+
+        std::fs::copy(&beta, &alpha).expect("Beta's bytes over Alpha's");
+        std::fs::remove_file(&beta).expect("Beta's file goes");
+        // Stamped later, as a scan compares sizes and whole seconds.
+        let later = std::time::SystemTime::now() + Duration::from_secs(10);
+        std::fs::File::options()
+            .write(true)
+            .open(&alpha)
+            .expect("opens Alpha's file")
+            .set_times(std::fs::FileTimes::new().set_modified(later))
+            .expect("stamps it as changed");
+        scan_root(&conn, &manga).expect("scans the change");
+        crate::derive::derive(&conn).expect("derives it");
+        assert_eq!(
+            crate::derive::derive(&conn).expect("derives again").rekeyed,
+            1,
+            "the fixture: a derive over unchanged facts counts the rekey again"
+        );
+
+        let (cost, removed) = remove_rehearsed(&conn, &kids, whole_library);
+        assert_eq!(
+            (cost.1.rekeyed, removed.1.rekeyed),
+            (1, 1),
+            "whole_library={whole_library}: (the dry run's rekeyed, the removal's)"
+        );
+    }
+}
+
 /// Spec §4: reach is per directory, so a file-level pattern at Manga's `m`
 /// naming `kids/Bleach/v02.cbz` governs nothing while Kids holds the file, and
 /// Manga's page shows both Bleach volumes. Handed back, the file meets the
@@ -12954,9 +13060,9 @@ fn removing_the_outer_reports_the_document_a_nested_directory_that_keeps_none_di
 /// edition and the derive rekeys the work under Manga; removing Kids, or its
 /// library, hands part1 back, and its derive rekeys it again. The document
 /// ends at each new key's address under Manga, none is left in
-/// `m/kids/.taiyaku`, and no derive finds an orphan or writes one afresh. Run
-/// with part2 at `m`'s top, where the hub edition starts, and in `m/other`,
-/// where it starts at part1.
+/// `m/kids/.taiyaku`, no derive finds an orphan or writes one afresh, and the
+/// removal reports what its dry run did. Run with part2 at `m`'s top, where the
+/// hub edition starts, and in `m/other`, where it starts at part1.
 #[test]
 fn a_hand_back_that_rekeys_its_work_carries_the_document_to_the_new_key() {
     straddle("documents-straddle", false);
@@ -13072,12 +13178,17 @@ fn straddle_once(
     let taken = ends(derived);
     assert!(!first.exists(), "the hand-over's key replaced the first");
 
-    let (_, derived) = if whole_library {
-        remove_library(&conn, kids.libraries[0])
-    } else {
-        remove_root(&conn, kids.id)
-    }
-    .expect("removes Kids");
+    let ((_, rehearsed), (_, derived)) = remove_rehearsed(&conn, &kids, whole_library);
+    assert_eq!(
+        [&rehearsed, &derived].map(|report| (report.rekeyed, report.retired_editions)),
+        [(1, 1); 2],
+        "{outer}, whole_library={whole_library}: the hand-back's (rekeyed, \
+             retired) in the dry run, then in the removal"
+    );
+    assert_eq!(
+        rehearsed, derived,
+        "{outer}, whole_library={whole_library}: the dry run's report, then the removal's"
+    );
     let back = ends(derived);
     assert_ne!(back, taken, "the fixture: the hand-back rekeys");
     assert!(
@@ -13895,25 +14006,149 @@ fn foo_v01_in_manga_and_kids(
 /// derive's report as its dry run answers its own. Manga holds the best copy
 /// in `a` and `b` too, and Kids holds `b` alone of the two, so b's copy is
 /// `raw-2`: unlinking `b` from Kids leaves Manga alone reaching both, so
-/// b's copy is a's spare and the derive retires `raw-2`.
+/// b's copy is a's spare and the derive retires `raw-2`. a's copy gained a page
+/// that only a scan has seen, so that derive rekeys the work too, and with no
+/// first pass to count the rekey the answer must take it from there.
 #[test]
 fn a_library_removal_that_only_unlinks_reports_the_edition_its_derive_retires() {
     let parent = crate::tests::tempdir("remove-library-unlink-retires");
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
     let kids = foo_v01_in_manga_and_kids(&conn, parent.path(), [5, 3], true);
+    write_archive(&parent.path().join("a/Foo/Foo v01.cbz"), 6);
+    for root in roots(&conn).expect("reads the directories") {
+        scan_root(&conn, &root).expect("scans the added page");
+    }
 
     let (_, rehearsed) = library_removal_cost(&conn, kids).expect("costs");
     let (_, derived) = remove_library(&conn, kids).expect("removes Kids");
 
     assert_eq!(
-        [
-            (rehearsed.retired_editions, rehearsed.spares),
-            (derived.retired_editions, derived.spares),
-        ],
-        [(1, 1), (1, 1)],
-        "(retired, spares) of the dry run, then of the removal"
+        [&rehearsed, &derived].map(|report| (
+            report.retired_editions,
+            report.spares,
+            report.rekeyed
+        )),
+        [(1, 1, 1); 2],
+        "(retired, spares, rekeyed) of the dry run, then of the removal"
     );
+}
+
+/// A report holding `from + 1`, `from + 2` and on, a field each, a list or a
+/// name holding its number as text: no two fields of it are alike, nor is any
+/// of two reports numbered far enough apart.
+fn numbered_report(from: usize) -> crate::derive::DeriveReport {
+    let last = std::cell::Cell::new(from);
+    let n = || {
+        last.set(last.get() + 1);
+        last.get()
+    };
+    let named = || vec![n().to_string()];
+    let document = || PathBuf::from(n().to_string());
+    crate::derive::DeriveReport {
+        series: n(),
+        works: n(),
+        editions: n(),
+        members: n(),
+        chapters_in_entries: n(),
+        between_volumes: n(),
+        chapters_by_pages: n(),
+        chapters_by_hand: n(),
+        chapters_by_name: n(),
+        folded_series: named(),
+        titletree_thumbnails: n(),
+        unreadable: crate::derive::Unreadable {
+            no_pages: n(),
+            ..crate::derive::Unreadable::default()
+        },
+        suppressed: n(),
+        rekeyed: n(),
+        kept_editions: n(),
+        emptied_works: n(),
+        unfolded_works: n(),
+        unfoldable: named(),
+        unreadable_hand: named(),
+        repaired_documents: n(),
+        unwritable_documents: named(),
+        orphan_documents: vec![crate::hand::Orphan {
+            path: document(),
+            title: None,
+            absorbed_into: None,
+        }],
+        declined_documents: vec![crate::hand::Declined {
+            path: document(),
+            title: None,
+        }],
+        stale_documents: named(),
+        moved_positions: n(),
+        lost_positions: n(),
+        moved_notes: n(),
+        dropped_notes: n(),
+        waiting_rows: n(),
+        read_through: n(),
+        moved_truth_pages: n(),
+        moved_truth_collisions: n(),
+        discarded_rows: n(),
+        uncarried_alignments: n(),
+        series_holding_no_work: n(),
+        merged: n(),
+        spares: n(),
+        copy_editions: n(),
+        unrecognised_kinds: n(),
+        raised: n(),
+        root_removed_mid_derive: n(),
+        marked_missing: n(),
+        found_again: n(),
+        joined: n(),
+        followed: n(),
+        ranged: n(),
+        unwritten_alignments: n(),
+        moved_editions: n(),
+        unmoved_editions: n(),
+        retired_editions: n(),
+        unretired_editions: n(),
+        dropped_page_flags: n(),
+        dropped_alignments: n(),
+        kept_seed_rule: Some(crate::rules::KeptSeedRule {
+            id: 1,
+            position: n(),
+            name: String::new(),
+            enabled: true,
+        }),
+    }
+}
+
+/// Which pass of a removal answers each field of its report: the changes add,
+/// `rekeyed` is the first's, and the rest are the second's. With no first pass
+/// the second stands as it is, its `rekeyed` too.
+#[test]
+fn a_removals_report_takes_each_field_from_the_pass_that_can_answer_it() {
+    let (within, after) = (numbered_report(100), numbered_report(1000));
+
+    assert_eq!(
+        with_changes_of(after.clone(), Some(&within)),
+        crate::derive::DeriveReport {
+            emptied_works: within.emptied_works + after.emptied_works,
+            moved_positions: within.moved_positions + after.moved_positions,
+            lost_positions: within.lost_positions + after.lost_positions,
+            moved_notes: within.moved_notes + after.moved_notes,
+            dropped_notes: within.dropped_notes + after.dropped_notes,
+            read_through: within.read_through + after.read_through,
+            moved_truth_pages: within.moved_truth_pages + after.moved_truth_pages,
+            moved_truth_collisions: within.moved_truth_collisions + after.moved_truth_collisions,
+            discarded_rows: within.discarded_rows + after.discarded_rows,
+            uncarried_alignments: within.uncarried_alignments + after.uncarried_alignments,
+            raised: within.raised + after.raised,
+            marked_missing: within.marked_missing + after.marked_missing,
+            found_again: within.found_again + after.found_again,
+            moved_editions: within.moved_editions + after.moved_editions,
+            retired_editions: within.retired_editions + after.retired_editions,
+            dropped_page_flags: within.dropped_page_flags + after.dropped_page_flags,
+            rekeyed: within.rekeyed,
+            ..after.clone()
+        }
+    );
+    assert_eq!(with_changes_of(after.clone(), None), after);
 }
 
 /// One subdirectory and three archives: `a.cbz` at the top, `b.cbz` and
