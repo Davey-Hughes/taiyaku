@@ -34,6 +34,12 @@ export interface BookNotes {
   /** Whether the notes have been read, before which a change would be written over them. */
   ready: boolean
   /**
+   * Whether reading them failed. Told apart from `ready`, which stays false
+   * then: nothing reads them again while the book is open, so a panel waiting
+   * on `ready` alone would wait for good.
+   */
+  failed: boolean
+  /**
    * Replace the notes, a step the history can undo. `next` is read as built
    * from `notes` here, and laid over a merge that came after it was drawn.
    */
@@ -167,6 +173,7 @@ export function useBookNotes(work: string): BookNotes {
   )
   const [notice, setNotice] = useState<string>()
   const [ready, setReady] = useState(false)
+  const [failed, setFailed] = useState(false)
   // A mount moved to another work draws nothing of the one before: not its
   // notes, which a change would otherwise be built from, nor its notice, nor
   // that it was read. Its session is a new one, held as state rather than
@@ -178,6 +185,7 @@ export function useBookNotes(work: string): BookNotes {
     setHeld({ work, session })
     setHistory(emptyHistory([]))
     setReady(false)
+    setFailed(false)
     setNotice(undefined)
   }
 
@@ -279,7 +287,9 @@ export function useBookNotes(work: string): BookNotes {
         setReady(true)
       })
       .catch((why: unknown) => {
-        if (live) setNotice(`These notes could not be read: ${String(why)}`)
+        if (!live) return
+        setFailed(true)
+        setNotice(`These notes could not be read: ${String(why)}`)
       })
     return () => {
       live = false
@@ -300,6 +310,7 @@ export function useBookNotes(work: string): BookNotes {
     return {
       notes: drawn,
       ready,
+      failed,
       // A change is built from the notes drawn. Where an answer has moved the
       // notes on since, it is laid over them as one made while the write was
       // out is, or it would write the other device's notes away (O658).
@@ -314,5 +325,5 @@ export function useBookNotes(work: string): BookNotes {
       flush: save.flush,
       notice,
     }
-  }, [history, ready, notice, save, session])
+  }, [history, ready, failed, notice, save, session])
 }

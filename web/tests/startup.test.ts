@@ -379,7 +379,50 @@ describe('openWork', () => {
       expect(calls).toContain('warmWasm')
     })
 
-    /** Where the sidecar answers, the wasm failure is the open's. */
+    /**
+     * A sidecar that answers and cannot be used is a failure of the sidecar's
+     * own, and wins as a 404 does, by the same rule and at the same moment.
+     */
+    const unusable = [
+      ['a body that is not valid JSON', '{', { name: 'SyntaxError' }],
+      [
+        'a sidecar that names no hub',
+        sidecar({ hub: '', editions: {} }),
+        { message: 'gotoubun defines no editions' },
+      ],
+    ] as const
+
+    it.each(unusable)(
+      'fails with the sidecar error for %s when the wasm failure arrives first',
+      async (_, json, error) => {
+        const { sidecarRead, warm, calls, ports, unhandled } = held()
+        const opening = openWork(ports, 'gotoubun')
+        warm.reject(wasmFailed())
+        expect(await settled(opening)).toBe(false)
+        sidecarRead.resolve({ json, etag: '"v1"' })
+        await expect(opening).rejects.toMatchObject(error)
+        await new Promise((resolve) => setTimeout(resolve, 0))
+        expect(unhandled).toEqual([])
+        expect(calls).not.toContain('resolve')
+      },
+    )
+
+    it.each(unusable)(
+      'fails with the sidecar error for %s at once while the warm-up is still out, and handles its later failure',
+      async (_, json, error) => {
+        const { sidecarRead, warm, calls, ports, unhandled } = held()
+        const opening = openWork(ports, 'gotoubun')
+        sidecarRead.resolve({ json, etag: '"v1"' })
+        expect(await settled(opening)).toBe(true)
+        await expect(opening).rejects.toMatchObject(error)
+        warm.reject(wasmFailed())
+        await new Promise((resolve) => setTimeout(resolve, 0))
+        expect(unhandled).toEqual([])
+        expect(calls).not.toContain('resolve')
+      },
+    )
+
+    /** Where the sidecar answers and can be used, the wasm failure is the open's. */
     it('fails with the wasm error once the sidecar has answered', async () => {
       const { sidecarRead, warm, calls, ports, unhandled } = held()
       const wasm = wasmFailed()

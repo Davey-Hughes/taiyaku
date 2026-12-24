@@ -78,13 +78,13 @@ const NO_VALIDATOR =
  * **A missing validator refuses out loud; only a missing document is silent.**
  * One branch for both — `if (!notesDoc || notesEtag === undefined) return` —
  * would make the defect invisible. Two things reach "document, no validator",
- * and neither is exotic: a load whose notes read failed (`startup.ts`'s
- * `Opened.notesEtag`, absent by design so that a failed read can never become
- * an unconditional write), and a write whose response carried no `ETag` —
- * `api.ts`'s `putNotes` reports that as `etag: undefined` and `App.tsx` stores
- * it. Either one would kill every later write for the rest of the session
- * while the editor went on accepting keystrokes, and nothing anywhere would
- * say so.
+ * and neither is exotic: a load whose notes read failed or answered with no
+ * `ETag` (`startup.ts`'s `NotesRead.notesEtag`, absent by design so that a
+ * failed read can never become an unconditional write), and a write whose
+ * response carried none — `api.ts`'s `putNotes` reports that as
+ * `etag: undefined` and `App.tsx` stores it. Each one would kill every later
+ * write for the rest of the session with nothing to say so: the editor, which
+ * a failed read alone keeps shut, would go on accepting keystrokes.
  *
  * The principle is §4.1a's, taken from the 412 path rather than invented here:
  * **refuse rather than write without a validator, and tell the reader.**

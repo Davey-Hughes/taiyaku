@@ -36,6 +36,7 @@ function baseProps(overrides: Partial<NotePanelProps> = {}): NotePanelProps {
     entries: [],
     doc: { work: 'gotoubun-v01', notes: [] },
     loading: false,
+    failure: undefined,
     work: 'gotoubun-v01',
     viewing: 'en-mono',
     busy: false,
@@ -407,6 +408,42 @@ describe('NotePanel, reviewing', () => {
     expect(host.textContent).not.toContain('0 notes')
     expect(host.textContent).not.toContain('Nothing written yet')
     // The panel's own controls are still there: it is the list that waits.
+    expect(
+      [...host.querySelectorAll('button')].map((b) => [
+        b.textContent,
+        b.disabled,
+      ]),
+    ).toEqual([
+      ['↶', true],
+      ['↷', true],
+      ['Export', true],
+      ['Close', false],
+    ])
+  })
+
+  /**
+   * A read that failed has answered with no list, and "0 notes" with a call
+   * to press `n` would tell a reader with forty notes that they have none.
+   */
+  it('says the notes could not be read, and why, in place of the count and the empty state', () => {
+    const host = mount(
+      <NotePanel
+        {...baseProps({
+          mode: 'review',
+          draft: undefined,
+          entries: [],
+          failure: 'notes are down',
+        })}
+      />,
+    )
+    expect(host.querySelector('strong')?.textContent).toBe('Notes not read')
+    expect([...host.querySelectorAll('p')].map((p) => p.textContent)).toEqual([
+      'These notes could not be read: notes are down',
+      'Reload the page to try again.',
+    ])
+    expect(host.textContent).not.toContain('0 notes')
+    expect(host.textContent).not.toContain('Nothing written yet')
+    // Export would save an empty file as the reader's notes.
     expect(
       [...host.querySelectorAll('button')].map((b) => [
         b.textContent,

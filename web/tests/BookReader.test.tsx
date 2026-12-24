@@ -6604,6 +6604,65 @@ describe('BookReader', () => {
     )
   })
 
+  describe('the Notes panel while the notes are read', () => {
+    /** The reader with its Notes panel open, and the notes read held until `answer`. */
+    async function openedEarly() {
+      const { fetch } = server()
+      const held = deferred<Response>()
+      vi.stubGlobal('fetch', (url: string, init?: RequestInit) =>
+        url === '/api/works/w/notes' ? held.promise : fetch(url, init),
+      )
+      Element.prototype.scrollIntoView = vi.fn()
+      const host = mount(<BookReader work="w" onLeave={vi.fn()} />)
+      await land()
+      press('a')
+      const panel = () =>
+        host.querySelector('[role="dialog"][aria-label="Notes"]')
+      const answer = async (res: Response) => {
+        await flush(() => held.resolve(res))
+        await land()
+      }
+      return { host, panel, answer }
+    }
+
+    const read = (notes: Note[]) =>
+      Response.json({ work: 'w', notes }, { headers: { etag: '"n0"' } })
+
+    it('says they are loading until the read answers, then that there are none', async () => {
+      const { panel, answer } = await openedEarly()
+      expect(panel()?.textContent).toContain('Loading notes…')
+      expect(panel()?.textContent).not.toContain('No notes yet')
+      await answer(read([]))
+      expect(panel()?.textContent).toContain('No notes yet')
+      expect(panel()?.textContent).not.toContain('Loading notes')
+    })
+
+    it('says they are loading until the read answers, then lists them', async () => {
+      const { panel, answer } = await openedEarly()
+      expect(panel()?.textContent).toContain('Loading notes…')
+      expect(panel()?.textContent).not.toContain('No notes yet')
+      await answer(
+        read([note({ id: 'p', edition: 'en', slot: 2, body: 'end' })]),
+      )
+      const rows = [...(panel()?.querySelectorAll('li button') ?? [])]
+      expect(rows.map((row) => row.textContent)).toEqual(['Nobody.end'])
+      expect(panel()?.textContent).not.toContain('Loading notes')
+    })
+
+    it('says they could not be read once the read fails, and the notice bar why', async () => {
+      const { host, panel, answer } = await openedEarly()
+      await answer(new Response('down', { status: 500 }))
+      expect(panel()?.textContent).toContain(
+        'These notes could not be read. Reload the page to try again.',
+      )
+      expect(panel()?.textContent).not.toContain('Loading notes')
+      expect(panel()?.textContent).not.toContain('No notes yet')
+      expect(host.querySelector('.book-notice')?.textContent).toContain(
+        'could not be read',
+      )
+    })
+  })
+
   it('offers nothing for a selection that holds none of its first paragraph’s words', async () => {
     const { host } = await opened()
     const from = host.querySelector(

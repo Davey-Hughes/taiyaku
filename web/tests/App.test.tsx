@@ -1917,7 +1917,7 @@ describe('a work that fails to load — O176', () => {
       },
     )
 
-    /** With the sidecar read answered, the wasm module's failure is the screen's. */
+    /** With a usable sidecar read, the wasm module's failure is the screen's. */
     it('shows the wasm failure when the sidecar read answered', async () => {
       const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
       const wasm = wasmFailed()
@@ -6347,17 +6347,76 @@ describe('a reader opened again while its notes write is out — O657', () => {
 // ---- what a failed notes read costs ----------------------------------------
 
 describe('a work whose notes could not be read', () => {
-  it('never turns into an unconditional write', async () => {
+  const review = (host: HTMLElement) => dialog(host, 'All notes')
+
+  /** All notes saying the read failed, and nothing a reader with no notes is told. */
+  function expectFailure(host: HTMLElement) {
+    expect(review(host)?.querySelector('strong')?.textContent).toBe(
+      'Notes not read',
+    )
+    expect(review(host)?.textContent).toContain(
+      'These notes could not be read: notes are down',
+    )
+    expect(review(host)?.textContent).toContain('Reload the page to try again.')
+    expect(review(host)?.textContent).not.toContain('0 notes')
+    expect(review(host)?.textContent).not.toContain('Nothing written yet')
+  }
+
+  beforeEach(() => {
     const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+    onTestFinished(() => logged.mockRestore())
+  })
+
+  it('says so in All notes, and why', async () => {
+    ports.getNotes.mockRejectedValue(new Error('notes are down'))
+    const host = await open()
+    press('a')
+    expectFailure(host)
+  })
+
+  /**
+   * An editor would take the reader's words and then refuse to save them:
+   * `writeGate` has no validator to write against. `n` says why instead, and
+   * a second press leaves the reason up where `a` would close it.
+   */
+  it('opens All notes on n, never an editor, and writes nothing', async () => {
     ports.getNotes.mockRejectedValue(new Error('notes are down'))
     const host = await open()
     press('n')
-    type(host.querySelector('textarea') as HTMLTextAreaElement, 'unwritable')
+    expect(dialog(host, 'Note')).toBeNull()
+    expectFailure(host)
+    press('n')
+    expect(dialog(host, 'Note')).toBeNull()
+    expectFailure(host)
     await advance(700)
-    // `Opened.notesEtag` is absent where the read failed, and the caller's guard
-    // on having one is what never lets that become a write with no `If-Match`.
     expect(ports.putNotes).not.toHaveBeenCalled()
-    logged.mockRestore()
+  })
+
+  /** A gap has nothing to anchor a note to, so `n` stays inert there, as it is after a read that answered. */
+  it('leaves n inert in a gap', async () => {
+    ports.getNotes.mockRejectedValue(new Error('notes are down'))
+    const host = await swapOntoUnpaired()
+    expect(pages(host)).toEqual([])
+    expect(press('n').defaultPrevented).toBe(true)
+    expect(review(host)).toBeNull()
+    press('a')
+    expectFailure(host)
+  })
+
+  it('puts the failure in place of the loading line when the read fails with All notes open', async () => {
+    const held = deferred<{ doc: NotesDoc; etag: string }>()
+    ports.getNotes.mockReturnValue(held.promise)
+    const host = await open()
+    press('a')
+    expect(review(host)?.querySelector('strong')?.textContent).toBe(
+      'Loading notes…',
+    )
+    await act(async () => {
+      held.reject(new Error('notes are down'))
+    })
+    await settle()
+    expectFailure(host)
+    expect(review(host)?.textContent).not.toContain('Loading notes')
   })
 })
 

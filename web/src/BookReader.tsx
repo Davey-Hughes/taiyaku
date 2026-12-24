@@ -4744,6 +4744,8 @@ export function BookReader({
         <NoteList
           book={book}
           notes={notes.notes}
+          ready={notes.ready}
+          failed={notes.failed}
           onOpen={(note) => {
             clearConflictBanner()
             savePlacing({ edition: note.edition, block: note.slot })
