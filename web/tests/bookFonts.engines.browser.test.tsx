@@ -1,6 +1,16 @@
 import lateFont from '@fontsource/lora/files/lora-latin-400-normal.woff2?url'
+import heldFont from '@fontsource/shippori-mincho-b1/files/shippori-mincho-b1-latin-600-normal.woff2?url'
 import { act } from 'react'
-import { afterAll, describe, expect, it, onTestFinished, vi } from 'vitest'
+import {
+  afterAll,
+  beforeAll,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from 'vitest'
+import { commands } from 'vitest/browser'
 import { resumeBlock, topBlock } from '../src/bookPages'
 import '../src/index.css'
 import { botchan } from './support/botchan'
@@ -14,6 +24,19 @@ import { LANDSCAPE, opened, settled } from './support/spreadReader'
  */
 
 vi.mock('../src/Account', () => ({ Account: () => null }))
+
+declare module 'vitest/browser' {
+  interface BrowserCommands {
+    keepIntercepting: () => Promise<void>
+    stopIntercepting: () => Promise<void>
+    holdShippori: () => Promise<void>
+    releaseShipporiText: () => Promise<void>
+    stopHoldingShippori: () => Promise<void>
+  }
+}
+
+beforeAll(() => commands.keepIntercepting())
+afterAll(() => commands.stopIntercepting())
 
 // After every mount is torn down, since a reader saves its place as it goes,
 // to the stubbed server rather than the real one.
@@ -45,15 +68,49 @@ async function faceLands() {
   await settled()
 }
 
-/** The text's own face reported landed, now: WebKit sends no such event itself. */
-function faceReported() {
-  const face = [...document.fonts].find((font) =>
-    font.family.includes('Shippori Mincho B1'),
-  )
-  if (!face) throw new Error('no bundled face of Shippori Mincho B1')
+/** A bundled face, the text's own unless named, reported landed, now: WebKit sends no such event itself. */
+function faceReported(family = 'Shippori Mincho B1') {
+  const face = [...document.fonts].find((font) => font.family.includes(family))
+  if (!face) throw new Error(`no bundled face of ${family}`)
   document.fonts.dispatchEvent(
     Object.assign(new Event('loadingdone'), { fontfaces: [face] }),
   )
+}
+
+/** A face no text is set in, kept loading until the function returned is called. */
+async function faceHeld() {
+  // An address of its own, as one already fetched comes from the cache, unheld.
+  const url = `${heldFont}?held=${crypto.randomUUID()}`
+  const face = new FontFace('held', `url("${url}")`)
+  let loaded: Promise<FontFace> | undefined
+  onTestFinished(async () => {
+    await commands.stopHoldingShippori()
+    await loaded
+    document.fonts.delete(face)
+  })
+  await commands.holdShippori()
+  document.fonts.add(face)
+  loaded = face.load()
+  return async () => {
+    expect(document.fonts.status).toBe('loading')
+    await act(async () => {
+      await commands.releaseShipporiText()
+      await loaded
+      await document.fonts.ready
+    })
+    await settled()
+  }
+}
+
+/** `text` moved a pixel further on, or back where `by` is 1, and its scroll heard. */
+async function movedAPixel(text: HTMLElement, by: 1 | -1) {
+  const heard = vi.fn()
+  text.addEventListener('scroll', heard, { once: true })
+  await act(async () => {
+    text.scrollLeft += by
+  })
+  await settled()
+  expect(heard).toHaveBeenCalledOnce()
 }
 
 /** The blocks saved by a reader that is then closed. */
@@ -91,6 +148,58 @@ describe('a font landing in vertical text, scrolled', () => {
     expect(text.scrollLeft).toBeCloseTo(left, 0)
     const slot = resumeBlock(text)
     expect(slot).toBeGreaterThan(SLOT)
+    expect(await savedOnLeaving()).toEqual([slot])
+  })
+
+  it.each([1, -1] as const)(
+    'saves no place for a move of %i px as it loads, the text as long as before',
+    async (by) => {
+      const text = await openedVertically()
+      const length = text.scrollWidth
+      const lands = await faceHeld()
+      await movedAPixel(text, by)
+      expect(text.scrollWidth).toBe(length)
+      await lands()
+      expect(await savedOnLeaving()).toEqual([])
+    },
+  )
+
+  it.each(['Shippori Mincho B1', 'Literata'])(
+    'saves no place for a move of a pixel heard once the last, of %s, has landed',
+    async (family) => {
+      const text = await openedVertically()
+      expect(document.fonts.status).toBe('loaded')
+      const left = text.scrollLeft
+      const heard = vi.fn()
+      text.addEventListener('scroll', heard, { once: true })
+      await act(async () => {
+        text.scrollLeft += 1
+        faceReported(family)
+        expect(heard).not.toHaveBeenCalled()
+      })
+      await settled()
+      expect(heard).toHaveBeenCalled()
+      expect(text.scrollLeft).toBeCloseTo(left + 1, 0)
+      expect(await savedOnLeaving()).toEqual([])
+    },
+  )
+
+  it('saves a scroll by hand of a pixel once none is loading', async () => {
+    const text = await openedVertically()
+    expect(document.fonts.status).toBe('loaded')
+    await movedAPixel(text, -1)
+    const slot = resumeBlock(text)
+    expect(await savedOnLeaving()).toEqual([slot])
+  })
+
+  it('saves a scroll by hand as it loads, however slow', async () => {
+    const text = await openedVertically()
+    const left = text.scrollLeft
+    const lands = await faceHeld()
+    for (let i = 0; i < 2; i++) await movedAPixel(text, -1)
+    expect(text.scrollLeft).toBeCloseTo(left - 2, 0)
+    const slot = resumeBlock(text)
+    await lands()
     expect(await savedOnLeaving()).toEqual([slot])
   })
 })
