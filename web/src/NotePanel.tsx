@@ -51,6 +51,12 @@ export interface NotePanelProps {
    * that they have none.
    */
   loading: boolean
+  /**
+   * Why the notes could not be read, once a read has failed. The review list
+   * says so in place of its count and its empty state: the document it is
+   * given then is the empty one a failed read answers, not the reader's.
+   */
+  failure: string | undefined
   work: string
   /** The edition being read, which is what "reachable from here" is relative to. */
   viewing: string
@@ -95,6 +101,7 @@ export function NotePanel({
   entries,
   doc,
   loading,
+  failure,
   work,
   viewing,
   busy,
@@ -146,6 +153,10 @@ export function NotePanel({
   }, [mode, draft?.id, busy])
 
   if (!mode) return null
+
+  let title = `${entries.length} note${entries.length === 1 ? '' : 's'}`
+  if (loading) title = 'Loading notes…'
+  else if (failure !== undefined) title = 'Notes not read'
 
   function download() {
     saveFile(exportName(work), notesJson(doc), 'application/json')
@@ -242,11 +253,7 @@ export function NotePanel({
               alignItems: 'center',
             }}
           >
-            <strong className="reader-panel-title">
-              {loading
-                ? 'Loading notes…'
-                : `${entries.length} note${entries.length === 1 ? '' : 's'}`}
-            </strong>
+            <strong className="reader-panel-title">{title}</strong>
             <span style={{ display: 'flex', gap: 8 }}>
               {/* Undo and redo live here as well as on their keys, because
                   this is the screen a reader opens when they want to know what
@@ -283,7 +290,16 @@ export function NotePanel({
             </span>
           </div>
           {notice && <p style={{ margin: 0 }}>{notice}</p>}
-          {!loading && entries.length === 0 && (
+          {failure !== undefined && (
+            <>
+              {/* The reason can hold a server's own words, unbroken. */}
+              <p style={{ margin: 0, overflowWrap: 'anywhere' }}>
+                These notes could not be read: {failure}
+              </p>
+              <p style={{ margin: 0 }}>Reload the page to try again.</p>
+            </>
+          )}
+          {!loading && failure === undefined && entries.length === 0 && (
             <p className="reader-muted" style={{ margin: 0 }}>
               Nothing written yet. <em>n</em> starts a note on the page you are
               reading.

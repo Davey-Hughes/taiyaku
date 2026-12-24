@@ -826,7 +826,7 @@ export function shownNote(draft: Draft): Note | undefined {
 }
 
 /**
- * `n`: always a brand-new note, however many the slot already holds.
+ * `n`, once the notes are read: a new note, however many the slot already holds.
  *
  * One note per panel is the ordinary case, and reopening the note already
  * there would make a second note on a page impossible, since nothing else

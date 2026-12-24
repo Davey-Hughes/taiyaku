@@ -1232,6 +1232,10 @@ function App({
   // nobody has annotated, and an empty one when it fails: never "absent".
   const [notesDoc, setNotesDoc] = useState<NotesDoc>()
   const [notesEtag, setNotesEtag] = useState<string>()
+  // Why the notes read failed, where it did. `notesDoc` is then the empty
+  // document a failed read answers, which would otherwise read as a reader
+  // with no notes.
+  const [notesFailure, setNotesFailure] = useState<string>()
   // Whether a note write is on the wire — `submitting`'s role, for the same
   // reasons: a second write would race the first against one validator, and
   // an exit taken mid-write would tell the reader nothing had happened while
@@ -1280,6 +1284,8 @@ function App({
   // Whether the notes read has answered, for `keyplan.ts`'s `notesRead`,
   // which holds `n` back until it has.
   const notesReadRef = useLatest(notesDoc !== undefined)
+  // Whether that answer was a failure, for `startNote`.
+  const notesFailedRef = useLatest(notesFailure !== undefined)
 
   // Every registered module's own preference slice, in one map keyed by
   // `ReaderModule.id` rather than one hand-declared `useState` per module.
@@ -1751,7 +1757,7 @@ function App({
   // The four reads, what waits on which, and the notes read's own fallback
   // are `startup.ts`'s `openWork`, where they can be tested. What is left
   // here is the effect, the `cancelled` flag, two setters for a load that
-  // answered, three for its notes once they have, and one for a load that
+  // answered, four for its notes once they have, and one for a load that
   // did not.
   useEffect(() => {
     let cancelled = false
@@ -1766,6 +1772,11 @@ function App({
           if (cancelled) return
           setNotesDoc(read.notes)
           setNotesEtag(read.notesEtag)
+          setNotesFailure(
+            read.notesError === undefined
+              ? undefined
+              : messageOf(read.notesError),
+          )
           setNotesHistory(emptyHistory(read.notes.notes))
         })
         if (cancelled) return
@@ -2128,12 +2139,11 @@ function App({
       })
     }
     /**
-     * `n`: always a brand-new note, however many the slot already holds.
-     *
-     * Reopening the note already there instead would make a second note on a
-     * page impossible, since nothing else creates one. A draft is not a note
+     * `n`: a brand-new note, however many the slot already holds. Reopening the
+     * note already on the page instead would make a second one there
+     * impossible; that is what its margin tab is for. A draft is not a note
      * until it is written, so a second press only ever replaces an unsaved
-     * draft. Reopening an existing note is what its margin tab is for.
+     * draft. Where the notes could not be read, `n` opens All notes.
      *
      * Nothing is needed here to stop `n` replacing a draft mid-write: no
      * module key reaches this at all while the editor is open (`keyPlan`'s
@@ -2146,6 +2156,16 @@ function App({
       // A gap has no slot to annotate — there is nothing on screen to anchor
       // to, the same reason `c` is inert there.
       if (shown.kind !== 'at') return
+      // Where the notes could not be read, All notes opens instead and says
+      // why: a note made now could never be saved, `writeGate` having no
+      // validator to write it against. A list already open stays open.
+      if (notesFailedRef.current) {
+        setEditing((open) =>
+          open.panel === 'review' ? open : toggleReview(open),
+        )
+        setNotesNotice(undefined)
+        return
+      }
       // Minted here rather than inside the updater below: an updater must stay
       // pure, and a clock and a random source are neither.
       const id = ulid(Date.now(), cryptoRandom)
@@ -5295,6 +5315,7 @@ function App({
         entries={entries}
         doc={notesDoc ?? { work, notes: [] }}
         loading={notesDoc === undefined}
+        failure={notesFailure}
         work={work}
         viewing={shown.edition}
         busy={notesBusy}

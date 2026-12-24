@@ -143,11 +143,11 @@ describe('writeGate', () => {
   // session that could no longer save.
   //
   // Two things arrive at this state and neither is exotic: a load whose notes
-  // read failed (`startup.ts`'s `Opened.notesEtag`, absent), and a `PUT` whose
-  // response carried no `ETag` (`api.ts`'s `putNotes`, `?? undefined`, which
-  // `App.tsx` stores). After either, every later write is refused — which is
-  // right, since this reader never writes without a validator (§4.1a, case 9).
-  // Refusing *silently* is what is not.
+  // read failed or gave no `ETag` (`startup.ts`'s `NotesRead.notesEtag`,
+  // absent), and a `PUT` whose response carried none (`api.ts`'s `putNotes`,
+  // which `App.tsx` stores). After either, every later write is refused —
+  // which is right, since this reader never writes without a validator (§4.1a,
+  // case 9). Refusing *silently* is what is not.
   it('refuses out loud when there is a document but no validator', () => {
     expect(writeGate({ work: WORK, notes: [] }, undefined)).toEqual({
       kind: 'refuse',

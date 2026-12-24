@@ -127,6 +127,18 @@ describe('useBookNotes', () => {
     hook.switchTo('b')
     await server.answer('a', new Response('gone', { status: 500 }))
     expect(hook.last().notice).toBeUndefined()
+    expect(hook.last().failed).toBe(false)
+  })
+
+  it('has failed from a failed read until another work is switched to', async () => {
+    const server = notesServer()
+    const hook = probe('a')
+    expect(hook.last().failed).toBe(false)
+    await server.answer('a', new Response('down', { status: 500 }))
+    expect(hook.last().failed).toBe(true)
+    expect(hook.last().ready).toBe(false)
+    hook.switchTo('b')
+    expect(hook.last().failed).toBe(false)
   })
 })
 

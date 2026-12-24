@@ -85,6 +85,8 @@ describe('NoteList', () => {
       <NoteList
         book={book}
         notes={notes}
+        ready
+        failed={false}
         onOpen={onOpen}
         onClose={vi.fn()}
         onExport={vi.fn()}

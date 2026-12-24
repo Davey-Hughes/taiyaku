@@ -100,12 +100,18 @@ function keepDraft(
 export function NoteList({
   book,
   notes,
+  ready,
+  failed,
   onOpen,
   onClose,
   onExport,
 }: {
   book: Book
   notes: Note[]
+  /** Whether the notes have been read: until then an empty list is not yet "none". */
+  ready: boolean
+  /** Whether reading them failed; the reader's notice bar says why. */
+  failed: boolean
   onOpen: (note: Note) => void
   onClose: () => void
   /** Hand the viewer every highlight as cards for Anki. */
@@ -139,8 +145,11 @@ export function NoteList({
       </div>
       {sorted.length === 0 ? (
         <p>
-          No notes yet. Select some words to highlight them, or press n for a
-          note on the paragraph at the top.
+          {failed
+            ? 'These notes could not be read. Reload the page to try again.'
+            : ready
+              ? 'No notes yet. Select some words to highlight them, or press n for a note on the paragraph at the top.'
+              : 'Loading notes…'}
         </p>
       ) : (
         <ol className="book-contents">

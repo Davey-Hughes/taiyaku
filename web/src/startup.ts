@@ -99,7 +99,7 @@ export interface NotesRead {
    * unconditional write.
    */
   notesEtag: string | undefined
-  /** The notes read's failure, for the caller to log. Absent on success. */
+  /** The notes read's failure, for the caller to show and log. Absent on success. */
   notesError?: unknown
 }
 
@@ -124,8 +124,8 @@ export interface Opened {
  *
  * Throws for a work that defines no editions — a state with no reader to show,
  * so there is nothing to degrade to — and lets a failing sidecar read reject,
- * which is what a slug not in the library looks like, even beside a failed wasm
- * module (`built`). A non-`Unauthenticated` progress failure degrades to `[]`; notes never stop it.
+ * which is what a slug not in the library looks like. Both win over a failed
+ * wasm module (`built`). A non-`Unauthenticated` progress failure degrades to `[]`; notes never stop it.
  *
  * **All four reads are sent at once**: none needs another's answer to be sent.
  * The stored position is applied only once the resolver is built, because
@@ -207,12 +207,12 @@ export async function openWork(
  * The sidecar, read and parsed, and the resolver built from it once the wasm
  * module is in.
  *
- * **The sidecar read's failure is the open's, whichever answers first.** Its
+ * **The sidecar's failure is the open's, whichever answers first.** Its
  * 404 tells a work not found or missing (`App.tsx` draws `WorkNotFound` and
  * `WorkMissing` each in its own sentence); a failed wasm module does not. So
- * a failed warm-up is held, and reported only once the sidecar read has
- * succeeded; a failed sidecar read is reported at once. Both rejections are
- * handled here, so neither is left unhandled for the page to report.
+ * a failed warm-up is held, and reported only once the sidecar has proved
+ * usable: read, parsed and naming a hub. A sidecar that fails any of these is
+ * reported at once. Neither rejection is left unhandled for the page.
  */
 async function built(
   ports: StartupPorts,
@@ -220,20 +220,23 @@ async function built(
   sidecarRead: Promise<FetchedSidecar>,
   warm: Promise<unknown> | undefined,
 ) {
-  const [fetched, warmed] = await Promise.all([
-    sidecarRead,
+  const usable = sidecarRead.then((fetched) => {
+    const sidecar: SidecarShape = JSON.parse(fetched.json)
+    const editions = orderedEditions(sidecar.hub, Object.keys(sidecar.editions))
+    const [hub] = editions
+    if (!hub) throw new Error(`${slug} defines no editions`)
+    return { fetched, sidecar, editions, hub }
+  })
+  const [read, warmed] = await Promise.all([
+    usable,
     warm?.then(
       () => undefined,
       (failure: unknown) => ({ failure }),
     ),
   ])
   if (warmed) throw warmed.failure
-  const sidecar: SidecarShape = JSON.parse(fetched.json)
-  const editions = orderedEditions(sidecar.hub, Object.keys(sidecar.editions))
-  const [hub] = editions
-  if (!hub) throw new Error(`${slug} defines no editions`)
-  const resolver = await ports.resolve(fetched.json)
-  return { fetched, sidecar, editions, hub, resolver }
+  const resolver = await ports.resolve(read.fetched.json)
+  return { ...read, resolver }
 }
 
 /** Every slot of one edition, in order. `Resolver` has no bulk accessor. */

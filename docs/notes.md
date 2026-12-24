@@ -40519,12 +40519,14 @@ reader's place loads or fails.
 ### A failed sidecar read ahead of a failed wasm module
 
 `startup.ts`'s `built` reports a failed sidecar read at once and holds a
-failed wasm warm-up until the sidecar read has answered. Whichever fails
+failed wasm warm-up until the sidecar has proved usable. Whichever fails
 first, a 404 says what it is (`WorkNotFound`,
 `WorkMissing`), and not that the wasm module failed. By the owner's ruling
 any failed sidecar read wins, not only a 404: the failure shown then does not
 hang on which of the two arrives first, and a 401's sign-in redirect has no
-wasm message drawn under it.
+wasm message drawn under it. Since O900 closed, a sidecar that answers but
+cannot be used, one that is not valid JSON or names no hub, is reported at
+once too, ahead of the wasm module.
 
 The cost is a sidecar read that stalls. `api.ts` gives no request a
 timeout, so such a read leaves the reader on its loading state, and a wasm

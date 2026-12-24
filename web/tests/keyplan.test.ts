@@ -506,8 +506,8 @@ describe('keyPlan, module keys', () => {
   /**
    * The page is drawn before the notes read answers, and a note made in that
    * window would be lost: `writeGate` waits for a document, and nothing sends
-   * the note again once one arrives. A read that failed has answered too —
-   * its empty document is what makes a write refuse with a reason.
+   * the note again once one arrives. A read that failed has answered too:
+   * `App.tsx` answers `n` then with All notes, which says why.
    */
   it('makes n inert until the notes read has answered', () => {
     expect(act('n', mod(NEW_INTENT), { notesRead: false })).toEqual({
