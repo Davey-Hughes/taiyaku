@@ -696,6 +696,15 @@ describe('every flow stays under 2^19 px of flow at 40 px', () => {
       typeset: LARGEST_TEXT,
     },
     {
+      // A width stored narrower than any the text is drawn at, in a window
+      // wide enough that the column, not the window, narrows the page.
+      name: 'one page, Latin, a stored column of 2 em',
+      view: TABLET,
+      book: () => long({ length: LATIN }),
+      layout: ONE_PAGE,
+      typeset: { ...LARGEST_TEXT, margins: 'narrow', columnWidth: 2 },
+    },
+    {
       name: 'interlinear, one page',
       view: SMALL_PHONE,
       book: () => long({ length: LATIN, paired: true }),

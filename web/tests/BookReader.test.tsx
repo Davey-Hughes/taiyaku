@@ -2102,6 +2102,16 @@ describe('BookReader', () => {
     expect(style?.getPropertyValue('--book-column-width')).toBe(`${34 * 40}px`)
   })
 
+  it('draws a stored column width below 8 em as 8', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.book-text',
+      JSON.stringify({ textSize: 40, columnWidth: 2 }),
+    )
+    const { host } = await opened()
+    const style = host.querySelector<HTMLElement>('.book-text')?.style
+    expect(style?.getPropertyValue('--book-column-width')).toBe('320px')
+  })
+
   it('steps a stored text size above 40 down from 40', async () => {
     localStorage.setItem(
       'taiyaku.prefs.book-text',
@@ -5730,6 +5740,110 @@ describe('BookReader', () => {
       expect(written.at(-1)?.notes).toMatchObject([
         { edition: 'en', slot: 1, text: { start: 0, end: 3 } },
       ])
+    })
+
+    describe('a selection as the edition read changes', () => {
+      const bar = (host: HTMLElement) =>
+        host.querySelector('[role="toolbar"][aria-label="Selection"]')
+
+      /** The bar up over characters `start` to `end` of the second block. */
+      async function selecting(start: number, end: number, notes?: Note[]) {
+        const opened = await reader(bilingual, undefined, notes)
+        select(opened.host, 1, start, end)
+        touch(opened.host, { travel: 40 })
+        expect(edition(opened.host)).toBe('一')
+        expect(bar(opened.host)).not.toBeNull()
+        return opened
+      }
+
+      /** Go to the one note in the Notes list. */
+      const goToNote = (host: HTMLElement) => {
+        press('a')
+        const entry = host.querySelector<HTMLElement>(
+          '[role="dialog"][aria-label="Notes"] li button',
+        )
+        if (!entry) throw new Error('no note in the list')
+        act(() => entry.click())
+      }
+
+      /** A release held in place, with nothing newly selected. */
+      const release = (host: HTMLElement) => touch(host, { held: 600 })
+
+      it('goes at a swap, and its bar with it', async () => {
+        const { host } = await selecting(3, 4)
+        press(' ')
+        await land()
+        expect(edition(host)).toBe('One')
+        expect(bar(host)).toBeNull()
+      })
+
+      it.each([
+        ['off', () => {}],
+        ['on', on],
+      ])(
+        'goes from the page too at a swap when it runs across two sentences, with the mode %s',
+        async (_, set) => {
+          set()
+          const { host } = await selecting(3, 12)
+          press(' ')
+          await land()
+          expect(edition(host)).toBe('One')
+          expect(bar(host)).toBeNull()
+          expect(window.getSelection()?.isCollapsed).toBe(true)
+          release(host)
+          expect(bar(host)).toBeNull()
+        },
+      )
+
+      it('goes from the page at a swap when it was drawn up into the text from below it', async () => {
+        const below = document.createElement('p')
+        below.textContent = 'Below the text.'
+        onTestFinished(() => below.remove())
+        const { host } = await reader(bilingual)
+        document.body.append(below)
+        const selection = window.getSelection()
+        selection?.setBaseAndExtent(
+          below.firstChild as Node,
+          5,
+          ...pointIn(host, 1, 3),
+        )
+        expect(selection?.anchorNode).toBe(below.firstChild)
+        touch(host, { travel: 40 })
+        expect(bar(host)).not.toBeNull()
+        press(' ')
+        await land()
+        expect(edition(host)).toBe('One')
+        release(host)
+        expect(bar(host)).toBeNull()
+      })
+
+      it('goes when a note in another edition is opened from the list', async () => {
+        const { host } = await selecting(3, 4, [highlightOn('en', 1, 0, 1)])
+        goToNote(host)
+        expect(edition(host)).toBe('One')
+        expect(bar(host)).toBeNull()
+      })
+
+      it('stays when a note in the same edition is opened from the list', async () => {
+        const { host } = await selecting(3, 4, [highlightOn('ja', 1, 0, 1)])
+        goToNote(host)
+        expect(edition(host)).toBe('一')
+        expect(bar(host)).not.toBeNull()
+      })
+
+      it('goes at a swap without clearing a selection made since outside the text', async () => {
+        const outside = document.createElement('p')
+        outside.textContent = 'Outside the reader.'
+        document.body.append(outside)
+        onTestFinished(() => outside.remove())
+        const { host } = await selecting(3, 12)
+        window.getSelection()?.selectAllChildren(outside)
+        press(' ')
+        await land()
+        expect(edition(host)).toBe('One')
+        expect(bar(host)).toBeNull()
+        expect(window.getSelection()?.toString()).toBe('Outside the reader.')
+      })
     })
 
     describe('the characters a look-up asks for', () => {

@@ -38692,7 +38692,10 @@ units:
   at 7.32 px a unit, and a block's 14 are a line and its margin at 40 px.
   A text size above 40 px was outside the measured case, so the reader
   applies at most 40 (`LARGEST`), and the field's range is 12 to 40
-  (`fieldRanges`).
+  (`fieldRanges`). The column is drawn at 8 em or more (`NARROWEST`), so at
+  40 px the setting never makes a page narrower than the 320 px one measured:
+  with 2 em stored and Narrow margins it is 352 px, in Chromium, WebKit and
+  Firefox.
 - **How flows sit.** Each flow is a `div.book-flow` in `.book-text`.
   Scrolled, the one flow draws no box (`display: contents`). Paged,
   `.book-text` lays its flows out in a row, and each flow is a box a page

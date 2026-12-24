@@ -9,7 +9,9 @@ import {
   type BookTextPrefs,
   bookTextModule,
   LARGEST,
+  NARROWEST,
   SMALLEST,
+  WIDEST,
   WRITING_DIRECTIONS,
   type WritingDirection,
 } from './modules/bookText'
@@ -78,14 +80,13 @@ export function bookMotion(reduced: boolean): MotionPrefs {
 }
 
 /**
- * The text's settings as they are drawn: a size clamped to `[SMALLEST,
- * LARGEST]`, whatever the field holds, since a flow's budget (`bookFlows.ts`)
- * keeps a flow under the length a browser paints only up to `LARGEST`. Legacy
- * web theme and typeface ids (`dark`, `gray`, `serif`, `sans`, and prior iOS
- * font ids) map to their canonical web ids, and any value no longer offered
- * falls back to the default, so an old or hand-edited value never leaves the
- * text unstyled; so does a size, line spacing or column width that is no
- * number, which would otherwise throw where the panel writes it out.
+ * The text's settings as they are drawn: a size in `[SMALLEST, LARGEST]` and a
+ * column width in `[NARROWEST, WIDEST]`, whatever is stored: a flow's budget
+ * (`bookFlows.ts`) was set at `LARGEST`, on a page `NARROWEST` keeps the text
+ * from going under. Legacy theme and typeface ids map to their canonical web
+ * ids, and a value no longer offered, or a size, spacing or width that is no
+ * number, falls back to the default, so an old or hand-edited value never
+ * leaves the text unstyled or throws where the panel writes it out.
  */
 export function drawnText(prefs: BookTextPrefs): BookTextPrefs & {
   typeface: BookTypeface
@@ -114,7 +115,10 @@ export function drawnText(prefs: BookTextPrefs): BookTextPrefs & {
       Math.max(SMALLEST, numberOr(prefs.textSize, textSize)),
     ),
     lineSpacing: numberOr(prefs.lineSpacing, lineSpacing),
-    columnWidth: numberOr(prefs.columnWidth, columnWidth),
+    columnWidth: Math.min(
+      WIDEST,
+      Math.max(NARROWEST, numberOr(prefs.columnWidth, columnWidth)),
+    ),
     typeface: isTypeface(mappedTypeface)
       ? mappedTypeface
       : isTypeface(typeface)

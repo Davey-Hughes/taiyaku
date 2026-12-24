@@ -3040,7 +3040,7 @@ export function BookReader({
   // A hold that closes the look-up lets the text out again, and putting the
   // place back moves the words under the selection it made, so the bar goes
   // with them, unless the new place has left the selection behind. Only with
-  // the mode on: with it off, a selection is treated as it always was.
+  // the mode on: with it off, a new place in one edition leaves it alone.
   // biome-ignore lint/correctness/useExhaustiveDependencies: a new place is the trigger, not a read: it is what has just moved the words.
   useLayoutEffect(() => {
     if (!lookupOn) return
@@ -3049,6 +3049,24 @@ export function BookReader({
       return now && !leftScreen(text.current, now) ? now : undefined
     })
   }, [place])
+
+  // A selection is a run of the edition it was made in, so while its bar is up
+  // both go, however the edition read changes: the page keeps its text nodes
+  // over the new words, and the browser its selection of them. The browser's is
+  // left alone where it no longer starts in the text: clearing it as the search
+  // box has the focus stops WebKit typing there.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: the edition read is the trigger, not a read; a selection made in it changes nothing here.
+  useLayoutEffect(() => {
+    if (!selected) return
+    const selection = window.getSelection()
+    if (
+      selection?.rangeCount &&
+      text.current?.contains(selection.getRangeAt(0).startContainer)
+    ) {
+      selection.removeAllRanges()
+    }
+    setSelected(undefined)
+  }, [shownEdition])
 
   // A resized window lays the text out again, so it goes back to the anchor
   // the last scroll left, which a paged layout would otherwise slide off. Not

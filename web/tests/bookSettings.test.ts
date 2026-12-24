@@ -108,6 +108,22 @@ describe('drawnText', () => {
     )
   })
 
+  // Written out rather than taken from the module, so that a bound moved there
+  // is a bound this fails on.
+  it.each([
+    [1, 8],
+    [0, 8],
+    [-5, 8],
+    [7.9, 8],
+    [8, 8],
+    [34, 34],
+    [44, 44],
+    [200, 200],
+    [500, 200],
+  ])('draws a column width stored as %s as %s', (stored, drawn) => {
+    expect(drawnText({ ...text, columnWidth: stored }).columnWidth).toBe(drawn)
+  })
+
   it('draws a page that is no longer offered as the default, and maps legacy ids', () => {
     expect(drawnText({ ...text, page: 'blue' }).page).toBe('oledBlack')
     expect(drawnText({ ...text, page: 'toString' }).page).toBe('oledBlack')
