@@ -505,6 +505,7 @@ struct MangaPageMatchFlipTests {
         fixture.window.addSubview(probe)
         UIView.animate(withDuration: 60) {
             probe.transform = CGAffineTransform(scaleX: 2, y: 2)
+            fixture.collectionView.reloadData()
             fixture.resizeWindow(to: Self.phoneSideways)
         }
         // Without these two there is nothing to see here.
@@ -517,8 +518,44 @@ struct MangaPageMatchFlipTests {
         #expect(Self.transformAnimations(of: page) == [])
     }
 
+    /// A cell that is kept is laid out for the new size inside that animation.
+    @Test func aLinedUpPageTurnsWithTheWindowFromWhereItWas() async throws {
+        let fixture = try await reader()
+        defer { fixture.tearDown() }
+        try await flipToEnglish(fixture)
+        let kept = try #require(cell(fixture))
+        let page = try #require(Self.pageViews(in: kept.contentView).first)
+        let linedUp = page.transform
+        try #require(!linedUp.isIdentity)
+
+        UIView.animate(withDuration: 60) {
+            fixture.resizeWindow(to: Self.phoneSideways)
+        }
+        #expect(cell(fixture) === kept)
+        try expectArt(of: "en", linedUpWith: "raw", by: matchedFit, on: Self.phoneSideways, in: fixture)
+        Self.expectTransform(try Self.transformAtStart(of: page), linedUp)
+    }
+
     static func transformAnimations(of view: UIView) -> [String] {
         (view.layer.animationKeys() ?? []).filter { $0.hasPrefix("transform") }
+    }
+
+    /// Where the one animation of its transform starts a view. More than one would lead it through another place.
+    static func transformAtStart(of view: UIView) throws -> CGAffineTransform {
+        let keys = transformAnimations(of: view)
+        try #require(keys.count == 1, "\(keys)")
+        let animation = try #require(view.layer.animation(forKey: keys[0]) as? CABasicAnimation)
+        let from = try #require(animation.fromValue as? NSValue).caTransform3DValue
+        return view.transform.concatenating(CATransform3DGetAffineTransform(from))
+    }
+
+    static func expectTransform(
+        _ got: CGAffineTransform,
+        _ wanted: CGAffineTransform,
+        at location: SourceLocation = #_sourceLocation
+    ) {
+        let apart = [got.a - wanted.a, got.d - wanted.d, got.tx - wanted.tx, got.ty - wanted.ty]
+        #expect(apart.allSatisfy { abs($0) < 0.01 }, "got \(got), wanted \(wanted)", sourceLocation: location)
     }
 
     static func pageViews(in view: UIView) -> [UIImageView] {

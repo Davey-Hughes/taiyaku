@@ -44456,8 +44456,8 @@ measuring each pair on the device costs. The design is
     change of size.
   - Two things looked wrong, neither traced to code this branch changes. The
     reader's animation while the device rotates does not match the rotation
-    (O974), and the filmstrip's animations when editions are swapped are
-    distracting (O975).
+    (O974, since closed: "Turning the device in the iOS comic reader"), and the
+    filmstrip's animations when editions are swapped are distracting (O975).
   - The owner did not say whether pages still lined up after a rotation. The
     test `aLinedUpPageStaysLinedUpAfterTheWindowIsResized` covers a resize.
 - **Not measured:** the web's built reader in Firefox and WebKit, over a real
@@ -46151,3 +46151,61 @@ what was seen.
   task lost to it in 55 tries of 60. `sizedInFrames` sets the size inside the
   frame, from the page around the test's. The file failed 1 test of 34 there
   before the change, and passed 3 runs of 3 after it.
+
+## Turning the device in the iOS comic reader (O974, 2026-12-23)
+
+A small app showed `MangaReaderView` with 200 numbered pages, and a UI test
+turned the simulator (iOS 26.5; iPad Pro 13-inch and iPhone 17 Pro) to landscape
+and back. On every frame the app logged where each page's layer was drawn.
+
+- **Before.** On the iPad, page 100 in Single was up to 17,181 pt from its
+  place on the way to landscape and 17,167 on the way back. Frames of the turn
+  to landscape in which the page being read covered less than half the screen:
+
+  | Layout | iPad | iPhone |
+  |---|---|---|
+  | Single | 19 of 27 | 16 of 20 |
+  | Double | 18 of 27 | not run |
+  | Compare Editions | 19 of 25 | 16 of 20 |
+  | Vertical | 18 of 29 | 16 of 21 |
+
+- **Why.** The view controller laid the strip out at the new size and then
+  scrolled to the page. In between, the old offset showed other pages, so the
+  collection view dropped the page's cell and made another for it after the
+  scroll. The rotation animates all of that: the old cell slides out and the new
+  one in, by the difference between the two offsets. A page near the start
+  could keep its cell, and then it only changed size, which is what every page
+  does now.
+- **The pages beside it.** With the offset moved first, the page being read
+  stayed in place in every frame. A page beside it still faded in or out where it
+  stands at one of the two sizes: page 1 beside the first page on the way to
+  portrait, and in Vertical on the iPhone page 41, drawn across page 40. The
+  view controller now records where the pages stand before the size changes, and
+  the flow layout starts a page that comes into view from there. The page is
+  scaled rather than resized, because a new cell has laid it out for the new size
+  before the animation begins. Working the old place out from the new one, by the
+  ratio of the widths, was tried and was wrong: under two very wide pages, which
+  an upright iPhone shows at least 120 pt tall, the next page started 95 pt off.
+- **After.** The page being read was in its place in every logged frame, in all
+  four layouts on the iPad and in Single, Compare Editions and Vertical on the
+  iPhone, whose Compare Editions falls back to Single upright. No other page was
+  drawn over it. In Vertical, page 41 kept its 4 pt from page 40 to within a
+  point. A recording of the simulator's screen showed the same for Single on the
+  iPad, and for Compare Editions and Vertical on the iPhone.
+- **A page lined up by page matching.** Its cell is now kept too, and laid out for
+  the new size inside the animation. At first its art ran up to 3.6 pt off the
+  straight path between its two places, most of it in the middle of the turn,
+  because each layout took the page's transform off to set its frame, and the
+  turn animated both steps. The layout now sets the size and the centre, and the
+  transform once. What is left is 2 pt on the first frame, which shrinks to
+  nothing by the end.
+- **The test.** `MangaReaderRotationTests` resizes the reader inside a real
+  animation and reads from the layers where each page starts and ends. Without an
+  animation a test cannot see this: the collection view hands the same cell back,
+  and the page looks as if it had never left. It fails in 19 of its 20 cases on
+  the code before, in 18 with only the offset's move undone, and in 3 with only
+  the recorded places left out. It tells the reader its new width before the
+  resize, as SwiftUI does; without that, Compare Editions on a phone changes to
+  one page at the new size, and the page does not grow with the turn.
+- **Not measured:** a real iPad or iPhone, a turn with a page still loading, and
+  a turn in the middle of a swipe.
