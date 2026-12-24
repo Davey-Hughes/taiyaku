@@ -361,6 +361,7 @@ struct MangaPageMatchCompareTests {
         fixture.window.addSubview(probe)
         UIView.animate(withDuration: 60) {
             probe.transform = CGAffineTransform(scaleX: 2, y: 2)
+            fixture.collectionView.reloadData()
             fixture.resizeWindow(to: CGSize(width: 1024, height: 1366))
         }
         // Without these there is nothing to see here.
@@ -373,6 +374,23 @@ struct MangaPageMatchCompareTests {
         let pages = Volume.pageViews(in: turned.contentView)
         try #require(pages.count == 2)
         #expect(pages.map { Volume.transformAnimations(of: $0) } == [[], []])
+    }
+
+    /// A cell that is kept is laid out for the new size inside that animation.
+    @Test func aCompanionTurnsWithTheWindowFromWhereItWas() async throws {
+        cache.put(matched, for: pair(("raw", 3), ("en", 4)))
+        let fixture = try open(viewport: CGSize(width: 1366, height: 1024))
+        defer { fixture.tearDown() }
+        let kept = try await waitForPair(3, in: fixture)
+        let companion = try #require(Volume.pageViews(in: kept.contentView).first { !$0.transform.isIdentity })
+        let linedUp = companion.transform
+
+        UIView.animate(withDuration: 60) {
+            fixture.resizeWindow(to: CGSize(width: 1024, height: 1366))
+        }
+        #expect(fixture.cell(forActivePage: 3) === kept)
+        try expectPair("raw", beside: "en", by: matchedFit, in: kept, of: fixture)
+        Volume.expectTransform(try Volume.transformAtStart(of: companion), linedUp)
     }
 
     @Test func theCompanionNeverWaits() async throws {

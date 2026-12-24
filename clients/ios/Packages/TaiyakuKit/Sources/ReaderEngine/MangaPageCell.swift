@@ -1054,15 +1054,14 @@ public final class MangaPageCell: UICollectionViewCell, UIScrollViewDelegate, UI
         let image = imageView.image
         paneView.frame = pane
 
-        // Before the frame, which is undefined under a transform.
-        imageView.transform = .identity
         // A centred view fills the pane, and centres the art itself.
         let size = hug == .centre ? pane.size : aspectFitSize(for: image?.size ?? .zero, inside: pane.size)
-        imageView.frame = CGRect(
-            x: hug == .rightEdge ? pane.width - size.width : 0,
-            y: (pane.height - size.height) / 2.0,
-            width: size.width,
-            height: size.height
+        // Not the frame, which is undefined under a transform. Taking the transform off for it would let a turn of the
+        // device animate that too, and draw the page beside its place on the way.
+        imageView.bounds.size = size
+        imageView.center = CGPoint(
+            x: (hug == .rightEdge ? pane.width - size.width : 0) + size.width / 2.0,
+            y: pane.height / 2.0
         )
 
         let transform = image.flatMap { image in

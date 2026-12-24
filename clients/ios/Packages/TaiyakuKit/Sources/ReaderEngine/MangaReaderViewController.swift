@@ -233,6 +233,33 @@ private final class MangaReaderFlowLayout: UICollectionViewFlowLayout {
         }
         return super.targetContentOffset(forProposedContentOffset: proposedContentOffset)
     }
+
+    /// Where the pages stood before a change of size, while they are laid out for the new one.
+    ///
+    /// A turn of the device animates that change, and a page beside the one being read has to move along with it.
+    /// UIKit's own attributes would fade it where it stands at one of the sizes, over the page being read.
+    var framesBeforeResize: [IndexPath: CGRect] = [:]
+
+    override func initialLayoutAttributesForAppearingItem(at indexPath: IndexPath) -> UICollectionViewLayoutAttributes? {
+        guard let start = framesBeforeResize[indexPath],
+              let attributes = layoutAttributesForItem(at: indexPath)?.copy() as? UICollectionViewLayoutAttributes,
+              attributes.size.width > 0, attributes.size.height > 0
+        else { return super.initialLayoutAttributesForAppearingItem(at: indexPath) }
+        attributes.center = CGPoint(x: start.midX, y: start.midY)
+        // Scaled rather than resized: a new cell has laid its page out for the new size already.
+        attributes.transform = CGAffineTransform(
+            scaleX: start.width / attributes.size.width,
+            y: start.height / attributes.size.height
+        )
+        return attributes
+    }
+
+    override func finalLayoutAttributesForDisappearingItem(at indexPath: IndexPath) -> UICollectionViewLayoutAttributes? {
+        guard framesBeforeResize[indexPath] != nil else {
+            return super.finalLayoutAttributesForDisappearingItem(at: indexPath)
+        }
+        return layoutAttributesForItem(at: indexPath)
+    }
 }
 
 /// High-frame-rate UIKit manga reader supporting RTL/LTR horizontal paging, 2-page spreads
@@ -703,17 +730,26 @@ public final class MangaReaderViewController: UIViewController {
         super.viewWillLayoutSubviews()
         // The last moment the offset still means something: taking the new size, the collection view
         // clamps it against a strip laid out for the old one.
-        if layoutMode == .vertical,
-           hasPerformedInitialScroll,
+        if hasPerformedInitialScroll,
            view.bounds.size != lastLayoutSize,
            collectionView.bounds.size == lastLayoutSize
         {
-            verticalPlaceBeforeResize = verticalPlaceToKeep
+            flowLayout.framesBeforeResize = framesOfPages
+            if layoutMode == .vertical {
+                verticalPlaceBeforeResize = verticalPlaceToKeep
+            }
         }
+    }
+
+    private var framesOfPages: [IndexPath: CGRect] {
+        let strip = CGRect(origin: .zero, size: flowLayout.collectionViewContentSize)
+        let pages = flowLayout.layoutAttributesForElements(in: strip) ?? []
+        return Dictionary(pages.map { ($0.indexPath, $0.frame) }, uniquingKeysWith: { first, _ in first })
     }
 
     public override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        defer { flowLayout.framesBeforeResize = [:] }
         // Only sync viewport width when view bounds actually change so explicit
         // setViewportWidth(_:) calls are not overwritten during unrelated layouts.
         let viewWidth = view.bounds.width
@@ -754,7 +790,19 @@ public final class MangaReaderViewController: UIViewController {
             // offset. It keeps the sizes of the items, and would swallow the one that does not.
             flowLayout.prepare()
             flowLayout.invalidateLayout()
+            if hasPerformedInitialScroll {
+                // The offset moves before the cells are laid out: at the new size, other pages stand at the old one,
+                // and the page being read would lose its cell. A turn of the device animates all of this, and would
+                // slide the old cell out and a new one in along the strip between the two offsets.
+                if layoutMode == .vertical, let place = verticalPlaceBeforeResize {
+                    scrollVertically(to: place, animated: false)
+                } else {
+                    scrollToSlotContaining(pageIndex: currentPageIndex, animated: false)
+                }
+            }
             collectionView.layoutIfNeeded()
+            // Changes of the slots below must not start from them.
+            flowLayout.framesBeforeResize = [:]
 
             if !hasPerformedInitialScroll {
                 hasPerformedInitialScroll = true
@@ -790,10 +838,7 @@ public final class MangaReaderViewController: UIViewController {
                 }
                 prefetchAroundCurrentPage()
                 notifyFirstContentReadyIfNeeded()
-            } else if layoutMode == .vertical, let place = verticalPlaceBeforeResize {
-                scrollVertically(to: place, animated: false)
             } else {
-                scrollToSlotContaining(pageIndex: currentPageIndex, animated: false)
                 flushPendingDoubleSpreadRelayoutIfNeeded()
             }
         } else if needsVerticalRelayout {
