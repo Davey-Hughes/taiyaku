@@ -46209,3 +46209,35 @@ and back. On every frame the app logged where each page's layer was drawn.
   one page at the new size, and the page does not grow with the turn.
 - **Not measured:** a real iPad or iPhone, a turn with a page still loading, and
   a turn in the middle of a swipe.
+
+## iOS: the Library's title over the search field after a pull (2026-12-23)
+
+After a pull on **All** ended, the title lay over the search field and the list
+stood 60 pt too low until the next scroll. Seen on the iPad and in the
+simulator (iOS 26.5, iPad Pro 13-inch and iPhone 17 Pro), and older than #557.
+Measured with a probe in a throwaway build that logged each change of the
+offset, the inset and the content size with its caller.
+
+- **The refresh has no part in it.** With 314 series on the iPad's simulator, 16
+  pulls of 16 left the list low, among them 9 that only waited 3 to 5 s and one
+  without the search field. With 118 series it came and went. Pulls ended well
+  with 12 series, with 120 rows of a fixed height, lazy or not, and with an
+  inline title.
+- **The cause.** As the pull ends, UIKit takes the spinner's 60 pt off the top
+  inset (258 to 198 on the iPad) and begins an animated scroll to -198. In the
+  same layout SwiftUI measures the lazy grid again, and its height goes from
+  13304 to 13303. `UIScrollView.setContentSize` adjusts the offset from where
+  the list still stands and so puts an animation to -258 in place of the other.
+  The search field goes up with the bar; the title follows the list and stays.
+- **The fix.** `PullReturn` watches the content size and begins the way back
+  again when a change leaves the list below its top. SwiftUI also sets the
+  size without changing it in each frame of the way back. Beginning anew then,
+  too, made the list creep: 1.5 s after the end it was still 16 to 20 pt low.
+  Restricted to real changes, 12 pulls of 12 on the iPad's simulator and 4 of 4
+  on the iPhone's ended at the top, in 0.3 to 0.4 s, 8 of them with a real
+  refresh. So did 6 of 6 that waited 0 to 0.7 s, and 2 of 2 that waited 0 s
+  without the fix: the list still swings then. Going into a series and back
+  left the list where it was. iOS 17, the oldest the app runs on, was not tried.
+- **What a test can see.** A `UIWindow` in the package's simulator tests runs no
+  scroll animation, not even a plain `setContentOffset(_:animated:)`, so
+  `PullReturnTests` looks at where the list is sent, not at where it ends.

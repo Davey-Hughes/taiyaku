@@ -128,6 +128,7 @@ xcodebuild test -scheme TaiyakuKit-Package \
   -only-testing:AppUITests/ContinueReadLineLayoutTests \
   -only-testing:AppUITests/CoverCaptionLayoutTests \
   -only-testing:AppUITests/DownloadFailureLabelTests \
+  -only-testing:AppUITests/PullReturnTests \
   -only-testing:AppUITests/ReadingProgressSettingTests \
   -only-testing:AppUITests/SourceEditorFieldTests \
   -only-testing:ReaderEngineTests/SearchPanelFieldTests \
