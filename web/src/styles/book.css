@@ -212,12 +212,14 @@
   overflow: auto hidden;
 }
 
-/* Sized by its flex column alone, never by its text. Where the text has a say
- * in its width, WebKit scrolls it back to its start whenever it is laid out
+/* As wide as its column by a set width, never by its text. Where the text has a
+ * say in its width, WebKit scrolls it back to its start whenever it is laid out
  * again: a font landing would put the reader there, and save that as their
- * place. */
+ * place. `contain: size` stops that too, but in Firefox a wheel turned as a
+ * font loads can then send the text to its start (O981). */
 .book-text[data-vertical]:not([data-paged]) {
-  contain: size;
+  box-sizing: border-box;
+  width: 100%;
 }
 
 /* A number of one or two digits set across its vertical line, upright, as a

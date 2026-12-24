@@ -45965,6 +45965,57 @@ time, and never on Linux.
   saved the place they ended at, but for Firefox's jumps to the start, on both
   builds (O981).
 
+## A wheel that sent a vertical book to its start (O981, 2026-12-24)
+
+In Firefox, a wheel turned in a vertical book read scrolled, while its font was
+still loading, could send the text to its start. A longer turn then saved the
+place it landed on.
+
+- **How it was measured.** The real app, Playwright's Firefox 153, a vertical
+  *Botchan* opened at block 15 with every second Shippori file held back. After
+  900 ms the wheel is turned by 1 px. A jump is a move of more than 100 px.
+- **What brought it.** `contain: size` on the scrolled vertical text, O976's
+  repair. Each line is a set of tries with one thing changed in the page:
+
+  | Changed | Jumps |
+  |---|---|
+  | nothing | 20 of 60, 8 of 60, 5 of 90 |
+  | the app's wheel handlers removed | 25 of 60 |
+  | scroll anchoring off | 14 of 50 |
+  | `contain: none` | 0 of 50, 0 of 60 |
+  | `contain: none` and `width: 100%` | 0 of 90 |
+
+  The rate varied from run to run, so only runs made side by side compare.
+- **Not the app's wheel handlers.** With them in place, the text was in some
+  tries at 0 before the handler ran, and in others went there within a few
+  frames of the handler moving it by the wheel's turn. Why the containment
+  brings the jump is not known, nor whether the rest of the app has a part in
+  it. A bare page with the same text and fonts did not jump in 160 tries with
+  the containment, and nor did the reader in the test suite in 60.
+- **The change.** The box has a set width, `width: 100%` with
+  `box-sizing: border-box`. Both builds side by side against a release server:
+  main jumped in 11 of 100, the changed one in none of 100.
+- **WebKit keeps its place.** O976's fault needs the text to have a say in the
+  box's width, and a set width takes that away too. With every font delayed by
+  150 to 450 ms, and the book's data held until the stylesheet was in (O983),
+  WebKit lost the place in 20 opens of 20 with neither style, in none of 20 with
+  `contain: size` and in none of 20 with the set width.
+- **A trap in measuring it.** The server's `style-src 'self'` drops a
+  `<style>` a script adds, with nothing on the page to say so. The first runs
+  with the containment "off" had it on. A sheet in
+  `document.adoptedStyleSheets` is taken. Read the computed style back.
+- **The look is unchanged.** The first screen was the same to the pixel on both
+  builds in all three engines, in windows of 1000 by 700, 390 by 844 and 1440 by
+  1200: scrolled, in one page and in two, and with the search open, scrolled and
+  in one page.
+  Compared and interlinear text and the other margins were not compared.
+- **Found on the way: O984.** With the same delays, Chromium on Linux saved the
+  block the book had opened at in 7 opens of 8 on main and 8 of 8 on the changed
+  build.
+- **Found on the way: O983.** Against a debug build of the server WebKit opened
+  the book at its start in 8 opens of 8. The stylesheet had not arrived when the
+  reader placed the text.
+
 ## An edition left by a key change (O709, 2026-12-22)
 
 A directory's key, a rule or an accepted proposal set after the first scan
