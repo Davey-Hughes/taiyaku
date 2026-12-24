@@ -1386,12 +1386,21 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         let expectedGeneration = documentGeneration
         hasActiveSearchHighlight = true
         let edition = Self.jsStringLiteral(hit.editionKey)
-        let js = "window.__taiyakuBookBridge && window.__taiyakuBookBridge.highlightSearchMatch(\(edition), \(hit.blockIndex), \(hit.utf16Start), \(hit.utf16End))"
+        // One call scrolls and reads the place. Between two calls, an offset the scroll view was still reporting
+        // can put the page back for a moment, and that place would be saved (O982).
+        let js = """
+        (function () {
+          var bridge = window.__taiyakuBookBridge;
+          if (!bridge) { return null; }
+          bridge.highlightSearchMatch(\(edition), \(hit.blockIndex), \(hit.utf16Start), \(hit.utf16End));
+          return bridge.computeAnchor();
+        })()
+        """
         isProgrammaticScroll = true
-        webView.evaluateJavaScript(js, in: nil, in: Self.bridgeWorld) { [weak self] _ in
+        webView.evaluateJavaScript(js, in: nil, in: Self.bridgeWorld) { [weak self] result in
             guard let self, self.documentGeneration == expectedGeneration, !self.isCleanedUp else { return }
             self.isProgrammaticScroll = false
-            self.syncAnchorFromWebView(emitProgress: emitProgress)
+            self.adoptAnchor(from: result, emitProgress: emitProgress)
         }
     }
 
@@ -1402,45 +1411,45 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             "window.__taiyakuBookBridge && window.__taiyakuBookBridge.computeAnchor(\($0))"
         } ?? "window.__taiyakuBookBridge && window.__taiyakuBookBridge.computeAnchor()"
         webView.evaluateJavaScript(js, in: nil, in: Self.bridgeWorld) { [weak self] result in
-            guard let self,
-                  self.documentGeneration == expectedGeneration,
-                  !self.isCleanedUp,
-                  self.isDocumentReady
-            else {
-                return
-            }
-            if case let .success(value) = result, let dict = value as? [String: Any] {
-                self.updateMetrics(from: dict)
-                let rawBlock = (dict["blockIndex"] as? NSNumber)?.intValue ?? self.currentAnchor.blockIndex
-                let rawOffset = (dict["charOffsetInBlock"] as? NSNumber)?.intValue ?? 0
-                let returnedEdition = (dict["editionKey"] as? String) ?? self.activeEditionKey
-                let canonicalBlock: Int
-                let canonicalOffset: Int
-                if returnedEdition == self.activeEditionKey {
-                    canonicalBlock = Self.clampBlockIndex(rawBlock, blockCount: self.activeBlockCount)
-                    canonicalOffset = max(0, rawOffset)
-                } else {
-                    canonicalBlock = Self.clampBlockIndex(
-                        TaiyakuBookEngine.counterpart(
-                            in: self.book,
-                            from: returnedEdition,
-                            to: self.activeEditionKey,
-                            blockIndex: rawBlock
-                        ),
-                        blockCount: self.activeBlockCount
-                    )
-                    canonicalOffset = 0
-                }
-                self.currentAnchor = TaiyakuBookAnchor(
-                    editionKey: self.activeEditionKey,
-                    blockIndex: canonicalBlock,
-                    charOffsetInBlock: canonicalOffset
+            guard let self, self.documentGeneration == expectedGeneration, !self.isCleanedUp else { return }
+            self.adoptAnchor(from: result, emitProgress: emitProgress)
+        }
+    }
+
+    /// Makes the bridge's `computeAnchor` answer the current place, in the active edition's blocks.
+    private func adoptAnchor(from result: Result<Any, any Error>, emitProgress: Bool) {
+        guard isDocumentReady else { return }
+        if case let .success(value) = result, let dict = value as? [String: Any] {
+            updateMetrics(from: dict)
+            let rawBlock = (dict["blockIndex"] as? NSNumber)?.intValue ?? currentAnchor.blockIndex
+            let rawOffset = (dict["charOffsetInBlock"] as? NSNumber)?.intValue ?? 0
+            let returnedEdition = (dict["editionKey"] as? String) ?? activeEditionKey
+            let canonicalBlock: Int
+            let canonicalOffset: Int
+            if returnedEdition == activeEditionKey {
+                canonicalBlock = Self.clampBlockIndex(rawBlock, blockCount: activeBlockCount)
+                canonicalOffset = max(0, rawOffset)
+            } else {
+                canonicalBlock = Self.clampBlockIndex(
+                    TaiyakuBookEngine.counterpart(
+                        in: book,
+                        from: returnedEdition,
+                        to: activeEditionKey,
+                        blockIndex: rawBlock
+                    ),
+                    blockCount: activeBlockCount
                 )
+                canonicalOffset = 0
             }
-            self.emitSnapshot()
-            if emitProgress {
-                self.emitProgressUpdate()
-            }
+            currentAnchor = TaiyakuBookAnchor(
+                editionKey: activeEditionKey,
+                blockIndex: canonicalBlock,
+                charOffsetInBlock: canonicalOffset
+            )
+        }
+        emitSnapshot()
+        if emitProgress {
+            emitProgressUpdate()
         }
     }
 
