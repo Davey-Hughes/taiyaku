@@ -21,6 +21,7 @@ mod pages;
 mod pdf;
 #[cfg(rar)]
 mod rar;
+mod symlink;
 
 pub use book::{
     Block, BlockId, BlockKind, Book, BookImages, Figure, ImageLink, LinkTarget, Mark, MarkKind,
@@ -44,6 +45,7 @@ pub use pages::{
     member_page_entries, member_page_names, member_page_sizes, member_pages, member_unread_entries,
     read_edition, read_members_in_order, reader_signature,
 };
+pub use symlink::{DirId, is_symlink_loop};
 
 /// How much a single image decode may allocate.
 ///

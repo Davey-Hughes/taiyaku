@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use taiyaku_read::volume_number;
+use taiyaku_read::{DirId, is_symlink_loop, volume_number};
 
 use crate::signature::Signature;
 
@@ -135,65 +135,6 @@ struct Totals {
 /// (O791).
 const MAX_DEPTH: u32 = 32;
 
-#[cfg(unix)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct DirId(u64, u64);
-
-#[cfg(not(unix))]
-#[derive(Clone, PartialEq, Eq)]
-struct DirId(PathBuf);
-
-fn dir_id(path: &Path) -> Result<DirId, std::io::Error> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::metadata(path)?;
-        Ok(DirId(meta.dev(), meta.ino()))
-    }
-    #[cfg(not(unix))]
-    {
-        Ok(DirId(std::fs::canonicalize(path)?))
-    }
-}
-
-// `ErrorKind::FilesystemLoop` is unstable (`io_error_more`) on MSRV 1.92.
-fn is_symlink_loop(err: &std::io::Error) -> bool {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        err.raw_os_error() == Some(40)
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-    ))]
-    {
-        err.raw_os_error() == Some(62)
-    }
-    #[cfg(windows)]
-    {
-        err.raw_os_error() == Some(1921)
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        windows,
-    )))]
-    {
-        let _ = err;
-        false
-    }
-}
-
 fn totals(dir: &Path, walked: &mut Walked) -> Result<Totals, String> {
     let mut ancestors = Vec::new();
     totals_at(dir, 0, &mut ancestors, walked)
@@ -211,13 +152,15 @@ fn totals_at(
             dir.display()
         ));
     }
-    let id = dir_id(dir).map_err(|e| {
-        if is_symlink_loop(&e) {
-            format!("{}: symlink cycle", dir.display())
-        } else {
-            format!("{}: {e}", dir.display())
-        }
-    })?;
+    let id = std::fs::metadata(dir)
+        .and_then(|meta| DirId::of(dir, &meta))
+        .map_err(|e| {
+            if is_symlink_loop(&e) {
+                format!("{}: symlink cycle", dir.display())
+            } else {
+                format!("{}: {e}", dir.display())
+            }
+        })?;
     if let Some((_, ancestor)) = ancestors.iter().find(|(seen, _)| *seen == id) {
         return Err(format!(
             "{}: symlink cycle back to {}",

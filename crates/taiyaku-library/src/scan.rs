@@ -60,7 +60,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension as _};
-use taiyaku_read::{CountFailure, PageSizes};
+use taiyaku_read::{CountFailure, DirId, PageSizes, is_symlink_loop};
 
 use crate::layout::Layout;
 use crate::progress::{Outcome, Step, Unwatched, Watch};
@@ -4787,62 +4787,10 @@ impl MeasureError {
     }
 }
 
-#[cfg(unix)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct DirId(u64, u64);
-
-#[cfg(not(unix))]
-#[derive(Clone, PartialEq, Eq)]
-struct DirId(PathBuf);
-
-fn dir_metadata_and_id(path: &Path) -> Result<(std::fs::Metadata, DirId), std::io::Error> {
+fn dir_metadata_and_id(path: &Path) -> std::io::Result<(std::fs::Metadata, DirId)> {
     let meta = std::fs::metadata(path)?;
-    #[cfg(unix)]
-    let id = {
-        use std::os::unix::fs::MetadataExt;
-        DirId(meta.dev(), meta.ino())
-    };
-    #[cfg(not(unix))]
-    let id = DirId(std::fs::canonicalize(path)?);
+    let id = DirId::of(path, &meta)?;
     Ok((meta, id))
-}
-
-// `ErrorKind::FilesystemLoop` is unstable (`io_error_more`) on MSRV 1.92.
-fn is_symlink_loop(err: &std::io::Error) -> bool {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        err.raw_os_error() == Some(40)
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-    ))]
-    {
-        err.raw_os_error() == Some(62)
-    }
-    #[cfg(windows)]
-    {
-        err.raw_os_error() == Some(1921)
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "android",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-        windows,
-    )))]
-    {
-        let _ = err;
-        false
-    }
 }
 
 /// What one walk accumulated besides the tree itself.
