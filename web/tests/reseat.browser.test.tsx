@@ -28,6 +28,7 @@ import {
   scripted,
   scriptedIn,
   scrollerOf,
+  sizedInFrames,
   sizeFrame,
   wheeledTo,
 } from './support/motion'
@@ -284,7 +285,7 @@ describe('a glide starts where each cover is drawn', () => {
     // Into the phone layout, then a column fewer the next frame.
     let drawn: number[] = []
     await act(async () => {
-      drawn = (await dragged([{ width: 880 }, { width: 700 }])).map(
+      drawn = (await sizedInFrames([{ width: 880 }, { width: 700 }])).map(
         ({ width }) => width,
       )
       await frames(1)

@@ -8,12 +8,14 @@ import { middleWhereOver } from './callout'
  * the lift, each to whatever is topmost there then. The point is carried
  * through the frame's own box, as `mouse` carries it.
  *
- * `at`, in seconds since the epoch, stamps the press and the lift 20 ms after:
- * unstamped, the gap between two taps is how long this machine took over them.
+ * The press is stamped `at`, in seconds since the epoch, and the lift 20 ms
+ * after. Unstamped, the finger was down for as long as this machine took to
+ * lift it, which the reader takes for a hold past `TAP_HOLD`. With no `at` the
+ * press is now, and so the gap between two taps is this machine's.
  */
-export async function tapAt(x: number, y: number, at?: number) {
+export async function tapAt(x: number, y: number, at = Date.now() / 1000) {
   await touchDown(x, y, at)
-  await touchUp(at === undefined ? undefined : at + 0.02)
+  await touchUp(at + 0.02)
 }
 
 /** The press of `tapAt`, for a case about what happens before the lift. */

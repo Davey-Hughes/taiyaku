@@ -2769,8 +2769,7 @@ describe('a look-up that opens under the finger', () => {
       if (by === 'touch') await tapAt(x, y)
       else {
         await mouse.moveTo(x, y)
-        await mouse.press()
-        await mouse.release()
+        await mouse.click()
       }
       await wait(250)
       expect(host.querySelector('.book-pinning')).toBeNull()
@@ -3251,8 +3250,7 @@ describe('an answer that lands after the reader has moved on', () => {
       host.querySelector('.book-scrubber') as Element
     ).getBoundingClientRect()
     await mouse.moveTo(...across(line, 0.3))
-    await mouse.press()
-    await mouse.release()
+    await mouse.click()
     await wait(300)
     const movedTo = scrolledTo(text)
     expect(movedTo[1]).toBeGreaterThan(1000)

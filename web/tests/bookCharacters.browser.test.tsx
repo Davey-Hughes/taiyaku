@@ -1,7 +1,7 @@
 import { act } from 'react'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { page, userEvent } from 'vitest/browser'
-import type { CharacterCard } from '../src/book'
+import { CARDS_WAIT_MS, type CharacterCard } from '../src/book'
 import { readingArea } from '../src/bookPages'
 import { BookReader } from '../src/BookReader'
 import '../src/index.css'
@@ -10,6 +10,7 @@ import { deferred, flush, settleUntil } from './support/async'
 import { ADA, MARA, NED, naming } from './support/characters'
 import { channels, tokenColour } from './support/colour'
 import { apart, drawn, pixelAt } from './support/drawn'
+import { fontsLanded } from './support/fonts'
 import { mount } from './support/mount'
 import { mouse } from './support/mouse'
 import { pointerRulesAs } from './support/pointer'
@@ -231,6 +232,7 @@ async function openBook({
     () => host.querySelector('[data-block] [data-text]') !== null,
     5000,
   )
+  await fontsLanded()
   await wait(150)
   return { host, text: host.querySelector('.book-text') as HTMLElement }
 }
@@ -255,8 +257,7 @@ async function pressNow(pointer: Pointer, [x, y]: readonly [number, number]) {
   else {
     await outsideAct(async () => {
       await mouse.moveTo(x, y)
-      await mouse.press()
-      await mouse.release()
+      await mouse.click()
     })
   }
 }
@@ -459,8 +460,18 @@ describe.each(POINTERS)('a character’s card, by a real %s', (pointer) => {
       }),
       { timing: 'raf' },
     )
+    // The reader's wait for the cards never ends here, nor does its wait for a
+    // second tap, which is as long. The first starts once the dictionary has
+    // answered, and on a busy machine the press can take longer than it to
+    // return: the cards would then come too late, and never be drawn.
+    const timer = window.setTimeout.bind(window)
+    const waits = vi
+      .spyOn(window, 'setTimeout')
+      .mockImplementation(((run: () => void, ms?: number) =>
+        ms === CARDS_WAIT_MS ? 0 : timer(run, ms)) as typeof setTimeout)
+    onTestFinished(() => waits.mockRestore())
     await pressNow(pointer, middle(wordsIn(host, 0, 'Ned').getClientRects()[0]))
-    // Answered as soon as the panel is up, well inside the wait.
+    // Answered as soon as the panel is up.
     await settleUntil('the panel', () => panelEl() !== null, 4000)
     await flush(() => cards.resolve())
     await cardsDrawn()

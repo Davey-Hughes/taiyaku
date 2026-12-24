@@ -147,8 +147,7 @@ describe('the press band over the progress line', () => {
       const click = async () => {
         await act(async () => {
           await mouse.moveTo(x, above)
-          await mouse.press()
-          await mouse.release()
+          await mouse.click()
           await frame()
         })
       }

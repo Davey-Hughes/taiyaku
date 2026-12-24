@@ -467,8 +467,9 @@ describe('a finger’s tap on the book’s text', () => {
     const line = words.getClientRects()[0]
     const at = { x: line.left + line.width / 2, y: line.top + line.height / 2 }
     const { aimed, reached } = clicks()
-    await tapAt(at.x, at.y)
-    await tapAt(at.x, at.y)
+    const first = Date.now() / 1000
+    await tapAt(at.x, at.y, first)
+    await tapAt(at.x, at.y, first + 0.15)
     await settled()
     await settled()
     await settled()
@@ -511,8 +512,7 @@ describe('a finger’s tap on the book’s text', () => {
     expect(topOf(text).block).toBe(6)
     await act(async () => {
       await mouse.moveTo(back.x, back.y)
-      await mouse.press()
-      await mouse.release()
+      await mouse.click()
     })
     await settled()
     expect(backIn(host)).toBeUndefined()
@@ -555,8 +555,7 @@ describe('a finger’s tap on the book’s text', () => {
     const { reached } = clicks()
     await act(async () => {
       await mouse.moveTo(plate.x, plate.y)
-      await mouse.press()
-      await mouse.release()
+      await mouse.click()
     })
     await settled()
     expect(topOf(text).block).toBe(6)
@@ -881,8 +880,7 @@ describe('the keys after a tap beside the picture of a paged book’s cover set 
         const pointer = by === 'mouse' ? mouse : pen
         await act(async () => {
           await pointer.moveTo(at.x, at.y)
-          await pointer.press()
-          await pointer.release()
+          await pointer.click()
         })
       }
       await until(() => host.querySelector('.reader-top-bar') !== null)
@@ -1155,7 +1153,7 @@ describe('a tap or click on a paged book’s outer third', () => {
   /**
    * A mouse's double-click at a point: `mouse` presses with a click count of
    * 1, and the second press's count of 2 is what has Chromium select the word
-   * under the pointer.
+   * under the pointer. Stamped as `mouse.click` is, so neither press is a hold.
    */
   const doubleClickAt = async (x: number, y: number) => {
     await mouse.moveTo(x, y)
@@ -1164,10 +1162,13 @@ describe('a tap or click on a paged book’s outer third', () => {
       x: box.left + (x * box.width) / window.innerWidth,
       y: box.top + (y * box.height) / window.innerHeight,
     }
+    const since = Date.now() / 1000
     for (const clickCount of [1, 2]) {
       for (const type of ['mousePressed', 'mouseReleased'] as const) {
+        const lifted = type === 'mouseReleased' ? 0.02 : 0
         await cdp().send('Input.dispatchMouseEvent', {
           type,
+          timestamp: since + (clickCount - 1) * 0.12 + lifted,
           ...at,
           button: 'left',
           buttons: type === 'mousePressed' ? 1 : 0,
@@ -1196,8 +1197,7 @@ describe('a tap or click on a paged book’s outer third', () => {
     const { y } = outerRight(host)
     await act(async () => {
       await mouse.moveTo(box.left + box.width / 2, y)
-      await mouse.press()
-      await mouse.release()
+      await mouse.click()
     })
     await until(() => barsUp(host))
     await act(() => new Promise((done) => setTimeout(done, 300)))
@@ -1244,8 +1244,7 @@ describe('a tap or click on a paged book’s outer third', () => {
     const { reached } = clicks()
     await act(async () => {
       await mouse.moveTo(p.x, p.y)
-      await mouse.press()
-      await mouse.release()
+      await mouse.click()
     })
     await settled()
     expect(ups).toEqual([1])
@@ -1390,8 +1389,7 @@ describe('a tap or click on a paged book’s outer third', () => {
     expect(word.character).toMatch(/^\p{L}$/u)
     await act(async () => {
       await mouse.moveTo(word.x, word.y)
-      await mouse.press()
-      await mouse.release()
+      await mouse.click()
     })
     await settled()
     // THE STATE THIS TEST NAMES: the click looked up and lit the word it was
@@ -1557,8 +1555,7 @@ describe('a tap or click on a paged book at a wide window', () => {
   const click = (x: number, y: number) =>
     act(async () => {
       await mouse.moveTo(x, y)
-      await mouse.press()
-      await mouse.release()
+      await mouse.click()
     })
 
   /** Past a tap's wait, and past the time a second tap would be the second of a double. */
@@ -2356,8 +2353,7 @@ describe('a tap on a paged book’s cover, as on a page of words', () => {
     const followed = linksFollowed()
     await act(async () => {
       await mouse.moveTo(p.x, p.y)
-      await mouse.press()
-      await mouse.release()
+      await mouse.click()
     })
     await settled()
     // THE STATE THIS TEST NAMES: the click went to the cover's link the mouse
@@ -2520,8 +2516,7 @@ describe('focus after a tap a paged book’s linked cover takes', () => {
     const pointer = by === 'mouse' ? mouse : pen
     await act(async () => {
       await pointer.moveTo(x, y)
-      await pointer.press()
-      await pointer.release()
+      await pointer.click()
     })
   }
   const inCoversLink = (host: HTMLElement, at: { x: number; y: number }) =>
@@ -2550,8 +2545,7 @@ describe('focus after a tap a paged book’s linked cover takes', () => {
       const middle = besideIn(host, 'middle')
       await act(async () => {
         await mouse.moveTo(middle.x, middle.y)
-        await mouse.press()
-        await mouse.release()
+        await mouse.click()
       })
       await until(() => barsUp(host))
       await pause(350)
@@ -2798,8 +2792,7 @@ describe('Escape in the book, with real keys (O419)', () => {
         box.left + box.width / 2,
         (box.top + window.innerHeight) / 2,
       )
-      await mouse.press()
-      await mouse.release()
+      await mouse.click()
     })
     await until(() => barsUp(host) && backIn(host) !== undefined)
     await real(() => userEvent.keyboard('{Escape}'))

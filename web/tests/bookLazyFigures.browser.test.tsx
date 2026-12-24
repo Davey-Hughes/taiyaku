@@ -254,6 +254,9 @@ async function opened(
   await servedImages.serve(run, held)
   onTestFinished(() => servedImages.stop(run))
   await page.viewport(twoPages ? 1180 : 1000, twoPages ? 820 : 700)
+  // Heard before the reader mounts: a resize heard once a compared book is open
+  // goes back to its row's start, which can be a page before the block saved.
+  await settled()
   localStorage.setItem(
     'taiyaku.prefs.book-layout',
     JSON.stringify(
