@@ -171,8 +171,15 @@ function Editor({
   )
   const [lift, setLift] = useState<Lift>()
   const [said, setSaid] = useState('')
-  /** A name refused here, shown until the saves' status next changes. */
-  const [refusal, setRefusal] = useState<{ words: string; over: SaveStatus }>()
+  /**
+   * A name refused here, shown until the saves' status next changes. `n`
+   * tells two refusals in the same words apart.
+   */
+  const [refusal, setRefusal] = useState<{
+    words: string
+    over: SaveStatus
+    n: number
+  }>()
   /**
    * The row whose handle takes focus, or the New group box where none.
    * `still` scrolls nothing for it: the row is under the pointer already.
@@ -186,6 +193,7 @@ function Editor({
   const list = useRef<HTMLOListElement>(null)
   const newBox = useRef<HTMLInputElement>(null)
   const made = useRef(0)
+  const refusals = useRef(0)
   /** Whether a handle was pressed by a pointer, whose click is to come. */
   const pressed = useRef(false)
   const now = useRef({ lift, items })
@@ -213,10 +221,13 @@ function Editor({
     commit(next, items)
   }
 
-  const refuse = (words: string) => setRefusal({ words, over: status })
+  const refuse = (words: string) => {
+    refusals.current += 1
+    setRefusal({ words, over: status, n: refusals.current })
+  }
 
   /** The refusal shown, if one is: a status since said takes its place. */
-  const refused = refusal?.over === status ? refusal.words : undefined
+  const refused = refusal?.over === status ? refusal : undefined
 
   // Focus leaving the section takes a refusal away, as Account's own forms
   // do: a long one would lie over what is focused next. One the leaving
@@ -519,7 +530,17 @@ function Editor({
         </Row>
       </form>
       <div className="arrangement-status">
-        <p role="status">{refused ?? statusWords(status)}</p>
+        {/* A refusal is a new element each time, so that one in the words
+            already here is still a change to the line: a live region has
+            nothing to say where its text is as it was. The line itself
+            stays, since a region has to be there before what it says. */}
+        <p role="status">
+          {refused === undefined ? (
+            statusWords(status)
+          ) : (
+            <span key={refused.n}>{refused.words}</span>
+          )}
+        </p>
         {/* Unseen words rather than a height: they wrap where the message
             does, so the room is right at every width. */}
         <span className="arrangement-status-room" aria-hidden="true">

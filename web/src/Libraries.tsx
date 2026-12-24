@@ -213,6 +213,14 @@ export function Libraries() {
    */
   const renamedTo = useRef<string | undefined>(undefined)
   /**
+   * The address a removal's, a move's or an unlink's answer is sending the
+   * person to, from the answer until the effect below sees a new page drawn.
+   * Until then `here` is still the address they are leaving, and the report
+   * the answer set has not been seen: a rename taken meanwhile reads this
+   * first (`libraryRenamed`, O258).
+   */
+  const sentTo = useRef<string | undefined>(undefined)
+  /**
    * What is drawn: the store's list, with what a write's answer took away,
    * renamed or made laid over it until the store holds another list. A read
    * that fails leaves the store's list as it was, so what the write changed
@@ -266,6 +274,9 @@ export function Libraries() {
   useEffect(() => {
     if (pageSeen.current === pathname) return
     pageSeen.current = pathname
+    // Here and not while rendering: the screen may render again at the old
+    // address before the move is drawn.
+    sentTo.current = undefined
     const read = renamedTo.current === pathname
     renamedTo.current = undefined
     if (!read) reread()
@@ -312,6 +323,7 @@ export function Libraries() {
     (from: string, next: Report, drop: (held: Library[]) => Library[]) => {
       takeAnswer(answering)
       const { sent, line } = place(from, next)
+      if (sent) sentTo.current = line.at
       startTransition(() => {
         setReport(line)
         setLibraries((held) => held && drop(held))
@@ -524,16 +536,19 @@ export function Libraries() {
    * page follows the name: the address is replaced, not pushed, with an
    * open directory's part kept, so Back does not return to an address that
    * names nothing. What the page says and an answer still out from it go
-   * with it (`follow`), but for its report, taken away (`wroteOn`). The list
-   * takes the new name in the same transition, so the page is never drawn
-   * at an address the list cannot find, and is read here, at once, to
-   * overtake a read sent before the rename, which would say the old name;
-   * the change of page this makes reads nothing more.
+   * with it (`follow`), but for a report drawn there, taken away
+   * (`wroteOn`). The list takes the new name in the same transition, so the
+   * page is never drawn at an address the list cannot find, and is read
+   * here, at once, to overtake a read sent before the rename, which would
+   * say the old name; the change of page this makes reads nothing more.
    */
   const libraryRenamed = useCallback(
     (id: number, name: string) => {
       takeAnswer(answering)
-      const page = here.current
+      // A page another answer has sent the person to, not drawn yet, is the
+      // one that follows the name, with its report, which nobody has seen.
+      const undrawn = sentTo.current
+      const page = undrawn ?? here.current
       const at = nameAt(page, LIBRARIES)
       const held = drawn.current
       const named =
@@ -549,7 +564,7 @@ export function Libraries() {
       // keep the old name until they read them again.
       void invalidate(USER_LIST, SPLIT_EDITIONS)
       startTransition(() => {
-        wroteOn(id)
+        if (undrawn === undefined) wroteOn(id)
         setLibraries((list) => list && withLibraryRenamed(list, id, name))
         if (moves) {
           // From the library's own page as the address spells it.

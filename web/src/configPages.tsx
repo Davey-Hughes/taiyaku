@@ -75,11 +75,11 @@ export interface LateAnswers<Line extends Said> {
   /**
    * A rename moved the page at `from`, and every page beneath it, to `to`.
    * What is drawn there goes with it: the line, the late refusals and an
-   * arrival. Libraries takes its line away first, since a rename is a write
-   * answered on the library's pages (O255). An answer to a write sent from
-   * beneath `from` before the rename is placed as though sent from the same
-   * page beneath `to`. Called in the transition that moves the person to the
-   * new address, so that nothing is drawn for a frame at an address the
+   * arrival. Libraries first takes away a line it has drawn, since a rename is
+   * a write answered on the library's pages (O255, O258). An answer to a write
+   * sent from beneath `from` before the rename is placed as though sent from
+   * the same page beneath `to`. Called in the transition that moves the person
+   * to the new address, so that nothing is drawn for a frame at an address the
    * person is not at.
    */
   follow: (from: string, to: string) => void

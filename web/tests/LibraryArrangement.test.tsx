@@ -21,6 +21,7 @@ import { entryOf, invalidate, readSet } from '../src/reads'
 import { withoutAct } from './support/act'
 import { deferred, flush, land } from './support/async'
 import { pressEnter, submit, typeInto } from './support/input'
+import { changesIn } from './support/liveRegion'
 import { mount, unmount } from './support/mount'
 
 interface Save {
@@ -1647,6 +1648,82 @@ describe('the Libraries section', () => {
       expect(rename.value).toBe('Ebooks')
       expect(line(host).textContent).toBe(refused.answer)
       expect(at.puts).toEqual([])
+    })
+
+    // A screen reader is given a live region's changes, not what it holds, so
+    // the same words again have to be a change to it (O966). `textContent` is
+    // the same either way.
+    describe('the same words again', () => {
+      /**
+       * Does `again`, which raises the refusal shown once more, and holds that
+       * it changed the line, in place and to the same words.
+       */
+      async function changesTheLine(
+        host: HTMLElement,
+        again: () => Promise<void>,
+      ) {
+        const region = line(host)
+        expect(region.textContent).toBe(refused.answer)
+        const changes = changesIn(region)
+        await again()
+        const count = changes()
+        expect(line(host)).toBe(region)
+        expect(region.textContent).toBe(refused.answer)
+        expect(count).toBeGreaterThan(0)
+      }
+
+      it('changes the line for a rename refused by Enter, then by Enter again', async () => {
+        const { host } = await refusing()
+        const rename = box(host, 'Rename Ebooks')
+        focus(rename)
+        await typeInto(rename, refused.sent)
+        await pressEnter(rename)
+        await changesTheLine(host, () => pressEnter(rename))
+      })
+
+      it('changes the line for a rename refused by Enter, then by leaving the section', async () => {
+        const { host, outside } = await refusing()
+        const rename = box(host, 'Rename Ebooks')
+        focus(rename)
+        await typeInto(rename, refused.sent)
+        await pressEnter(rename)
+        await changesTheLine(host, async () => focus(outside))
+      })
+
+      it('changes the line for a rename refused by leaving the box, then typed and left again', async () => {
+        const { host } = await refusing()
+        const rename = box(host, 'Rename Ebooks')
+        const leave = async () => {
+          focus(rename)
+          await typeInto(rename, refused.sent)
+          focus(handle(host, 'comics'))
+          expect(rename.value).toBe('Ebooks')
+        }
+        await leave()
+        await changesTheLine(host, leave)
+      })
+
+      it('changes the line for a new group’s name refused, then sent again', async () => {
+        const { host } = await refusing()
+        const name = box(host, 'New group name')
+        focus(name)
+        await typeInto(name, refused.sent)
+        await submit(name.form as HTMLFormElement)
+        await changesTheLine(host, () => submit(name.form as HTMLFormElement))
+      })
+
+      it('leaves the line alone while the refused name is typed on', async () => {
+        const { host } = await refusing()
+        const name = box(host, 'New group name')
+        focus(name)
+        await typeInto(name, refused.sent)
+        await submit(name.form as HTMLFormElement)
+        expect(line(host).textContent).toBe(refused.answer)
+        const changes = changesIn(line(host))
+        await typeInto(name, `${refused.sent}s`)
+        expect(changes()).toBe(0)
+        expect(line(host).textContent).toBe(refused.answer)
+      })
     })
   })
 })
