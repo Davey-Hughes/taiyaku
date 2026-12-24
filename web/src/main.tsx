@@ -5,6 +5,7 @@ import './index.css'
 import { syncDocumentPreferences } from './documentPreferences'
 import { AppTree, hydrateDocument, takeDocumentStart } from './documentStart.ts'
 import { preloadReaderForPath } from './routeChunks.ts'
+import { stylesheetsSettled } from './stylesheets.ts'
 import { applyTheme, loadTheme } from './theme.ts'
 
 // Again here, after the pre-paint script `/theme.js` has done it: should that
@@ -25,19 +26,30 @@ function mountClient() {
       </BrowserRouter>
     </StrictMode>,
   )
-
-  // Fetch a directly opened reader's chunk beside the session check.
-  preloadReaderForPath(window.location.pathname)
 }
 
 const start = takeDocumentStart()
-if (start !== undefined) {
-  void hydrateDocument(root, start).catch(() => {
-    root.replaceChildren()
-    root.removeAttribute('data-protected-document')
-    root.hidden = false
+
+function begin() {
+  if (start !== undefined) {
+    void hydrateDocument(root, start).catch(() => {
+      root.replaceChildren()
+      root.removeAttribute('data-protected-document')
+      root.hidden = false
+      mountClient()
+    })
+  } else {
     mountClient()
-  })
-} else {
-  mountClient()
+  }
 }
+
+// Fetch a directly opened reader's chunk beside the stylesheet and the session
+// check.
+preloadReaderForPath(window.location.pathname)
+
+// A screen measures and places itself as it is drawn, and nothing does so again
+// when the style lands: a vertical book drawn before it opens at its start
+// (O983).
+const styled = stylesheetsSettled()
+if (styled === undefined) begin()
+else void styled.then(begin)
