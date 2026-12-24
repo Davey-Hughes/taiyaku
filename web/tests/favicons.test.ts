@@ -71,7 +71,8 @@ describe('favicon.svg', () => {
     expect(width).toBe(32)
     expect(exactVermilion).toBeGreaterThan(50)
     expect(exactCoral).toBe(0)
-  })
+    // Drawing the frames is all processor time, which a busy machine makes slow.
+  }, 60_000)
 })
 
 describe('favicon HTML links', () => {

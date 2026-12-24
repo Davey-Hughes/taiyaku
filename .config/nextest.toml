@@ -144,3 +144,12 @@ success-output = "final"
 [[profile.default.overrides]]
 filter = "test(a_run_over_the_pixel_cap_is_read_a_page_an_entry)"
 slow-timeout = { period = "60s", terminate-after = 3 }
+
+# The tests over `serve_twice_over_a_held_scan` (`taiyaku-cli/tests/cli.rs`)
+# start two servers in turn, wait up to `SAID_WITHIN` (60 s) for each and up to
+# 20 s for the first to exit. Their kill sits past the 140 s those come to, with
+# room for the rest of the test, so that a wait that runs out fails with its own
+# message.
+[[profile.default.overrides]]
+filter = "test(serve_stopped_by_sigterm_mid_scan) + test(serve_killed_mid_scan) + test(serve_killed_while_it_stops)"
+slow-timeout = { period = "60s", terminate-after = 4 }

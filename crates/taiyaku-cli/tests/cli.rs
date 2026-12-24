@@ -3564,6 +3564,14 @@ fn serve_twice_over_a_held_scan(name: &str, stop: impl FnOnce(&mut ServeChild)) 
     }
 }
 
+/// How long a server has to say an awaited line. The wait ends as soon as the
+/// line is said, so a long limit costs time only in a run that fails, and a
+/// busy machine can take many times the usual second or so. It stays below the
+/// runner's kill (`.config/nextest.toml`), so that the wait's own message is
+/// the one printed.
+#[cfg(unix)]
+const SAID_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Runs serve over the store at `db` until it says `wanted` on stderr, and
 /// leaves it running. Answers the server and every line it said up to and
 /// with `wanted`.
@@ -3571,7 +3579,7 @@ fn serve_twice_over_a_held_scan(name: &str, stop: impl FnOnce(&mut ServeChild)) 
 fn serve_saying(db: &str, cache: &TempDir, wanted: &str) -> (ServeChild, Vec<String>) {
     use std::io::{BufRead, BufReader};
     use std::process::Stdio;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     let mut child = ServeChild(
         taiyaku()
@@ -3601,7 +3609,7 @@ fn serve_saying(db: &str, cache: &TempDir, wanted: &str) -> (ServeChild, Vec<Str
     let started = Instant::now();
     let mut seen = Vec::new();
     loop {
-        let left = Duration::from_secs(20).saturating_sub(started.elapsed());
+        let left = SAID_WITHIN.saturating_sub(started.elapsed());
         match heard.recv_timeout(left) {
             Ok(line) => {
                 let done = line == wanted;
@@ -3640,7 +3648,7 @@ fn roots_set(db: &str, dirs: &[(&TempDir, String)]) -> Vec<(i64, std::path::Path
 fn serve_until_it_says(db: &str, cache: &TempDir, wanted: &str) -> Vec<String> {
     use std::io::{BufRead, BufReader};
     use std::process::Stdio;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     let mut child = ServeChild(
         taiyaku()
@@ -3670,7 +3678,7 @@ fn serve_until_it_says(db: &str, cache: &TempDir, wanted: &str) -> Vec<String> {
     let started = Instant::now();
     let mut seen = Vec::new();
     loop {
-        let left = Duration::from_secs(20).saturating_sub(started.elapsed());
+        let left = SAID_WITHIN.saturating_sub(started.elapsed());
         match heard.recv_timeout(left) {
             Ok(line) => {
                 let done = line == wanted;
