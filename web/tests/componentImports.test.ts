@@ -92,4 +92,5 @@ it('component imports resolve on case-insensitive filesystems', () => {
     visitor.visit(parsed.program)
   }
   expect(offending, 'Add .tsx to these component imports').toEqual([])
-})
+  // It parses every source and test file, which a busy machine makes slow.
+}, 60_000)

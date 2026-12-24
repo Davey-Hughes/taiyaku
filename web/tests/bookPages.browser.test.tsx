@@ -46,6 +46,8 @@ vi.mock('../src/Account', () => ({ Account: () => null }))
 
 declare module 'vitest/browser' {
   interface BrowserCommands {
+    keepIntercepting: () => Promise<void>
+    stopIntercepting: () => Promise<void>
     holdShippori: () => Promise<void>
     releaseShipporiText: () => Promise<void>
     releaseShipporiChrome: () => Promise<void>
@@ -59,6 +61,9 @@ vi.mock('../src/book', async (original) => ({
   ...(await original<typeof import('../src/book')>()),
   bookImageUrl: () => 'data:,',
 }))
+
+beforeAll(() => commands.keepIntercepting())
+afterAll(() => commands.stopIntercepting())
 
 // Start with the reading face cold, before mounting any other readers here.
 it('keeps block 15 when a cold vertical font reflows scrolled text before loadingdone', async () => {

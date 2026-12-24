@@ -45958,7 +45958,8 @@ time, and never on Linux.
   `holdShippori` landed all the same in 9 of 720 tries, which failed one of the
   new tests in its first gate. With interception on from the file's start
   (`keepIntercepting` in `web/browserCommands.ts`) it did in none of 720. The
-  other file that holds these faces, `bookPages.browser.test.tsx`, is unchanged.
+  other file that holds these faces, `bookPages.browser.test.tsx`, has it on too.
+  No failure there was traced to it.
 - **Tried in all three engines, on the Mac and on Linux.** Both builds opened at
   the same eight blocks: the other five engine and system pairs saved nothing on
   either. Five wheel turns of 1 px and one of 1,500 px while fonts were held back
