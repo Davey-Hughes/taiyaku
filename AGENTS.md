@@ -8,6 +8,8 @@ comes next. This file adds the conventions and traps they leave out.
 
 - Before a push, run `scripts/check-all.sh --local-only`, not the full gate:
   CI's required checks cover the rest (docs/ci.md, "What to run before a push").
+  If it is red on browser tests alone, docs/ci.md, "When only the browser tests
+  are red", says when the branch may be pushed all the same.
 - Quote `scripts/check-all.sh`'s closing line when you report a run:
   `local checks green, CI's jobs not run` with `--local-only`, `all green` for
   the full gate, and either one's `except NOT MEASURED:` list.
