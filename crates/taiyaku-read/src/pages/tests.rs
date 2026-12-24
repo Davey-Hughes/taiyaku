@@ -1817,6 +1817,10 @@ fn directory_walk_calls_back_before_opening_each_directory() {
     let root = dir.join("work");
     let chapter = root.join("chapter");
     let replacement = loose_files(&dir, "replacement", &["new.jpg"]);
+    // A loop in the directory the callback puts there is one only to a walk
+    // that asks which directory it reads after the callback, not before.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(".", replacement.join("loop")).unwrap();
     let mut visited = Vec::new();
     let pages = directory_page_paths_walked(&root, &mut |path| {
         visited.push(path.to_path_buf());
@@ -1831,6 +1835,95 @@ fn directory_walk_calls_back_before_opening_each_directory() {
 
     assert_eq!(visited, [root, chapter.clone()]);
     assert_eq!(pages, [chapter.join("new.jpg")]);
+}
+
+/// A link back up the tree leads only to pages the walk lists anyway. One in
+/// each place a link can be: to the directory it sits in, to one between it
+/// and the root, and to the root.
+#[cfg(unix)]
+#[test]
+fn a_link_back_up_a_directory_works_tree_adds_no_page() {
+    let dir = TempDir::new("directory-loop");
+    let pages = ["001.jpg", "ch1/002.jpg", "ch1/part/003.jpg"];
+    let plain = loose_files(&dir, "plain", &pages);
+    for (name, target) in [("own", "."), ("between", ".."), ("root", "../..")] {
+        let work = loose_files(&dir, name, &pages);
+        std::os::unix::fs::symlink(target, work.join("ch1/part/loop")).unwrap();
+
+        let mut visited = Vec::new();
+        let listed = directory_page_paths_walked(&work, &mut |path| {
+            visited.push(path.to_path_buf());
+        });
+        assert_eq!(
+            listed,
+            Ok(pages.map(|page| work.join(page)).to_vec()),
+            "{name}"
+        );
+        assert_eq!(
+            visited,
+            [work.clone(), work.join("ch1"), work.join("ch1/part")],
+            "{name}: the link itself is not walked"
+        );
+        assert_eq!(member_digest(&work), member_digest(&plain), "{name}");
+    }
+}
+
+/// A link to a directory the book sits in leads back to the book too, and on
+/// the way to the volumes beside it. So it is by the book's own path and
+/// through a link to the book, which has other directories above its name.
+#[cfg(unix)]
+#[test]
+fn a_link_above_a_directory_work_brings_in_no_other_volume() {
+    let dir = TempDir::new("directory-above");
+    let series = loose_files(&dir, "library/series", &["v1/001.jpg", "v2/001.jpg"]);
+    let work = series.join("v1");
+    std::os::unix::fs::symlink("..", work.join("series")).unwrap();
+    std::os::unix::fs::symlink("../..", work.join("library")).unwrap();
+    let alias = dir.join("alias");
+    std::os::unix::fs::symlink(&work, &alias).unwrap();
+
+    for root in [work, alias] {
+        assert_eq!(directory_page_paths(&root), Ok(vec![root.join("001.jpg")]));
+    }
+}
+
+/// Two directories that link to each other: each is read in its own place and
+/// once through the other, where the link back is the loop.
+#[cfg(unix)]
+#[test]
+fn directories_that_link_to_each_other_are_each_walked_through_the_other_once() {
+    let dir = TempDir::new("directory-crossed");
+    let work = loose_files(&dir, "work", &["a/001.jpg", "b/002.jpg"]);
+    std::os::unix::fs::symlink("../b", work.join("a/x")).unwrap();
+    std::os::unix::fs::symlink("../a", work.join("b/y")).unwrap();
+
+    let pages = ["a/001.jpg", "a/x/002.jpg", "b/002.jpg", "b/y/001.jpg"];
+    assert_eq!(
+        directory_page_paths(&work),
+        Ok(pages.map(|page| work.join(page)).to_vec())
+    );
+}
+
+/// Only a link to a directory above it is left out. A directory two links
+/// name, neither of them above it, is read through each.
+#[cfg(unix)]
+#[test]
+fn a_directory_two_links_name_is_walked_through_both() {
+    let dir = TempDir::new("directory-links");
+    let shared = loose_files(&dir, "shared", &["001.jpg"]);
+    let work = loose_files(&dir, "work", &["ch1/000.jpg", "ch2/000.jpg"]);
+    for chapter in ["ch1", "ch2"] {
+        std::os::unix::fs::symlink(&shared, work.join(chapter).join("shared")).unwrap();
+    }
+
+    let listed = directory_page_paths(&work);
+    let pages = [
+        "ch1/000.jpg",
+        "ch1/shared/001.jpg",
+        "ch2/000.jpg",
+        "ch2/shared/001.jpg",
+    ];
+    assert_eq!(listed, Ok(pages.map(|page| work.join(page)).to_vec()));
 }
 
 /// A directory work is listed once and served from that listing while every

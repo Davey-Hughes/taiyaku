@@ -13,6 +13,7 @@ use std::{
     fs::File,
     io::{BufReader, Read, Seek},
     path::{Path, PathBuf},
+    rc::Rc,
 };
 
 use crate::format::Format;
@@ -21,6 +22,7 @@ use crate::naming::natural_cmp;
 use crate::page_height::archive_page_sizes;
 #[cfg(rar)]
 use crate::rar::backend;
+use crate::symlink::DirId;
 
 pub(crate) const IMAGE_EXTENSIONS: &[&str] = &[
     "jpg", "jpeg", "png", "webp", "gif", "bmp", "avif", "tif", "tiff", "jxl",
@@ -282,11 +284,20 @@ fn directory_files(root: &Path) -> Result<Vec<PathBuf>, String> {
 }
 
 /// [`directory_files`], showing `on_dir` each directory before it is read.
+///
+/// A link to a directory above it is left out, whether the book holds that
+/// directory or sits in it: it leads back to pages the walk lists anyway or to
+/// other books, and two of them would double the paths at every level. Any
+/// other link is followed, so a directory two links name is listed under each.
 fn directory_walk(root: &Path, on_dir: &mut dyn FnMut(&Path)) -> Result<Vec<PathBuf>, String> {
     let mut found: Vec<PathBuf> = Vec::new();
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(dir) = pending.pop() {
+    // Each directory with the ids of those above it, which its siblings share.
+    let mut pending: Vec<(PathBuf, Rc<[DirId]>)> = vec![(root.to_path_buf(), ids_above(root))];
+    while let Some((dir, above)) = pending.pop() {
         on_dir(&dir);
+        // After `on_dir`, which may put another directory at this path. One that
+        // gives no id is left to `read_dir`, whose error names it.
+        let ancestors: Rc<[DirId]> = above.iter().cloned().chain(dir_id(&dir)).collect();
         let entries = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         for entry in entries.flatten() {
             let path = entry.path();
@@ -298,14 +309,31 @@ fn directory_walk(root: &Path, on_dir: &mut dyn FnMut(&Path)) -> Result<Vec<Path
             if base.starts_with('.') {
                 continue;
             }
-            if path.is_dir() {
-                pending.push(path);
-            } else {
-                found.push(path);
+            match std::fs::metadata(&path) {
+                Ok(meta) if meta.is_dir() => {
+                    let is_loop =
+                        DirId::of(&path, &meta).is_ok_and(|child| ancestors.contains(&child));
+                    if !is_loop {
+                        pending.push((path, Rc::clone(&ancestors)));
+                    }
+                }
+                _ => found.push(path),
             }
         }
     }
     Ok(found)
+}
+
+/// The ids of the directories `root` sits in, outermost last, by where it really
+/// is: a link inside it that climbs with `..` climbs from there.
+fn ids_above(root: &Path) -> Rc<[DirId]> {
+    let real = std::fs::canonicalize(root).unwrap_or_default();
+    real.ancestors().skip(1).filter_map(dir_id).collect()
+}
+
+fn dir_id(path: &Path) -> Option<DirId> {
+    let meta = std::fs::metadata(path).ok()?;
+    DirId::of(path, &meta).ok()
 }
 
 fn read_directory(root: &Path) -> Result<Vec<Page>, String> {
