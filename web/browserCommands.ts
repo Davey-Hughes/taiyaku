@@ -32,6 +32,9 @@ interface FontGates {
 
 const fontGates = new Map<string, FontGates>()
 
+const nothing = () => false
+const passOn = (route: Route) => route.continue()
+
 async function answer(route: Route) {
   const url = new URL(route.request().url())
   const width = Number(url.searchParams.get('width'))
@@ -91,6 +94,19 @@ export const servedImages = {
     } finally {
       await Promise.allSettled(gates.active)
     }
+  }) satisfies BrowserCommand<[]>,
+
+  /**
+   * Keeps requests intercepted, holding none, until `stopIntercepting`.
+   * Chromium can let a request through that is made as interception is turned
+   * on, so a test that holds one as soon as it is asked for has it on before.
+   */
+  keepIntercepting: (async ({ page }) => {
+    await page.route(nothing, passOn)
+  }) satisfies BrowserCommand<[]>,
+
+  stopIntercepting: (async ({ page }) => {
+    await page.unroute(nothing, passOn)
   }) satisfies BrowserCommand<[]>,
 
   /** Answers `run`'s images from now on, holding back those in `held`. */

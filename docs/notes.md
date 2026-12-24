@@ -45919,6 +45919,52 @@ the last faces land. The app's own layout made it do so.
   700, 390 by 844 and 1440 by 1200: scrolled, with and without the search docked,
   and in one page and two.
 
+## A place saved that nobody scrolled to (2026-12-23)
+
+In Chromium on a Mac, a vertical book read scrolled saved the place it opened
+at as it opened. `bookFonts.engines.browser.test.tsx` failed on it there every
+time, and never on Linux.
+
+- **The cause.** Block 12 stands at 3,221.953 px and the reader places the text
+  at -3,222. As the fonts land, Chromium's scroll anchoring moves it to -3,221
+  and sends a scroll. On the Mac the text measures the same before and after, so
+  `onScroll` saw no new layout and took the move for the reader's: it saved the
+  place and let go of a held match. With `overflow-anchor: none` on the text
+  there was no such scroll. On Linux the text's length changes as the fonts land
+  (12,571 to 12,581 px), which `onScroll` already took for the font's doing. In
+  WebKit and Firefox it changes on both.
+- **What it cost.** In the real app on the Mac, a vertical *Botchan* was opened
+  at eight blocks with nothing cached: 6 of the 8 opens saved a place. Each was
+  the block the book had opened at, so no place was lost, but a save counts as
+  the newest place read.
+- **The change.** While a font loads and the text's length is as last reported, a
+  move of at most a pixel from where the reader placed the text is taken for the
+  browser's. It is measured from the placing and not from the last scroll, so a
+  slow scroll by hand counts once it is more than a pixel away. After it, none
+  of the 8 opens saved, and each ended on the pixel it was placed at. The same
+  eight with the fonts cached gave 6 saves before and none after.
+- **The last font to land.** Its scroll comes after `loadingdone`, when no font
+  is loading any more, so the font handler notes where the text then stands and
+  `onScroll` knows that scroll by it. Seen with styles that make the last
+  font's landing move the text a pixel in Chromium, not in the app itself.
+- **Not covered.** WebKit sends no `loadingdone`, so the same styles there still
+  save the place, and so they do in Firefox, where they move the text 6.7 px. A
+  pixel's move between a look-up's asking and its answer still counts as the
+  reader's to the sight check, which then leaves the word where it is, as before.
+- **Why not turn the anchoring off.** Scrolled, the reader does not put the text
+  back when a picture lands (`movesAnchor`), so that is left to the browser.
+- **A font held in a test.** Chromium can let a request through that is made as
+  `page.route` turns interception on: a face asked for straight after
+  `holdShippori` landed all the same in 9 of 720 tries, which failed one of the
+  new tests in its first gate. With interception on from the file's start
+  (`keepIntercepting` in `web/browserCommands.ts`) it did in none of 720. The
+  other file that holds these faces, `bookPages.browser.test.tsx`, is unchanged.
+- **Tried in all three engines, on the Mac and on Linux.** Both builds opened at
+  the same eight blocks: the other five engine and system pairs saved nothing on
+  either. Five wheel turns of 1 px and one of 1,500 px while fonts were held back
+  saved the place they ended at, but for Firefox's jumps to the start, on both
+  builds (O981).
+
 ## An edition left by a key change (O709, 2026-12-22)
 
 A directory's key, a rule or an accepted proposal set after the first scan
