@@ -358,11 +358,15 @@ describe('Settings', () => {
         onAccount={vi.fn()}
       />,
     )
-    const size = [...host.querySelectorAll('label')]
-      .find((label) => label.textContent === 'text size')
-      ?.querySelector<HTMLInputElement>('input[type="number"]')
-    if (!size) throw new Error('no text size box')
-    expect([size.min, size.max]).toEqual(['12', '40'])
+    const range = (name: string) => {
+      const box = [...host.querySelectorAll('label')]
+        .find((label) => label.textContent === name)
+        ?.querySelector<HTMLInputElement>('input[type="number"]')
+      if (!box) throw new Error(`no ${name} box`)
+      return [box.min, box.max]
+    }
+    expect(range('text size')).toEqual(['12', '40'])
+    expect(range('column width')).toEqual(['8', '200'])
   })
 
   it('names the book’s paged switch by the top bar’s word for it, keeping a saved setting and storing a change under paged', () => {

@@ -10,6 +10,7 @@ import { typeInto } from './support/input'
 import { numberBox } from './support/lineNumber'
 import { speaksNothing } from './support/speech'
 import {
+  clickedForReal,
   DESKTOP,
   ENDS,
   endsRight,
@@ -1143,5 +1144,122 @@ describe('a tap on a word with the look-up mode on', () => {
       // Past the time the next tap would be this one's second.
       await act(() => new Promise((done) => setTimeout(done, 350)))
     }
+  })
+})
+
+/**
+ * Two editions of one paragraph of two sentences, on one page, so that a swap
+ * scrolls nothing: with the look-up mode off, a scroll takes the bar away by
+ * itself.
+ */
+function twoSentences(): Book {
+  const edition = (label: string, language: string, said: string[]) => {
+    const [first, second] = said
+    const text = first + second
+    return {
+      label,
+      language,
+      blocks: [
+        {
+          text,
+          heading: false,
+          sentences: [
+            [0, first.length],
+            [first.length, text.length],
+          ] as [number, number][],
+        },
+      ],
+    }
+  }
+  return {
+    title: '猫',
+    hub: 'ja',
+    editions: {
+      ja: edition('Japanese', 'ja', ['吾輩は猫である。', '名前はまだ無い。']),
+      en: edition('English', 'en', ['I am a cat. ', 'No name yet.']),
+    },
+    alignments: [
+      {
+        to: 'en',
+        links: [[0, 1, 0, 1]],
+        sentences: [
+          [0, 1, 0, 1],
+          [1, 2, 1, 2],
+        ],
+        pins: [],
+      },
+    ],
+  }
+}
+
+/**
+ * What a swap leaves of a selection, and what clearing one does to a box
+ * being typed in, are each engine's own: WebKit stops typing in a focused
+ * box when the page's selection is cleared.
+ */
+describe('a selection as the edition read changes', () => {
+  const bar = () =>
+    document.querySelector('[role="toolbar"][aria-label="Selection"]')
+
+  /** `twoSentences` read in Japanese, the bar up over a run across both sentences. */
+  async function selecting() {
+    const text = await opened(LANDSCAPE, twoSentences(), SPREAD, {})
+    const words = text.querySelector('[data-block="0"] [data-text]') as Element
+    const walker = document.createTreeWalker(words, NodeFilter.SHOW_TEXT)
+    const nodes: Text[] = []
+    while (walker.nextNode()) nodes.push(walker.currentNode as Text)
+    const last = nodes[nodes.length - 1]
+    window.getSelection()?.setBaseAndExtent(nodes[0], 3, last, 4)
+    for (const [type, at] of [
+      ['pointerdown', 0],
+      ['pointerup', 200],
+    ] as const) {
+      await act(async () => {
+        text.dispatchEvent(
+          new PointerEvent(type, { clientX: at, clientY: at, bubbles: true }),
+        )
+      })
+    }
+    await settled()
+    // The fixture tells: a run of more than one text node, its bar up.
+    expect(nodes.length).toBeGreaterThan(1)
+    expect(window.getSelection()?.toString()).toBe('猫である。名前はま')
+    expect(bar(), 'the bar').not.toBeNull()
+    return text
+  }
+
+  it.each([false, true])(
+    'goes from the page, its bar with it, at a swap at the start of a book, the look-up mode on: %s',
+    async (on) => {
+      localStorage.setItem('taiyaku.prefs.lookup', JSON.stringify({ on }))
+      onTestFinished(() => localStorage.removeItem('taiyaku.prefs.lookup'))
+      const text = await selecting()
+      await pressed(' ')
+      expect(text.textContent).toContain('I am a cat.')
+      expect([text.scrollLeft, text.scrollTop], 'scrolled').toEqual([0, 0])
+      expect(bar(), 'the bar').toBeNull()
+      expect(window.getSelection()?.toString()).toBe('')
+    },
+  )
+
+  it('goes when Enter in the search goes to the other edition, and leaves the box typing', async () => {
+    const text = await selecting()
+    const box = await searchBox()
+    const all = document.querySelector('.book-search-all input') as Element
+    await clickedForReal(all)
+    await clickedForReal(box)
+    await forReal(() => userEvent.keyboard('cat'))
+    await settleUntil(
+      'the match counted',
+      () =>
+        document.querySelector('.book-search-count')?.textContent === '1 match',
+      2000,
+    )
+    expect(bar(), 'the bar as the search is typed').not.toBeNull()
+    await forReal(() => userEvent.keyboard('{Enter}'))
+    expect(text.textContent).toContain('I am a cat.')
+    expect(bar(), 'the bar').toBeNull()
+    await forReal(() => userEvent.keyboard('s'))
+    expect(box.value).toBe('cats')
   })
 })

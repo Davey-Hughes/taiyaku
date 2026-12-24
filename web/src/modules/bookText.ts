@@ -48,6 +48,15 @@ const STEP = 2
 export const SMALLEST = 12
 export const LARGEST = 40
 
+/**
+ * The column widths the text is drawn between, in ems. At `LARGEST` a column
+ * narrower than `NARROWEST` could make a page narrower than the 320 px one a
+ * flow's budget (`bookFlows.ts`) was set at, and so a flow longer than a
+ * browser paints. `WIDEST` guards nothing of the kind: a range needs an end.
+ */
+export const NARROWEST = 8
+export const WIDEST = 200
+
 export const bookTextModule: ReaderModule<BookTextPrefs> = {
   id: 'book-text',
   label: 'Text',
@@ -97,7 +106,10 @@ export const bookTextModule: ReaderModule<BookTextPrefs> = {
     writingDirection: [...WRITING_DIRECTIONS],
     margins: ['narrow', 'normal', 'wide'],
   },
-  fieldRanges: { textSize: [SMALLEST, LARGEST] },
+  fieldRanges: {
+    textSize: [SMALLEST, LARGEST],
+    columnWidth: [NARROWEST, WIDEST],
+  },
 }
 
 /**
