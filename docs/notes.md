@@ -45887,6 +45887,38 @@ desktop at a load of 31 to 85; a fresh page is a copy of the test file run with
   through `document.fonts.ready`. A touch in Chromium whose events had all come
   before the fonts landed was kept on main in 12 tries of 12.
 
+## A vertical book sent to its start by a font (O976, 2026-12-23)
+
+The section above says that in WebKit the text goes to its start by itself as
+the last faces land. The app's own layout made it do so.
+
+- **The cause.** `.book-text` scrolls sideways and is an item of a flex column,
+  its width left to that column. On a bare page built so, any new layout of the
+  text sent WebKit from 300 px along to 0, and in the app an added face that no
+  text was set in did too. That was Playwright's WebKit 26.5; macOS 27.2's own
+  WebKit did the same on a bare page. Chromium 151 and Firefox 153 kept the
+  place. A set width stopped it, and so did `contain: size`; `min-height: 0`
+  and a cap on the lines' length did not. In a block parent such a box is as wide
+  as all of its text, 25,499 px, so what fits is that WebKit lays it out that
+  wide first, with nothing to scroll, and then narrows it. Horizontal text kept
+  its place on the bare page, and both paged vertical layouts did in the app.
+- **What it cost.** A vertical *Botchan* was left at block 15, then opened in a
+  new browser with nothing cached. In WebKit main went to the start and saved
+  block 0 over it in 8 opens of 10, and with every font delayed by 150 to 450 ms
+  in 5 of 5. With `contain: size` it lost none of either. Chromium and Firefox
+  lost none of 3 with the fonts delayed, on both builds.
+- **The scroll undone.** The change dropped above, which leaves a scroll no event
+  has reported to `onScroll`, holds once WebKit stops moving the text. With a
+  scroll of 600 px forced between a font's arrival and that scroll's event, main
+  kept none of 10 in each engine. The change kept 10 of 10 in Chromium and in
+  Firefox, and in WebKit 5 of 5 where the text's width was as last reported.
+  Where the font had changed the width first, WebKit kept none of 5: there the
+  reader still goes back to before the scroll.
+- **The look is unchanged.** With every face loaded, the first screen was the
+  same to the pixel on both builds in all three engines, in windows of 1000 by
+  700, 390 by 844 and 1440 by 1200: scrolled, with and without the search docked,
+  and in one page and two.
+
 ## An edition left by a key change (O709, 2026-12-22)
 
 A directory's key, a rule or an accepted proposal set after the first scan

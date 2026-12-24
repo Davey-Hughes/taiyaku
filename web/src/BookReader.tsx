@@ -2802,6 +2802,17 @@ export function BookReader({
         // Leave an unreported native wheel scroll to onScroll when its layout
         // still matches the wheel's baseline.
         if (followsWheel(host, range, wheelScroll.current)) return
+        // Moved with its layout as last reported, by no scroll of the app's,
+        // the text counts as scrolled by hand, its event still to come: a
+        // touch in Safari moves it up to a frame before. The anchor is from
+        // before the move, so the place is left to onScroll.
+        if (
+          range === progressRange.current &&
+          host.scrollLeft !== progressLeft.current &&
+          !scrolledTo(host, sightScroll.current)
+        ) {
+          return
+        }
       }
       const move = readingMove.current
       // The turn's save goes with the place, or the page kept is not the one a
