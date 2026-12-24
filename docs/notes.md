@@ -46001,6 +46001,9 @@ place it landed on.
 - **The change.** The box has a set width, `width: 100%` with
   `box-sizing: border-box`. Both builds side by side against a release server:
   main jumped in 11 of 100, the changed one in none of 100.
+- **It did not end the jump (O989).** Measured again the same day, three builds
+  side by side at a load of 100 to 150: this change's jumped in 10 of 320, main
+  with six more PRs in it in 9 of 320, and O983's in 10 of 320.
 - **WebKit keeps its place.** O976's fault needs the text to have a say in the
   box's width, and a set width takes that away too. With every font delayed by
   150 to 450 ms, and the book's data held until the stylesheet was in (O983),
@@ -46021,6 +46024,47 @@ place it landed on.
 - **Found on the way: O983.** Against a debug build of the server WebKit opened
   the book at its start in 8 opens of 8. The stylesheet had not arrived when the
   reader placed the text.
+
+## A book drawn before its stylesheet (O983, 2026-12-24)
+
+In WebKit a book opened at its start, and not at the place last read, if the
+page's stylesheet arrived after the book's data.
+
+- **The cause.** The entry is a module script with the stylesheet linked beside
+  it. Chromium and Firefox run it once the stylesheet is in. Playwright's WebKit
+  26.5 runs it before, so the reader placed the text while it was set across the
+  page with nothing to scroll, and it stayed at 0 when the style came.
+- **Why the fonts did not put it right.** `BookReader.tsx` puts the place back as
+  fonts land. In a traced open that handler never ran. WebKit sends no
+  `loadingdone`, so there the reader waits for `document.fonts.ready`, and only
+  if a font is loading as the book opens. Without the stylesheet no font is.
+- **The change.** `main.tsx` waits for every linked stylesheet to load or fail
+  before it draws, or hydrates a page the server drew. With none on its way it
+  draws at once. The page's own `load` event ends the wait too, in case a link
+  never says how it ended; no engine was seen to need that.
+- **Measured** in the real app against a release server, both builds side by
+  side, a *Botchan* left at block 15, the stylesheet held back 1.5 s. The counts
+  are opens in WebKit that went to the start:
+
+  | Text | main | changed |
+  |---|---|---|
+  | vertical, scrolled | 10 of 10 | 0 of 10 |
+  | horizontal, scrolled | 4 of 4 | 0 of 4 |
+  | horizontal, paged | 4 of 4 | 0 of 4 |
+  | vertical, paged | 4 of 4 | 0 of 4 |
+
+  Chromium and Firefox kept the place in 5 of 5 each on both builds. No open
+  saved a place.
+- **A stylesheet that fails.** Answered with a 404, at once or after 1 s, or cut
+  off: the book, the library and the About page were drawn in every open, two of
+  each in each engine.
+- **What it costs.** With nothing held back, the medians of 12 opens put the
+  first paint in WebKit at 293 ms for the book (319 on main) and 224 ms for the
+  library (242), on a loaded machine: no delay that these runs can show. With
+  the stylesheet late, WebKit now asks for the page's data once it is in, not
+  before, as the other two do. So it does for the code of the Account, About,
+  Proposals and Config pages; a reader's is still asked for at once.
+- **Not tried:** Safari itself, a Mac, an iPhone or an iPad.
 
 ## An edition left by a key change (O709, 2026-12-22)
 

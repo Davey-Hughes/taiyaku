@@ -226,3 +226,120 @@ describe('a reader’s address opened directly', () => {
     60_000,
   )
 })
+
+// WebKit runs the entry while the stylesheet linked beside it is still on its
+// way, where the other engines wait for it. A screen drawn then measures and
+// places itself with no style (O983), so the entry does the waiting.
+describe('a stylesheet still on its way as the entry runs', () => {
+  let requests: ReturnType<typeof vi.fn>
+  let link: HTMLLinkElement
+  let books: number
+
+  const mounted = () =>
+    requests.mock.calls.some(([input]) => String(input).endsWith('/api/me'))
+
+  /** Runs the entry at a book's address, in a document still loading. */
+  async function entered() {
+    await act(async () => {
+      await import('../src/main')
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+  }
+
+  beforeEach(() => {
+    vi.resetModules()
+    books = 0
+    vi.doMock('../src/BookReader', async () => {
+      books += 1
+      return new Promise<never>(() => {})
+    })
+    requests = vi.fn(() => new Promise<Response>(() => {}))
+    vi.stubGlobal('fetch', requests)
+    vi.spyOn(document, 'readyState', 'get').mockReturnValue('interactive')
+    window.history.replaceState(null, '', '/book/v2')
+    document.body.innerHTML = '<div id="root"></div>'
+    // jsdom fetches no stylesheet, so this one has no `sheet` and sends no
+    // event but the test's.
+    link = document.createElement('link')
+    link.rel = 'stylesheet'
+    link.href = '/assets/app.css'
+    document.head.append(link)
+  })
+
+  afterEach(() => {
+    link.remove()
+    vi.restoreAllMocks()
+  })
+
+  it.each(['load', 'error'])(
+    'draws nothing until its %s, and asks for the reader’s chunk meanwhile',
+    async (settles) => {
+      await entered()
+      await settleUntil('the chunk asked for', () => books > 0, 20_000)
+      expect(mounted()).toBe(false)
+      await act(async () => {
+        link.dispatchEvent(new Event(settles))
+      })
+      expect(mounted()).toBe(true)
+    },
+    60_000,
+  )
+
+  it('waits for every one of them', async () => {
+    const second = link.cloneNode() as HTMLLinkElement
+    document.head.append(second)
+    try {
+      await entered()
+      await act(async () => {
+        link.dispatchEvent(new Event('load'))
+      })
+      expect(mounted()).toBe(false)
+      await act(async () => {
+        second.dispatchEvent(new Event('load'))
+      })
+      expect(mounted()).toBe(true)
+    } finally {
+      second.remove()
+    }
+  }, 60_000)
+
+  it('draws once the page has loaded, for one that never says how it ended', async () => {
+    await entered()
+    expect(mounted()).toBe(false)
+    await act(async () => {
+      window.dispatchEvent(new Event('load'))
+    })
+    expect(mounted()).toBe(true)
+  }, 60_000)
+
+  it('draws at once in a page already loaded', async () => {
+    vi.spyOn(document, 'readyState', 'get').mockReturnValue('complete')
+    await entered()
+    expect(mounted()).toBe(true)
+  }, 60_000)
+
+  it('draws at once with its stylesheet in', async () => {
+    Object.defineProperty(link, 'sheet', { value: new CSSStyleSheet() })
+    await entered()
+    expect(mounted()).toBe(true)
+  }, 60_000)
+
+  it('leaves a page the server drew as it is until then', async () => {
+    const hydrateDocument = vi.fn(() => new Promise<never>(() => {}))
+    vi.doMock('../src/documentStart', async (original) => ({
+      ...(await original<typeof import('../src/documentStart')>()),
+      takeDocumentStart: () => ({ page: 'about' }),
+      hydrateDocument,
+    }))
+    try {
+      await entered()
+      expect(hydrateDocument).not.toHaveBeenCalled()
+      await act(async () => {
+        link.dispatchEvent(new Event('load'))
+      })
+      expect(hydrateDocument).toHaveBeenCalledOnce()
+    } finally {
+      vi.doUnmock('../src/documentStart')
+    }
+  }, 60_000)
+})
