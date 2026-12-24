@@ -5099,6 +5099,65 @@ describe('Libraries, addressed by name', () => {
     )
   })
 
+  it('takes a directory’s removal answered in the same turn as its library’s rename, before the removal is drawn, to the renamed library’s page with its report', async () => {
+    vi.mocked(useFitsPair).mockReturnValue(true)
+    const grid = await keptGrid()
+    let name = 'Manga'
+    let paths = ['/media/Manga/Volumes', '/media/Manga/Chapters']
+    vi.mocked(api.listLibraries).mockImplementation(async () => ({
+      libraries: [
+        library(1, name, paths),
+        library(2, 'Comics', ['/media/Comics']),
+      ],
+    }))
+    const renamed = deferred<api.Patched>()
+    vi.mocked(api.renameLibrary).mockReturnValue(renamed.promise)
+    const removed = deferred<config.RemovalAnswer>()
+    vi.mocked(config.removeRoot).mockReturnValue(removed.promise)
+    const host = await at(`${TABLE}/Manga/dirs/11`)
+    const dirPage = host.querySelector('.dir-page') as HTMLElement
+    await press(button(dirPage, 'Remove…'))
+    await press(host.querySelector('.remove-root .confirm') as Element)
+    expect(config.removeRoot).toHaveBeenCalledTimes(1)
+    await press(button(host, 'Rename…'))
+    await typeInto(
+      host.querySelector(
+        'form.rename-library input[name="library-name"]',
+      ) as HTMLInputElement,
+      'Shelves',
+    )
+    await submit(host.querySelector('form.rename-library') as Element)
+    expect(api.renameLibrary).toHaveBeenCalledTimes(1)
+    expect(here()).toBe(`${TABLE}/Manga/dirs/11`)
+
+    // Both answers are taken inside one `act`, the removal's first. The turns
+    // between them are for the removal's handler, which `own.track` puts
+    // further from its answer than the rename's is: resolved back to back,
+    // the rename's would run first. A removal's handler marks the Library
+    // views stale and a rename's does not, so the mark says which has run.
+    expect(grid.stale()).toBe(false)
+    await act(async () => {
+      name = 'Shelves'
+      paths = ['/media/Manga/Volumes']
+      removed.resolve(removal(4))
+      for (let i = 0; i < 10; i++) await Promise.resolve()
+      expect(grid.stale()).toBe(true)
+      // Nothing of the removal is drawn yet.
+      expect(here()).toBe(`${TABLE}/Manga/dirs/11`)
+      expect(host.querySelector('.removal-report')).toBeNull()
+      renamed.resolve({ id: 1, name: 'Shelves', match_by_content: true })
+      for (let i = 0; i < 20; i++) await Promise.resolve()
+    })
+    await flush()
+    await flush()
+    expect(here()).toBe(`${TABLE}/Shelves`)
+    expect(host.querySelector('.missing')).toBeNull()
+    const report = host.querySelector('.library-page > .removal-report')
+    expect(report?.querySelector(':scope > p')?.textContent).toBe(
+      CHAPTERS_REMOVED,
+    )
+  })
+
   it('keeps a refusal said on a library’s page through a rename of the library', async () => {
     mangaRenamedAndRemoved('Shelves')
     const write = deferred<never>()

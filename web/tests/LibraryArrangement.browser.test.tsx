@@ -105,7 +105,9 @@ function rectIn(screen: Element, el: Element) {
 /** The rects of the lines `el`'s words are drawn on. */
 function lineRects(el: Element): DOMRect[] {
   const words = document.createRange()
-  words.selectNodeContents(el)
+  // A refusal's words are in an element of their own, whose box a range over
+  // `el` would count beside each line of them.
+  words.selectNodeContents(el.firstElementChild ?? el)
   return [...words.getClientRects()]
 }
 
