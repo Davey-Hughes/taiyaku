@@ -41,7 +41,8 @@ public struct SeriesDetailView: View {
     @State private var volumes: [Volume] = []
     @State private var cachedSeriesMediaKinds: Set<MediaKind>?
     @State private var cachedDirectionContext: DirectionContext?
-    @State private var isHydratingRemote = false
+    /// A count, because a pull after an absence can begin one while the one from before it still runs.
+    @State private var hydrationsUnderWay = 0
     @State private var hasLoadedLocalVolumes = false
     @State private var hasCompletedInitialHydration = false
     @State private var displayStyle: DisplayStyle = .grid
@@ -84,7 +85,7 @@ public struct SeriesDetailView: View {
     }
 
     private var isLoadingVolumes: Bool {
-        if isHydratingRemote || !hasLoadedLocalVolumes {
+        if hydrationsUnderWay > 0 || !hasLoadedLocalVolumes {
             return true
         }
         if !hasCompletedInitialHydration && isTaiyakuSource {
@@ -114,14 +115,15 @@ public struct SeriesDetailView: View {
         }
         .background(TaiyakuTheme.surfaceGrouped.ignoresSafeArea())
         .refreshable {
-            // SwiftUI cancels the refresh task when isHydratingRemote updates the view body.
-            await Task { @MainActor in
+            // SwiftUI cancels the refresh task when hydrationsUnderWay updates the view body.
+            let work = Task { @MainActor in
                 await refreshRemoteIfNeeded(userInitiated: true)
                 if !isTaiyakuSource {
                     environment.bumpCoverRefreshToken()
                 }
                 loadVolumes()
-            }.value
+            }
+            await environment.waitForPull(work)
         }
         .navigationTitle(liveSeries.title)
         .navigationBarTitleDisplayMode(.inline)
@@ -1186,8 +1188,8 @@ public struct SeriesDetailView: View {
 
     private func refreshRemoteIfNeeded(userInitiated: Bool = false) async {
         guard isTaiyakuSource else { return }
-        isHydratingRemote = true
-        defer { isHydratingRemote = false }
+        hydrationsUnderWay += 1
+        defer { hydrationsUnderWay -= 1 }
         await environment.refreshSeriesDetail(
             series: liveSeries,
             taiyakuLibraryID: taiyakuLibraryID,

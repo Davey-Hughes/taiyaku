@@ -2,6 +2,8 @@ import Foundation
 import Testing
 @testable import AppUI
 import CoreModels
+import OPDSClient
+import Storage
 
 /// When a source that a person adds is read, and when a first read that failed is tried again.
 @MainActor
@@ -510,9 +512,859 @@ struct FirstReadTests {
         return (activation, gate)
     }
 
-    @Test("A Taiyaku read that fails is told when no absence explains that, or no return does it again", arguments: [
+    // MARK: - A source that was read before and is lost in an absence
+
+    /// What a person refreshes by pulling.
+    enum Pull: CaseIterable {
+        case all, source
+    }
+
+    @Test(
+        "A pull that loses a Taiyaku source in an absence is not told when the return reads the source",
+        arguments: Pull.allCases, [false, true]
+    )
+    func pullLosesASourceThatTheReturnReads(pull: Pull, endsBeforeTheReturn: Bool) async throws {
+        let start = Date()
+        let lost = try await pullThatIsLost(pull, from: start)
+        let (environment, new) = (lost.library.environment, lost.new)
+        if endsBeforeTheReturn {
+            lost.gate.open()
+            try await lost.refresh.end().get()
+            #expect(environment.lastErrorMessage == nil)
+        }
+        new.list("c2")
+        new.server.hold(new.catalog).open()
+        let onReturn = RefreshUnderWay {
+            await environment.handleForegroundActivation(now: start.addingTimeInterval(120))
+        }
+        try await eventually("The return is not noted") { environment.foregroundGate.isOpen }
+        lost.gate.open()
+        for refresh in [lost.refresh, onReturn] { try await refresh.end().get() }
+        #expect(new.readCount == 3)
+        #expect(lost.library.seriesTitles == ["a", "b", "c2"])
+        #expect(environment.lastErrorMessage == nil)
+    }
+
+    @Test(
+        "A pull that loses a Taiyaku source in an absence is told once when the read of the return fails too",
+        arguments: Pull.allCases
+    )
+    func pullLosesASourceThatTheReturnFailsToRead(pull: Pull) async throws {
+        let start = Date()
+        let lost = try await pullThatIsLost(pull, from: start)
+        let (library, environment, new) = (lost.library, lost.library.environment, lost.new)
+        lost.gate.open()
+        try await lost.refresh.end().get()
+        #expect(environment.lastErrorMessage == nil)
+
+        new.server.dropRequests(for: new.catalog, count: 100)
+        let returnGate = new.server.hold(new.catalog)
+        let onReturn = RefreshUnderWay {
+            await environment.handleForegroundActivation(now: start.addingTimeInterval(120))
+        }
+        await returnGate.reached()
+        #expect(environment.lastErrorMessage == nil)
+        returnGate.open()
+        try await onReturn.end().get()
+        #expect(environment.lastErrorMessage?.hasPrefix("New: ") == true)
+
+        closeAlert(in: environment)
+        environment.didEnterBackground()
+        try await library.comeBack(now: start.addingTimeInterval(130))
+        #expect(environment.lastErrorMessage == nil)
+    }
+
+    @Test(
+        "A pull that loses a Taiyaku source in a short absence is told once on the return, which does not read it",
+        arguments: Pull.allCases, [false, true]
+    )
+    func pullLosesASourceWithinTheMinute(pull: Pull, endsBeforeTheReturn: Bool) async throws {
+        let start = Date()
+        let lost = try await pullThatIsLost(pull, from: start)
+        let (library, environment) = (lost.library, lost.library.environment)
+        if endsBeforeTheReturn {
+            lost.gate.open()
+            try await lost.refresh.end().get()
+        }
+        #expect(environment.lastErrorMessage == nil)
+        try await library.comeBack(now: start.addingTimeInterval(30))
+        if !endsBeforeTheReturn {
+            #expect(environment.lastErrorMessage == nil)
+            lost.gate.open()
+            try await lost.refresh.end().get()
+        }
+        #expect(lost.new.readCount == 2)
+        #expect(environment.lastErrorMessage?.hasPrefix("New: ") == true)
+
+        closeAlert(in: environment)
+        environment.didEnterBackground()
+        try await library.comeBack(now: start.addingTimeInterval(40))
+        #expect(environment.lastErrorMessage == nil)
+    }
+
+    @Test("A lost read is not told when a later read of the source was saved first", arguments: Pull.allCases)
+    func laterReadWasSavedFirst(pull: Pull) async throws {
+        let start = Date()
+        let lost = try await pullThatIsLost(pull, from: start)
+        let (library, environment, new) = (lost.library, lost.library.environment, lost.new)
+        new.list("c2")
+        new.server.hold(new.catalog).open()
+        switch pull {
+        case .all:
+            // After the minute the return would wait for the lost read.
+            try await library.comeBack(now: start.addingTimeInterval(30))
+            await environment.refresh(scope: .source(sourceID: lost.source.id))
+        case .source:
+            try await library.comeBack(now: start.addingTimeInterval(120))
+        }
+        #expect(library.seriesTitles == ["a", "b", "c2"])
+        #expect(lost.refresh.result == nil)
+
+        lost.gate.open()
+        try await lost.refresh.end().get()
+        #expect(environment.lastErrorMessage == nil)
+        environment.didEnterBackground()
+        try await library.comeBack(now: start.addingTimeInterval(130))
+        #expect(environment.lastErrorMessage == nil)
+    }
+
+    @Test("Two refreshes that lose a source in one absence are told as one", arguments: Pull.allCases)
+    func twoRefreshesLostInOneAbsence(firstToEnd: Pull) async throws {
+        let start = Date()
+        let library = try await libraryThatWasRead(at: start).library
+        let environment = library.environment
+        let new = NewServer(kind: .taiyaku)
+        let source = try await new.saveAndRead(in: environment)
+        new.server.dropRequests(for: new.catalog, count: 2)
+        var refreshes: [(refresh: RefreshUnderWay, gate: CatalogServer.Gate)] = []
+        for pull in [firstToEnd, firstToEnd == .all ? .source : .all] {
+            let gate = new.server.hold(new.catalog)
+            refreshes.append((begin(pull, of: source, in: environment), gate))
+            await gate.reached()
+        }
+        environment.didEnterBackground()
+        try await library.comeBack(now: start.addingTimeInterval(30))
+        for (refresh, gate) in refreshes {
+            #expect(environment.lastErrorMessage == nil)
+            gate.open()
+            try await refresh.end().get()
+        }
+        #expect(environment.lastErrorMessage?.components(separatedBy: "New: ").count == 2)
+        closeAlert(in: environment)
+        #expect(environment.lastErrorMessage == nil)
+    }
+
+    @Test("A source that a refresh of all lost is told while that goes on, and not again at its end")
+    func lostSourceOfARefreshThatGoesOn() async throws {
+        let start = Date()
+        let lost = try await pullThatIsLost(.all, from: start, end: .afterTheOtherSource)
+        let (library, environment) = (lost.library, lost.library.environment)
+        lost.gate.open()
+        try await eventually("The read does not end") { !environment.isRefreshing(lost.source) }
+        try await library.comeBack(now: start.addingTimeInterval(30))
+        #expect(environment.lastErrorMessage?.hasPrefix("New: ") == true)
+        #expect(lost.refresh.result == nil)
+
+        closeAlert(in: environment)
+        lost.otherGate.open()
+        try await lost.refresh.end().get()
+        #expect(environment.lastErrorMessage == nil)
+    }
+
+    /// What has become of the message of a lost source when the rest of its refresh ends.
+    enum LostSourceMessage: CaseIterable {
+        case heldBack, inTheAlert, closed
+    }
+
+    @Test(
+        "A refresh of all tells what else failed beside a source that it lost, and each of them once",
+        arguments: LostSourceMessage.allCases
+    )
+    func lostSourceBesideAnotherFailure(message: LostSourceMessage) async throws {
+        let start = Date()
+        let lost = try await pullThatIsLost(.all, from: start, end: .afterTheOtherSourceFails)
+        let (library, environment) = (lost.library, lost.library.environment)
+        lost.gate.open()
+        try await eventually("The read does not end") { !environment.isRefreshing(lost.source) }
+        if message != .heldBack {
+            try await library.comeBack(now: start.addingTimeInterval(30))
+            #expect(environment.lastErrorMessage?.hasPrefix("New: ") == true)
+        }
+        if message == .closed { closeAlert(in: environment) }
+        let first = environment.lastErrorMessage
+        lost.otherGate.open()
+        try await lost.refresh.end().get()
+        switch message {
+        case .heldBack:
+            #expect(environment.lastErrorMessage == nil)
+            try await library.comeBack(now: start.addingTimeInterval(30))
+        case .inTheAlert:
+            #expect(environment.lastErrorMessage == first)
+            closeAlert(in: environment)
+        case .closed:
+            break
+        }
+        let told = try #require(environment.lastErrorMessage)
+        #expect(told.contains("Taiyaku: "))
+        #expect(told.contains("New: ") == (message == .heldBack))
+        closeAlert(in: environment)
+        #expect(environment.lastErrorMessage == nil)
+    }
+
+    @Test(
+        "A source that was edited or deleted after a refresh of all had failed to read it is not told",
+        arguments: [false, true], [nil, CatalogServer.Answer.status(401)]
+    )
+    func lostSourceThatChangedDuringTheRefresh(isDeleted: Bool, answer: CatalogServer.Answer?) async throws {
+        let start = Date()
+        let lost = try await pullThatIsLost(.all, from: start, answer: answer, end: .afterTheOtherSource)
+        let (library, environment) = (lost.library, lost.library.environment)
+        lost.gate.open()
+        try await eventually("The read does not end") { !environment.isRefreshing(lost.source) }
+        if isDeleted {
+            try environment.deleteSource(lost.source)
+        } else {
+            _ = try await NewServer(kind: .taiyaku).save(in: environment, existingID: lost.source.id)
+        }
+        try await library.comeBack(now: start.addingTimeInterval(30))
+        lost.otherGate.open()
+        try await lost.refresh.end().get()
+        #expect(environment.lastErrorMessage == nil)
+    }
+
+    /// How the return reads a source that a refresh of all has failed to read.
+    enum ReadOfTheReturn: CaseIterable {
+        case goesWell, goesWellBesideAnotherFailure, fails
+    }
+
+    @Test(
+        "A source that refused a refresh of all is told at its end, unless the return has read it",
+        arguments: ReadOfTheReturn.allCases
+    )
+    func refusedSourceThatTheReturnReads(read: ReadOfTheReturn) async throws {
+        let start = Date()
+        let lost = try await pullThatIsLost(
+            .all, from: start, answer: .status(401),
+            end: read == .goesWellBesideAnotherFailure ? .afterTheOtherSourceFails : .afterTheOtherSource
+        )
+        let (library, environment, new) = (lost.library, lost.library.environment, lost.new)
+        lost.gate.open()
+        try await eventually("The read does not end") { !environment.isRefreshing(lost.source) }
+        if read != .fails { new.list("c2") }
+        let onReturn = RefreshUnderWay {
+            await environment.handleForegroundActivation(now: start.addingTimeInterval(120))
+        }
+        try await eventually("The return does not read the source") {
+            new.readCount == 3 && !environment.isRefreshing(lost.source)
+        }
+        #expect(library.seriesTitles == ["a", "b", read == .fails ? "c" : "c2"])
+        #expect(lost.refresh.result == nil)
+        #expect(environment.lastErrorMessage == nil)
+
+        lost.otherGate.open()
+        for refresh in [lost.refresh, onReturn] { try await refresh.end().get() }
+        switch read {
+        case .goesWell:
+            #expect(environment.lastErrorMessage == nil)
+        case .goesWellBesideAnotherFailure:
+            #expect(environment.lastErrorMessage?.hasPrefix("Taiyaku: ") == true)
+            #expect(environment.lastErrorMessage?.contains("New: ") == false)
+        case .fails:
+            #expect(environment.lastErrorMessage?.hasPrefix("New: ") == true)
+        }
+    }
+
+    @Test("A read that is refused is not told when a later read of the source was saved first", arguments: Pull.allCases)
+    func laterReadWasSavedBeforeARefusal(pull: Pull) async throws {
+        let library = try await libraryThatWasRead(at: Date()).library
+        let (environment, new) = (library.environment, NewServer(kind: .taiyaku))
+        let source = try await new.saveAndRead(in: environment)
+        new.server[new.catalog] = .status(401)
+        let gate = new.server.hold(new.catalog)
+        let refused = begin(pull, of: source, in: environment)
+        await gate.reached()
+
+        new.list("c2")
+        new.server.hold(new.catalog).open()
+        try await environment.refreshSource(source)
+        #expect(library.seriesTitles == ["a", "b", "c2"])
+        #expect(refused.result == nil)
+        gate.open()
+        try await refused.end().get()
+        #expect(environment.lastErrorMessage == nil)
+    }
+
+    @Test("A person who joins an automatic refresh of all that lost a source is told of it once")
+    func pullThatJoinsARefreshThatLostASource() async throws {
+        let start = Date()
+        let lost = try await pullThatIsLost(nil, from: start, end: .afterTheOtherSource)
+        let environment = lost.library.environment
+        lost.gate.open()
+        try await eventually("The read does not end") { !environment.isRefreshing(lost.source) }
+        let onReturn = RefreshUnderWay {
+            await environment.handleForegroundActivation(now: start.addingTimeInterval(130))
+        }
+        try await eventually("The return is not noted") { environment.foregroundGate.isOpen }
+        await Task.yield()
+        // Nobody had asked for the refresh.
+        #expect(environment.lastErrorMessage == nil)
+
+        let pull = begin(.all, of: lost.source, in: environment)
+        await Task.yield()
+        lost.otherGate.open()
+        for refresh in [lost.refresh, onReturn, pull] { try await refresh.end().get() }
+        #expect(environment.lastErrorMessage?.contains("New: ") == true)
+        closeAlert(in: environment)
+        #expect(environment.lastErrorMessage == nil)
+    }
+
+    @Test(
+        "A lost source that fails again on the return, in a refresh that a person joins, is told only for a new reason",
+        arguments: [
+            (second: CatalogServer.Answer.failure(.timedOut), otherFails: false, toldAtTheEnd: String?.none),
+            (.failure(.timedOut), true, "Taiyaku: "),
+            (.status(401), false, "New: "),
+        ]
+    )
+    func lostSourceThatFailsAgain(
+        second: CatalogServer.Answer, otherFails: Bool, toldAtTheEnd: String?
+    ) async throws {
+        let start = Date()
+        let lost = try await pullThatIsLost(.source, from: start)
+        let (library, environment, new) = (lost.library, lost.library.environment, lost.new)
+        lost.gate.open()
+        try await lost.refresh.end().get()
+
+        new.server[new.catalog] = second
+        if otherFails { lost.other[new.catalog] = .status(500) }
+        let returnGate = new.server.hold(new.catalog)
+        let otherGate = lost.other.hold(new.catalog)
+        let onReturn = RefreshUnderWay {
+            await environment.handleForegroundActivation(now: start.addingTimeInterval(120))
+        }
+        await returnGate.reached()
+        await otherGate.reached()
+        // The end of its read would take away the sign that the pull has joined.
+        try await eventually("The OPDS source is not read") { !environment.isRefreshing(library.source) }
+        let pull = begin(.all, of: lost.source, in: environment)
+        try await eventually("The pull does not join the refresh") {
+            environment.opdsRefreshesAskedFor.contains(library.source.id)
+        }
+        returnGate.open()
+        try await eventually("The failure is not told") { environment.lastErrorMessage != nil }
+        let first = try #require(environment.lastErrorMessage)
+        #expect(first.hasPrefix("New: "))
+        #expect(pull.result == nil)
+
+        closeAlert(in: environment)
+        otherGate.open()
+        for refresh in [onReturn, pull] { try await refresh.end().get() }
+        #expect(new.readCount == 3)
+        #expect(environment.lastErrorMessage != first)
+        if let toldAtTheEnd {
+            #expect(environment.lastErrorMessage?.hasPrefix(toldAtTheEnd) == true)
+            #expect(environment.lastErrorMessage?.contains("\n") == false)
+        } else {
+            #expect(environment.lastErrorMessage == nil)
+        }
+    }
+
+    @Test("A refresh of all that fails for the same reason as the one before is told as well")
+    func sameFailureOfALaterRefresh() async throws {
+        let library = try await libraryThatWasRead(at: Date()).library
+        let (environment, new) = (library.environment, NewServer(kind: .taiyaku))
+        let source = try await new.saveAndRead(in: environment)
+        new.server[new.catalog] = .failure(.timedOut)
+        for _ in 1...2 {
+            try await begin(.all, of: source, in: environment).end().get()
+            #expect(environment.lastErrorMessage?.hasPrefix("New: ") == true)
+            closeAlert(in: environment)
+        }
+    }
+
+    @Test("A lost source that was read while its alert was open is not told again beside another failure")
+    func lostSourceReadBehindItsAlert() async throws {
+        let start = Date()
+        let lost = try await pullThatIsLost(.source, from: start)
+        let (library, environment) = (lost.library, lost.library.environment)
+        lost.gate.open()
+        try await lost.refresh.end().get()
+        try await library.comeBack(now: start.addingTimeInterval(30))
+        #expect(environment.lastErrorMessage?.hasPrefix("New: ") == true)
+
+        lost.new.list("c2")
+        environment.didEnterBackground()
+        try await library.comeBack(now: start.addingTimeInterval(120))
+        #expect(library.seriesTitles == ["a", "b", "c2"])
+        #expect(environment.lastErrorMessage?.hasPrefix("New: ") == true)
+
+        lost.other["/api/library/series"] = .status(500)
+        let other = try #require(environment.sources.first { $0.name == "Taiyaku" })
+        try await begin(.source, of: other, in: environment).end().get()
+        closeAlert(in: environment)
+        #expect(environment.lastErrorMessage?.hasPrefix("Taiyaku: ") == true)
+        #expect(environment.lastErrorMessage?.contains("New: ") == false)
+    }
+
+    // MARK: - A failure while an alert is open
+
+    /// What happens to a source while its failure waits for an alert to close.
+    enum ChangeOfAFailedSource: CaseIterable {
+        case none, read, edit, deletion
+    }
+
+    @Test(
+        "A failure waits until an open alert is closed, and is then told once, unless its source was read or changed",
+        arguments: ChangeOfAFailedSource.allCases
+    )
+    func failureBehindAnAlert(change: ChangeOfAFailedSource) async throws {
+        let library = try await libraryThatWasRead(at: Date()).library
+        let (environment, new) = (library.environment, NewServer(kind: .taiyaku))
+        environment.rootAlertDismissDelay = .zero
+        let source = try await new.saveAndRead(in: environment)
+        environment.presentRootAlert(title: "Some Files Were Not Imported", message: "Not imported:")
+        new.server[new.catalog] = .status(401)
+        try await begin(.source, of: source, in: environment).end().get()
+        #expect(environment.lastErrorMessage == "Not imported:")
+        #expect(environment.rootAlertTitle == "Some Files Were Not Imported")
+
+        switch change {
+        case .none:
+            break
+        case .read:
+            new.list("c2")
+            try await environment.refreshSource(source)
+        case .edit:
+            _ = try await NewServer(kind: .taiyaku).save(in: environment, existingID: source.id)
+        case .deletion:
+            try environment.deleteSource(source)
+        }
+        #expect(environment.lastErrorMessage == "Not imported:")
+        if change == .none {
+            // The button of the alert and its binding both do this, one after the other.
+            for _ in 1...2 { environment.lastErrorMessage = nil }
+            #expect(environment.lastErrorMessage == nil)
+            try await eventually("The failure is not told") { environment.lastErrorMessage != nil }
+            #expect(environment.lastErrorMessage?.hasPrefix("New: ") == true)
+            #expect(environment.rootAlertTitle == "Something Went Wrong")
+        }
+        closeAlert(in: environment)
+        #expect(environment.lastErrorMessage == nil)
+    }
+
+    @Test("The failures that wait for an alert to close share the next one, each source with its last")
+    func failuresThatShareAnAlert() async throws {
+        let (library, taiyaku) = try await libraryThatWasRead(at: Date())
+        let (environment, new) = (library.environment, NewServer(kind: .taiyaku))
+        let source = try await new.saveAndRead(in: environment)
+        let other = try #require(environment.sources.first { $0.name == "Taiyaku" })
+        environment.lastErrorMessage = "The server is offline."
+        for status in [401, 500] {
+            new.server[new.catalog] = .status(status)
+            try await begin(.source, of: source, in: environment).end().get()
+        }
+        taiyaku["/api/library/series"] = .status(500)
+        try await begin(.source, of: other, in: environment).end().get()
+        #expect(environment.lastErrorMessage == "The server is offline.")
+
+        closeAlert(in: environment)
+        let lines = try #require(environment.lastErrorMessage).components(separatedBy: "\n")
+        #expect(lines.count == 2)
+        #expect(lines.first?.hasPrefix("New: ") == true)
+        #expect(lines.first?.contains("500") == true)
+        #expect(lines.last?.hasPrefix("Taiyaku: ") == true)
+        closeAlert(in: environment)
+        #expect(environment.lastErrorMessage == nil)
+    }
+
+    @Test("A failure that waits is not replaced by the lost connection of an earlier read")
+    func earlierLostReadBesideAFailureThatWaits() async throws {
+        let start = Date()
+        let lost = try await pullThatIsLost(.source, from: start)
+        let (library, environment, new) = (lost.library, lost.library.environment, lost.new)
+        try await library.comeBack(now: start.addingTimeInterval(30))
+        environment.lastErrorMessage = "The server is offline."
+        new.server[new.catalog] = .status(500)
+        new.server.hold(new.catalog).open()
+        try await begin(.source, of: lost.source, in: environment).end().get()
+        lost.gate.open()
+        try await lost.refresh.end().get()
+        #expect(environment.lastErrorMessage == "The server is offline.")
+        closeAlert(in: environment)
+        #expect(environment.lastErrorMessage?.contains("500") == true)
+        closeAlert(in: environment)
+        #expect(environment.lastErrorMessage == nil)
+    }
+
+    @Test("A failure waits while a sheet is open, also when an alert is closed meanwhile", arguments: [false, true])
+    func failureUnderASheet(hasAlert: Bool) async throws {
+        let library = try await libraryThatWasRead(at: Date()).library
+        let (environment, new) = (library.environment, NewServer(kind: .taiyaku))
+        let source = try await new.saveAndRead(in: environment)
+        if hasAlert { environment.lastErrorMessage = "The server is offline." }
+        let sheetID = UUID()
+        environment.registerChildModal(sheetID)
+        new.server[new.catalog] = .status(401)
+        try await begin(.source, of: source, in: environment).end().get()
+        #expect(environment.lastErrorMessage == (hasAlert ? "The server is offline." : nil))
+        closeAlert(in: environment)
+        #expect(environment.lastErrorMessage == nil)
+        environment.unregisterChildModal(sheetID)
+        #expect(environment.lastErrorMessage?.hasPrefix("New: ") == true)
+        closeAlert(in: environment)
+        #expect(environment.lastErrorMessage == nil)
+    }
+
+    @Test(
+        "A failure in an absence that began under an alert is told after both, whichever ends first",
+        arguments: [false, true]
+    )
+    func failureInAnAbsenceUnderAnAlert(isClosedBeforeTheReturn: Bool) async throws {
+        let start = Date()
+        let lost = try await pullThatIsLost(.source, from: start, answer: .status(401))
+        let (library, environment) = (lost.library, lost.library.environment)
+        environment.lastErrorMessage = "The server is offline."
+        lost.gate.open()
+        try await lost.refresh.end().get()
+        #expect(environment.lastErrorMessage == "The server is offline.")
+        if isClosedBeforeTheReturn {
+            closeAlert(in: environment)
+            #expect(environment.lastErrorMessage == nil)
+        }
+        try await library.comeBack(now: start.addingTimeInterval(30))
+        if !isClosedBeforeTheReturn {
+            #expect(environment.lastErrorMessage == "The server is offline.")
+            closeAlert(in: environment)
+        }
+        #expect(environment.lastErrorMessage?.hasPrefix("New: ") == true)
+        closeAlert(in: environment)
+        #expect(environment.lastErrorMessage == nil)
+    }
+
+    @Test("A failure that was on the screen does not come again when another message takes its place")
+    func failureWhoseAlertIsReplaced() async throws {
+        let start = Date()
+        let lost = try await pullThatIsLost(.source, from: start)
+        let (library, environment) = (lost.library, lost.library.environment)
+        lost.gate.open()
+        try await lost.refresh.end().get()
+        try await library.comeBack(now: start.addingTimeInterval(30))
+        #expect(environment.lastErrorMessage?.hasPrefix("New: ") == true)
+        environment.lastErrorMessage = "The server is offline."
+        closeAlert(in: environment)
+        #expect(environment.lastErrorMessage == nil)
+    }
+
+    // MARK: - A failure after a return
+
+    @Test("The first source is told when it fails, also after a return that had nothing to read", arguments: [false, true])
+    func firstSourceAfterAReturn(hadASource: Bool) async throws {
+        let environment = AppEnvironment(
+            database: try DatabaseManager.inMemory(),
+            userDefaults: InMemoryUserDefaults(suiteName: "taiyaku.test.\(UUID().uuidString)"),
+            urlSession: CatalogServer.session()
+        )
+        if hadASource {
+            let earlier = try await NewServer(kind: .taiyaku).saveAndRead(in: environment)
+            try environment.deleteSource(earlier)
+        }
+        #expect(environment.sources.isEmpty)
+        environment.didEnterBackground()
+        let onReturn = RefreshUnderWay { await environment.handleForegroundActivation() }
+        try await onReturn.end().get()
+
+        let new = NewServer(kind: .taiyaku)
+        new.server[new.catalog] = .status(401)
+        let source = try await environment.saveAndRefresh { try await new.save(in: environment) }
+        try await eventually("The read does not end") { new.readCount == 1 && !environment.isRefreshing(source) }
+        #expect(environment.lastErrorMessage?.hasPrefix("New: ") == true)
+        closeAlert(in: environment)
+        try await begin(.source, of: source, in: environment).end().get()
+        #expect(environment.lastErrorMessage?.hasPrefix("New: ") == true)
+    }
+
+    /// What the app does with a return.
+    enum KindOfReturn: CaseIterable {
+        case withinTheMinute, afterTheMinute
+        /// The activation before it is still under way.
+        case besideAnActivation, besideAnActivationWithinTheMinute
+        case besideARefreshOfAll
+        /// The activation before it is still sending progress, and left out its refresh because the app had left again.
+        case besideAnActivationWithoutRefresh
+    }
+
+    @Test("A refusal after a return is told at once, whatever the return does", arguments: KindOfReturn.allCases)
+    func refusalAfterAReturn(kind: KindOfReturn) async throws {
+        let start = Date()
+        let (library, taiyaku) = try await libraryThatWasRead(at: start)
+        let (environment, new) = (library.environment, NewServer(kind: .taiyaku))
+        let source = try await new.saveAndRead(in: environment)
+        var underWay: [RefreshUnderWay] = []
+        var otherGate: CatalogServer.Gate?
+        var seconds = 30.0
+        switch kind {
+        case .withinTheMinute, .besideAnActivationWithoutRefresh:
+            break
+        case .afterTheMinute:
+            seconds = 120
+        case .besideAnActivation, .besideAnActivationWithinTheMinute:
+            let (activation, gate) = await activationThatGoesOn(in: library, from: start.addingTimeInterval(120))
+            (underWay, otherGate) = ([activation], gate)
+            seconds = kind == .besideAnActivation ? 240 : 130
+        case .besideARefreshOfAll:
+            let gate = library.server.hold("/opds")
+            underWay = [begin(.all, of: source, in: environment)]
+            await gate.reached()
+            otherGate = gate
+            seconds = 120
+        }
+        // A read that ends well during the pull below would leave out its refusal.
+        func readsEnd(count: Int) async throws {
+            try await eventually("The source is not read") {
+                new.readCount == count && !environment.isRefreshing(source)
+            }
+        }
+        if otherGate != nil { try await readsEnd(count: 2) }
+        environment.didEnterBackground()
+        if kind == .besideAnActivationWithoutRefresh {
+            // Not of the source that is pulled below, because its read would wait for this.
+            let other = try #require(environment.sources.first { $0.name == "Taiyaku" })
+            try environment.progressStore.saveProgress(
+                ReadingProgress(volumeID: "\(other.id):work:w1", editionKey: "raw", pageIndex: 1, totalPages: 10),
+                needsSync: true
+            )
+            let progressGate = taiyaku.hold("/api/works/w1")
+            otherGate = progressGate
+            underWay = [RefreshUnderWay {
+                await environment.handleForegroundActivation(now: start.addingTimeInterval(20))
+            }]
+            // Its turn on the main actor is after the call above, and before what that call leaves to other tasks.
+            await Task { environment.didEnterBackground() }.value
+            await progressGate.reached()
+            try await eventually("The refresh is not left out") {
+                environment.activeForegroundActivation?.skippedRefresh == true
+            }
+        }
+        underWay.append(RefreshUnderWay {
+            await environment.handleForegroundActivation(now: start.addingTimeInterval(seconds))
+        })
+        try await eventually("The return is not noted") { environment.foregroundGate.isOpen }
+        let readCount = switch kind {
+        case .withinTheMinute, .besideAnActivationWithoutRefresh: 1
+        case .afterTheMinute, .besideAnActivationWithinTheMinute: 2
+        case .besideAnActivation, .besideARefreshOfAll: 3
+        }
+        try await readsEnd(count: readCount)
+
+        new.server[new.catalog] = .status(401)
+        try await begin(.source, of: source, in: environment).end().get()
+        #expect(environment.lastErrorMessage?.hasPrefix("New: ") == true)
+        if otherGate != nil { #expect(underWay.last?.result == nil) }
+        otherGate?.open()
+        for refresh in underWay { try await refresh.end().get() }
+    }
+
+    @Test("A refusal is told after a return that joins a refresh of the interrupted sources alone")
+    func refusalAfterAReturnThatJoinsAnInterruptedRefresh() async throws {
+        let start = Date()
+        let library = try await libraryThatWasRead(at: start).library
+        let (environment, new) = (library.environment, NewServer(kind: .taiyaku))
+        let source = try await new.saveAndRead(in: environment)
+        library.serveSeries(["a", "a2"])
+        let firstGate = library.server.hold("/opds")
+        let earlierReturn = RefreshUnderWay {
+            await environment.refreshOnForegroundIfNeeded(now: start.addingTimeInterval(120))
+        }
+        await firstGate.reached()
+        // The save below holds up every other one.
+        try await eventually("The Taiyaku sources are not read") {
+            environment.readsUnderWay.map(\.source) == [library.source]
+        }
+        let saveGate = CatalogServer.Gate()
+        try await library.failSaves(true, after: saveGate)
+        firstGate.open()
+        await saveGate.reached()
+        environment.didEnterBackground()
+
+        // A return does this first, and all else in a task of its own. Before that has its turn, the earlier return finds
+        // that the save has failed, and reads the source again.
+        environment.foregroundGate.open()
+        let secondGate = library.server.hold("/opds")
+        saveGate.open()
+        await secondGate.reached()
+        try await library.failSaves(false)
+        let onReturn = RefreshUnderWay {
+            await environment.handleForegroundActivation(now: start.addingTimeInterval(240))
+        }
+        new.server[new.catalog] = .status(401)
+        try await begin(.source, of: source, in: environment).end().get()
+        #expect(environment.lastErrorMessage?.hasPrefix("New: ") == true)
+        // Those of the add, of the earlier return and of the pull. The return itself reads none.
+        #expect(new.readCount == 3)
+        #expect(onReturn.result == nil)
+        secondGate.open()
+        for refresh in [earlierReturn, onReturn] { try await refresh.end().get() }
+        #expect(library.seriesTitles == ["a", "a2", "b", "c"])
+        #expect(new.readCount == 3)
+    }
+
+    @Test("A lost source that a return reads is not told, though a refresh of the interrupted sources is under way")
+    func lostSourceBesideAnInterruptedRefreshOfAnEarlierReturn() async throws {
+        let start = Date()
+        let library = try await libraryThatWasRead(at: start).library
+        let (environment, new) = (library.environment, NewServer(kind: .taiyaku))
+        let source = try await new.saveAndRead(in: environment)
+        let saveGate = CatalogServer.Gate()
+        try await library.failSaves(true, after: saveGate)
+        let interrupted = RefreshUnderWay { try await library.refresh() }
+        await saveGate.reached()
+        environment.didEnterBackground()
+        saveGate.open()
+        _ = try await interrupted.end()
+        try await library.failSaves(false)
+
+        // Within the minute, so that this reads the interrupted source alone.
+        environment.foregroundGate.open()
+        let gate = library.server.hold("/opds")
+        let earlierReturn = RefreshUnderWay {
+            await environment.refreshOnForegroundIfNeeded(now: start.addingTimeInterval(30))
+        }
+        await gate.reached()
+        new.server.dropRequests(for: new.catalog, count: 1)
+        let lostGate = new.server.hold(new.catalog)
+        let pull = begin(.source, of: source, in: environment)
+        await lostGate.reached()
+        environment.didEnterBackground()
+        lostGate.open()
+        try await pull.end().get()
+        #expect(environment.lastErrorMessage == nil)
+        #expect(new.readCount == 2)
+
+        new.list("c2")
+        let onReturn = RefreshUnderWay {
+            await environment.handleForegroundActivation(now: start.addingTimeInterval(240))
+        }
+        try await eventually("The source is not read") { new.readCount == 3 && !environment.isRefreshing(source) }
+        #expect(environment.lastErrorMessage == nil)
+        #expect(earlierReturn.result == nil)
+        gate.open()
+        for refresh in [earlierReturn, onReturn] { try await refresh.end().get() }
+        #expect(environment.lastErrorMessage == nil)
+        #expect(library.seriesTitles.contains("c2"))
+    }
+
+    // MARK: - More about a source that is lost
+
+    @Test("Two reads of a source that fail alike are told once, and a later one again")
+    func twoReadsThatFailAlike() async throws {
+        let library = try await libraryThatWasRead(at: Date()).library
+        let (environment, new) = (library.environment, NewServer(kind: .taiyaku))
+        let source = try await new.saveAndRead(in: environment)
+        new.server[new.catalog] = .status(401)
+        var reads: [(refresh: RefreshUnderWay, gate: CatalogServer.Gate)] = []
+        for _ in 1...2 {
+            let gate = new.server.hold(new.catalog)
+            reads.append((begin(.source, of: source, in: environment), gate))
+            await gate.reached()
+        }
+        for (index, read) in reads.enumerated() {
+            read.gate.open()
+            try await read.refresh.end().get()
+            #expect((environment.lastErrorMessage?.hasPrefix("New: ") == true) == (index == 0))
+            closeAlert(in: environment)
+            #expect(environment.lastErrorMessage == nil)
+        }
+        try await begin(.source, of: source, in: environment).end().get()
+        #expect(environment.lastErrorMessage?.hasPrefix("New: ") == true)
+    }
+
+    @Test("A source that is lost in a refresh of all that began while the app was away is told after the return")
+    func lostSourceOfARefreshThatBeganWhileAway() async throws {
+        let start = Date()
+        let library = try await libraryThatWasRead(at: start).library
+        let (environment, new) = (library.environment, NewServer(kind: .taiyaku))
+        let source = try await new.saveAndRead(in: environment)
+        environment.didEnterBackground()
+        new.server.dropRequests(for: new.catalog, count: 100)
+        let gate = new.server.hold(new.catalog)
+        let refresh = begin(.all, of: source, in: environment)
+        await gate.reached()
+        let onReturn = RefreshUnderWay {
+            await environment.handleForegroundActivation(now: start.addingTimeInterval(120))
+        }
+        try await eventually("The return is not noted") { environment.foregroundGate.isOpen }
+        gate.open()
+        for refresh in [refresh, onReturn] { try await refresh.end().get() }
+        #expect(environment.lastErrorMessage?.hasPrefix("New: ") == true)
+    }
+
+    /// What a refresh of all still waits for when it has lost the source.
+    private enum EndOfLostPull {
+        case atOnce, afterTheOtherSource, afterTheOtherSourceFails
+    }
+
+    private struct LostPull {
+        let library: OPDSLibrary
+        let new: NewServer
+        let source: Source
+        let refresh: RefreshUnderWay
+        /// Holds back the end of the lost read.
+        let gate: CatalogServer.Gate
+        /// Holds back the answer of the other Taiyaku source, if the refresh waits for that.
+        let otherGate: CatalogServer.Gate
+        /// The server of that source.
+        let other: CatalogServer
+    }
+
+    /// Refreshes a Taiyaku source that was read before, and leaves the app while the server holds its answer back. The
+    /// request gets none, or the answer given here. Without a pull it is the refresh of all that an activation begins two
+    /// minutes after the date.
+    private func pullThatIsLost(
+        _ pull: Pull?, from date: Date, answer: CatalogServer.Answer? = nil, end: EndOfLostPull = .atOnce
+    ) async throws -> LostPull {
+        let (library, taiyaku) = try await libraryThatWasRead(at: date)
+        let (environment, new) = (library.environment, NewServer(kind: .taiyaku))
+        let source = try await new.saveAndRead(in: environment)
+        if let answer {
+            new.server[new.catalog] = answer
+        } else {
+            new.server.dropRequests(for: new.catalog, count: 1)
+        }
+        let gate = new.server.hold(new.catalog)
+        let otherGate = taiyaku.hold("/api/library/series")
+        if end == .atOnce { otherGate.open() }
+        if end == .afterTheOtherSourceFails { taiyaku["/api/library/series"] = .status(500) }
+        let refresh = if let pull {
+            begin(pull, of: source, in: environment)
+        } else {
+            RefreshUnderWay { await environment.refreshOnForegroundIfNeeded(now: date.addingTimeInterval(120)) }
+        }
+        await gate.reached()
+        if end != .atOnce { await otherGate.reached() }
+        // The read of an OPDS source would wait for the return, and with it the end of a refresh of all.
+        try await eventually("The OPDS source is not read") { !environment.isRefreshing(library.source) }
+        environment.didEnterBackground()
+        return LostPull(
+            library: library, new: new, source: source, refresh: refresh, gate: gate, otherGate: otherGate,
+            other: taiyaku
+        )
+    }
+
+    private func begin(_ pull: Pull, of source: Source, in environment: AppEnvironment) -> RefreshUnderWay {
+        RefreshUnderWay {
+            await environment.refresh(scope: pull == .all ? .all : .source(sourceID: source.id))
+        }
+    }
+
+    private func closeAlert(in environment: AppEnvironment) {
+        environment.lastErrorMessage = nil
+        environment.didDismissRootAlert()
+    }
+
+    @Test("A Taiyaku read that fails is told at once, or after an absence when the return has not read it either", arguments: [
         (hasLeft: false, wasReadBefore: false, answer: CatalogServer.Answer.failure(.networkConnectionLost)),
         (hasLeft: true, wasReadBefore: false, answer: .status(401)),
+        (hasLeft: true, wasReadBefore: true, answer: .status(401)),
         (hasLeft: true, wasReadBefore: true, answer: .failure(.networkConnectionLost)),
     ])
     func taiyakuFailureIsTold(hasLeft: Bool, wasReadBefore: Bool, answer: CatalogServer.Answer) async throws {
@@ -528,6 +1380,11 @@ struct FirstReadTests {
         if hasLeft { environment.didEnterBackground() }
         gate.open()
         try await refresh.end().get()
+        if hasLeft {
+            #expect(environment.lastErrorMessage == nil)
+            try await library.comeBack(now: Date().addingTimeInterval(30))
+            #expect(new.readCount == 2)
+        }
         #expect(environment.lastErrorMessage?.hasPrefix("New: ") == true)
     }
 
@@ -1056,6 +1913,43 @@ struct FirstReadTests {
         try await eventually("The source is still being read") { !environment.isRefreshing(source) }
     }
 
+    @Test("A read that is refused is not told when the catalog was read well for a mark first", arguments: [false, true])
+    func markBeforeARefusal(readOfTheMarkFails: Bool) async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        let (source, taiyaku) = try await library.addTaiyakuSource()
+        // Of a volume in a series, only that series is read again.
+        func listABook(_ title: String) {
+            taiyaku["/api/library/series"] = .feed(#"""
+            {"series":[],"unfiled":[{"id":1,"slug":"a","title":"\#(title)","aligned":false,"pages":1,"opens":"raw","unread":true,
+             "editions":[{"key":"raw","label":"Raw","pages":1,"members":1,"missing":0}]}]}
+            """#)
+        }
+        listABook("a")
+        try await environment.refreshSource(source)
+        let volumeID = try #require(environment.series.first?.standaloneVolumeID)
+        let volume = try #require(try environment.catalogStore.fetchVolume(id: volumeID, includeEPUB: true))
+
+        taiyaku["/api/library/series"] = .status(401)
+        let gate = taiyaku.hold("/api/library/series")
+        let refused = begin(.source, of: source, in: environment)
+        await gate.reached()
+        if !readOfTheMarkFails { listABook("b") }
+        let gateOfTheMark = taiyaku.hold("/api/library/series")
+        taiyaku["/api/library/marks"] = .status(400)
+        environment.markVolume(volume, completed: true)
+        await gateOfTheMark.reached()
+        // That of the mark.
+        environment.lastErrorMessage = nil
+        let version = environment.dataVersion
+        gateOfTheMark.open()
+        try await eventually("The read for the mark does not end") { environment.dataVersion != version }
+        #expect(library.seriesTitles == [readOfTheMarkFails ? "a" : "b"])
+        gate.open()
+        try await refused.end().get()
+        #expect((environment.lastErrorMessage?.hasPrefix("Taiyaku: ") == true) == readOfTheMarkFails)
+    }
+
     @Test("The series of a source are there when the screens hear that its read has ended", arguments: NewServer.kinds)
     func seriesAtTheEndOfARead(kind: SourceKind) async throws {
         let library = try await OPDSLibrary()
@@ -1180,6 +2074,52 @@ struct FirstReadTests {
         #expect(environment.sourceResults[source.id] == synced)
     }
 
+    @Test("The row of a source says that its refresh failed, but not after a later read was saved", arguments: [
+        (answer: CatalogServer.Answer.status(401), laterReadIsSaved: false),
+        (.status(401), true),
+        (.failure(.timedOut), true),
+    ])
+    func refreshOfARowThatFails(answer: CatalogServer.Answer, laterReadIsSaved: Bool) async throws {
+        let library = try await OPDSLibrary()
+        let (environment, new) = (library.environment, NewServer(kind: .taiyaku))
+        let source = try await new.saveAndRead(in: environment)
+        new.server[new.catalog] = answer
+        let gate = new.server.hold(new.catalog)
+        let refresh = RefreshUnderWay { await environment.refreshForRow(of: source) }
+        await gate.reached()
+        if laterReadIsSaved {
+            new.list("c2")
+            new.server.hold(new.catalog).open()
+            try await environment.refreshSource(source)
+            #expect(library.seriesTitles == ["c2"])
+        }
+        gate.open()
+        try await refresh.end().get()
+        let result = environment.sourceResults[source.id]
+        if laterReadIsSaved {
+            #expect(result == nil)
+        } else {
+            guard case .message(let message) = result else {
+                Issue.record("The row does not say that the refresh failed")
+                return
+            }
+            #expect(message.hasPrefix("Sync failed: "))
+        }
+        #expect(environment.lastErrorMessage == nil)
+    }
+
+    @Test("The row of a source says when its refresh went well, and leaves a failure to the notice", arguments: [false, true])
+    func refreshOfARow(fails: Bool) async throws {
+        let library = try await OPDSLibrary()
+        let (environment, new) = (library.environment, NewServer(kind: .opds))
+        new.list("a")
+        if fails { new.server[new.catalog] = .status(500) }
+        let source = try await new.save(in: environment)
+        await environment.refreshForRow(of: source)
+        #expect((environment.sourceResults[source.id] == nil) == fails)
+        #expect((environment.refreshProblem(of: source) == nil) == !fails)
+    }
+
     @Test("An edited or deleted source loses what came of an earlier refresh or connection test", arguments: [false, true])
     func resultOfAChangedSource(isDeleted: Bool) async throws {
         let library = try await OPDSLibrary()
@@ -1251,6 +2191,271 @@ struct FirstReadTests {
         for gate in gates { gate.open() }
         for read in reads { _ = try await read.end() }
         #expect(environment.sourcesBeingRead(in: .all) == [])
+    }
+
+    // MARK: - The line of a source that is being read
+
+    @Test("A source has a line for as long as it is read", arguments: NewServer.kinds)
+    func aReadHasALine(kind: SourceKind) async throws {
+        let library = try await OPDSLibrary()
+        let (environment, new) = (library.environment, NewServer(kind: kind))
+        new.list("a")
+        if kind == .opds { new.server.countOPDSSeries(["a", "b"]) }
+        let source = try await new.save(in: environment)
+        #expect(environment.readsUnderWay.isEmpty)
+        let gate = new.server.hold(new.catalog)
+        let seriesGates = ["/series/a", "/series/b"].map(new.server.hold)
+        let refresh = RefreshUnderWay { try await environment.refreshSource(source) }
+        await gate.reached()
+        #expect(environment.readsUnderWay.map(\.source) == [source])
+        let progress = try #require(environment.readsUnderWay.first?.progress)
+        #expect(progress === environment.readProgress(of: source))
+        #expect(progress.id == source.id)
+        #expect(progress.text(sourceName: "New") == (kind == .opds ? "New: reading the catalog" : "New: reading the library"))
+
+        gate.open()
+        if kind == .opds {
+            try await eventually("The count is not shown") { progress.text(sourceName: "New") == "New: 0 of 2 series" }
+        }
+        for gate in seriesGates { gate.open() }
+        try await refresh.end().get()
+        #expect(environment.readsUnderWay.isEmpty)
+        #expect(environment.readProgress(of: source) == nil)
+    }
+
+    @Test("The line says that the catalog is saved")
+    func savingIsShown() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        library.serveSeries(["a"])
+        let gate = CatalogServer.Gate()
+        try await library.failSaves(true, after: gate)
+        let refresh = RefreshUnderWay { try await library.refresh() }
+        await gate.reached()
+        let progress = try #require(environment.readProgress(of: library.source))
+        try await eventually("Saving is not shown") { progress.stage == .saving }
+        gate.open()
+        _ = try await refresh.end()
+        #expect(environment.readsUnderWay.isEmpty)
+    }
+
+    @Test("The line tells of a crawl that begins before everyone who waited for the one before has gone on")
+    func secondCrawlOfALine() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        library.serveSeries(["a"])
+        let saveGate = CatalogServer.Gate()
+        try await library.failSaves(true, after: saveGate)
+        // Both wait for the first crawl. Whoever goes on first begins the second one at once, while the other still
+        // counts as reading.
+        let reads = (1...2).map { _ in
+            RefreshUnderWay {
+                try? await library.refresh()
+                try? await library.refresh()
+            }
+        }
+        await saveGate.reached()
+        let progress = try #require(environment.readProgress(of: library.source))
+        try await eventually("Saving is not shown") { progress.stage == .saving }
+
+        let secondCrawl = library.server.hold("/opds")
+        saveGate.open()
+        await secondCrawl.reached()
+        #expect(environment.readProgress(of: library.source) === progress)
+        try await eventually("The second crawl is not shown") {
+            progress.text(sourceName: "Komga") == "Komga: reading the catalog"
+        }
+        secondCrawl.open()
+        for read in reads { try await read.end().get() }
+        #expect(library.server.requestCount(for: "/opds") == 2)
+        #expect(environment.readsUnderWay.isEmpty)
+    }
+
+    @Test("A line keeps its count and its time when one of two callers that share a crawl is cancelled")
+    func sharedCrawl() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        library.server.countOPDSSeries(["a", "b"])
+        let gates = ["/series/a", "/series/b"].map(library.server.hold)
+        let first = Task { try await library.refresh() }
+        await gates[0].reached()
+        let progress = try #require(environment.readProgress(of: library.source))
+        let startedAt = progress.startedAt
+        try await eventually("The count is not shown") { progress.text(sourceName: "Komga") == "Komga: 0 of 2 series" }
+
+        let begun = environment.connectionTestMark(of: library.source)
+        let second = RefreshUnderWay { try await library.refresh() }
+        try await eventually("The second read does not begin") {
+            environment.connectionTestMark(of: library.source) == begun + 1
+        }
+        first.cancel()
+        gates[0].open()
+        try await eventually("The count does not go on") { progress.text(sourceName: "Komga") == "Komga: 1 of 2 series" }
+        #expect(environment.readsUnderWay.count == 1)
+        #expect(environment.readProgress(of: library.source) === progress)
+        #expect(progress.startedAt == startedAt)
+
+        gates[1].open()
+        try await second.end().get()
+        _ = await first.result
+        #expect(environment.readsUnderWay.isEmpty)
+        #expect(library.server.requestCount(for: "/opds") == 1)
+    }
+
+    @Test("A line stays when the first of two reads of its source ends")
+    func firstOfTwoReadsEnds() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        let (source, taiyaku) = try await library.addTaiyakuSource()
+        let catalog = "/api/library/series"
+        taiyaku.listTaiyakuSeries("a")
+        func read(_ count: Int) async throws -> (gate: CatalogServer.Gate, refresh: RefreshUnderWay) {
+            let gate = taiyaku.hold(catalog)
+            let refresh = RefreshUnderWay { try await environment.refreshSource(source) }
+            try await eventually("The source is not asked for") { taiyaku.requestCount(for: catalog) == count }
+            return (gate, refresh)
+        }
+
+        let first = try await read(1)
+        let progress = try #require(environment.readProgress(of: source))
+        let second = try await read(2)
+        #expect(environment.readProgress(of: source) === progress)
+        first.gate.open()
+        _ = try await first.refresh.end()
+        #expect(environment.readProgress(of: source) === progress)
+        second.gate.open()
+        _ = try await second.refresh.end()
+        #expect(environment.readsUnderWay.isEmpty)
+    }
+
+    @Test("The read after an edit has a line of its own, without the count of the read before it")
+    func editDuringARead() async throws {
+        let library = try await OPDSLibrary()
+        let (environment, old, new) = (library.environment, NewServer(kind: .opds), NewServer(kind: .opds))
+        old.server.countOPDSSeries(["a", "b"])
+        new.list("c")
+        let source = try await old.save(in: environment)
+        let (oldGate, otherGate) = (old.server.hold("/series/a"), old.server.hold("/series/b"))
+        defer { otherGate.open() }
+        let oldRead = RefreshUnderWay { try await environment.refreshSource(source) }
+        await oldGate.reached()
+        let oldProgress = try #require(environment.readProgress(of: source))
+        try await eventually("The count is not shown") { oldProgress.text(sourceName: "New") == "New: 0 of 2 series" }
+
+        let newGate = new.server.hold("/opds")
+        try await environment.saveAndRefresh { try await new.save(in: environment, existingID: source.id) }
+        await newGate.reached()
+        let progress = try #require(environment.readProgress(of: source))
+        #expect(progress !== oldProgress)
+        oldGate.open()
+        _ = try await oldRead.end()
+        // By hand, because the edit cancels the crawl, and nothing here can hold back the last thing it reports.
+        let late = OPDSCrawlProgress(stage: .series(read: 2, listed: 2, library: nil), isWaitingForServer: false)
+        oldProgress.report(late)
+        try await eventually("The old line does not hear of it") { oldProgress.stage == .opds(late) }
+        #expect(environment.readProgress(of: source) === progress)
+        #expect(progress.text(sourceName: "New") == "New: reading the catalog")
+
+        newGate.open()
+        try await eventually("The source is still being read") { environment.readsUnderWay.isEmpty }
+        #expect(library.seriesTitles == ["c"])
+    }
+
+    @Test("The lines are those of every source being read, whatever is on screen, the one that has run longest first")
+    func longestFirst() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        for name in ["Stump", "Calibre"] {
+            try await environment.saveSource(
+                kind: .opds, name: name, baseURL: library.server.url("/opds"), sourceCredentials: nil
+            )
+        }
+        environment.selectedLibraryScope = .source(sourceID: library.source.id)
+        let gate = library.server.hold("/opds")
+        var reads: [RefreshUnderWay] = []
+        for name in ["Komga", "Stump", "Calibre"] {
+            let source = try #require(environment.sources.first { $0.name == name })
+            reads.append(RefreshUnderWay { try await environment.refreshSource(source) })
+            try await eventually("The source is not being read") { environment.isRefreshing(source) }
+        }
+        #expect(environment.readsUnderWay.map(\.source.name) == ["Komga", "Stump", "Calibre"])
+        gate.open()
+        for read in reads { _ = try await read.end() }
+        #expect(environment.readsUnderWay.isEmpty)
+    }
+
+    @Test("A new count does not tell the screens that the sources being read changed")
+    func aCountDoesNotRedrawTheRows() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        let gate = library.server.hold("/opds")
+        let refresh = RefreshUnderWay { try await library.refresh() }
+        await gate.reached()
+        let progress = try #require(environment.readProgress(of: library.source))
+        let changes = AppUITestBox(0)
+        withObservationTracking {
+            _ = environment.readsUnderWay
+            _ = environment.readProgress(of: library.source)
+            _ = environment.isRefreshing(library.source)
+        } onChange: {
+            changes.set(changes.get() + 1)
+        }
+        let report = OPDSCrawlProgress(stage: .findingSeries(found: 3), isWaitingForServer: false)
+        progress.report(report)
+        try await eventually("The count is not shown") { progress.stage == .opds(report) }
+        #expect(changes.get() == 0)
+        gate.open()
+        _ = try await refresh.end()
+        #expect(changes.get() == 1)
+    }
+
+    @Test("The notices do not tell the screens of a read of a source that has none", arguments: NewServer.kinds)
+    func readOfASourceWithoutANotice(kind: SourceKind) async throws {
+        let library = try await OPDSLibrary()
+        let (environment, new) = (library.environment, NewServer(kind: kind))
+        new.server[new.catalog] = .status(500)
+        let source = try await new.save(in: environment)
+        let changes = changesOfNotices(in: environment)
+        let gate = new.server.hold(new.catalog)
+        let refresh = RefreshUnderWay { try await environment.refreshSource(source) }
+        await gate.reached()
+        #expect(environment.isRefreshing(source))
+        #expect(changes.get() == 0)
+        gate.open()
+        _ = try await refresh.end()
+        #expect(!environment.isRefreshing(source))
+        // What came of the refresh of an OPDS source can be a notice.
+        #expect(changes.get() == (kind == .opds ? 1 : 0))
+    }
+
+    @Test("The notices tell the screens of a read of a source that has one")
+    func readOfASourceWithANotice() async throws {
+        let library = try await OPDSLibrary()
+        let (environment, new) = (library.environment, NewServer(kind: .opds))
+        new.server[new.catalog] = .status(500)
+        let source = try await new.save(in: environment)
+        await environment.refreshSourceReportingError(source)
+        #expect(environment.refreshNotices(for: .all).map(\.id) == [source.id])
+        let changes = changesOfNotices(in: environment)
+        let gate = new.server.hold(new.catalog)
+        let refresh = RefreshUnderWay { try await environment.refreshSource(source) }
+        await gate.reached()
+        #expect(changes.get() == 1)
+        #expect(environment.refreshNotices(for: .all).isEmpty)
+        gate.open()
+        _ = try await refresh.end()
+        #expect(environment.refreshNotices(for: .all).map(\.id) == [source.id])
+    }
+
+    /// Counts the first change that a screen with the notices of all sources would hear of.
+    private func changesOfNotices(in environment: AppEnvironment) -> AppUITestBox<Int> {
+        let changes = AppUITestBox(0)
+        withObservationTracking {
+            _ = environment.refreshNotices(for: .all)
+        } onChange: {
+            changes.set(changes.get() + 1)
+        }
+        return changes
     }
 
     // MARK: - The marker
@@ -1399,6 +2604,15 @@ struct FirstReadTests {
     }
 }
 
+private extension CatalogServer {
+    /// Answers with a catalog whose series a crawl counts, because they are in a list of its own that says so.
+    func countOPDSSeries(_ names: [String]) {
+        listOPDSSeries(names)
+        self["/opds"] = .feed(Self.navigation([], links: [("Series", "/series")]))
+        self["/series"] = .feed(Self.navigation(names))
+    }
+}
+
 /// The stub server of a source that a test adds.
 @MainActor
 private struct NewServer {
@@ -1423,6 +2637,14 @@ private struct NewServer {
         } else {
             server.listTaiyakuSeries(title)
         }
+    }
+
+    /// Adds a source with the series "c", and reads it.
+    func saveAndRead(in environment: AppEnvironment) async throws -> Source {
+        list("c")
+        let source = try await save(in: environment)
+        try await environment.refreshSource(source)
+        return source
     }
 
     func save(in environment: AppEnvironment, existingID: String? = nil) async throws -> Source {

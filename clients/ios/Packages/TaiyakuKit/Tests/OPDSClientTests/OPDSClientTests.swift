@@ -1540,6 +1540,8 @@ struct OPDSClientTests {
         var status = 200
         /// The address that this one redirects to. The rest is then that of the feed there.
         var redirect: String?
+        /// The feed as a server sends it, in place of the books and links.
+        var text: String?
 
         var json: String {
             let publications = books.map { id in
@@ -2235,6 +2237,9 @@ struct OPDSClientTests {
         maxPagesPerFeed: Int = 2_000,
         patience: OPDSCrawlPatience = .withoutPauses,
         awaitForeground: @escaping @Sendable () async throws -> Int = { 0 },
+        reportProgress: @escaping @Sendable (OPDSCrawlProgress) -> Void = { _ in },
+        rootPath: String = "/opds",
+        signsIn: Bool = false,
         failure: @escaping @Sendable (_ path: String, _ requests: [String: RequestCount]) -> StubFailure?
     ) async throws -> (index: OPDSLibraryIndex, requests: [String: RequestCount]) {
         let requests = LockedBox<[String: RequestCount]>([:])
@@ -2268,10 +2273,11 @@ struct OPDSClientTests {
                 address = try #require(URL(string: redirect, relativeTo: url)).absoluteURL
                 feed = feeds[redirect] ?? StubFeed(status: 404)
             }
-            let json = feed.json.replacingOccurrences(of: "<host>", with: url.host ?? "")
+            if feed.text?.hasPrefix("<") == true { headers["Content-Type"] = "application/atom+xml" }
+            let body = (feed.text ?? feed.json).replacingOccurrences(of: "<host>", with: url.host ?? "")
                 .replacingOccurrences(of: "<linked>", with: linkedHost)
             let response = HTTPURLResponse(url: address, statusCode: feed.status, httpVersion: nil, headerFields: headers)!
-            return (response, Data(json.utf8))
+            return (response, Data(body.utf8))
         }
         let (session, host, cleanup) = makeMockSession(handler: answer)
         defer { cleanup() }
@@ -2280,9 +2286,13 @@ struct OPDSClientTests {
         let adapter = OPDSAdapter(
             session: session, maxDepth: maxDepth, maxFeeds: maxFeeds, maxPagesPerFeed: maxPagesPerFeed, patience: patience
         )
-        let root = URL(string: "https://\(host)/opds")!
+        let root = URL(string: "https://\(host)\(rootPath)")!
         let index = try await adapter.buildLibraryIndex(
-            rootURL: root, sourceID: "s", authHeader: nil, awaitForeground: awaitForeground
+            rootURL: root,
+            sourceID: "s",
+            authHeader: signsIn ? SourceAuthorization(headerValue: "Basic cmVhZGVyOmh1bnRlcjI=", sourceURL: root) : nil,
+            awaitForeground: awaitForeground,
+            reportProgress: reportProgress
         )
         return (index, requests.get())
     }
@@ -3325,6 +3335,588 @@ struct OPDSClientTests {
         #expect(app.isAway)
         #expect(requests["/linked"]?.tries == 1)
         #expect(index.gaps.failedFeeds == 1)
+    }
+
+    // MARK: - Progress
+
+    /// Crawls a catalog as `crawl` does, and returns all that it reports of its progress.
+    private func progress(
+        of feeds: [String: StubFeed],
+        rootPath: String = "/opds",
+        signsIn: Bool = false,
+        maxFeeds: Int = 20_000,
+        failure: @escaping @Sendable (_ path: String, _ requests: [String: RequestCount]) -> StubFailure? = { _, _ in nil },
+        awaitForeground: @escaping @Sendable () async throws -> Int = { 0 }
+    ) async throws -> (index: OPDSLibraryIndex, reports: [OPDSCrawlProgress]) {
+        let reports = LockedBox<[OPDSCrawlProgress]>([])
+        let (index, _) = try await crawl(
+            feeds,
+            maxFeeds: maxFeeds,
+            awaitForeground: awaitForeground,
+            reportProgress: { report in reports.modify { $0.append(report) } },
+            rootPath: rootPath,
+            signsIn: signsIn,
+            failure: failure
+        )
+        return (index, reports.get())
+    }
+
+    /// The stages in order, each once for as long as it lasts.
+    private func stages(of reports: [OPDSCrawlProgress]) -> [OPDSCrawlProgress.Stage] {
+        reports.reduce(into: []) { stages, report in
+            if stages.last != report.stage { stages.append(report.stage) }
+        }
+    }
+
+    /// The largest number of series that a report says are listed.
+    private func mostListed(in reports: [OPDSCrawlProgress]) -> Int? {
+        reports.compactMap { report in
+            if case .series(_, let listed, _) = report.stage { listed } else { nil }
+        }.max()
+    }
+
+    /// A catalog whose list of series names three.
+    private static let threeSeries = [
+        "/opds": StubFeed(links: [("Series", "/series")]),
+        "/series": StubFeed(links: [("One", "/s/1"), ("Two", "/s/2"), ("Three", "/s/3")]),
+        "/s/1": StubFeed(books: ["b1"]), "/s/2": StubFeed(books: ["b2"]), "/s/3": StubFeed(books: ["b3"]),
+    ]
+
+    /// Manga has three series and Comics two, one of which is also in Manga.
+    private static let twoLibraries = [
+        "/opds": StubFeed(links: [("Libraries", "/libraries")]),
+        "/libraries": StubFeed(links: [("Manga", "/libraries/a"), ("Comics", "/libraries/b")]),
+        "/libraries/a": StubFeed(links: [("Series", "/libraries/a/series")]),
+        "/libraries/b": StubFeed(links: [("Series", "/libraries/b/series")]),
+        "/libraries/a/series": StubFeed(links: [("One", "/s/1"), ("Two", "/s/2"), ("Shared", "/s/shared")]),
+        "/libraries/b/series": StubFeed(links: [("Shared", "/s/shared"), ("Three", "/s/3")]),
+        "/s/1": StubFeed(books: ["b1"]), "/s/2": StubFeed(books: ["b2"]), "/s/3": StubFeed(books: ["b3"]),
+        "/s/shared": StubFeed(books: ["x1"]),
+    ]
+
+    @Test func testProgressOfACatalogWithoutLibraries() async throws {
+        let (index, reports) = try await progress(of: [
+            "/opds": StubFeed(links: [("Series", "/series")]),
+            "/series": StubFeed(links: [("One", "/s/1"), ("Two", "/s/2")], next: "/series?page=2"),
+            "/series?page=2": StubFeed(links: [("Three", "/s/3"), ("Four", "/s/4")]),
+            "/s/1": StubFeed(books: ["b1"]), "/s/2": StubFeed(books: ["b2"]),
+            "/s/3": StubFeed(books: ["b3"]), "/s/4": StubFeed(books: ["b4"]),
+        ])
+        #expect(stages(of: reports) == [
+            .catalog, .findingSeries(found: 2), .findingSeries(found: 4),
+            .series(read: 0, listed: 4, library: nil), .series(read: 1, listed: 4, library: nil),
+            .series(read: 2, listed: 4, library: nil), .series(read: 3, listed: 4, library: nil),
+            .series(read: 4, listed: 4, library: nil),
+        ])
+        #expect(zip(reports, reports.dropFirst()).allSatisfy { $0 != $1 })
+        #expect(index.seriesCount == .init(read: 4, listed: 4))
+    }
+
+    /// The crawl passes over the series that both have when it comes to the second library.
+    @Test func testProgressCountsEachLibraryByItself() async throws {
+        let (index, reports) = try await progress(of: Self.twoLibraries)
+        let stages = stages(of: reports)
+        #expect(stages.contains(.series(read: 3, listed: 3, library: "Manga")))
+        #expect(Array(stages.suffix(3)) == [
+            .findingSeries(found: 2),
+            .series(read: 1, listed: 2, library: "Comics"),
+            .series(read: 2, listed: 2, library: "Comics"),
+        ])
+        #expect(index.seriesCount == .init(read: 5, listed: 5))
+    }
+
+    @Test func testProgressNamesNoLibraryWhenThereIsOne() async throws {
+        var feeds = Self.twoLibraries
+        feeds["/libraries"]?.links.removeLast()
+        let (index, reports) = try await progress(of: feeds)
+        #expect(index.libraries.count == 1)
+        #expect(reports.last?.stage == .series(read: 3, listed: 3, library: nil))
+    }
+
+    @Test func testProgressOfASeriesThatIsReadAgain() async throws {
+        let (index, reports) = try await progress(of: Self.threeSeries) { path, requests in
+            path == "/s/2" && requests[path]!.reads == 1 ? .noAnswer : nil
+        }
+        #expect(index.gaps == Self.readLate)
+        #expect(mostListed(in: reports) == 3)
+        #expect(reports.last == OPDSCrawlProgress(
+            stage: .series(read: 3, listed: 3, library: nil), isWaitingForServer: false
+        ))
+    }
+
+    /// It is missing in both libraries until it is read.
+    @Test(arguments: [false, true])
+    func testProgressOfASeriesOfTwoLibrariesThatFails(answersLater: Bool) async throws {
+        let (index, reports) = try await progress(of: Self.twoLibraries) { path, requests in
+            guard path == "/s/shared" else { return nil }
+            guard answersLater else { return .status(500) }
+            return requests[path]!.reads == 1 ? .noAnswer : nil
+        }
+        #expect(stages(of: reports).contains(.series(read: 2, listed: 3, library: "Manga")))
+        #expect(stages(of: reports).contains(.series(read: 1, listed: 2, library: "Comics")))
+        #expect(mostListed(in: reports) == 3)
+        #expect(index.seriesCount == .init(read: answersLater ? 5 : 3, listed: 5))
+    }
+
+    /// While a series of the first library is read again, the count is that of its library.
+    @Test func testProgressNamesTheLibraryOfASeriesThatIsReadAgain() async throws {
+        let (_, reports) = try await progress(of: Self.twoLibraries) { path, requests in
+            path == "/s/1" && requests[path]!.reads == 1 ? .noAnswer : nil
+        }
+        #expect(Array(stages(of: reports).suffix(2)) == [
+            .series(read: 2, listed: 2, library: "Comics"), .series(read: 3, listed: 3, library: "Manga"),
+        ])
+    }
+
+    /// The series of a page that is read again are added to those of the pages before it.
+    @Test(arguments: [("/series", 4, nil, 4), ("/libraries/b/series", 3, "Comics", 6)])
+    func testProgressOfAPageOfSeriesThatIsReadAgain(
+        list: String, listed: Int, library: String?, listedInAll: Int
+    ) async throws {
+        var feeds = library == nil ? Self.threeSeries : Self.twoLibraries
+        feeds[list]?.next = "\(list)?page=2"
+        // The third is also on the page before.
+        feeds["\(list)?page=2"] = StubFeed(links: [("Three", "/s/3"), ("Four", "/s/4")])
+        feeds["/s/4"] = StubFeed(books: ["b4"])
+        let (index, reports) = try await progress(of: feeds) { path, requests in
+            path == "\(list)?page=2" && requests[path]!.reads == 1 ? .noAnswer : nil
+        }
+        #expect(index.gaps == Self.readLate)
+        #expect(reports.last?.stage == .series(read: listed, listed: listed, library: library))
+        #expect(index.seriesCount == .init(read: listedInAll, listed: listedInAll))
+    }
+
+    @Test func testSeriesThatFailAreNotCountedAsRead() async throws {
+        let (index, _) = try await progress(of: Self.threeSeries) { path, _ in path == "/s/2" ? .status(500) : nil }
+        #expect(index.seriesCount == .init(read: 2, listed: 3))
+        #expect(index.gaps.failedFeeds == 1)
+
+        // The third is beyond the limit.
+        let (cutOff, _) = try await progress(of: Self.threeSeries, maxFeeds: 4)
+        #expect(cutOff.gaps.reachedLimit)
+        #expect(cutOff.seriesCount == .init(read: 2, listed: 3))
+    }
+
+    @Test func testLinksBackFromAListOfSeriesAreNoSeries() async throws {
+        var feeds = Self.threeSeries
+        feeds["/series"]?.links += [("Home", "/opds"), ("All", "/series")]
+        feeds["/series"]?.next = "/series?page=2"
+        // The second page repeats a series of the first one too.
+        feeds["/series?page=2"] = StubFeed(links: [("Home", "/opds"), ("All", "/series"), ("One", "/s/1"), ("Four", "/s/4")])
+        feeds["/s/4"] = StubFeed(books: ["b4"])
+        let (index, reports) = try await progress(of: feeds)
+        #expect(stages(of: reports) == [
+            .catalog, .findingSeries(found: 3), .findingSeries(found: 4),
+            .series(read: 0, listed: 4, library: nil), .series(read: 1, listed: 4, library: nil),
+            .series(read: 2, listed: 4, library: nil), .series(read: 3, listed: 4, library: nil),
+            .series(read: 4, listed: 4, library: nil),
+        ])
+        #expect(index.seriesCount == .init(read: 4, listed: 4))
+    }
+
+    @Test func testLinksThatTheCrawlLeavesOutAreNoSeries() async throws {
+        var feeds = Self.twoLibraries
+        feeds["/libraries/a/series"]?.links += [
+            ("Image", "/find?publisher=Image"), ("Books", "/libraries/a/books"), ("Back", "/libraries/a"),
+        ]
+        feeds["/libraries/a/series"]?.groups = "[\(Self.group("Publisher", links: [("Yen", "/yen")]))]"
+        let (index, reports) = try await progress(of: feeds)
+        #expect(stages(of: reports).contains(.findingSeries(found: 3)))
+        #expect(index.seriesCount == .init(read: 5, listed: 5))
+    }
+
+    /// The list outside the libraries names series that these have too.
+    @Test func testSeriesOfTheLibrariesAreNotCountedAgainOutsideThem() async throws {
+        var feeds = Self.twoLibraries
+        feeds["/opds"]?.links.append(("Everything", "/works"))
+        feeds["/works"] = StubFeed(links: [("One", "/s/1"), ("Shared", "/s/shared"), ("Four", "/s/4")])
+        feeds["/s/4"] = StubFeed(books: ["b4"])
+        let (index, _) = try await progress(of: feeds)
+        #expect(index.volumes.count == 5)
+        #expect(index.seriesCount == .init(read: 6, listed: 6))
+    }
+
+    @Test func testProgressOfACatalogWithoutAListOfSeries() async throws {
+        let (index, reports) = try await progress(of: Self.catalog(ofSeries: 12))
+        // The first list counts too.
+        #expect(stages(of: reports) == [
+            .catalog, .lists(read: 10), .lists(read: 11), .lists(read: 12), .lists(read: 13),
+        ])
+        #expect(index.seriesCount == nil)
+    }
+
+    @Test func testProgressOfListsSetAside() async throws {
+        var feeds = Self.threeSeries
+        feeds["/opds"]?.links.append(("More", "/more"))
+        // Its series count, and the stage stays the last one.
+        feeds["/more"] = StubFeed(books: ["b4"], links: [("Series", "/more/series")])
+        feeds["/more/series"] = StubFeed(links: [("Five", "/s/5")])
+        feeds["/s/5"] = StubFeed(books: ["b5"])
+        let (index, reports) = try await progress(of: feeds)
+        #expect(index.volumes.count == 5)
+        #expect(Array(stages(of: reports).suffix(2)) == [.series(read: 3, listed: 3, library: nil), .lastLists])
+        #expect(index.seriesCount == .init(read: 4, listed: 4))
+
+        feeds["/series"] = StubFeed(status: 404)
+        feeds["/more"] = StubFeed(books: ["b4"], links: [("Five", "/s/5")])
+        let (withoutSeries, few) = try await progress(of: feeds)
+        #expect(withoutSeries.volumes.count == 2)
+        #expect(stages(of: few) == [.catalog])
+    }
+
+    /// A group of a feed, which has `total` links when that is more than it shows, and all of them at `address`.
+    private static func group(
+        _ title: String, links: [(title: String, href: String)], total: Int? = nil, address: String? = nil
+    ) -> String {
+        let navigation = links.map { #"{"title":"\#($0.title)","href":"\#($0.href)","type":"application/opds+json"}"# }
+        let whole = address.map { #"{"rel":"self","href":"\#($0)","type":"application/opds+json"}"# } ?? ""
+        return """
+        {"metadata":{"title":"\(title)","numberOfItems":\(total ?? links.count)},"links":[\(whole)],\
+        "navigation":[\(navigation.joined(separator: ","))]}
+        """
+    }
+
+    /// Two libraries as Komga's OPDS 2.0 has them, with their series in a group of "browse".
+    private static let komga = [
+        "/opds": StubFeed(groups: "[\(group("Libraries", links: [("Comics", "/libraries/c"), ("Manga", "/libraries/m")]))]"),
+        "/libraries/c": StubFeed(links: [("Recommended", "/libraries/c"), ("Browse", "/libraries/c/browse")]),
+        "/libraries/c/browse": StubFeed(
+            links: [("Recommended", "/libraries/c"), ("Browse", "/libraries/c/browse"), ("Extras", "/extras")],
+            next: "/libraries/c/browse?page=1",
+            groups: "[\(group("Series", links: [("Saga", "/series/saga")], total: 2)),"
+                + "\(group("Publisher", links: [("Image", "/libraries/c/browse?publisher=Image")]))]"
+        ),
+        "/libraries/c/browse?page=1": StubFeed(
+            groups: "[\(group("Series", links: [("Hellboy", "/series/hellboy")], total: 2))]"
+        ),
+        // The first list of a library can show some of its series too.
+        "/libraries/m": StubFeed(
+            links: [("Recommended", "/libraries/m"), ("Browse", "/libraries/m/browse")],
+            groups: "[\(group("Series", links: [("Yotsuba", "/series/yotsuba")]))]"
+        ),
+        "/libraries/m/browse": StubFeed(groups: "[\(group("Series", links: [("Yotsuba", "/series/yotsuba")]))]"),
+        "/extras": StubFeed(books: ["e1"]),
+        "/series/saga": StubFeed(books: ["s1"]),
+        "/series/hellboy": StubFeed(books: ["h1"]),
+        "/series/yotsuba": StubFeed(books: ["y1"]),
+    ]
+
+    @Test func testProgressOfLibrariesWithTheirSeriesInAGroup() async throws {
+        let (index, reports) = try await progress(of: Self.komga)
+        #expect(index.libraries.map(\.name) == ["Comics", "Manga"])
+        #expect(stages(of: reports) == [
+            .catalog, .findingSeries(found: 1), .findingSeries(found: 2),
+            .series(read: 0, listed: 2, library: "Comics"), .series(read: 1, listed: 2, library: "Comics"),
+            .series(read: 2, listed: 2, library: "Comics"), .findingSeries(found: 1),
+            .series(read: 0, listed: 1, library: "Manga"), .series(read: 1, listed: 1, library: "Manga"),
+        ])
+        #expect(index.seriesCount == .init(read: 3, listed: 3))
+    }
+
+    /// The crawl reads such a series as it reads a list of them, though it is one.
+    @Test func testListsInASeriesOfAGroupAreNoSeries() async throws {
+        var feeds = Self.komga
+        feeds["/series/saga"] = StubFeed(books: ["s1"], links: [("Part", "/part")], next: "/series/saga?page=1")
+        feeds["/series/saga?page=1"] = StubFeed(links: [("Extra", "/extra")])
+        feeds["/part"] = StubFeed(books: ["s2"], links: [("Deep", "/deep")])
+        feeds["/deep"] = StubFeed(groups: "[\(Self.group("Series", links: [("Below", "/below")]))]")
+        feeds["/extra"] = StubFeed(books: ["s3"])
+        feeds["/below"] = StubFeed(books: ["s4"])
+        let (index, reports) = try await progress(of: feeds)
+        let (_, plain) = try await progress(of: Self.komga)
+        #expect(stages(of: reports) == stages(of: plain))
+        #expect(index.seriesCount == .init(read: 3, listed: 3))
+        #expect(titles(in: index) == [
+            "Saga": ["s1"], "Part": ["s2"], "Extra": ["s3"], "Below": ["s4"],
+            "Hellboy": ["h1"], "Yotsuba": ["y1"], "Extras": ["e1"],
+        ])
+    }
+
+    /// The crawl follows the list called "Series" first, and sets aside what stands beside it.
+    @Test func testListsBesideAListInASeriesAreNoSeries() async throws {
+        func below(_ name: String) -> String { "[\(Self.group("Series", links: [(name, "/below/\(name)")]))]" }
+        var feeds = Self.twoLibraries
+        feeds["/s/1"] = StubFeed(
+            books: ["b1"],
+            links: [("Series", "/s/1/parts"), ("More", "/s/1/more")],
+            groups: "[\(Self.group("Others", links: [], total: 5, address: "/s/1/others"))]"
+        )
+        feeds["/s/1/parts"] = StubFeed(links: [("Part", "/below/Part")])
+        feeds["/s/1/more"] = StubFeed(groups: below("More"))
+        feeds["/s/1/others"] = StubFeed(groups: below("Other"))
+        for name in ["Part", "More", "Other"] { feeds["/below/\(name)"] = StubFeed(books: [name]) }
+        let (index, reports) = try await progress(of: feeds)
+        #expect(Set(index.volumes.map(\.title)) == ["b1", "b2", "b3", "x1", "Part", "More", "Other"])
+        #expect(mostListed(in: reports) == 3)
+        #expect(!stages(of: reports).contains(.findingSeries(found: 1)))
+        #expect(index.seriesCount == .init(read: 5, listed: 5))
+    }
+
+    /// Such a link filters by a facet, so the crawl reads the group beside it instead.
+    @Test(arguments: ["Series", "Browse"])
+    func testAGroupBesideALinkThatTheCrawlLeavesOutCounts(title: String) async throws {
+        var feeds = Self.komga
+        feeds["/libraries/m"]?.links = [(title, "/find?publisher=Image")]
+        let (index, reports) = try await progress(of: feeds)
+        #expect(Array(stages(of: reports).suffix(3)) == [
+            .findingSeries(found: 1),
+            .series(read: 0, listed: 1, library: "Manga"), .series(read: 1, listed: 1, library: "Manga"),
+        ])
+        #expect(index.seriesCount == .init(read: 3, listed: 3))
+    }
+
+    /// The whole list names the series that the group shows once more.
+    @Test func testProgressOfAGroupThatShowsOnlySomeOfItsSeries() async throws {
+        var feeds = Self.komga
+        feeds["/libraries/m/browse"]?.groups = "["
+            + Self.group("Series", links: [("Yotsuba", "/series/yotsuba")], total: 2, address: "/libraries/m/all") + "]"
+        feeds["/libraries/m/all"] = StubFeed(links: [("Yotsuba", "/series/yotsuba"), ("Aria", "/series/aria")])
+        feeds["/series/aria"] = StubFeed(books: ["a1"])
+        let (index, reports) = try await progress(of: feeds)
+        #expect(Array(stages(of: reports).suffix(5)) == [
+            .series(read: 0, listed: 1, library: "Manga"), .series(read: 1, listed: 1, library: "Manga"),
+            .findingSeries(found: 2),
+            .series(read: 1, listed: 2, library: "Manga"), .series(read: 2, listed: 2, library: "Manga"),
+        ])
+        #expect(index.seriesCount == .init(read: 4, listed: 4))
+    }
+
+    /// A feed of Komga 1.30.3 over OPDS 1.2, which has all else that it links to in its entries.
+    private static func komgaAtom(
+        _ title: String, at path: String, entries: [(title: String, path: String)], next: String? = nil
+    ) -> StubFeed {
+        let type = "application/atom+xml;profile=opds-catalog;kind=navigation"
+        func link(_ relation: String, _ path: String) -> String {
+            #"<link type="\#(type)" rel="\#(relation)" href="https://<host>/opds/v1.2/\#(path)"/>"#
+        }
+        let entries = entries.map { entry in
+            "<entry><title>\(entry.title)</title><updated>2026-12-24T11:21:08Z</updated><id>\(entry.path)</id>"
+                + "<content></content>\(link("subsection", entry.path))</entry>"
+        }
+        return StubFeed(text: """
+        <feed xmlns="http://www.w3.org/2005/Atom"><id>\(path)</id><title>\(title)</title>\
+        <updated>2026-12-24T11:21:08Z</updated><author><name>Komga</name><uri>https://github.com/gotson/komga</uri></author>\
+        \(link("self", path))\(link("start", "catalog"))\(next.map { link("next", $0) } ?? "")\(entries.joined())</feed>
+        """)
+    }
+
+    /// The feed of one series, with one book.
+    private static func komgaAtomSeries(_ id: String) -> StubFeed {
+        let book = "https://<host>/opds/v1.2/books/\(id)-1"
+        return StubFeed(text: """
+        <feed xmlns="http://www.w3.org/2005/Atom"><id>\(id)</id><title>\(id)</title>\
+        <updated>2026-12-24T11:21:08Z</updated>\
+        <entry><title>\(id) Book 1</title><updated>2026-12-24T11:21:16.495Z</updated><id>\(id)-1</id>\
+        <content>cbz - 795 B</content>\
+        <link type="image/jpeg" rel="http://opds-spec.org/image" href="\(book)/thumbnail"/>\
+        <link type="application/zip" rel="http://opds-spec.org/acquisition" href="\(book)/file/\(id).cbz"/></entry></feed>
+        """)
+    }
+
+    /// Komga's OPDS 1.2 lists the series of a library in the feed of the library itself, a page at a time.
+    @Test func testProgressOfLibrariesThatListTheirSeriesThemselves() async throws {
+        var feeds = [
+            "/opds/v1.2/catalog": Self.komgaAtom("Komga OPDS catalog", at: "catalog", entries: [
+                ("Keep Reading", "keep-reading"), ("On Deck", "ondeck"), ("All series", "series"),
+                ("Latest series", "series/latest"), ("Latest books", "books/latest"), ("All libraries", "libraries"),
+                ("All collections", "collections"), ("All read lists", "readlists"), ("All publishers", "publishers"),
+            ]),
+            "/opds/v1.2/libraries": Self.komgaAtom("All libraries", at: "libraries", entries: [
+                ("Manga", "libraries/0SMJRD4RGAFTK"), ("Comics", "libraries/0SMJRD5X0A4F9"),
+            ]),
+            "/opds/v1.2/libraries/0SMJRD4RGAFTK": Self.komgaAtom(
+                "Manga", at: "libraries/0SMJRD4RGAFTK",
+                entries: [("Series 001", "series/M1"), ("Series 002", "series/M2"), ("Series 003", "series/M3")],
+                next: "libraries/0SMJRD4RGAFTK?page=1"
+            ),
+            "/opds/v1.2/libraries/0SMJRD4RGAFTK?page=1": Self.komgaAtom(
+                "Manga", at: "libraries/0SMJRD4RGAFTK",
+                entries: [("Series 021", "series/M4"), ("Series 022", "series/M5")]
+            ),
+            "/opds/v1.2/libraries/0SMJRD5X0A4F9": Self.komgaAtom(
+                "Comics", at: "libraries/0SMJRD5X0A4F9",
+                entries: [("Series 101", "series/C1"), ("Series 102", "series/C2")]
+            ),
+        ]
+        for id in ["M1", "M2", "M3", "M4", "M5", "C1", "C2"] {
+            feeds["/opds/v1.2/series/\(id)"] = Self.komgaAtomSeries(id)
+        }
+        let (index, reports) = try await progress(of: feeds, rootPath: "/opds/v1.2/catalog")
+        #expect(stages(of: reports) == [.catalog, .findingSeries(found: 3), .findingSeries(found: 5)]
+            + (0...5).map { .series(read: $0, listed: 5, library: "Manga") }
+            + [.findingSeries(found: 2)]
+            + (0...2).map { .series(read: $0, listed: 2, library: "Comics") })
+        #expect(index.seriesCount == .init(read: 7, listed: 7))
+        #expect(index.isComplete)
+        #expect(index.volumes.count == 7)
+        #expect(index.feedCount == feeds.count)
+    }
+
+    /// A list of all its series beside them counts alone.
+    @Test(arguments: [false, true])
+    func testLinksBesideTheSeriesOfALibraryAreNoSeries(hasListOfSeries: Bool) async throws {
+        var feeds = Self.twoLibraries
+        feeds["/libraries/a"] = StubFeed(links: [
+            ("One", "/series/1"), ("Two", "/series/2"), ("Three", "/series/3"), ("Four", "/series/4"),
+            ("Latest", "/libraries/a/series/latest"), ("New", "/series/new"), ("Popular", "/series/hot"),
+            ("By letter", "/series/letter"), ("Unread", "/unread"), ("Up", "/libraries"),
+        ])
+        if hasListOfSeries { feeds["/libraries/a"]?.links.append(("Series", "/libraries/a/series")) }
+        for number in 1...4 { feeds["/series/\(number)"] = StubFeed(books: ["book \(number)"]) }
+        let (index, reports) = try await progress(of: feeds)
+        let listed = hasListOfSeries ? 3 : 4
+        #expect(stages(of: reports).prefix(2) == [.catalog, .findingSeries(found: listed)])
+        #expect(stages(of: reports).contains(.series(read: listed, listed: listed, library: "Manga")))
+        #expect(mostListed(in: reports) == listed)
+        #expect(index.seriesCount == .init(read: listed + 2, listed: listed + 2))
+    }
+
+    /// As Komga 1.30.3 sends them. The group with the series does not say how many there are, and the groups of the
+    /// latest books and series show five of each.
+    @Test func testProgressOfLibrariesWhoseGroupOfSeriesHasNoNumber() async throws {
+        func link(_ title: String, _ path: String) -> String {
+            #"{"title":"\#(title)","href":"https://<host>/opds/v2/\#(path)","type":"application/opds+json"}"#
+        }
+        func series(_ ids: [String]) -> String { ids.map { link("Series \($0)", "series/\($0)") }.joined(separator: ",") }
+        func navigation(_ path: String) -> String { "\(link("Recommended", path)),\(link("Browse", "\(path)/browse"))" }
+        func latest(_ path: String, books: Int, series ids: [String], of count: Int) -> String {
+            """
+            {"metadata":{"title":"Latest Books","itemsPerPage":5,"currentPage":1,"numberOfItems":\(books)},\
+            "links":[{"title":"Latest Books","rel":"self","href":"https://<host>/opds/v2/\(path)/books/latest",\
+            "type":"application/opds+json"}],"publications":[]},\
+            {"metadata":{"title":"Latest Series","itemsPerPage":5,"currentPage":1,"numberOfItems":\(count)},\
+            "links":[{"title":"Latest Series","rel":"self","href":"https://<host>/opds/v2/\(path)/series/latest",\
+            "type":"application/opds+json"}],"navigation":[\(series(ids))]}
+            """
+        }
+        func feed(_ title: String, at path: String, groups: String, next: String? = nil) -> StubFeed {
+            let next = next.map { #",{"rel":"next","href":"https://<host>/opds/v2/\#($0)"}"# } ?? ""
+            let library = path.replacingOccurrences(of: "/browse", with: "")
+            return StubFeed(text: """
+            {"metadata":{"title":"\(title)","modified":"2026-12-24T11:21:08Z"},\
+            "links":[{"rel":"self","href":"https://<host>/opds/v2/\(path)"}\(next)],\
+            "navigation":[\(navigation(library))],"groups":[\(groups)]}
+            """)
+        }
+        func group(_ ids: [String]) -> String { #"{"metadata":{"title":"Series"},"navigation":[\#(series(ids))]}"# }
+        var feeds = [
+            "/opds/v2/catalog": feed("All libraries - Recommended", at: "libraries", groups: """
+            {"metadata":{"title":"Libraries"},"links":[{"rel":"self","href":"https://<host>/opds/v2/libraries"}],\
+            "navigation":[\(link("Manga", "libraries/m")),\(link("Comics", "libraries/c"))]},\
+            \(latest("libraries", books: 14, series: ["C2", "C1", "M7"], of: 9))
+            """),
+            "/opds/v2/libraries/m": feed(
+                "Manga - Recommended", at: "libraries/m",
+                groups: latest("libraries/m", books: 14, series: ["M7", "M6", "M5", "M4", "M3"], of: 7)
+            ),
+            "/opds/v2/libraries/m/browse": feed(
+                "Manga", at: "libraries/m/browse", groups: group(["M1", "M2", "M3", "M4"]), next: "libraries/m/browse?page=1"
+            ),
+            "/opds/v2/libraries/m/browse?page=1": feed(
+                "Manga", at: "libraries/m/browse", groups: group(["M5", "M6", "M7"])
+            ),
+            "/opds/v2/libraries/c": feed(
+                "Comics - Recommended", at: "libraries/c", groups: latest("libraries/c", books: 4, series: ["C2", "C1"], of: 2)
+            ),
+            "/opds/v2/libraries/c/browse": feed("Comics", at: "libraries/c/browse", groups: group(["C1", "C2"])),
+        ]
+        for id in ["M1", "M2", "M3", "M4", "M5", "M6", "M7", "C1", "C2"] {
+            feeds["/opds/v2/series/\(id)"] = StubFeed(books: [id])
+        }
+        let (index, reports) = try await progress(of: feeds, rootPath: "/opds/v2/catalog")
+        #expect(stages(of: reports) == [.catalog, .findingSeries(found: 4), .findingSeries(found: 7)]
+            + (0...7).map { .series(read: $0, listed: 7, library: "Manga") }
+            + [.findingSeries(found: 2)]
+            + (0...2).map { .series(read: $0, listed: 2, library: "Comics") })
+        #expect(index.seriesCount == .init(read: 9, listed: 9))
+        #expect(index.volumes.count == 9)
+        #expect(index.feedCount == feeds.count)
+    }
+
+    @Test func testProgressOfASourceThatIsAListOfSeries() async throws {
+        let (index, reports) = try await progress(of: [
+            "/series": StubFeed(links: [("All", "/series"), ("One", "/s/1"), ("Two", "/s/2")], next: "/series?page=2"),
+            "/series?page=2": StubFeed(links: [("Three", "/s/3")]),
+            "/s/1": StubFeed(books: ["b1"]), "/s/2": StubFeed(books: ["b2"]), "/s/3": StubFeed(books: ["b3"]),
+        ], rootPath: "/series")
+        #expect(stages(of: reports) == [
+            .catalog, .findingSeries(found: 2), .findingSeries(found: 3),
+            .series(read: 0, listed: 3, library: nil), .series(read: 1, listed: 3, library: nil),
+            .series(read: 2, listed: 3, library: nil), .series(read: 3, listed: 3, library: nil),
+        ])
+        #expect(index.seriesCount == .init(read: 3, listed: 3))
+    }
+
+    /// The crawl then follows the libraries. They fail here, because a list that is read ends the stage too.
+    @Test func testProgressStopsFindingSeriesWhenOtherListsAreRead() async throws {
+        let (index, reports) = try await progress(of: [
+            "/series": StubFeed(links: [("Libraries", "/libraries"), ("One", "/s/1")]),
+            "/libraries": StubFeed(links: [("Manga", "/libraries/a")]),
+            "/libraries/a": StubFeed(status: 404), "/s/1": StubFeed(status: 404),
+        ], rootPath: "/series")
+        #expect(index.libraries.count == 1)
+        #expect(reports.contains { if case .findingSeries = $0.stage { true } else { false } })
+        #expect(reports.last?.stage == .catalog)
+    }
+
+    @Test func testLettersOfAListOfSeriesAreNoSeries() async throws {
+        let (index, _) = try await progress(of: [
+            "/opds": StubFeed(links: [("Series", "/series")]),
+            "/series": StubFeed(links: [("A", "/series/letter/a"), ("B", "/series/letter/b")]),
+            "/series/letter/a": StubFeed(links: [("A1", "/s/1"), ("A2", "/s/2")]),
+            "/series/letter/b": StubFeed(links: [("B1", "/s/3")]),
+            "/s/1": StubFeed(books: ["b1"]), "/s/2": StubFeed(books: ["b2"]), "/s/3": StubFeed(books: ["b3"]),
+        ])
+        #expect(index.seriesCount == .init(read: 3, listed: 3))
+    }
+
+    /// The other port gets no password, and its refusal is an answer of the same server.
+    @Test func testARefusalEndsTheWaitForTheServer() async throws {
+        var feeds = Self.threeSeries
+        feeds["/series"]?.links = [("Two", "https://<host>:8443/s/2")]
+        let (index, reports) = try await progress(of: feeds, signsIn: true) { path, requests in
+            guard path == "/s/2" else { return nil }
+            return requests[path]!.tries == 1 ? .noAnswer : .status(401)
+        }
+        #expect(index.gaps.failureReason?.contains("8443") == true)
+        #expect(reports.map(\.isWaitingForServer).contains(true))
+        #expect(reports.last?.isWaitingForServer == false)
+    }
+
+    /// An error is an answer too.
+    @Test(arguments: [200, 500])
+    func testProgressTellsOfAServerWithoutAnAnswer(status: Int) async throws {
+        var feeds = Self.threeSeries
+        // With another series, its answer would do.
+        feeds["/series"]?.links = [("Two", "/s/2")]
+        let (_, reports) = try await progress(of: feeds) { path, requests in
+            guard path == "/s/2" else { return nil }
+            return requests[path]!.tries == 1 ? .noAnswer : .status(status)
+        }
+        let first = try #require(reports.map(\.isWaitingForServer).firstIndex(of: true))
+        #expect(first > 0 && reports[first - 1].stage == reports[first].stage)
+        #expect(reports.last?.isWaitingForServer == false)
+    }
+
+    @Test func testProgressDoesNotTellOfALinkedServerWithoutAnAnswer() async throws {
+        var feeds = Self.threeSeries
+        feeds["/series"]?.links[1].href = "https://<linked>/s/2"
+        let (index, reports) = try await progress(of: feeds) { path, _ in path == "/s/2" ? .noAnswer : nil }
+        #expect(index.seriesCount == .init(read: 2, listed: 3))
+        #expect(!reports.map(\.isWaitingForServer).contains(true))
+    }
+
+    @Test(.timeLimit(.minutes(1))) func testProgressDoesNotTellOfATryLostWhileTheAppWasAway() async throws {
+        let app = AppInFront()
+        let returns = app.comingBackWhenAwaited()
+        defer { returns.cancel() }
+        let (index, reports) = try await progress(of: Self.threeSeries, failure: { path, requests in
+            guard path == "/s/2", requests[path]!.tries == 1 else { return nil }
+            app.leave()
+            return .noAnswer
+        }, awaitForeground: { try await app.wait() })
+        #expect(index.isComplete)
+        #expect(!reports.map(\.isWaitingForServer).contains(true))
     }
 
     // MARK: - Malformed Entries
@@ -4731,10 +5323,12 @@ struct OPDSClientTests {
         }
         defer { cleanup() }
 
+        let reports = LockedBox<[OPDSCrawlProgress]>([])
         let index = try await OPDSAdapter(session: session).buildLibraryIndex(
             rootURL: URL(string: "https://\(host)/opds/v1.2/catalog")!,
             sourceID: "stump1",
-            authHeader: nil
+            authHeader: nil,
+            reportProgress: { report in reports.modify { $0.append(report) } }
         )
 
         #expect(index.isComplete)
@@ -4746,6 +5340,16 @@ struct OPDSClientTests {
         let mangaID = OPDSLibrary.makeID(sourceID: "stump1", remoteKey: "2")
         #expect(index.seriesLibraryIDs["stump1:series:batman"] == [comicsID])
         #expect(index.seriesLibraryIDs["stump1:series:naruto"] == [mangaID])
+
+        // Each library links to its series itself, beside the list of its books, which is none.
+        #expect(stages(of: reports.get()) == [
+            .catalog,
+            .findingSeries(found: 1),
+            .series(read: 0, listed: 1, library: "Comics"), .series(read: 1, listed: 1, library: "Comics"),
+            .findingSeries(found: 1),
+            .series(read: 0, listed: 1, library: "Manga"), .series(read: 1, listed: 1, library: "Manga"),
+        ])
+        #expect(index.seriesCount == .init(read: 2, listed: 2))
 
         let paths = requested.get()
         #expect(!paths.contains("/opds/v1.2/series"))

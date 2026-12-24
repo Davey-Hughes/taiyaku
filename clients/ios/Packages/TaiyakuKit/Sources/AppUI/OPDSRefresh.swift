@@ -14,8 +14,37 @@ struct OPDSRefreshRecord: Codable, Equatable {
             case partial
         }
 
+        struct Count: Codable, Equatable {
+            let read: Int
+            let listed: Int
+        }
+
         let kind: Kind
         let reason: String
+        // Records of earlier versions have none of these. They stay optional, because a record that does not decode
+        // takes its missed volumes with it.
+        /// Whether no refresh of the source has missed nothing yet.
+        let isFirstRead: Bool?
+        /// Whether the library has series of the source. Only for a catalog that could not be read, and nil when that is
+        /// unknown.
+        fileprivate(set) var hasSeries: Bool?
+        /// Whether lists could not be read, and not only entries or lists that the app does not ask for.
+        let hasFailedLists: Bool?
+        /// Only when each list that failed was the first page of one series, because otherwise more is missing than it
+        /// says.
+        let seriesCount: Count?
+
+        init(
+            kind: Kind, reason: String, isFirstRead: Bool? = nil, hasSeries: Bool? = nil, hasFailedLists: Bool? = nil,
+            seriesCount: Count? = nil
+        ) {
+            self.kind = kind
+            self.reason = reason
+            self.isFirstRead = isFirstRead
+            self.hasSeries = hasSeries
+            self.hasFailedLists = hasFailedLists
+            self.seriesCount = seriesCount
+        }
     }
 
     /// When the last refresh began, or when the app was last back if it left during that refresh. It is `nil` when the
@@ -31,6 +60,14 @@ struct OPDSRefreshRecord: Codable, Equatable {
     private(set) var problem: Problem?
     /// The kinds of problem the person has read and closed since the last refresh that had none.
     private var closed: Set<Problem.Kind> = []
+    /// When the last refresh that missed nothing began.
+    private(set) var lastGoodAt: Date?
+    /// How many refreshes in a row missed nothing but read lists out of turn, which removes nothing.
+    private(set) var lateInARow: Int?
+    /// Whether the last refresh ran by itself and the server gave no answer.
+    private(set) var lastTryGotNoAnswer: Bool?
+    /// Whether the source was on its first read when an edit took the rest of the record away.
+    private var wasOnFirstReadBeforeEdit: Bool?
 
     /// A refresh asks for thousands of feeds in a large library, every one again each time. When it runs
     /// by itself it waits this long for each feed the last one took: about an hour for 1,000 series and 6 hours
@@ -38,10 +75,34 @@ struct OPDSRefreshRecord: Codable, Equatable {
     private static let secondsPerFeed: TimeInterval = 4
     /// Lists that failed may be well again long before that.
     private static let longestWaitAfterFailures: TimeInterval = 30 * 60
+    /// A server at home gives no answer whenever the person is out, and the library is hardly older for that.
+    private static let longestSilence: TimeInterval = 24 * 60 * 60
 
     /// Whether the problem is one the person has not closed.
     var isNotice: Bool {
         problem.map { !closed.contains($0.kind) } ?? false
+    }
+
+    /// Whether no refresh of the source has missed nothing yet.
+    var isOnFirstRead: Bool {
+        problem?.isFirstRead ?? wasOnFirstReadBeforeEdit ?? false
+    }
+
+    /// What is left of the record after an edit of the source. The rest can be about another server.
+    var afterEdit: OPDSRefreshRecord? {
+        guard isOnFirstRead else { return nil }
+        var record = OPDSRefreshRecord()
+        record.wasOnFirstReadBeforeEdit = true
+        return record
+    }
+
+    /// What the row in Sources says besides a problem.
+    var remark: String? {
+        if lastTryGotNoAnswer == true {
+            return "The last try got no answer."
+        }
+        guard let lateInARow, lateInARow >= 3 else { return nil }
+        return "The server answered some lists late each time, so books that it no longer has may still be shown."
     }
 
     func isDue(at now: Date) -> Bool {
@@ -68,25 +129,57 @@ struct OPDSRefreshRecord: Codable, Equatable {
     }
 
     /// `wasAskedFor` is for a person who is waiting for the answer, and hears it again.
-    mutating func note(_ index: OPDSLibraryIndex, startedAt date: Date, wasAskedFor: Bool) {
+    mutating func note(_ index: OPDSLibraryIndex, isFirstRead: Bool, startedAt date: Date, wasAskedFor: Bool) {
         // The short wait is not for lists that were only read late. A server that is late every time would be read in
         // full every half hour.
         waitAfterCrawl(of: index.feedCount, startedAt: date, hadFailures: index.gaps.failedFeeds > 0)
+        lastTryGotNoAnswer = nil
         if index.gaps.hidesNothing {
             problem = nil
             closed = []
+            lastGoodAt = date
+            wasOnFirstReadBeforeEdit = nil
+            lateInARow = index.gaps.readOutOfTurn ? (lateInARow ?? 0) + 1 : 0
         } else {
-            set(Problem(kind: .partial, reason: Self.reason(for: index.gaps)), wasAskedFor: wasAskedFor)
+            lateInARow = 0
+            let count = Self.seriesCount(of: index)
+            let problem = Problem(
+                kind: .partial,
+                reason: Self.reason(for: index.gaps, countsLists: count == nil),
+                isFirstRead: isFirstRead,
+                hasFailedLists: index.gaps.failedFeeds > 0,
+                seriesCount: count
+            )
+            set(problem, wasAskedFor: wasAskedFor)
         }
     }
 
-    /// `feedCount` is that of a catalog that was read and could not be saved.
-    mutating func note(_ error: any Error, feedCount: Int?, startedAt date: Date, wasAskedFor: Bool) {
+    /// `feedCount` is that of a catalog that was read and could not be saved. `hasSeries` is nil when nobody knows
+    /// whether the library has series of the source.
+    mutating func note(
+        _ error: any Error, feedCount: Int?, isFirstRead: Bool, hasSeries: Bool?, startedAt date: Date, wasAskedFor: Bool
+    ) {
+        if lastGoodAt == nil, problem == nil {
+            // A record of an earlier version has only the time of the last crawl, which missed nothing if there is no
+            // problem.
+            lastGoodAt = crawledAt
+        }
+        lastTryGotNoAnswer = nil
         if let feedCount {
             waitAfterCrawl(of: feedCount, startedAt: date, hadFailures: true)
+            lateInARow = 0
         } else {
             // One request tells whether the server is well again.
             crawledAt = nil
+            if !wasAskedFor, OPDSCrawlGaps.isLostConnection(error) {
+                lastTryGotNoAnswer = true
+                if problem?.kind == .failed, let hasSeries {
+                    // A refresh in between can have stored some and been cut off, which leaves no other trace here.
+                    problem?.hasSeries = hasSeries
+                }
+                // Otherwise the last answer still tells what the person has.
+                if problem != nil || wasGoodLately(at: date) { return }
+            }
         }
         let reason = switch (DatabaseFailure(error), error) {
         case (.diskFull, _): "There is not enough free space."
@@ -94,7 +187,16 @@ struct OPDSRefreshRecord: Codable, Equatable {
         case (nil, OPDSError.unauthorized): error.localizedDescription
         case (nil, _): OPDSCrawlGaps.reason(for: error)
         }
-        set(Problem(kind: .failed, reason: reason), wasAskedFor: wasAskedFor)
+        set(
+            Problem(kind: .failed, reason: reason, isFirstRead: isFirstRead, hasSeries: hasSeries),
+            wasAskedFor: wasAskedFor
+        )
+    }
+
+    private func wasGoodLately(at now: Date) -> Bool {
+        guard let lastGoodAt else { return false }
+        // One from the future means that the clock was set back, and nobody knows how old the library is.
+        return lastGoodAt <= now && now.timeIntervalSince(lastGoodAt) < Self.longestSilence
     }
 
     mutating func close() {
@@ -118,10 +220,26 @@ struct OPDSRefreshRecord: Codable, Equatable {
         }
     }
 
-    private static func reason(for gaps: OPDSCrawlGaps) -> String {
+    private static func seriesCount(of index: OPDSLibraryIndex) -> Problem.Count? {
+        guard let count = index.seriesCount, index.gaps.failedFeeds > 0,
+              index.gaps.failedFeeds == count.listed - count.read
+        else {
+            return nil
+        }
+        return Problem.Count(read: count.read, listed: count.listed)
+    }
+
+    /// `countsLists` is false when the notice already says how many series could not be read.
+    private static func reason(for gaps: OPDSCrawlGaps, countsLists: Bool) -> String {
         var reasons: [String] = []
         if gaps.failedFeeds > 0 {
-            reasons.append(gaps.failedFeeds == 1 ? "One list could not be read." : "\(gaps.failedFeeds) lists could not be read.")
+            if countsLists {
+                reasons.append(
+                    gaps.failedFeeds == 1
+                        ? "One list could not be read."
+                        : "\(gaps.failedFeeds.formatted()) lists could not be read."
+                )
+            }
             reasons += [gaps.failureReason].compactMap { $0 }
         }
         if gaps.foundNothing {
@@ -143,27 +261,53 @@ struct OPDSRefreshRecord: Codable, Equatable {
             reasons.append(
                 gaps.unreadableItems == 1
                     ? "One entry could not be read."
-                    : "\(gaps.unreadableItems) entries could not be read."
+                    : "\(gaps.unreadableItems.formatted()) entries could not be read."
             )
         }
         return reasons.joined(separator: " ")
     }
 }
 
-/// Tells the person that the library may lag behind an OPDS source.
+/// Tells the person what the library may lack of an OPDS source.
 public struct SourceRefreshNotice: Identifiable, Equatable, Sendable {
     /// The source's ID.
     public let id: String
     public let title: String
     public let message: String
 
-    init(source: Source, problem: OPDSRefreshRecord.Problem) {
-        id = source.id
-        title = switch problem.kind {
-        case .failed: "“\(source.name)” could not be refreshed"
-        case .partial: "“\(source.name)” was refreshed only in part"
+    init(source: Source, problem: OPDSRefreshRecord.Problem, locale: Locale = .autoupdatingCurrent) {
+        func number(_ count: Int) -> String {
+            count.formatted(.number.locale(locale))
         }
-        message = "The library shown may be out of date. \(problem.reason)"
+        let name = "“\(source.name)”"
+        let effect: String?
+        switch (problem.kind, isFirstRead: problem.isFirstRead == true) {
+        case (.failed, isFirstRead: true) where problem.hasSeries == false:
+            title = "\(name) could not be read"
+            effect = "Nothing was added. The app tries again by itself."
+        case (.failed, isFirstRead: true):
+            title = "\(name) could not be refreshed"
+            effect = "The library shown is not complete yet."
+        case (.failed, isFirstRead: false):
+            title = "\(name) could not be refreshed"
+            effect = "The library shown may be out of date."
+        case (.partial, isFirstRead: true) where problem.hasFailedLists == true:
+            title = "\(name) is not complete yet"
+            let whatIsHere = problem.seriesCount.map {
+                "\(number($0.read)) of \(number($0.listed)) series \($0.read == 1 ? "is" : "are") here."
+            }
+            effect = "\(whatIsHere ?? "Some series are missing.") The app tries again by itself."
+        case (.partial, isFirstRead: true):
+            title = "\(name) was read only in part"
+            effect = nil
+        case (.partial, isFirstRead: false):
+            title = "\(name) was refreshed only in part"
+            effect = problem.seriesCount.map {
+                "\(number($0.listed - $0.read)) of \(number($0.listed)) series could not be read and may be out of date."
+            } ?? "The library shown may be out of date."
+        }
+        id = source.id
+        message = [effect, problem.reason].compactMap { $0 }.joined(separator: " ")
     }
 }
 

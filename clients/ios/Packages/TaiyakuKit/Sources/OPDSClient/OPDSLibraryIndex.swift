@@ -16,6 +16,20 @@ public struct OPDSLibraryIndex: Sendable {
     public let libraries: [OPDSLibrary]
     /// Maps each normalized `Series.id` to the `OPDSLibrary.id` values under which it was reached.
     public let seriesLibraryIDs: [String: Set<String>]
+    /// Over all libraries. Nil when the crawl found no list of series.
+    public var seriesCount: SeriesCount?
+
+    /// How many series the lists of series name, and how many of those could be read. One that two libraries have
+    /// counts in both.
+    public struct SeriesCount: Sendable, Equatable {
+        public let read: Int
+        public let listed: Int
+
+        public init(read: Int, listed: Int) {
+            self.read = read
+            self.listed = listed
+        }
+    }
 
     public init(
         series: [Series],
@@ -25,7 +39,8 @@ public struct OPDSLibraryIndex: Sendable {
         gaps: OPDSCrawlGaps,
         servers: Set<WebOrigin> = [],
         libraries: [OPDSLibrary] = [],
-        seriesLibraryIDs: [String: Set<String>] = [:]
+        seriesLibraryIDs: [String: Set<String>] = [:],
+        seriesCount: SeriesCount? = nil
     ) {
         self.series = series
         self.volumes = volumes
@@ -35,6 +50,7 @@ public struct OPDSLibraryIndex: Sendable {
         self.servers = servers
         self.libraries = libraries
         self.seriesLibraryIDs = seriesLibraryIDs
+        self.seriesCount = seriesCount
     }
 
     /// Otherwise an entry that is missing here may still be in the catalog, and a book may belong to another series.

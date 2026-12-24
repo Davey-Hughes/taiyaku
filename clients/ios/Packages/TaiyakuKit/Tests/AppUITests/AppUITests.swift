@@ -6870,12 +6870,13 @@ struct AppUITests {
         #expect(readingOne == .readingSources(names: ["Stump"]))
         #expect(readingOne.title == "Reading “Stump”")
         #expect(readingOne.systemImage == "book.closed")
-        #expect(readingOne.message == "Its series appear here once the whole catalog is read.")
+        // The lines of the sources stand in its place.
+        #expect(readingOne.message == nil)
         #expect(!readingOne.showsClearFiltersAction)
 
         let readingTwo = emptyScoped.whileReading(["Komga", "Stump"])
         #expect(readingTwo.title == "Reading “Komga” and “Stump”")
-        #expect(readingTwo.message == "Their series appear here once each catalog is read.")
+        #expect(readingTwo.message == nil)
 
         #expect(emptyAll.whileReading([]) == emptyAll)
         // The person can change a search or a filter that finds nothing, also while a source is read.
@@ -6938,14 +6939,16 @@ struct AppUITests {
                 isBeingRead: isBeingRead,
                 isTested: isTested,
                 result: "Synced at 14:05",
-                problem: SourceRefreshNotice(source: source, problem: .init(kind: .failed, reason: "It gave no answer."))
+                problem: SourceRefreshNotice(source: source, problem: .init(kind: .failed, reason: "It gave no answer.")),
+                remark: "The last try got no answer."
             )
         }
 
         for isTested in [false, true] {
             let beingRead = state(isBeingRead: true, isTested: isTested)
-            #expect(beingRead.text == "Stump: reading the catalog")
+            #expect(beingRead.text == nil)
             #expect(beingRead.problem == nil)
+            #expect(beingRead.remark == nil)
             #expect(beingRead.showsSpinner)
             #expect(beingRead.spinnerLabel == nil)
         }
@@ -6953,6 +6956,7 @@ struct AppUITests {
         let tested = state(isBeingRead: false, isTested: true)
         #expect(tested.text == nil)
         #expect(tested.problem == nil)
+        #expect(tested.remark == nil)
         #expect(tested.showsSpinner)
         #expect(tested.spinnerLabel == "Testing the connection to Stump")
 
@@ -6962,13 +6966,17 @@ struct AppUITests {
             idle.problem
                 == "“Stump” could not be refreshed. The library shown may be out of date. It gave no answer."
         )
+        #expect(idle.remark == "The last try got no answer.")
         #expect(!idle.showsSpinner)
         #expect(idle.spinnerLabel == nil)
 
-        let new = SourceRowState(source: source, isBeingRead: false, isTested: false, result: nil, problem: nil)
-        #expect(new == .idle(result: nil, problem: nil))
+        let new = SourceRowState(
+            source: source, isBeingRead: false, isTested: false, result: nil, problem: nil, remark: nil
+        )
+        #expect(new == .idle(result: nil, problem: nil, remark: nil))
         #expect(new.text == nil)
         #expect(new.problem == nil)
+        #expect(new.remark == nil)
     }
 
     @Test("Media filter chips stay hidden whenever any scoped series is unhydrated")

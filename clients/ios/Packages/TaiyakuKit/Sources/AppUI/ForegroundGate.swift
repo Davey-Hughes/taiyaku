@@ -52,11 +52,19 @@ final class ForegroundGate {
         return departures
     }
 
-    /// Returns when the work has ended or the app leaves, whichever comes first, and at once while the app is away. The
-    /// work goes on in any case, and so does the wait when its own task is cancelled.
-    func waitUntilDeparture(orEndOf work: Task<Void, Never>) async {
+    /// Returns when the work has ended, the app leaves or the limit has passed, whichever comes first, and at once
+    /// while the app is away. The work goes on in any case, and so does the wait when its own task is cancelled.
+    func waitUntilDeparture(orEndOf work: Task<Void, Never>, atMost limit: Duration? = nil) async {
         guard isOpen else { return }
         let id = UUID()
+        // A task of its own, because a sleep in the caller's would end at once when that is cancelled. It gets its
+        // first turn only when this one waits, so it finds the waiter also when the limit is zero.
+        let timer = limit.map { limit in
+            Task {
+                guard (try? await Task.sleep(for: limit)) != nil else { return }
+                waitersForDeparture.removeValue(forKey: id)?.resume()
+            }
+        }
         await withCheckedContinuation { continuation in
             waitersForDeparture[id] = continuation
             Task {
@@ -64,6 +72,7 @@ final class ForegroundGate {
                 waitersForDeparture.removeValue(forKey: id)?.resume()
             }
         }
+        timer?.cancel()
     }
 
     /// Returns when the gate opens or the task is cancelled.
