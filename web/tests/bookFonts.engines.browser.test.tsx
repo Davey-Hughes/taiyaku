@@ -124,6 +124,17 @@ async function savedOnLeaving(): Promise<number[]> {
 }
 
 describe('a font landing in vertical text, scrolled', () => {
+  // The jump to the start that size containment brings in Firefox was seen only
+  // in the app itself, so this holds the style and not the jump
+  // (`docs/notes.md`, "A wheel that sent a vertical book to its start").
+  it('fills its column with no size containment (O981)', async () => {
+    const text = await openedVertically()
+    const column = text.parentElement as HTMLElement
+    expect(getComputedStyle(text).contain).toBe('none')
+    expect(text.offsetWidth).toBe(column.clientWidth)
+    expect(text.offsetHeight).toBe(column.clientHeight)
+  })
+
   it('leaves the reader at the place the book opened at, and saves none', async () => {
     const text = await openedVertically()
     const left = text.scrollLeft
