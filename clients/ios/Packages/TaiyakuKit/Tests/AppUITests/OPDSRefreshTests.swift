@@ -1407,7 +1407,8 @@ struct OPDSRefreshTests {
                 sourceCredentials: .basic(username: "reader", password: "new")
             )
         }
-        #expect(environment.refreshNotices(for: .all) == notices)
+        // The notice itself is hidden while the source is read.
+        #expect(environment.refreshProblem(of: library.source) == notices.first)
         gate.open()
         try await refresh.value
         #expect(library.seriesTitles == ["a", "b", "new"])
@@ -1432,7 +1433,8 @@ struct OPDSRefreshTests {
         await gate.reached()
         try library.execute("CREATE TRIGGER keep BEFORE DELETE ON sources BEGIN SELECT RAISE(ABORT, 'no'); END")
         #expect(throws: (any Error).self) { try environment.deleteSource(library.source) }
-        #expect(environment.refreshNotices(for: .all) == notices)
+        // The notice itself is hidden while the source is read.
+        #expect(environment.refreshProblem(of: library.source) == notices.first)
         #expect(try environment.directionStore.choices(in: directions) == [.localSource: .ltr])
         gate.open()
         try await refresh.value
@@ -1656,8 +1658,11 @@ struct OPDSRefreshTests {
         library.server["/series/b"] = .status(500)
         await environment.refreshOnForegroundIfNeeded(now: Date(timeIntervalSince1970: 0))
         let notice = try #require(environment.refreshNotices(for: .all).first)
-        #expect(notice.title == "“Komga” was refreshed only in part")
-        #expect(notice.message == "The library shown may be out of date. One list could not be read. The server answered with error 500.")
+        #expect(notice.title == "“Komga” is not complete yet")
+        #expect(notice.message == """
+            Some series are missing. The app tries again by itself. One list could not be read. \
+            The server answered with error 500.
+            """)
         #expect(environment.refreshNotices(for: .source(sourceID: library.source.id)) == [notice])
         #expect(environment.refreshNotices(for: .source(sourceID: "another")).isEmpty)
         #expect(environment.lastErrorMessage == nil)
@@ -1683,7 +1688,7 @@ struct OPDSRefreshTests {
         #expect(environment.refreshProblem(of: library.source) == nil)
         library.server["/series/b"] = .status(500)
         await environment.refreshOnForegroundIfNeeded(now: Date().addingTimeInterval(2000))
-        #expect(environment.refreshNotices(for: .all) == [notice])
+        #expect(environment.refreshNotices(for: .all).map(\.title) == ["“Komga” was refreshed only in part"])
         #expect(environment.lastErrorMessage == nil)
     }
 
@@ -1719,6 +1724,580 @@ struct OPDSRefreshTests {
         #expect(library.seriesTitles == ["a", "b", "c", "new"])
         let notice = library.environment.refreshNotices(for: .all).first
         #expect(notice?.message.hasSuffix("One entry could not be read.") == true)
+    }
+
+    @Test("A record that the version before stored keeps its notice, and what it missed goes at the next complete refresh")
+    func recordFromTheVersionBefore() async throws {
+        let (server, database) = (CatalogServer(), try DatabaseManager.inMemory())
+        let defaults = InMemoryUserDefaults(suiteName: "taiyaku.test.\(UUID().uuidString)")
+        func launch() -> AppEnvironment {
+            AppEnvironment(database: database, userDefaults: defaults, urlSession: CatalogServer.session())
+        }
+        let source = Source(id: "komga", kind: .opds, name: "Komga", baseURL: server.url("/opds"))
+        let before = launch()
+        try before.catalogStore.upsertSources([source])
+        before.reloadFromStore()
+        server.listOPDSSeries(["a", "b"])
+        try await before.refreshSource(source)
+        #expect(before.series.map(\.title).sorted() == ["a", "b"])
+
+        // Written out, because what this code encodes would change together with what it decodes. The number stands for
+        // the volume "komga:vol:b-1".
+        let stored = #"""
+        {"komga":{"crawledAt":788000000,"wait":12,"missedVolumes":[15666806956579902469],"closed":["failed"],
+         "problem":{"kind":"partial","reason":"2 lists could not be read. The server answered with error 500."}}}
+        """#
+        defaults.set(Data(stored.utf8), forKey: "dev.taiyaku.opdsRefreshes.v1")
+        let environment = launch()
+        let notice = try #require(environment.refreshNotices(for: .all).first)
+        #expect(notice.title == "“Komga” was refreshed only in part")
+        #expect(notice.message == """
+            The library shown may be out of date. 2 lists could not be read. The server answered with error 500.
+            """)
+
+        server.listOPDSSeries(["a"])
+        try await environment.refreshSource(source)
+        #expect(environment.series.map(\.title) == ["a"])
+        #expect(environment.refreshNotices(for: .all).isEmpty)
+    }
+
+    @Test("A notice says what the library has of the source, and whether the app goes on trying")
+    func noticeTexts() {
+        let source = Source(id: "stump", kind: .opds, name: "Stump", baseURL: nil)
+        let reason = "The request timed out."
+        let timeout = URLError(.timedOut, userInfo: [NSLocalizedDescriptionKey: reason])
+        let someLists = OPDSCrawlGaps(failedFeeds: 13, failureReason: reason)
+        func expect(
+            _ title: String, _ message: String, locale: String = "en_US",
+            sourceLocation: SourceLocation = #_sourceLocation, _ note: (inout OPDSRefreshRecord) -> Void
+        ) {
+            var record = OPDSRefreshRecord()
+            note(&record)
+            let notice = record.problem.map {
+                SourceRefreshNotice(source: source, problem: $0, locale: Locale(identifier: locale))
+            }
+            #expect(notice?.title == title, sourceLocation: sourceLocation)
+            #expect(notice?.message == message, sourceLocation: sourceLocation)
+        }
+        func failed(isFirstRead: Bool, hasSeries: Bool) -> (inout OPDSRefreshRecord) -> Void {
+            { $0.note(
+                timeout, feedCount: nil, isFirstRead: isFirstRead, hasSeries: hasSeries, startedAt: Date(),
+                wasAskedFor: true
+            ) }
+        }
+        func partial(
+            _ gaps: OPDSCrawlGaps, _ read: Int?, of listed: Int = 1127, isFirstRead: Bool
+        ) -> (inout OPDSRefreshRecord) -> Void {
+            let index = OPDSLibraryIndex(
+                series: [], volumes: [], editions: [], feedCount: 1200, gaps: gaps,
+                seriesCount: read.map { .init(read: $0, listed: listed) }
+            )
+            return { $0.note(index, isFirstRead: isFirstRead, startedAt: Date(), wasAskedFor: true) }
+        }
+
+        expect(
+            "“Stump” could not be read", "Nothing was added. The app tries again by itself. \(reason)",
+            failed(isFirstRead: true, hasSeries: false)
+        )
+        expect(
+            "“Stump” could not be refreshed", "The library shown is not complete yet. \(reason)",
+            failed(isFirstRead: true, hasSeries: true)
+        )
+        for hasSeries in [false, true] {
+            expect(
+                "“Stump” could not be refreshed", "The library shown may be out of date. \(reason)",
+                failed(isFirstRead: false, hasSeries: hasSeries)
+            )
+        }
+
+        expect(
+            "“Stump” is not complete yet", "1,114 of 1,127 series are here. The app tries again by itself. \(reason)",
+            partial(someLists, 1114, isFirstRead: true)
+        )
+        expect(
+            "“Stump” is not complete yet", "1 of 14 series is here. The app tries again by itself. \(reason)",
+            partial(someLists, 1, of: 14, isFirstRead: true)
+        )
+        expect(
+            "“Stump” is not complete yet", "1.114 of 1.127 series are here. The app tries again by itself. \(reason)",
+            locale: "de_DE", partial(someLists, 1114, isFirstRead: true)
+        )
+        expect(
+            "“Stump” was refreshed only in part", "13 of 1,127 series could not be read and may be out of date. \(reason)",
+            partial(someLists, 1114, isFirstRead: false)
+        )
+
+        // A list failed that is not the first page of a series, or no list of series was found.
+        for read in [1115, 1127, nil] {
+            expect(
+                "“Stump” is not complete yet",
+                "Some series are missing. The app tries again by itself. 13 lists could not be read. \(reason)",
+                partial(someLists, read, isFirstRead: true)
+            )
+            expect(
+                "“Stump” was refreshed only in part",
+                "The library shown may be out of date. 13 lists could not be read. \(reason)",
+                partial(someLists, read, isFirstRead: false)
+            )
+        }
+
+        let noList = OPDSCrawlGaps(unreadableItems: 1)
+        expect(
+            "“Stump” was read only in part", "One entry could not be read.", partial(noList, 1127, isFirstRead: true)
+        )
+        expect(
+            "“Stump” was refreshed only in part", "The library shown may be out of date. One entry could not be read.",
+            partial(noList, 1127, isFirstRead: false)
+        )
+        // What else is missing is told beside the count.
+        expect(
+            "“Stump” is not complete yet",
+            "1,114 of 1,127 series are here. The app tries again by itself. \(reason) One entry could not be read.",
+            partial(
+                OPDSCrawlGaps(failedFeeds: 13, failureReason: reason, unreadableItems: 1), 1114, isFirstRead: true
+            )
+        )
+    }
+
+    @Test("A source is not complete until a refresh misses nothing, and only after that can it be out of date")
+    func firstReadInPart() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        library.serveSeries(["a", "b", "c"])
+        library.server["/list"] = library.server["/opds"]
+        library.server["/opds"] = .feed(CatalogServer.navigation([], links: [("Series", "/list")]))
+        library.server["/series/b"] = .status(500)
+        for _ in 1...2 {
+            try await library.refresh()
+            let notice = try #require(environment.refreshNotices(for: .all).first)
+            #expect(notice.title == "“Komga” is not complete yet")
+            #expect(notice.message == """
+                2 of 3 series are here. The app tries again by itself. The server answered with error 500.
+                """)
+        }
+        let root = library.server["/opds"]
+        library.server["/opds"] = .status(503)
+        try? await library.refresh()
+        #expect(environment.refreshNotices(for: .all).first?.message == """
+            The library shown is not complete yet. The server answered with error 503.
+            """)
+
+        library.server["/opds"] = root
+        library.server["/series/b"] = .feed(CatalogServer.volumes(["b-1"]))
+        try await library.refresh()
+        #expect(environment.refreshProblem(of: library.source) == nil)
+
+        library.server["/series/b"] = .status(500)
+        try await library.refresh()
+        let notice = try #require(environment.refreshNotices(for: .all).first)
+        #expect(notice.title == "“Komga” was refreshed only in part")
+        #expect(notice.message == """
+            1 of 3 series could not be read and may be out of date. The server answered with error 500.
+            """)
+    }
+
+    @Test("A source of which nothing came says so, also after the app has tried again by itself")
+    func firstReadThatFails() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        library.server["/opds"] = .status(503)
+        await environment.refreshOnForegroundIfNeeded(now: Date(timeIntervalSince1970: 1_000_000))
+        let notice = try #require(environment.refreshNotices(for: .all).first)
+        #expect(notice.title == "“Komga” could not be read")
+        #expect(notice.message == "Nothing was added. The app tries again by itself. The server answered with error 503.")
+
+        library.server["/opds"] = .failure(.cannotConnectToHost)
+        await environment.refreshOnForegroundIfNeeded(now: Date(timeIntervalSince1970: 1_000_100))
+        #expect(environment.refreshNotices(for: .all) == [notice])
+    }
+
+    /// Launches the app again on the library, whose list of series has "a", "b" and "c", and has it miss "b".
+    private func missOneSeriesAfterALaunch(_ library: OPDSLibrary) async throws -> SourceRefreshNotice {
+        let environment = AppEnvironment(
+            database: library.environment.database, userDefaults: library.defaults, urlSession: CatalogServer.session()
+        )
+        environment.opdsCrawlPatience = .withoutPauses
+        #expect(environment.opdsRefreshRecords.isEmpty)
+        #expect(environment.series.contains { $0.title == "a" })
+        library.server["/list"] = .feed(CatalogServer.navigation(["a", "b", "c"]))
+        library.server["/opds"] = .feed(CatalogServer.navigation([], links: [("Series", "/list")]))
+        library.server["/series/b"] = .status(500)
+        try await environment.refreshSource(library.source)
+        return try #require(environment.refreshNotices(for: .all).first)
+    }
+
+    @Test("A source whose first read was cut off during its save is still on its first read", .timeLimit(.minutes(1)))
+    func firstReadCutOffDuringItsSave() async throws {
+        let library = try await OPDSLibrary()
+        library.serveSeries(["a", "b", "c"])
+        // As many as one step of the save takes, so that "a" is stored before "b" fails.
+        library.server["/series/a"] = .feed(CatalogServer.volumes((1...200).map { "a-\($0)" }))
+        let gate = CatalogServer.Gate()
+        try await library.failSaves(true, ofSeries: "b", after: gate)
+        let refresh = RefreshUnderWay { try await library.refresh() }
+        await gate.reached()
+        library.environment.didEnterBackground()
+        gate.open()
+        let result = try await refresh.end()
+        #expect(throws: CancellationError.self) { try result.get() }
+        try await library.failSaves(false)
+
+        let notice = try await missOneSeriesAfterALaunch(library)
+        #expect(notice.title == "“Komga” is not complete yet")
+        #expect(notice.message == """
+            2 of 3 series are here. The app tries again by itself. The server answered with error 500.
+            """)
+    }
+
+    @Test("A first read outlives edits of the source until a refresh misses nothing, and nothing else does")
+    func firstReadOutlivesAnEdit() async throws {
+        let library = try await OPDSLibrary()
+        var environment = library.environment
+        library.serveSeries(["a", "b", "c"])
+        library.server["/list"] = library.server["/opds"]
+        library.server["/opds"] = .feed(CatalogServer.navigation([], links: [("Series", "/list")]))
+        library.server["/series/b"] = .status(500)
+        try await library.refresh()
+        #expect(environment.unfinishedFirstReads.isEmpty)
+        func edit() async throws {
+            try await environment.saveSource(
+                existingID: library.source.id, kind: .opds, name: "Komga", baseURL: library.source.baseURL,
+                sourceCredentials: nil
+            )
+        }
+        for _ in 1...2 { try await edit() }
+        #expect(environment.refreshProblem(of: library.source) == nil)
+        #expect(environment.unfinishedFirstReads.isEmpty)
+        #expect(environment.opdsRefreshRecords[library.source.id]?.isDue(at: Date()) == true)
+
+        environment = AppEnvironment(
+            database: environment.database, userDefaults: library.defaults, urlSession: CatalogServer.session()
+        )
+        environment.opdsCrawlPatience = .withoutPauses
+        try await environment.refreshSource(library.source)
+        #expect(environment.refreshNotices(for: .all).map(\.title) == ["“Komga” is not complete yet"])
+
+        // After an edit a good refresh ends it too.
+        try await edit()
+        library.server["/series/b"] = .feed(CatalogServer.volumes(["b-1"]))
+        try await environment.refreshSource(library.source)
+        #expect(environment.opdsRefreshRecords[library.source.id]?.isOnFirstRead == false)
+        try await edit()
+        #expect(environment.opdsRefreshRecords.isEmpty)
+        library.server["/series/b"] = .status(500)
+        try await environment.refreshSource(library.source)
+        #expect(environment.refreshNotices(for: .all).map(\.title) == ["“Komga” was refreshed only in part"])
+    }
+
+    @Test(
+        "An edit on the first read leaves nothing else of the record, and a source that is deleted leaves none",
+        arguments: [false, true]
+    )
+    func recordAfterAnEditOnTheFirstRead(becomesTaiyaku: Bool) async throws {
+        let library = try await OPDSLibrary()
+        library.serveSeries(["a", "b"])
+        library.server["/series/b"] = .status(500)
+        try await library.refresh()
+        var record = try #require(library.environment.opdsRefreshRecords[library.source.id])
+        #expect(record.noteMissing(["gone"], isComplete: true).isEmpty)
+        var afterEdit = try #require(record.afterEdit)
+        #expect(record.noteMissing(["gone"], isComplete: true) == ["gone"])
+        #expect(afterEdit.noteMissing(["gone"], isComplete: true).isEmpty)
+        #expect(!record.isDue(at: Date()))
+        #expect(afterEdit.isDue(at: Date()))
+        #expect(!afterEdit.isNotice && afterEdit.remark == nil)
+
+        if becomesTaiyaku {
+            try await library.environment.saveSource(
+                existingID: library.source.id, kind: .taiyaku, name: "Komga", baseURL: library.source.baseURL,
+                sourceCredentials: nil
+            )
+        } else {
+            try library.environment.deleteSource(library.source)
+        }
+        let stored = try #require(library.defaults.data(forKey: "dev.taiyaku.opdsRefreshes.v1"))
+        #expect(String(decoding: stored, as: UTF8.self) == "{}")
+    }
+
+    @Test(
+        "A try without an answer keeps the notice of a first read, but not that nothing was added once series are here",
+        .timeLimit(.minutes(1))
+    )
+    func seriesAddedByARefreshThatWasCutOff() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        let start = Date(timeIntervalSince1970: 1_000_000)
+        func toAnnounce() -> [SourceRefreshNotice] {
+            environment.takeNoticesToAnnounce(of: environment.refreshNotices(for: .all))
+        }
+        library.server["/opds"] = .status(503)
+        await environment.refreshOnForegroundIfNeeded(now: start)
+        #expect(toAnnounce().map(\.title) == ["“Komga” could not be read"])
+
+        library.serveSeries(["a", "b"])
+        library.server["/series/a"] = .feed(CatalogServer.volumes((1...200).map { "a-\($0)" }))
+        let gate = CatalogServer.Gate()
+        try await library.failSaves(true, ofSeries: "b", after: gate)
+        let refresh = RefreshUnderWay {
+            await environment.refreshOnForegroundIfNeeded(now: start.addingTimeInterval(100))
+        }
+        await gate.reached()
+        environment.didEnterBackground()
+        gate.open()
+        try await refresh.end().get()
+        try await library.failSaves(false)
+
+        library.server["/opds"] = .failure(.cannotConnectToHost)
+        await environment.refreshOnForegroundIfNeeded(now: start.addingTimeInterval(200))
+        let notices = environment.refreshNotices(for: .all)
+        #expect(notices.map(\.title) == ["“Komga” could not be refreshed"])
+        #expect(notices.map(\.message) == [
+            "The library shown is not complete yet. The server answered with error 503.",
+        ])
+        #expect(toAnnounce() == notices)
+        await environment.refreshOnForegroundIfNeeded(now: start.addingTimeInterval(300))
+        #expect(environment.refreshNotices(for: .all) == notices)
+        #expect(toAnnounce().isEmpty)
+    }
+
+    @Test("A notice does not say that nothing was added when the library cannot be asked", .timeLimit(.minutes(1)))
+    func failedLookupOfSeries() async throws {
+        let library = try await OPDSLibrary()
+        library.server["/opds"] = .status(503)
+        let gate = library.server.hold("/opds")
+        let refresh = RefreshUnderWay { try await library.refresh() }
+        await gate.reached()
+        try await library.environment.database.dbQueue.write { try $0.execute(sql: "ALTER TABLE series RENAME TO away") }
+        gate.open()
+        let result = try await refresh.end()
+        #expect(throws: OPDSError.self) { try result.get() }
+        let notice = try #require(library.environment.refreshProblem(of: library.source))
+        #expect(notice.message == "The library shown is not complete yet. The server answered with error 503.")
+
+        // Nor does it take back what is known.
+        for hadSeries in [false, true] {
+            var record = OPDSRefreshRecord()
+            for hasSeries in [hadSeries, nil] {
+                record.note(
+                    URLError(.timedOut), feedCount: nil, isFirstRead: true, hasSeries: hasSeries, startedAt: Date(),
+                    wasAskedFor: false
+                )
+            }
+            #expect(record.problem?.hasSeries == hadSeries)
+        }
+    }
+
+    @Test("A source with series that an app without records has read is not on its first read")
+    func sourceFromBeforeTheRecords() async throws {
+        let library = try await OPDSLibrary()
+        library.serveSeries(["a", "b", "c"])
+        try await library.refresh()
+        library.defaults.removeObject(forKey: "dev.taiyaku.opdsRefreshes.v1")
+        library.defaults.removeObject(forKey: "dev.taiyaku.unfinishedFirstReads.v1")
+
+        let notice = try await missOneSeriesAfterALaunch(library)
+        #expect(notice.title == "“Komga” was refreshed only in part")
+        #expect(notice.message == """
+            1 of 3 series could not be read and may be out of date. The server answered with error 500.
+            """)
+    }
+
+    @Test("An automatic try without an answer is told only a day after the last good refresh, and before that in Sources")
+    func automaticTryWithoutAnAnswer() async throws {
+        let library = try await OPDSLibrary()
+        let (environment, hour) = (library.environment, 3600.0)
+        var remark: String? { environment.opdsRefreshRecords[library.source.id]?.remark }
+        library.serveSeries(["a", "b"])
+        let start = Date()
+        try await library.refresh()
+        let root = library.server["/opds"]
+        #expect(remark == nil)
+
+        library.server["/opds"] = .failure(.cannotConnectToHost)
+        await environment.refreshOnForegroundIfNeeded(now: start.addingTimeInterval(23 * hour))
+        #expect(environment.refreshProblem(of: library.source) == nil)
+        #expect(remark == "The last try got no answer.")
+        await environment.refreshOnForegroundIfNeeded(now: start.addingTimeInterval(24 * hour + 60))
+        #expect(environment.refreshNotices(for: .all).map(\.title) == ["“Komga” could not be refreshed"])
+
+        // A partial refresh keeps its text, and what it says of the last try goes with the next answer.
+        library.server["/opds"] = root
+        library.server["/series/b"] = .status(500)
+        await environment.refreshOnForegroundIfNeeded(now: start.addingTimeInterval(25 * hour))
+        let partial = environment.refreshNotices(for: .all)
+        #expect(partial.map(\.title) == ["“Komga” was refreshed only in part"])
+        #expect(remark == nil)
+        library.server["/opds"] = .failure(.cannotConnectToHost)
+        await environment.refreshOnForegroundIfNeeded(now: start.addingTimeInterval(80 * hour))
+        #expect(environment.refreshNotices(for: .all) == partial)
+        #expect(remark == "The last try got no answer.")
+
+        // A person who asks is told at once.
+        library.server["/opds"] = root
+        library.serveSeries(["a", "b"])
+        try await library.refresh()
+        #expect(environment.refreshNotices(for: .all).isEmpty)
+        library.server["/opds"] = .failure(.cannotConnectToHost)
+        await environment.refreshAllSources()
+        #expect(environment.refreshNotices(for: .all).map(\.title) == ["“Komga” could not be refreshed"])
+        #expect(remark == nil)
+
+        // And so is an answer that is an error.
+        library.serveSeries(["a", "b"])
+        try await library.refresh()
+        library.server["/opds"] = .failure(.cannotConnectToHost)
+        await environment.refreshOnForegroundIfNeeded(now: Date().addingTimeInterval(hour / 2))
+        #expect(remark == "The last try got no answer.")
+        library.server["/opds"] = .status(401)
+        await environment.refreshOnForegroundIfNeeded(now: Date().addingTimeInterval(hour))
+        #expect(environment.refreshNotices(for: .all).map(\.title) == ["“Komga” could not be refreshed"])
+        #expect(remark == nil)
+    }
+
+    @Test("A try without an answer is told when the time of the last good refresh is unknown or ahead of the clock")
+    func lastGoodRefresh() throws {
+        let start = Date(timeIntervalSinceReferenceDate: 788_000_000)
+        func isTold(_ record: OPDSRefreshRecord, hoursLater hours: Double) -> Bool {
+            var record = record
+            // Twice, because a failure takes away the time at which the last crawl began.
+            for _ in 1...2 {
+                record.note(
+                    URLError(.timedOut), feedCount: nil, isFirstRead: false, hasSeries: true,
+                    startedAt: start.addingTimeInterval(hours * 3600), wasAskedFor: false
+                )
+            }
+            return record.isNotice
+        }
+        var good = OPDSRefreshRecord()
+        good.note(
+            OPDSLibraryIndex(series: [], volumes: [], editions: [], feedCount: 3, gaps: OPDSCrawlGaps()),
+            isFirstRead: true, startedAt: start, wasAskedFor: false
+        )
+        // The version before did not note which refresh was good, but it was the last one if that had no problem.
+        let stored = #"{"crawledAt":788000000,"wait":12,"missedVolumes":[],"closed":[]}"#
+        let fromBefore = try JSONDecoder().decode(OPDSRefreshRecord.self, from: Data(stored.utf8))
+        for record in [good, fromBefore] {
+            #expect(!isTold(record, hoursLater: 0))
+            #expect(!isTold(record, hoursLater: 23.9))
+            #expect(isTold(record, hoursLater: 24))
+            #expect(isTold(record, hoursLater: -0.1))
+        }
+        #expect(isTold(OPDSRefreshRecord(), hoursLater: 0))
+    }
+
+    @Test("Sources says that a server is late every time after three refreshes in a row, and Library does not")
+    func lateThreeTimes() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        var remark: String? { environment.opdsRefreshRecords[library.source.id]?.remark }
+        library.serveSeries(["a", "b", "c"])
+        func refresh(isLate: Bool) async throws {
+            if isLate { library.server.dropRequests(for: "/series/a", count: 2) }
+            try await library.refresh()
+            #expect(environment.refreshNotices(for: .all).isEmpty)
+        }
+        for _ in 1...2 {
+            try await refresh(isLate: true)
+            #expect(remark == nil)
+        }
+        try await refresh(isLate: true)
+        #expect(remark == """
+            The server answered some lists late each time, so books that it no longer has may still be shown.
+            """)
+        try await refresh(isLate: false)
+        #expect(remark == nil)
+
+        // In a row means that one in order starts the count again.
+        for _ in 1...2 { try await refresh(isLate: true) }
+        #expect(remark == nil)
+
+        // So does one that misses something, but a try that did not reach the catalog says nothing about its lists.
+        let root = library.server["/opds"]
+        library.server["/series/b"] = .status(500)
+        try await library.refresh()
+        library.server["/series/b"] = .feed(CatalogServer.volumes(["b-1"]))
+        try await refresh(isLate: true)
+        #expect(remark == nil)
+        try await refresh(isLate: true)
+        library.server["/opds"] = .status(503)
+        try? await library.refresh()
+        library.server["/opds"] = root
+        try await refresh(isLate: true)
+        #expect(remark?.hasPrefix("The server answered some lists late each time") == true)
+    }
+
+    @Test(
+        "A notice is gone while its source is read, and VoiceOver says it again only to a person who asked",
+        .timeLimit(.minutes(1))
+    )
+    func noticeWhileItsSourceIsReadAgain() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        library.serveSeries(["a", "b"])
+        library.server["/series/b"] = .status(500)
+        await environment.refreshOnForegroundIfNeeded(now: Date(timeIntervalSince1970: 0))
+        let notices = environment.refreshNotices(for: .all)
+        #expect(notices.count == 1)
+        #expect(environment.takeNoticesToAnnounce(of: []).isEmpty)
+        #expect(environment.takeNoticesToAnnounce(of: notices) == notices)
+        #expect(environment.takeNoticesToAnnounce(of: notices).isEmpty)
+
+        for (isAskedFor, expected) in [(false, []), (true, notices)] {
+            let gate = library.server.hold("/series/b")
+            let refresh = RefreshUnderWay {
+                if isAskedFor {
+                    await environment.refreshAllSources()
+                } else {
+                    await environment.refreshOnForegroundIfNeeded(now: Date(timeIntervalSince1970: 100))
+                }
+            }
+            await gate.reached()
+            #expect(environment.refreshNotices(for: .all).isEmpty)
+            gate.open()
+            try await refresh.end().get()
+            #expect(environment.refreshNotices(for: .all) == notices)
+            #expect(environment.takeNoticesToAnnounce(of: notices) == expected)
+        }
+
+        // After a refresh without a problem the same one is news.
+        library.serveSeries(["a", "b"])
+        try await library.refresh()
+        library.server["/series/b"] = .status(500)
+        await environment.refreshOnForegroundIfNeeded(now: Date().addingTimeInterval(1000))
+        let later = environment.refreshNotices(for: .all)
+        #expect(later.count == 1)
+        #expect(environment.takeNoticesToAnnounce(of: later) == later)
+    }
+
+    @Test("VoiceOver says each new notice that is shown, and one of another scope only when that is shown")
+    func noticesOfTwoSources() async throws {
+        let library = try await OPDSLibrary()
+        let (environment, other) = (library.environment, CatalogServer())
+        let otherSource = try await environment.saveSource(
+            kind: .opds, name: "Other", baseURL: other.url("/opds"), sourceCredentials: nil
+        )
+        for server in [library.server, other] {
+            server.listOPDSSeries(["a", "b"])
+            server["/series/b"] = .status(500)
+        }
+        func toAnnounce(in scope: LibraryScope) -> [SourceRefreshNotice] {
+            environment.takeNoticesToAnnounce(of: environment.refreshNotices(for: scope))
+        }
+        await environment.refreshAllSources()
+        let notices = environment.refreshNotices(for: .all)
+        #expect(notices.count == 2)
+        #expect(toAnnounce(in: .all) == notices)
+        #expect(toAnnounce(in: .all).isEmpty)
+
+        await environment.refreshAllSources()
+        let ofOther = toAnnounce(in: .source(sourceID: otherSource.id))
+        #expect(ofOther.map(\.id) == [otherSource.id])
+        #expect(toAnnounce(in: .all).map(\.id) == [library.source.id])
+
+        // One that the person has read and closed is not said, though VoiceOver has not said it.
+        await environment.refreshAllSources()
+        environment.closeRefreshNotice(sourceID: library.source.id)
+        #expect(toAnnounce(in: .all).map(\.id) == [otherSource.id])
     }
 
     // MARK: - A refresh that the app leaves
@@ -2575,6 +3154,7 @@ struct OPDSRefreshTests {
     func pullThatTheAppLeaves(ofOneSource: Bool) async throws {
         let library = try await OPDSLibrary()
         let environment = library.environment
+        environment.longestPull = .seconds(60)
         if ofOneSource { environment.selectedLibraryScope = .source(sourceID: library.source.id) }
         library.serveSeries(["a", "b"])
         let gate = library.server.hold("/series/b")
@@ -2590,15 +3170,178 @@ struct OPDSRefreshTests {
         #expect(library.seriesTitles == ["a", "b"])
     }
 
-    @Test("A pull lasts as long as its refresh while the app stays in front", .timeLimit(.minutes(1)))
+    @Test(
+        "A pull ends before a slow refresh does, and the refresh goes on to the end",
+        .timeLimit(.minutes(1)), arguments: [false, true]
+    )
+    func pullOfASlowSource(ofOneSource: Bool) async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        environment.longestPull = .milliseconds(20)
+        if ofOneSource { environment.selectedLibraryScope = .source(sourceID: library.source.id) }
+        library.serveSeries(["a", "b"])
+        let gate = library.server.hold("/series/b")
+        let pull = RefreshUnderWay { await environment.refreshCurrentScopeForPull() }
+        await gate.reached()
+        try await pull.end().get()
+        #expect(environment.isRefreshing(library.source))
+        gate.open()
+        try await eventually("The refresh does not end") { !environment.isRefreshing }
+        #expect(library.seriesTitles == ["a", "b"])
+    }
+
+    @Test(
+        "A second pull of a slow Taiyaku source waits for the refresh of the first, and one after its end reads again",
+        .timeLimit(.minutes(1))
+    )
+    func secondPullOfASlowSource() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        environment.longestPull = .milliseconds(20)
+        let (source, taiyaku) = try await library.addTaiyakuSource()
+        taiyaku.listTaiyakuSeries("Taiyaku")
+        environment.selectedLibraryScope = .source(sourceID: source.id)
+        let gate = taiyaku.hold("/api/library/series")
+        let first = RefreshUnderWay { await environment.refreshCurrentScopeForPull() }
+        await gate.reached()
+        try await first.end().get()
+        let second = RefreshUnderWay { await environment.refreshCurrentScopeForPull() }
+        try await second.end().get()
+        #expect(environment.isRefreshing(source))
+        environment.longestPull = .seconds(60)
+        let third = RefreshUnderWay { await environment.refreshCurrentScopeForPull() }
+        // Long enough for a pull that waits for nothing to end.
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(third.result == nil)
+        gate.open()
+        try await third.end().get()
+        // A second read would have to end as well, so its request is among those counted.
+        try await eventually("The refresh does not end") { !environment.isRefreshing }
+        #expect(taiyaku.requestCount(for: "/api/library/series") == 1)
+
+        let fourth = RefreshUnderWay { await environment.refreshCurrentScopeForPull() }
+        try await fourth.end().get()
+        #expect(taiyaku.requestCount(for: "/api/library/series") == 2)
+    }
+
+    @Test("A pull after an absence does not wait for the refresh from before it", .timeLimit(.minutes(1)))
+    func secondPullAfterAnAbsence() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        environment.longestPull = .seconds(60)
+        let (source, taiyaku) = try await library.addTaiyakuSource()
+        taiyaku.listTaiyakuSeries("Taiyaku")
+        environment.selectedLibraryScope = .source(sourceID: source.id)
+        let gate = taiyaku.hold("/api/library/series")
+        let first = RefreshUnderWay { await environment.refreshCurrentScopeForPull() }
+        await gate.reached()
+        environment.didEnterBackground()
+        try await first.end().get()
+        // Only the gate, because the whole return reads the source by itself.
+        environment.foregroundGate.open()
+        let second = RefreshUnderWay { await environment.refreshCurrentScopeForPull() }
+        try await eventually("The pull does not read") { taiyaku.requestCount(for: "/api/library/series") == 2 }
+        gate.open()
+        try await second.end().get()
+        try await eventually("The refresh does not end") { !environment.isRefreshing }
+    }
+
+    @Test(
+        "A pull after an edit reads the new server, and the next pull waits for that though the old refresh has ended",
+        .timeLimit(.minutes(1))
+    )
+    func secondPullAfterAnEdit() async throws {
+        let library = try await OPDSLibrary()
+        let (environment, newServer) = (library.environment, CatalogServer())
+        environment.longestPull = .seconds(60)
+        let (source, oldServer) = try await library.addTaiyakuSource()
+        oldServer.listTaiyakuSeries("Old")
+        newServer.listTaiyakuSeries("New")
+        environment.selectedLibraryScope = .source(sourceID: source.id)
+        let (oldGate, newGate) = (oldServer.hold("/api/library/series"), newServer.hold("/api/library/series"))
+        let first = RefreshUnderWay { await environment.refreshCurrentScopeForPull() }
+        await oldGate.reached()
+        try await environment.saveSource(
+            existingID: source.id, kind: .taiyaku, name: "Taiyaku", baseURL: newServer.url(""), sourceCredentials: nil
+        )
+        let second = RefreshUnderWay { await environment.refreshCurrentScopeForPull() }
+        try await eventually("The new server is not asked") {
+            newServer.requestCount(for: "/api/library/series") == 1
+        }
+        oldGate.open()
+        try await first.end().get()
+        #expect(second.result == nil)
+        let third = RefreshUnderWay { await environment.refreshCurrentScopeForPull() }
+        // Long enough for a pull that waits for nothing to end.
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(third.result == nil)
+        newGate.open()
+        for pull in [second, third] { try await pull.end().get() }
+        #expect(newServer.requestCount(for: "/api/library/series") == 1)
+        #expect(library.seriesTitles == ["New"])
+    }
+
+    @Test("A pull of another source does not wait for the refresh of the first", .timeLimit(.minutes(1)))
+    func secondPullOfAnotherSource() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        environment.longestPull = .seconds(60)
+        let (source, taiyaku) = try await library.addTaiyakuSource()
+        taiyaku.listTaiyakuSeries("Taiyaku")
+        library.serveSeries(["a"])
+        environment.selectedLibraryScope = .source(sourceID: source.id)
+        let gate = taiyaku.hold("/api/library/series")
+        let first = RefreshUnderWay { await environment.refreshCurrentScopeForPull() }
+        await gate.reached()
+        environment.selectedLibraryScope = .source(sourceID: library.source.id)
+        let second = RefreshUnderWay { await environment.refreshCurrentScopeForPull() }
+        try await second.end().get()
+        #expect(library.seriesTitles == ["a"])
+        #expect(first.result == nil)
+        gate.open()
+        try await first.end().get()
+    }
+
+    @Test(
+        "A pull on a page without another sign of loading ends with its work or when the app leaves, at no limit",
+        .timeLimit(.minutes(1)), arguments: [false, true]
+    )
+    func pullOnAPage(appLeaves: Bool) async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        environment.longestPull = .milliseconds(1)
+        library.serveSeries(["a"])
+        let gate = library.server.hold("/series/a")
+        let work = Task { await environment.refreshAllSources() }
+        let pull = RefreshUnderWay { await environment.waitForPull(work) }
+        await gate.reached()
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(pull.result == nil)
+        if appLeaves {
+            environment.didEnterBackground()
+            try await pull.end().get()
+            #expect(environment.isRefreshing)
+            #expect(!work.isCancelled)
+            gate.open()
+            try await library.comeBack()
+        } else {
+            gate.open()
+            try await pull.end().get()
+        }
+        try await eventually("The refresh does not end") { !environment.isRefreshing }
+        #expect(library.seriesTitles == ["a"])
+    }
+
+    @Test("A pull lasts as long as a quick refresh while the app stays in front", .timeLimit(.minutes(1)))
     func pullInFront() async throws {
         let library = try await OPDSLibrary()
         let environment = library.environment
+        environment.longestPull = .seconds(60)
         library.serveSeries(["a"])
         let gate = library.server.hold("/series/a")
         let pull = RefreshUnderWay { await environment.refreshCurrentScopeForPull() }
         await gate.reached()
-        for _ in 0..<50 { await Task.yield() }
+        try await Task.sleep(for: .milliseconds(50))
         #expect(pull.result == nil)
         gate.open()
         try await pull.end().get()
@@ -2739,7 +3482,7 @@ struct OPDSRefreshTests {
         func wait(feedCount: Int, gaps: OPDSCrawlGaps) -> TimeInterval {
             var record = OPDSRefreshRecord()
             let index = OPDSLibraryIndex(series: [], volumes: [], editions: [], feedCount: feedCount, gaps: gaps)
-            record.note(index, startedAt: start, wasAskedFor: false)
+            record.note(index, isFirstRead: false, startedAt: start, wasAskedFor: false)
             #expect(!record.isDue(at: start.addingTimeInterval(record.wait - 1)))
             #expect(record.isDue(at: start.addingTimeInterval(record.wait)))
             return record.wait
@@ -2759,11 +3502,16 @@ struct OPDSRefreshTests {
         let start = Date(timeIntervalSince1970: 1_000_000)
         var record = OPDSRefreshRecord()
         let error = CocoaError(.fileWriteOutOfSpace)
-        record.note(error, feedCount: 100, startedAt: start, wasAskedFor: false)
+        func note(feedCount: Int?) {
+            record.note(
+                error, feedCount: feedCount, isFirstRead: false, hasSeries: true, startedAt: start, wasAskedFor: false
+            )
+        }
+        note(feedCount: 100)
         #expect(!record.isDue(at: start.addingTimeInterval(399)))
-        record.note(error, feedCount: 5000, startedAt: start, wasAskedFor: false)
+        note(feedCount: 5000)
         #expect(record.isDue(at: start.addingTimeInterval(1800)))
-        record.note(error, feedCount: nil, startedAt: start, wasAskedFor: false)
+        note(feedCount: nil)
         #expect(record.isDue(at: start))
     }
 
@@ -2922,16 +3670,20 @@ final class OPDSLibrary {
         return (source, taiyaku)
     }
 
-    /// Makes each refresh that finds a series fail when it is saved, or lets them be saved again. With a gate the save
-    /// fails only when that opens.
-    func failSaves(_ fails: Bool, after gate: CatalogServer.Gate? = nil) async throws {
+    /// Makes each refresh that finds a series fail when it is saved, or lets them be saved again. With a title only that
+    /// series fails, and others can be stored before it. With a gate the save fails only when that opens.
+    func failSaves(_ fails: Bool, ofSeries title: String? = nil, after gate: CatalogServer.Gate? = nil) async throws {
+        let condition = title.map { "WHEN NEW.title = '\($0)' " } ?? ""
         try await environment.database.dbQueue.write { db in
             db.add(function: DatabaseFunction("pass_gate", argumentCount: 0) { _ in
                 gate?.pass()
                 return nil
             })
             try db.execute(sql: fails
-                ? "CREATE TRIGGER fail BEFORE INSERT ON series BEGIN SELECT pass_gate(); SELECT RAISE(ABORT, 'no'); END"
+                ? """
+                CREATE TRIGGER fail BEFORE INSERT ON series \(condition)
+                BEGIN SELECT pass_gate(); SELECT RAISE(ABORT, 'no'); END
+                """
                 : "DROP TRIGGER fail")
         }
     }

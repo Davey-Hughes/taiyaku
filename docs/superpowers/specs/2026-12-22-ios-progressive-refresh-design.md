@@ -86,14 +86,31 @@ The refresh reason is worked out, never switched: the app is in front, and a sou
 | Several libraries | Stump: 400 of 600 series in Manga |
 | Lists set aside | Stump: reading the last lists |
 | A catalog without a list of series | Stump: 340 lists read |
-| A try got no answer | Stump: waiting for the server |
+| The last request got no answer | The line so far, then ", waiting for the server" |
 | Final save | Stump: saving |
 
 The crawl reads one library to its end before the next, so the overall total is unknown until the last. The count is therefore per library.
 
-Library shows one card above the notices, with a line for each OPDS source in view that is on its first read or was asked for. Sources shows the line for every refresh.
+"Waiting for the server" stands behind the count, as in "Stump: 400 of 1,127 series, waiting for the server", from a request without an answer until the next answer. Six requests run at once, so one that is late while others are answered does not show it for long.
+
+A Taiyaku source has one line without a count: "Home: reading the library". It is there because a server that cannot be reached is slow too.
 
 The text changes at most twice a second and lives in an object that only the line reads, so a new count does not redraw the grid. VoiceOver reads each line as one element that updates often, and announces the end of a read, not each count.
+
+### Where the progress is shown (goal 2)
+
+**The button in the top right corner of Library.** While no source is read it is the refresh button of today. While one is read it shows the spinner, is no longer disabled, and opens a popover, on the iPhone too. The popover has a line for each source that is being read, whichever library is on screen and whoever asked for the refresh, with the time at which its read began. The one that has run longest comes first. A source that is done leaves the list, and the popover closes after the last. Whoever wants to refresh the other sources meanwhile pulls down, as today.
+
+The popover counts as a modal (`coordinatedChildModal`), so an alert waits until it has closed. Local Imports has no such button, as today.
+
+**The empty Library** shows the same lines under "Reading “Stump”", because nothing else is on the screen then. **The row in Sources** shows the line in place of "reading the catalog".
+
+There is no card in a Library that has series.
+
+### The spinner of a pull
+
+- **Library.** It closes when the refresh ends, when the app leaves, or after one second, whichever comes first. The refresh goes on, and the button tells of the rest. A quick refresh still ends with its pull. `PullReturn` was fine with pulls that ended after 0 to 0.7 seconds in a list of 300 series, and is tried again with one second.
+- **A series' page and the OPDS browser.** It closes when the work ends or the app leaves. There is no second limit there, because these pages have no other sign that something is being loaded.
 
 ### Notices (goal 6)
 
@@ -104,6 +121,14 @@ The text changes at most twice a second and lives in an object that only the lin
 | Later refresh, part came | "Stump" was refreshed only in part | 13 of 1,127 series could not be read and may be out of date. |
 | Later refresh, nothing came | As today | As today |
 | The same, but automatic and without an answer | None while the last good refresh is under a day old | Sources says: The last try got no answer. |
+
+More rules:
+
+- **While a source is read, its notice is hidden**, as its row in Sources does already. If the read ends with the same problem, the notice comes back, and VoiceOver announces it again only if the person asked for the refresh.
+- **"First read" lasts until a refresh misses nothing.** The marker for the first read goes earlier, at the first full save, so the record needs a field of its own. A record from before this version counts as one of a later refresh.
+- **Without a count** the text is "Some series are missing." That is so when a list failed that is not the list of one series, or when no list of series was found.
+- **A server that is late every time.** After three refreshes in a row that missed nothing but read lists out of turn, the row in Sources says: "The server answered some lists late each time, so books that it no longer has may still be shown." Library shows no notice, because everything on the server is there. A complete refresh clears it.
+- **A Taiyaku source that lost its connection in an absence** is not reported at once, also when it is not new. The message is held back as for a first read: dropped if the return reads the source, and told if that fails or the return does not read it. This goes for a pull on All and for one on the source.
 
 An automatic try without an answer leaves the last problem in `OPDSRefreshRecord` as it was, so "not complete yet" does not turn into "failed". New fields in that record must be optional. Otherwise stored records no longer decode, and the app forgets which volumes were missed.
 
@@ -144,29 +169,34 @@ New series go straight to their place in the chosen order. `scrollPosition(id:)`
 
 ## What the person sees
 
-First read, before and after the first batch:
+First read, before and after the first batch (batches come with PR 3; until then the first screen stays to the end):
 
 ```text
 Library                      (spinner)
-| Stump: 340 series found            |
 
          Reading "Stump"
-  Series appear here as they are read.
+     Stump: 340 series found
 
 Library                      (spinner)
-| Stump: 400 of 1,127 series         |
 
 All Series                  388 series
 [cover] [cover] [cover] [cover]
 ```
 
-A later refresh that the person asked for:
+A later refresh, one second after the pull, and after a tap on the spinner:
 
 ```text
 Library                      (spinner)
-| Komga: 1,800 of 2,242 series       |
-| Stump: waiting for the server      |
-
+              +----------------------+
+              | Stump: 400 of 1,127  |
+              | series, waiting for  |
+              | the server           |
+              | Since 20:14          |
+              |                      |
+              | Komga: 1,800 of      |
+              | 2,242 series         |
+              | Since 20:14          |
+              +----------------------+
 All Series                3,369 series
 [the library as it was]
 ```
@@ -209,6 +239,12 @@ Stump: reading the catalog
 | An old stored record decodes | Forgotten misses |
 | Screen reason after finish, failure, edit, deletion, background, and with two sources | A screen that stays on |
 | Sheet closed during the save; return within 60 seconds | A source added but never read |
+| A pull with a source that is slow, and one that is quick | A spinner that stays in the middle, or one that ends before a quick refresh |
+| A pull on a series' page and in the OPDS browser, and the app leaves | A spinner that stands still after the return |
+| The button's list with two sources, one done before the other, and one outside the library on screen | A source that is missing from the list, or stays in it |
+| A notice while its source is read again, and after the same problem | An old notice beside "Reading", or one that does not come back |
+| Three late refreshes in a row, then a complete one | Dropped books that nobody is told of, or a line that stays |
+| Pull on All, a Taiyaku source loses its connection in an absence, the return reads it | An alert about a source that was read |
 | Empty Library and Sources row during a first read | "Pull down to refresh" while reading |
 
 `testCrawlAsksAgainWhenAConnectionIsLost` and "A failure after the app returned is told" count tries, so they change on purpose. "A refresh that the app left behind says nothing and is done again on return" gets a new meaning, and the tests that quote the notices get the new texts.
@@ -233,7 +269,7 @@ The order follows how much each PR improves what Davey saw, with one exception: 
 
 So far the branch has its plan and, uncommitted, the first models and API calls, in files this design leaves alone. The plan names these shared places for later:
 
-- `AppRouter.swift`: `reloadFromStore`, `storeSource`, `deleteSource`, `fetchAndStoreCatalog` (it changes the Taiyaku branch, this the OPDS one), and the switches over `LibraryScope` in `refresh(scope:)` and `refreshNotices(for:)`. It adds a scope for groups, which the progress card must cover.
+- `AppRouter.swift`: `reloadFromStore`, `storeSource`, `deleteSource`, `fetchAndStoreCatalog` (it changes the Taiyaku branch, this the OPDS one), and the switches over `LibraryScope` in `refresh(scope:)` and `refreshNotices(for:)`. It adds a scope for groups, which the notices must cover. The list behind the button names every source, so it needs nothing for that.
 - `LibraryView.swift`: the scroll view. `CatalogStore.swift`: `recalculateSeriesCounts`, which every batch calls.
 
 It takes migration v20; this design needs none. Whichever lands second rebases.
@@ -250,6 +286,18 @@ It takes migration v20; this design needs none. Whichever lands second rebases.
 1. **Should later refreshes show new series early too?** No. It risks reading places, and the library is already on screen.
 2. **Should a read go on after iOS closes the app?** Not yet. It would keep thousands of answers on disk, and it has not been seen to happen. Decide after PR 3.
 3. **Should the screen go off after some time, even if the refresh still runs?** No limit. A refresh ends by itself, but a very large catalog could keep the screen on for a long time on battery.
+
+## Changed for PR 2 (2026-12-23)
+
+Davey decided that the spinner of a pull must not stand in the middle of Library while slow sources are read, and that the spinner in the corner becomes a button that lists the refreshes that take long. That list takes the place of the card in Library that this design had before.
+
+| Way to show the progress | For | Against |
+|---|---|---|
+| A popover behind the corner's spinner (chosen by Davey) | The library stays as it is; all sources fit | One tap away |
+| A card above the notices (the plan before) | Seen without a tap | Pushes the covers down at each refresh and back at its end |
+| A menu behind the spinner | Little to build | Made for commands, not for text that changes twice a second |
+
+Settled here and approved by Davey the same day: the second after which a pull's spinner closes, Taiyaku sources in the list, all sources and not only those on screen, the lines in the empty Library, and the line about a server that is late every time.
 
 ## Changed while PR 1 was built
 
@@ -268,4 +316,28 @@ It takes migration v20; this design needs none. Whichever lands second rebases.
 - **An activation whose app has left again.** If the app leaves before the refresh of an activation begins, that refresh is skipped, and the next return begins one. Otherwise it would note the time from before the absence.
 - **The time of a refresh that lasted through an absence.** The app notes its last return as the start. What was read after a long absence would otherwise be due again at once.
 - **A save that failed.** The next return does it again, without a notice, only if the app was away when the save began or left during it. Any other failure is told, because otherwise nobody would hear of a full disk, and each return would read the whole catalog again.
-- **A lost connection that is told later.** When a Taiyaku source loses its connection in an absence during its first read, there is no alert at first, because the return can read it again. The app keeps the message, and drops it when a read of the source goes well, or when the source is edited or deleted. It shows the message once, as soon as the read of the return has failed, or the return does not read the source. Otherwise a wrong address of a new source would be told nowhere. While a sheet or the reader is open, or another alert is up, it waits until that has gone, because in a sheet the person can be correcting the address. If the read of the return ends first and goes well, it takes the marker away, and there is no message to keep.
+- **A lost connection that is told later.** When a Taiyaku source loses its connection in an absence, there is no alert at first, because the return can read it again. PR 1 did this for a first read, PR 2 for every read that the person asked for by a pull, with the button in Library, or by adding or editing the source. The refresh from the source's row in Sources is the exception: the row says at once "Sync failed" and why, and no alert comes. The app keeps the message, and drops it when a read of the source goes well, or when the source is edited or deleted. It shows the message once, as soon as the read of the return has failed, or the return does not read the source. Otherwise a wrong address of a new source would be told nowhere. While a sheet or the reader is open, or another alert is up, it waits until that has gone, because in a sheet the person can be correcting the address. If a read that goes well ends before the lost one does, there is no message to keep.
+
+## Changed while PR 2 was built
+
+- **When "lists read" begins.** With the tenth list or page, because a list of series is usually found before it. Until then the line says "reading the catalog". "Reading the last lists" comes only when series were counted. In a catalog without a list of series the lists set aside go on in the count of lists.
+- **What counts as a list of series.** A list whose address says so, or whose title is "Series" or "All Series". Besides these: the "Series" group of a library, as Komga has it in OPDS 2.0; the feed of a library itself, whatever the server, as far as its links lead to series/{id} and not to a list such as series/latest (Komga's OPDS 1.2 has this shape, and so has the test catalog for that of Stump and Kavita); the first list, if the source's own address is that of a list of series; and the letters into which Calibre-Web and COPS split their list of series. A letter itself is no series. A series counts as read with the first page of its list, and one that two libraries have counts in both.
+- **"Saving" can stay unseen.** It keeps to the half second between two changes of the line, like any other text, so a short save may not show.
+- **A second pull joins the first.** The spinner closes after a second, so it is easy to pull again while the refresh runs, and a second read would only slow down a slow server. It does not join the pull of another scope, one from before an absence, whose refresh has probably lost its connection, or one from before an edit of the only source that it reads. A pull on All joins after an edit too, because the edit starts a read of its own.
+- **A tap just after the last read.** For half a second after the last read has ended, a tap on the button does nothing. A tap counts when the finger lifts, and whoever touched the spinner wanted the list, not a refresh.
+- **Notices that the table does not have.** They are below, each followed by the reason. The first is for a source that has series but was never read without a gap, or when the app cannot find out whether it has any. The second is for a gap that is no failed list, such as a malformed entry, because the app cannot say then that series are missing.
+
+| What happened | Title | Text |
+|---|---|---|
+| First read not complete, then a refresh in which nothing came | "Stump" could not be refreshed | The library shown is not complete yet. |
+| First read, part came, but no list failed | "Stump" was read only in part | The reason alone |
+| Later refresh, part came, without a count | "Stump" was refreshed only in part | The library shown may be out of date. |
+
+- **The singular.** "1 of 14 series is here."
+- **A first read that outlives an edit.** An edit drops what the app noted of the last refresh, because that can be about another server, but keeps that the source is on its first read. After a save that was cut off there are series but no such note, and then the marker of the first read tells.
+- **The count is that of the last refresh.** A series that this one could not read counts as missing, also when an earlier one had read it. The library then has more than the notice says, until a refresh misses nothing.
+- **Announcements.** VoiceOver says all new notices in one announcement, because it breaks one off when the next one comes. A notice about a source that is not on screen is said when it is shown.
+- **A refresh of all that began while the app was away.** If it is still under way at the return, the return reads the Taiyaku sources again beside it, as for one from before the absence, once the minute is over. Its connections were probably lost too, and that would otherwise be told only at a later return. The price is that some of them can be read once more than needed.
+- **A failure is told once.** When a person joins a refresh that runs by itself, or two refreshes lose the same source in one absence, or two pulls read it at the same time, the same failure would come up twice. A failure is left out if the same message about the source was told since that read began. A refresh of all then tells the failure of another source, if there is one. A lost connection is left out if the source has failed for another reason since then, or any failure of it was told.
+- **A failure is told only while it can be true.** The slowest source can keep a refresh of all going for minutes, and by then the person can have corrected the password of a source that refused it. So a failure is left out if, since its read began, a read of the source was saved, or the source was edited or deleted. This goes for a refresh of one source as well, and for what the row in Sources says. A refresh of all then tells the failure of another source, if there is one.
+- **An alert that is up keeps its text.** iOS does not take over a new text or title into an alert on the screen, and closing the alert would clear a message that nobody has read. So a failure of a Taiyaku source never changes an open alert. Whether its connection was lost or not, it waits as described under "A lost connection that is told later", and comes in the next alert. Several that wait share that alert, each source with its last failure. A failure also waits while a sheet or the reader is open, and one that comes while the app is away waits until the return has chosen what it reads, and for that read. Every return makes that choice at once, also when there is nothing to read. If another part of the app writes its message over an open alert, that message is still lost, as before this PR. The failure that was on the screen does not come again.

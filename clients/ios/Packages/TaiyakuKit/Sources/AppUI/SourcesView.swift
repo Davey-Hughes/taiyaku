@@ -28,49 +28,63 @@ enum SourceResult: Equatable {
         case .message(let message):
             return message
         case .synced(let date):
-            let style = Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone)
-            let time = date.formatted(style.hour().minute())
-            guard !calendar.isDate(date, inSameDayAs: now) else { return "Synced at \(time)" }
-            return "Synced on \(date.formatted(style.day().month())) at \(time)"
+            let (time, day) = date.timeAndDay(now: now, calendar: calendar, locale: locale)
+            return if let day { "Synced on \(day) at \(time)" } else { "Synced at \(time)" }
         }
+    }
+}
+
+extension Date {
+    /// The time as its reader writes it, and the day unless that is today.
+    func timeAndDay(now: Date, calendar: Calendar, locale: Locale) -> (time: String, day: String?) {
+        let style = Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone)
+        return (
+            formatted(style.hour().minute()),
+            calendar.isDate(self, inSameDayAs: now) ? nil : formatted(style.day().month())
+        )
     }
 }
 
 /// What the row of a source says about its catalog and its connection.
 enum SourceRowState: Equatable {
-    case beingRead(name: String)
+    /// `SourceReadProgressLine` says how far the read is.
+    case beingRead
     case connectionTested(name: String)
-    /// `result` is what came of the last refresh or connection test, `problem` what was wrong with the last refresh.
-    case idle(result: String?, problem: String?)
+    /// `result` is what came of the last refresh or connection test, `problem` what was wrong with the last refresh, and
+    /// `remark` what else to know of it.
+    case idle(result: String?, problem: String?, remark: String?)
 
-    init(source: Source, isBeingRead: Bool, isTested: Bool, result: String?, problem: SourceRefreshNotice?) {
+    init(
+        source: Source, isBeingRead: Bool, isTested: Bool, result: String?, problem: SourceRefreshNotice?,
+        remark: String?
+    ) {
         if isBeingRead {
-            self = .beingRead(name: source.name)
+            self = .beingRead
         } else if isTested {
             self = .connectionTested(name: source.name)
         } else {
-            self = .idle(result: result, problem: problem.map { "\($0.title). \($0.message)" })
+            self = .idle(result: result, problem: problem.map { "\($0.title). \($0.message)" }, remark: remark)
         }
     }
 
-    /// The line under the address.
+    /// The line under the address, unless the source is being read.
     var text: String? {
-        switch self {
-        case .beingRead(let name): "\(name): reading the catalog"
-        case .connectionTested: nil
-        case .idle(let result, _): result
-        }
+        if case .idle(let result, _, _) = self { result } else { nil }
     }
 
     var problem: String? {
-        if case .idle(_, let problem) = self { problem } else { nil }
+        if case .idle(_, let problem, _) = self { problem } else { nil }
+    }
+
+    var remark: String? {
+        if case .idle(_, _, let remark) = self { remark } else { nil }
     }
 
     var showsSpinner: Bool {
         if case .idle = self { false } else { true }
     }
 
-    /// What VoiceOver says for the spinner. It is `nil` when `text` says it already.
+    /// What VoiceOver says for the spinner. It is `nil` when a line says it already.
     var spinnerLabel: String? {
         if case .connectionTested(let name) = self { "Testing the connection to \(name)" } else { nil }
     }
@@ -319,7 +333,8 @@ public struct SourcesView: View {
             isTested: testedSourceID == source.id,
             result: environment.sourceResults[source.id]?
                 .text(now: .now, calendar: .autoupdatingCurrent, locale: .autoupdatingCurrent),
-            problem: environment.refreshProblem(of: source)
+            problem: environment.refreshProblem(of: source),
+            remark: environment.opdsRefreshRecords[source.id]?.remark
         )
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
@@ -362,7 +377,7 @@ public struct SourcesView: View {
                         .accessibilityHidden(state.spinnerLabel == nil)
                 } else if source.kind != .local {
                     Button {
-                        Task { await refresh(source) }
+                        Task { await environment.refreshForRow(of: source) }
                     } label: {
                         Image(systemName: "arrow.clockwise")
                             .font(.subheadline)
@@ -372,8 +387,18 @@ public struct SourcesView: View {
                 }
             }
 
-            if let text = state.text {
+            if let progress = environment.readProgress(of: source) {
+                SourceReadProgressLine(progress: progress, sourceName: source.name)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if let text = state.text {
                 Text(text)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if let remark = state.remark {
+                Text(remark)
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -422,7 +447,7 @@ public struct SourcesView: View {
         .contextMenu {
             if source.kind != .local {
                 Button {
-                    Task { await refresh(source) }
+                    Task { await environment.refreshForRow(of: source) }
                 } label: {
                     Label("Refresh Catalog", systemImage: "arrow.clockwise")
                 }
@@ -471,19 +496,6 @@ public struct SourcesView: View {
     }
 
     // MARK: - Actions
-
-    private func refresh(_ source: Source) async {
-        do {
-            try await environment.refreshSource(source)
-            let result = environment.refreshProblem(of: source) == nil ? SourceResult.synced(.now) : nil
-            environment.noteResult(result, of: source)
-        } catch {
-            guard !AppEnvironment.isCancellationError(error) else { return }
-            // The row already says what went wrong with an OPDS source.
-            let result = source.kind == .opds ? nil : SourceResult.message("Sync failed: \(error.localizedDescription)")
-            environment.noteResult(result, of: source)
-        }
-    }
 
     private func testConnection(for source: Source) async {
         guard let baseURL = source.baseURL else { return }

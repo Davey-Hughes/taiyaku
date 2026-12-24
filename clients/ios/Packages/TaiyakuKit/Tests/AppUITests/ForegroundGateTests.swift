@@ -146,13 +146,16 @@ struct ForegroundGateTests {
         #expect(waiter.wasCancelled)
     }
 
-    @Test("Who waits for work goes on when the app leaves, and the work does so too", arguments: [false, true])
-    func departureDuringWork(isCancelled: Bool) async throws {
+    @Test(
+        "Who waits for work goes on when the app leaves, and the work does so too",
+        arguments: [false, true], [nil, .seconds(60)] as [Duration?]
+    )
+    func departureDuringWork(isCancelled: Bool, limit: Duration?) async throws {
         let gate = ForegroundGate()
         let work = Work()
         var hasGoneOn = false
         let wait = Task {
-            await gate.waitUntilDeparture(orEndOf: work.task)
+            await gate.waitUntilDeparture(orEndOf: work.task, atMost: limit)
             hasGoneOn = true
         }
         await settle()
@@ -184,6 +187,54 @@ struct ForegroundGateTests {
         try await eventually("The wait does not end with the work") { hasGoneOn }
         // Nobody is left to wake a second time.
         gate.close()
+    }
+
+    @Test(
+        "Who waits for work goes on at the limit, and the work does so too",
+        arguments: [false, true], [.zero, .milliseconds(20)] as [Duration]
+    )
+    func limit(isCancelled: Bool, limit: Duration) async throws {
+        let gate = ForegroundGate()
+        let work = Work()
+        var hasGoneOn = false
+        let wait = Task {
+            await gate.waitUntilDeparture(orEndOf: work.task, atMost: limit)
+            hasGoneOn = true
+        }
+        if isCancelled { wait.cancel() }
+        try await eventually("The wait does not end at its limit") { hasGoneOn }
+        #expect(!work.hasEnded)
+        #expect(!work.task.isCancelled)
+        // Nobody is left to wake a second time.
+        gate.close()
+        work.end()
+        try await eventually("The work does not end") { work.hasEnded }
+        await settle()
+    }
+
+    @Test("Who goes on before the limit leaves nothing behind that waits for it", arguments: [false, true])
+    func endBeforeTheLimit(appLeaves: Bool) async throws {
+        let work = Work()
+        var hasGoneOn = false
+        weak var remaining: ForegroundGate?
+        do {
+            let gate = ForegroundGate()
+            remaining = gate
+            Task {
+                await gate.waitUntilDeparture(orEndOf: work.task, atMost: .seconds(60))
+                hasGoneOn = true
+            }
+            await settle()
+            #expect(!hasGoneOn)
+            if appLeaves {
+                gate.close()
+                try await eventually("The wait does not end when the app leaves") { hasGoneOn }
+            }
+        }
+        work.end()
+        try await eventually("The wait does not end with the work") { hasGoneOn }
+        // What still waits for the limit would keep the gate.
+        try await eventually("Something waits for the limit") { remaining == nil }
     }
 
     @Test("Who would wait for work while the app is away does not wait")

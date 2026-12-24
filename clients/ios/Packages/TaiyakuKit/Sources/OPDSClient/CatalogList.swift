@@ -32,6 +32,12 @@ enum CatalogList {
     /// Below one of these the last part of an address can be the name of a series or work.
     private static let listsOfSeries: Set<String> = ["series", "works"]
 
+    /// What stands at series/{name} and is a list of several series, besides the `selections`.
+    private static let listsBelowSeries: Set<String> = [
+        "all", "browse", "latest", "letter", "on-deck", "recent", "recently-added", "recently-updated", "search",
+        "updated",
+    ]
+
     /// Reads the address, because servers translate the titles.
     init?(at address: URL) {
         let parts = Self.parts(of: address)
@@ -62,6 +68,13 @@ enum CatalogList {
         // Calibre-Web and COPS split a long list at series/letter/{letter}.
         if parts.dropLast().last == "letter" { parts.removeLast(2) }
         return listsOfSeries.contains(parts.last ?? "") || CatalogList(at: address) == .allSeries
+    }
+
+    /// Whether this is the address of one series, as Komga has it at series/{id}. A list such as series/latest is none.
+    static func isOneSeries(at address: URL) -> Bool {
+        let parts = parts(of: address).suffix(2).map { $0.lowercased() }
+        return parts.count == 2 && parts[0] == "series" && !selections.contains(parts[1])
+            && !listsBelowSeries.contains(parts[1])
     }
 
     /// Whether this is the list of the books of one library, as Stump has it at libraries/{id}/books.

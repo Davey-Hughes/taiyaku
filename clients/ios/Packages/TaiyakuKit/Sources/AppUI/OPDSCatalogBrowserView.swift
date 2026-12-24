@@ -525,7 +525,7 @@ public struct OPDSCatalogBrowserView: View {
                 activeRefreshID = refreshID
                 task = newTask
             }
-            await task.value
+            await environment.waitForPull(task)
         }
     }
 

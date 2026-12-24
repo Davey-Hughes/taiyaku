@@ -427,7 +427,8 @@ public enum LibraryEmptyState: Equatable, Sendable {
         }
     }
 
-    public var message: String {
+    /// It is `nil` while sources are being read, because their lines stand in its place.
+    public var message: String? {
         switch self {
         case .searchNoMatches(let query):
             return "No items match “\(query)”."
@@ -447,10 +448,8 @@ public enum LibraryEmptyState: Equatable, Sendable {
                 return "This library has no readable items yet. Pull down to refresh."
             }
             return "This library has no readable items yet."
-        case .readingSources(let names):
-            return names.count == 1
-                ? "Its series appear here once the whole catalog is read."
-                : "Their series appear here once each catalog is read."
+        case .readingSources:
+            return nil
         }
     }
 }
@@ -782,6 +781,9 @@ public struct LibraryView: View {
     @State private var selectedLocalSeriesIDs: Set<String> = []
     @State private var pendingLocalDeleteConfirmation: LocalImportDeleteConfirmation?
     @State private var localDeleteAlertModalID: UUID?
+    /// Whether the list of the refresh button is open.
+    @State private var isReadListOpen = false
+    @State private var readListModalID: UUID?
 
     private let gridColumns = [
         GridItem(.adaptive(minimum: 122, maximum: 172), spacing: 14, alignment: .top),
@@ -922,20 +924,7 @@ public struct LibraryView: View {
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        Task {
-                            await environment.refreshCurrentScope()
-                        }
-                    } label: {
-                        if environment.isRefreshing {
-                            ProgressView()
-                                .controlSize(.small)
-                        } else {
-                            Image(systemName: "arrow.clockwise")
-                        }
-                    }
-                    .disabled(environment.isRefreshing || !canRefreshCurrentScope)
-                    .accessibilityLabel("Refresh Library")
+                    LibraryRefreshButton(canRefreshScope: canRefreshCurrentScope, isListOpen: $isReadListOpen)
                 }
             }
         }
@@ -981,6 +970,13 @@ public struct LibraryView: View {
             activeModalID: $localDeleteAlertModalID,
             environment: environment
         )
+        // Here and not on the button. No alert is shown while a modal is registered, so one that a button leaves behind
+        // as it goes from the toolbar would keep back every later alert.
+        .coordinatedChildModal(
+            isPresented: $isReadListOpen,
+            activeModalID: $readListModalID,
+            environment: environment
+        )
         .coordinatedChildSheet(
             item: $bookPickerRequest,
             activeModalID: $activeBookModalID,
@@ -1006,6 +1002,10 @@ public struct LibraryView: View {
         }
         .onChange(of: activeScope) { _, _ in
             exitLocalSelectionMode()
+        }
+        .onChange(of: isViewingLocalScope) { _, isLocal in
+            // Local Imports has no refresh button, so nothing else would close its list.
+            if isLocal { isReadListOpen = false }
         }
         .onChange(of: request.query) { _, newQuery in
             if !newQuery.isEmpty {
@@ -1194,9 +1194,12 @@ public struct LibraryView: View {
         .refreshable {
             await environment.refreshCurrentScopeForPull()
         }
-        .onChange(of: environment.refreshNotices(for: activeScope)) { previous, current in
-            if let notice = current.first(where: { !previous.contains($0) }) {
-                AccessibilityNotification.Announcement("\(notice.title). \(notice.message)").post()
+        .onChange(of: environment.refreshNotices(for: activeScope)) { _, current in
+            let notices = environment.takeNoticesToAnnounce(of: current)
+            if !notices.isEmpty {
+                // One for all, because VoiceOver breaks off an announcement when the next one comes.
+                let text = notices.map { "\($0.title). \($0.message)" }.joined(separator: " ")
+                AccessibilityNotification.Announcement(text).post()
             }
         }
     }
@@ -1746,11 +1749,22 @@ public struct LibraryView: View {
 
     private func emptyView(_ state: LibraryEmptyState) -> some View {
         // Asked here and not for the snapshot, so that a library with series is not drawn again for each read.
-        let state = state.whileReading(environment.sourcesBeingRead(in: activeScope).map(\.name))
+        let sourcesBeingRead = environment.sourcesBeingRead(in: activeScope)
+        let state = state.whileReading(sourcesBeingRead.map(\.name))
         return ContentUnavailableView {
             Label(state.title, systemImage: state.systemImage)
         } description: {
-            Text(state.message)
+            if let message = state.message {
+                Text(message)
+            } else {
+                VStack(spacing: 4) {
+                    ForEach(sourcesBeingRead) { source in
+                        if let progress = environment.readProgress(of: source) {
+                            SourceReadProgressLine(progress: progress, sourceName: source.name)
+                        }
+                    }
+                }
+            }
         } actions: {
             switch state {
             case .searchNoMatches, .searchUnavailable:
