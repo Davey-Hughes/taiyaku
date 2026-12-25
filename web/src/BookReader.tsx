@@ -3080,14 +3080,14 @@ export function BookReader({
     })
   }, [place])
 
-  // A selection is a run of the edition it was made in, so while its bar is up
-  // both go, however the edition read changes: the page keeps its text nodes
-  // over the new words, and the browser its selection of them. The browser's is
+  // A selection is a run of the edition it was made in, so it goes, and its bar
+  // with it, however the edition read changes: the page keeps its text nodes
+  // over the new words, and the browser its selection of them. A scroll drops
+  // the bar alone, so the browser's goes whether or not the bar is up. It is
   // left alone where it no longer starts in the text: clearing it as the search
   // box has the focus stops WebKit typing there.
   // biome-ignore lint/correctness/useExhaustiveDependencies: the edition read is the trigger, not a read; a selection made in it changes nothing here.
   useLayoutEffect(() => {
-    if (!selected) return
     const selection = window.getSelection()
     if (
       selection?.rangeCount &&
