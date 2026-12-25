@@ -1169,14 +1169,23 @@ function WorkCurationBody({ slug }: { slug: string | undefined }) {
     )
     const pickedSha = chapterPickedSha(ch)
 
-    const selectableTargets = data.target_volumes.filter(
-      (t) => !(ch.placement?.kind === 'hand' && t.slug === data.slug),
-    )
+    const selectable = (t: TargetVolume) =>
+      !(ch.placement?.kind === 'hand' && t.slug === data.slug)
+    // `target_volumes` is every single-volume work in the library, and the
+    // query, the open listbox and its active option are the page's, so a key
+    // typed in one row's picker draws every row. Only the row whose picker is
+    // open reads the lists; the others ask whether there is a target at all,
+    // which stops at the first.
+    const placing = placingKey === chapterKey
+    const canPlace = data.target_volumes.some(selectable)
+    const selectableTargets = placing
+      ? data.target_volumes.filter(selectable)
+      : []
     const selectedTarget = selectableTargets.find((t) => t.slug === targetSlug)
     // Show all targets when reopening on a committed selection so the em dash
     // or middle dot in the display label does not filter out every option.
     const filteredTargets =
-      selectedTarget !== undefined
+      !placing || selectedTarget !== undefined
         ? selectableTargets
         : filterTargetVolumes(selectableTargets, targetQuery)
     const sameSeriesTargets = filteredTargets.filter((t) => t.same_series)
@@ -1448,12 +1457,12 @@ function WorkCurationBody({ slug }: { slug: string | undefined }) {
                   : 'Undo'}
               </HeldButton>
             )}
-            {selectableTargets.length > 0 && (
+            {canPlace && (
               <HeldButton
                 type="button"
                 name="put-in-volume"
                 data-chapter={chapterKey}
-                held={busyDrawn || placingKey === chapterKey}
+                held={busyDrawn || placing}
                 onClick={openPlacementPicker}
               >
                 Put in a volume…
@@ -1471,7 +1480,7 @@ function WorkCurationBody({ slug }: { slug: string | undefined }) {
             `button[data-split-key="${CSS.escape(splitKey)}"]`,
           )}
 
-        {placingKey === chapterKey && (
+        {placing && (
           <div
             className="placement-picker"
             role="group"

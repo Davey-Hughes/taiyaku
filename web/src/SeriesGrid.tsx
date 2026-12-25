@@ -1,4 +1,4 @@
-import { useId, useRef } from 'react'
+import { memo, useId, useRef } from 'react'
 import { Link } from 'react-router'
 import { coverSizeOf, useBrowsePrefs } from './browseModule'
 import { editionCount, seriesCaption } from './browseTerminology'
@@ -10,6 +10,7 @@ import {
   firstScreenCovers,
   type Narrow,
   narrowedTo,
+  type SeriesCard,
   type Tile,
 } from './library'
 import { useReseat } from './reseat'
@@ -150,39 +151,19 @@ function TileList({
           )
         }
         const s = t.series
-        const content = (
-          <>
-            <span className="cover-box cover-stack">
-              <Cover
-                src={s.cover}
-                title={s.title}
-                author={s.author}
-                eager={eager}
-              />
-              {s.aligned > 0 ? (
-                <span className="aligned">⇄ {s.aligned}</span>
-              ) : (
-                s.editions > s.works && (
-                  <SeveralEditions title="has works in several editions" />
-                )
-              )}
-            </span>
-            <span className="title">{s.title}</span>
-            <span className="meta">
-              {seriesCaption(s.works, s.finished ?? 0, readingProgress)}
-            </span>
-          </>
-        )
         return (
           <li key={`series:${s.id}`}>
             <div className="tile-body">
-              {selection?.on ? (
-                <span className="cover-static">{content}</span>
-              ) : (
-                <Link to={narrowedTo(`/series/${s.id}`, narrow)}>
-                  {content}
-                </Link>
-              )}
+              <SeriesFace
+                s={s}
+                eager={eager}
+                to={
+                  selection?.on
+                    ? undefined
+                    : narrowedTo(`/series/${s.id}`, narrow)
+                }
+                readingProgress={readingProgress}
+              />
               {selection && (
                 <CoverToggle
                   selection={selection}
@@ -199,3 +180,48 @@ function TileList({
     </ul>
   )
 }
+
+/**
+ * A series tile's stack of covers, title and count, in a link to its page
+ * or, with no `to`, in a box that offers none. Memoised as `VolumeTile.tsx`'s
+ * `TileFace` is, and for its reason: the list is drawn again at every cover
+ * ticked and every panel opened, and nothing here changes then. `to` is the
+ * address, not the narrowing, which is a new object at each drawing of the
+ * page.
+ */
+const SeriesFace = memo(function SeriesFace({
+  s,
+  eager,
+  to,
+  readingProgress,
+}: {
+  s: SeriesCard
+  eager: boolean
+  /** The series page's address; none while Select mode is on. */
+  to: string | undefined
+  readingProgress: boolean
+}) {
+  const content = (
+    <>
+      <span className="cover-box cover-stack">
+        <Cover src={s.cover} title={s.title} author={s.author} eager={eager} />
+        {s.aligned > 0 ? (
+          <span className="aligned">⇄ {s.aligned}</span>
+        ) : (
+          s.editions > s.works && (
+            <SeveralEditions title="has works in several editions" />
+          )
+        )}
+      </span>
+      <span className="title">{s.title}</span>
+      <span className="meta">
+        {seriesCaption(s.works, s.finished ?? 0, readingProgress)}
+      </span>
+    </>
+  )
+  return to === undefined ? (
+    <span className="cover-static">{content}</span>
+  ) : (
+    <Link to={to}>{content}</Link>
+  )
+})

@@ -3,6 +3,7 @@
  * panel it opens (O283). A file of its own so that every grid that draws a
  * volume draws this one tile and its one panel.
  */
+import { memo } from 'react'
 import { useBrowsePrefs } from './browseModule'
 import { Cover } from './Cover'
 import type { CoverKey, CoverList } from './coverSelection'
@@ -93,6 +94,81 @@ export function SeveralEditions({
 }
 
 /**
+ * A tile's cover, title and caption, in a link to the reader or, with its
+ * files gone or Select mode on, in a box that offers none. Memoised, and
+ * handed none of the panel's or the selection's state but what changes it:
+ * both are new objects at each drawing of the page, and a cover ticked or a
+ * tile pointed at draws the page again, so every tile is drawn with it. The
+ * tile's own box, marks and toggle are cheap to draw; the cover and the
+ * reader link are not, and neither changes then.
+ */
+const TileFace = memo(function TileFace({
+  w,
+  shown,
+  eager,
+  meta,
+  selectOn,
+  selecting,
+}: {
+  w: WorkCard
+  shown: EditionCard | undefined
+  eager: boolean
+  meta: string | undefined
+  /** Select mode as the page draws it, entered or entering: no link. */
+  selectOn: boolean
+  selecting: boolean
+}) {
+  const { panel } = useBrowsePrefs()
+  const warning = (
+    <span className="unreadable">files missing — cannot be opened</span>
+  )
+  const lost = unreadable(w)
+  const cover = (
+    <VolumeCover
+      w={w}
+      shown={shown}
+      eager={eager}
+      counted={meta === undefined}
+    />
+  )
+  const caption = (
+    <>
+      <span className="title">{w.title}</span>
+      {meta !== undefined &&
+        (lost ? (
+          <span className="tile-count">
+            <span className="meta">{meta}</span> {warning}
+          </span>
+        ) : (
+          <span className="meta">{meta}</span>
+        ))}
+      {lost && meta === undefined && <> {warning}</>}
+    </>
+  )
+  return lost || selectOn ? (
+    // **O62 — the link is the treatment, not a badge.** This is the
+    // grid, the *default* layout (`browseModule.defaults.layout` is
+    // `'grid'`), so the guard `Series.tsx`'s `Table` carries has to be
+    // applied here too. Same rule as its cell: a work whose members are
+    // gone must not offer a link that fails at the first page, and the
+    // volume keeps its name — withholding that too would read as a
+    // library that has lost the work rather than one that cannot open it.
+    <span
+      className={lost ? 'tile-unreadable' : 'cover-static'}
+      tabIndex={!selecting && panel === 'on-select' ? -1 : undefined}
+    >
+      {cover}
+      {caption}
+    </span>
+  ) : (
+    <VolumeReaderLink work={w}>
+      {cover}
+      {caption}
+    </VolumeReaderLink>
+  )
+})
+
+/**
  * One volume's tile: its cover and title, in a link to the reader or, with
  * its files gone, in a box that offers none; its `i` or corner ↓; and its
  * panel while `state` has it open.
@@ -121,32 +197,6 @@ export function VolumeTile({
   const { panel } = useBrowsePrefs()
   const selecting = selection?.active === true
   const mayDownload = useGate()?.who.can_download === true
-  const warning = (
-    <span className="unreadable">files missing — cannot be opened</span>
-  )
-  const lost = unreadable(w)
-  const cover = (
-    <VolumeCover
-      w={w}
-      shown={shown}
-      eager={eager}
-      counted={meta === undefined}
-    />
-  )
-  const caption = (
-    <>
-      <span className="title">{w.title}</span>
-      {meta !== undefined &&
-        (lost ? (
-          <span className="tile-count">
-            <span className="meta">{meta}</span> {warning}
-          </span>
-        ) : (
-          <span className="meta">{meta}</span>
-        ))}
-      {lost && meta === undefined && <> {warning}</>}
-    </>
-  )
   // One download per tile (O283): at the foot of the open panel
   // where the tile has `i`, and otherwise on the cover's corner
   // in `i`'s place, so a reader with the panel off keeps one.
@@ -206,27 +256,14 @@ export function VolumeTile({
           by. The open panel stays out of it, under the tile's
           laid box and above every cover. */}
       <div className="tile-body">
-        {lost || selection?.on ? (
-          // **O62 — the link is the treatment, not a badge.** This is the
-          // grid, the *default* layout (`browseModule.defaults.layout` is
-          // `'grid'`), so the guard `Series.tsx`'s `Table` carries has to be
-          // applied here too. Same rule as its cell: a work whose members are
-          // gone must not offer a link that fails at the first page, and the
-          // volume keeps its name — withholding that too would read as a
-          // library that has lost the work rather than one that cannot open it.
-          <span
-            className={lost ? 'tile-unreadable' : 'cover-static'}
-            tabIndex={!selecting && panel === 'on-select' ? -1 : undefined}
-          >
-            {cover}
-            {caption}
-          </span>
-        ) : (
-          <VolumeReaderLink work={w}>
-            {cover}
-            {caption}
-          </VolumeReaderLink>
-        )}
+        <TileFace
+          w={w}
+          shown={shown}
+          eager={eager}
+          meta={meta}
+          selectOn={selection?.on === true}
+          selecting={selecting}
+        />
         {!selecting && panel !== 'button' && download}
         {!selecting && panel === 'button' && (
           <button
