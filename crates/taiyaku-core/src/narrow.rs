@@ -7,6 +7,8 @@
 //! or a member crosses between the two through here. See spec §3.8 of
 //! `docs/superpowers/specs/2026-11-02-overlapping-libraries-design.md`.
 
+use std::sync::OnceLock;
+
 use crate::{Direction, Edition, Half, Slot};
 
 /// An edition as an account that sees only some of its members sees it (spec §3.8).
@@ -20,6 +22,18 @@ pub struct Narrowed {
     pages: Vec<u32>,
     /// The full index of each narrowed member.
     members: Vec<usize>,
+    /// The slot tables of each reading direction, right-to-left first, built
+    /// by the first translation that reads them. A view translates every slot
+    /// it sends, and a table built per slot is the edition's length squared.
+    /// Not built in `new`, which is not told the direction.
+    tables: [OnceLock<Tables>; 2],
+}
+
+/// The slot tables one reading direction translates through.
+#[derive(Debug)]
+struct Tables {
+    narrowed: Vec<Slot>,
+    full: Vec<Slot>,
 }
 
 /// Where a full slot lands in a narrowed edition.
@@ -76,6 +90,18 @@ impl Narrowed {
             full: edition.clone(),
             pages,
             members,
+            tables: [OnceLock::new(), OnceLock::new()],
+        })
+    }
+
+    fn tables(&self, reading: Direction) -> &Tables {
+        let held = match reading {
+            Direction::RightToLeft => &self.tables[0],
+            Direction::LeftToRight => &self.tables[1],
+        };
+        held.get_or_init(|| Tables {
+            narrowed: self.edition.slots(reading),
+            full: self.full.slots(reading),
         })
     }
 
@@ -107,23 +133,25 @@ impl Narrowed {
     /// Narrowed slot to full, through the slot's page and half; `None` past the end.
     #[must_use]
     pub fn slot_to_full(&self, slot: u32, reading: Direction) -> Option<u32> {
-        let at = *self.edition.slots(reading).get(slot as usize)?;
+        let tables = self.tables(reading);
+        let at = *tables.narrowed.get(slot as usize)?;
         let page = self.page_to_full(at.page)?;
-        slot_index(&self.full.slots(reading), page, at.half)
+        slot_index(&tables.full, page, at.half)
     }
 
     /// Full slot to narrowed.
     #[must_use]
     pub fn slot_from_full(&self, slot: u32, reading: Direction) -> FromFull {
-        let Some(&at) = self.full.slots(reading).get(slot as usize) else {
+        let tables = self.tables(reading);
+        let Some(&at) = tables.full.get(slot as usize) else {
             return FromFull::Outside;
         };
-        let slots = self.edition.slots(reading);
+        let slots = &tables.narrowed;
         if let Some(page) = self.page_from_full(at.page) {
             // A visible page keeps its spread flag, so its half is in the
             // narrowed slots as well. A miss is that invariant broken, which
             // would otherwise come back quietly as a hidden page.
-            let index = slot_index(&slots, page, at.half);
+            let index = slot_index(slots, page, at.half);
             debug_assert!(
                 index.is_some(),
                 "full slot {slot} is on narrowed page {page}, but its half is not a narrowed slot"
@@ -136,7 +164,7 @@ impl Narrowed {
         let fallback = before
             .checked_sub(1)
             .and_then(|page| u32::try_from(page).ok())
-            .and_then(|page| first_slot(&slots, |s| s.page == page))
+            .and_then(|page| first_slot(slots, |s| s.page == page))
             .unwrap_or(0);
         FromFull::Hidden { fallback }
     }

@@ -27,6 +27,11 @@ pub struct PageHash(pub [u64; 4]);
 /// Fraction of bits two hashes agree on, in `0.0..=1.0`.
 #[must_use]
 pub fn similarity(a: PageHash, b: PageHash) -> f32 {
+    agreement(differing(a, b))
+}
+
+/// How many bits two hashes differ in, 0 to 256.
+fn differing(a: PageHash, b: PageHash) -> u16 {
     let differing: u32 =
         a.0.iter()
             .zip(b.0.iter())
@@ -36,8 +41,13 @@ pub fn similarity(a: PageHash, b: PageHash) -> f32 {
     // fixed 4-element PageHash array, so differing is at most 256 — clamped
     // here so the u16 narrowing below is checked rather than merely true, and
     // f32::from(u16) is then exact for every value that type can hold.
-    let differing = f32::from(differing.min(256) as u16);
-    1.0 - differing / 256.0
+    differing.min(256) as u16
+}
+
+/// The similarity of two hashes that differ in `differing` bits: one of 257
+/// values, each exact in an `f32`, falling as the count rises.
+fn agreement(differing: u16) -> f32 {
+    1.0 - f32::from(differing) / 256.0
 }
 
 /// Cost of leaving a page unpaired.
@@ -111,14 +121,17 @@ pub fn calibrate(a: &[PageHash], b: &[PageHash]) -> Option<Calibration> {
     if a.is_empty() || b.is_empty() {
         return None;
     }
-    let mut all: Vec<f32> = Vec::with_capacity(a.len() * b.len());
+    // The matrix by how many cells differ in each number of bits, which is
+    // all its median needs: see `median_of_cells`.
+    let mut cells = [0usize; 257];
     let mut best: Vec<f32> = Vec::with_capacity(a.len());
     let mut margins: Vec<f32> = Vec::with_capacity(a.len());
     for pa in a {
         let (mut row_best, mut row_second) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
         for pb in b {
-            let s = similarity(*pa, *pb);
-            all.push(s);
+            let bits = differing(*pa, *pb);
+            cells[usize::from(bits)] += 1;
+            let s = agreement(bits);
             // Both comparisons are strict, and both survive mutation to `>=`
             // for good: the two spellings cannot be told apart, so they stay
             // in `missed.txt` on every run and need no test written for them.
@@ -149,7 +162,7 @@ pub fn calibrate(a: &[PageHash], b: &[PageHash]) -> Option<Calibration> {
             row_best
         });
     }
-    let noise = median(&mut all);
+    let noise = median_of_cells(&cells);
     let signal = median(&mut best);
     Some(Calibration {
         noise,
@@ -178,6 +191,25 @@ fn median(values: &mut [f32]) -> f32 {
     percentile(values, 0.5)
 }
 
+/// What `median` gives over every cell of a similarity matrix, from
+/// `cells[d]`, the number of cells whose hashes differ in `d` bits. A cell is
+/// `agreement(d)`, so the sorted matrix is those values from `d` of 256 down
+/// to 0, each as often as counted, and walking the counts reaches the cell
+/// `rank` names. Holding and sorting the cells themselves is a million
+/// `f32`s for two editions of a thousand slots.
+fn median_of_cells(cells: &[usize; 257]) -> f32 {
+    let at = rank(cells.iter().sum(), 0.5);
+    let mut passed = 0;
+    for bits in (1..=256u16).rev() {
+        passed += cells[usize::from(bits)];
+        if passed > at {
+            return agreement(bits);
+        }
+    }
+    // `at` is short of the total, so it names an identical pair.
+    agreement(0)
+}
+
 /// The value standing `fraction` of the way through `values`, once sorted.
 ///
 /// The `- 1.0` is what makes `fraction` 1.0 select the last element rather than
@@ -187,15 +219,19 @@ fn median(values: &mut [f32]) -> f32 {
 /// bound is load bearing rather than merely true — out of range indexes past
 /// the end instead of clamping — so it is asserted rather than trusted.
 fn percentile(values: &mut [f32], fraction: f32) -> f32 {
-    debug_assert!((0.0..=1.0).contains(&fraction));
     values.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "fraction is bounded to 0.0..=1.0 by every caller, asserted just above; and \
-                  values is non-empty on every call in this module — calibrate returns None \
-                  before percentile is reached when a or b is empty, and every direct call in \
-                  this file's tests passes a non-empty slice — so len is at least 1 and \
+    values[rank(values.len(), fraction)]
+}
+
+/// The index `percentile` reads among `len` sorted values. Apart from it so
+/// `median_of_cells` picks the same cell without sorting any.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "fraction is bounded to 0.0..=1.0 by every caller, asserted in the body; and \
+                  len counts a non-empty slice on every call in this module — calibrate returns \
+                  None before percentile is reached when a or b is empty, and every direct call \
+                  in this file's tests passes a non-empty slice — so len is at least 1 and \
                   (len - 1) * fraction lies in 0.0..=(len - 1): never negative, never past the \
                   last index. Tried clamping the operand with .clamp(0.0, ...) before the cast, \
                   matching the pattern that works for integer-to-integer narrowing elsewhere in \
@@ -206,12 +242,12 @@ fn percentile(values: &mut [f32], fraction: f32) -> f32 {
                   and percentile returns f32, not Result, so there is no error to propagate and \
                   none would be reachable — the caller-side bound is real but this function has no \
                   way to hand a violation back."
-    )]
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "f32 represents every integer below 2^24 exactly. values.len() is a slot \
+)]
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "f32 represents every integer below 2^24 exactly. len is a slot \
                   count bounded by what a physical book can contain, far below the 16.7 \
-                  million where precision loss begins. Tried narrowing values.len() to u16 first \
+                  million where precision loss begins. Tried narrowing len to u16 first \
                   (the route that closed differing's cast_precision_loss above in similarity()) \
                   and rejected it: that route only holds where the code itself proves a tight \
                   bound — differing is a sum of count_ones() results with a provable ceiling of \
@@ -222,13 +258,14 @@ fn percentile(values: &mut [f32], fraction: f32) -> f32 {
                   invented one clippy cannot itself verify — confirmed separately that \
                   cast_precision_loss carries no clamp-based range analysis at all, so a .min() \
                   before this cast changes nothing regardless of the bound chosen. A third \
-                  route was tried too: values.len() is usize, and std has no From<usize> \
+                  route was tried too: len is usize, and std has no From<usize> \
                   for f32 (or f64) — usize's width is platform-dependent, unlike \
                   u32/u16/u8, which do have infallible From impls into these float types. \
                   So this stays a cast, not a conversion."
-    )]
-    let at = ((values.len() as f32 - 1.0) * fraction).round() as usize;
-    values[at]
+)]
+fn rank(len: usize, fraction: f32) -> usize {
+    debug_assert!((0.0..=1.0).contains(&fraction));
+    ((len as f32 - 1.0) * fraction).round() as usize
 }
 
 /// Which predecessor a cell's score came from.
@@ -249,6 +286,14 @@ enum Step {
 /// recurrence expresses. Pages score `similarity - floor`, so a match below the
 /// floor is worse than no match at all and becomes a gap.
 #[must_use]
+pub fn solve(a: &[PageHash], b: &[PageHash]) -> Vec<Run> {
+    solve_calibrated(a, b).0
+}
+
+/// [`solve`], with the calibration it solved by: what `calibrate(a, b)`
+/// gives, measured once. For a caller that reports the floor or the figures
+/// beside the runs, since measuring a pair costs as much as aligning it.
+#[must_use]
 #[expect(
     clippy::many_single_char_names,
     reason = "a and b are the two editions being aligned (matching this module's own doc \
@@ -258,13 +303,14 @@ enum Step {
               of this recurrence. Renaming them to `edition_a_len` and `edition_b_len` would \
               make this harder to check against the algorithm it implements, not easier."
 )]
-pub fn solve(a: &[PageHash], b: &[PageHash]) -> Vec<Run> {
+pub fn solve_calibrated(a: &[PageHash], b: &[PageHash]) -> (Vec<Run>, Option<Calibration>) {
     if a.is_empty() {
-        return Vec::new();
+        return (Vec::new(), None);
     }
-    let floor = match calibrate(a, b) {
+    let calibration = calibrate(a, b);
+    let floor = match calibration {
         Some(cal) if cal.accepted() => cal.floor,
-        _ => return all_unmatched(a.len()),
+        _ => return (all_unmatched(a.len()), calibration),
     };
     let (m, n) = (a.len(), b.len());
     let at = |i: usize, j: usize| i * (n + 1) + j;
@@ -346,7 +392,7 @@ pub fn solve(a: &[PageHash], b: &[PageHash]) -> Vec<Run> {
         }
     }
     pairs.reverse();
-    compress(&pairs)
+    (compress(&pairs), calibration)
 }
 
 /// Every page of A, with no counterpart in B.

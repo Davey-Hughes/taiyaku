@@ -1759,6 +1759,27 @@ fn merge_summary(outcomes: &[Merged]) -> String {
     )
 }
 
+/// What `serve` says on stderr when an import dropped hand-corrected runs, or
+/// `None` when it dropped none. `library import` prints `merge_summary` on
+/// every run; a start prints no summary, and a person's corrections are the
+/// one thing in it that nothing can make again.
+pub(crate) fn dropped_hand_runs_warning(canonical: &Path, outcomes: &[Merged]) -> Option<String> {
+    let dropped: usize = outcomes
+        .iter()
+        .map(|m| match m {
+            Merged::DroppedHandRuns(n) => *n,
+            _ => 0,
+        })
+        .sum();
+    (dropped > 0).then(|| {
+        format!(
+            "taiyaku: {}: {dropped} hand-corrected run(s) in the library were not kept whole: \
+             the document describes other archives or other spreads than they were made on",
+            canonical.display()
+        )
+    })
+}
+
 /// `merge_summary`'s own fixed-field discipline, for what `import_canonical`'s
 /// call to `taiyaku_library::migrate::work` read back from a work's up to
 /// four sibling documents on its first import. A document with no sibling file

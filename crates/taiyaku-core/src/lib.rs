@@ -34,12 +34,12 @@ pub use sentences::{align_sentences, sentences};
 pub use sidecar::{
     Alignment, Anchor, ChapterAt, Corrected, Edition, Member, MemberPage, Merged, NotCorrected,
     Quality, RunEntry, Sidecar, SlotOf, SlotSpan, SolverInfo, Source, VERSION, Work,
-    entries_from_runs, refuse_newer, rounded_avg_run,
+    entries_from_runs, hand_runs_over_new_spreads, refuse_newer, rounded_avg_run,
 };
 pub use slot::{Direction, Half, Slot, expand, is_spread, spread_flags};
 pub use solve::{
     Calibration, PageConfidence, PageHash, Verdict, average_run_length, calibrate, confidence,
-    paired_slots, similarity, solve, verdict,
+    paired_slots, similarity, solve, solve_calibrated, verdict,
 };
 pub use truth::{Kind, TruthDoc, TruthEdition, TruthRegion, VERSION as TRUTH_VERSION};
 

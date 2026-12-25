@@ -22,6 +22,7 @@
 //! baseline's, which is how a band too narrow shows (`docs/notes.md`, "Books:
 //! nine pairs, five keys, and what held out").
 
+use std::collections::VecDeque;
 use std::ops::Range;
 
 /// One step of an alignment: a run of A's blocks and the run of B's they pair
@@ -72,16 +73,30 @@ pub fn align_blocks(
     let band = Band::new(a_len, b_len, params.band);
     let steps = steps(params.max_group.max(1), params.max_skip.clamp(1, 255));
 
-    // `cost[i]` and `from[i]` hold row i's cells from `band.lo(i)` to `band.hi(i)`.
-    let mut cost: Vec<Vec<f64>> = Vec::with_capacity(a_len + 1);
+    // How many rows back the longest step reads.
+    let reach = steps.iter().map(|&(di, _)| di).max().unwrap_or(0);
+
+    // A row holds its cells from `band.lo(i)` to `band.hi(i)`. `from` keeps
+    // every row, for the walk back. `cost` keeps row i last and the `reach`
+    // rows before it, which are all a step can read: the whole table is the
+    // band's width in `f64`s for every block of A.
+    let mut cost: VecDeque<Vec<f64>> = VecDeque::with_capacity(reach + 1);
     let mut from: Vec<Vec<(u8, u8)>> = Vec::with_capacity(a_len + 1);
     for i in 0..=a_len {
         let width = band.hi(i) - band.lo(i) + 1;
-        cost.push(vec![f64::INFINITY; width]);
+        let mut row = if cost.len() > reach {
+            cost.pop_front().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        row.clear();
+        row.resize(width, f64::INFINITY);
+        cost.push_back(row);
+        let newest = cost.len() - 1;
         from.push(vec![(0, 0); width]);
         for j in band.lo(i)..=band.hi(i) {
             if i == 0 && j == 0 {
-                cost[0][0] = 0.0;
+                cost[newest][0] = 0.0;
                 continue;
             }
             let mut best = (f64::INFINITY, (0, 0));
@@ -89,7 +104,7 @@ pub fn align_blocks(
                 if di > i || dj > j {
                     continue;
                 }
-                let earlier = cell(&cost, &band, i - di, j - dj);
+                let earlier = cell(&cost[newest - di], &band, i - di, j - dj);
                 if earlier.is_infinite() {
                     continue;
                 }
@@ -102,7 +117,7 @@ pub fn align_blocks(
                     best = (earlier + step, (di, dj));
                 }
             }
-            cost[i][j - band.lo(i)] = best.0;
+            cost[newest][j - band.lo(i)] = best.0;
             from[i][j - band.lo(i)] = (
                 u8::try_from(best.1.0).unwrap_or(u8::MAX),
                 u8::try_from(best.1.1).unwrap_or(u8::MAX),
@@ -136,11 +151,12 @@ fn steps(max_group: usize, max_skip: usize) -> Vec<(usize, usize)> {
     steps
 }
 
-fn cell(cost: &[Vec<f64>], band: &Band, i: usize, j: usize) -> f64 {
+/// The cost at `j` in `row`, which is row `i` of the table.
+fn cell(row: &[f64], band: &Band, i: usize, j: usize) -> f64 {
     if j < band.lo(i) || j > band.hi(i) {
         return f64::INFINITY;
     }
-    cost[i][j - band.lo(i)]
+    row[j - band.lo(i)]
 }
 
 /// Align two books' texts, block by block, at the setting the measurement

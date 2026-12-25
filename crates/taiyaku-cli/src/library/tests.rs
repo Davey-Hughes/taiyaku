@@ -184,6 +184,40 @@ fn merge_outcomes_are_counted_by_kind_and_the_three_counted_variants_are_summed(
     );
 }
 
+// -- dropped_hand_runs_warning ------------------------------------------
+
+/// A start says so when it dropped a person's corrections, with the file and
+/// how many over every spoke, and says nothing when it dropped none.
+#[test]
+fn a_start_warns_of_dropped_hand_runs_and_of_nothing_else() {
+    let path = Path::new("/x/taiyaku.json");
+    assert_eq!(dropped_hand_runs_warning(path, &[]), None);
+    assert_eq!(
+        dropped_hand_runs_warning(
+            path,
+            &[
+                Merged::Replaced,
+                Merged::CarriedHandRuns(3),
+                Merged::DroppedCredits(5)
+            ]
+        ),
+        None
+    );
+    let line = dropped_hand_runs_warning(
+        path,
+        &[
+            Merged::DroppedHandRuns(4),
+            Merged::Added,
+            Merged::DroppedHandRuns(1),
+        ],
+    )
+    .expect("five were dropped");
+    assert!(
+        line.starts_with("taiyaku: /x/taiyaku.json: 5 hand-corrected run(s)"),
+        "{line}"
+    );
+}
+
 // -- migration_summary ---------------------------------------------------
 
 #[test]

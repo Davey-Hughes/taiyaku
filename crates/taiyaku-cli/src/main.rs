@@ -1897,7 +1897,10 @@ fn serve_work(
     path: &Path,
     imported: &mut Vec<(i64, PathBuf)>,
 ) -> Result<Option<taiyaku_serve::Work>, String> {
-    let (work_id, _outcomes, migration) = library::import_canonical(db_library, path)?;
+    let (work_id, outcomes, migration) = library::import_canonical(db_library, path)?;
+    if let Some(line) = library::dropped_hand_runs_warning(path, &outcomes) {
+        eprintln!("{line}");
+    }
     for line in library::malformed_sibling_warnings(path, &migration) {
         eprintln!("{line}");
     }
@@ -2545,9 +2548,8 @@ fn align(args: &[String]) -> Result<(), String> {
         let a = fingerprint::fingerprint_edition(&a_pages)?;
         let b = fingerprint::fingerprint_edition(&b_pages)?;
         eprintln!("A: {} pages | B: {} pages", a.len(), b.len());
-        let runs = solve(&a, &b);
+        let (runs, cal) = taiyaku_core::solve_calibrated(&a, &b);
         if show_stats {
-            let cal = taiyaku_core::calibrate(&a, &b);
             eprintln!(
                 "{}",
                 stats::calibration_line(cal.as_ref(), a.len(), b.len())
@@ -2583,9 +2585,8 @@ fn align(args: &[String]) -> Result<(), String> {
         b.hashes.len()
     );
 
-    let solved = solve(&a.hashes, &b.hashes);
+    let (solved, cal) = taiyaku_core::solve_calibrated(&a.hashes, &b.hashes);
     if show_stats {
-        let cal = taiyaku_core::calibrate(&a.hashes, &b.hashes);
         eprintln!(
             "{}",
             stats::calibration_line(cal.as_ref(), a.hashes.len(), b.hashes.len())

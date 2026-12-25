@@ -151,27 +151,25 @@ pub fn expand(landscape: &[bool], direction: Direction) -> Vec<Slot> {
         Direction::RightToLeft => (Half::Right, Half::Left),
         Direction::LeftToRight => (Half::Left, Half::Right),
     };
-    landscape
-        .iter()
-        .enumerate()
-        .flat_map(|(page, wide)| {
-            let page = page_index(page);
-            if *wide {
-                vec![
-                    Slot {
-                        page,
-                        half: Some(first),
-                    },
-                    Slot {
-                        page,
-                        half: Some(second),
-                    },
-                ]
-            } else {
-                vec![Slot { page, half: None }]
-            }
-        })
-        .collect()
+    // Pushed into one table: a `Vec` per page to flatten is an allocation
+    // per page of every table built.
+    let mut slots = Vec::with_capacity(landscape.len());
+    for (page, &wide) in landscape.iter().enumerate() {
+        let page = page_index(page);
+        if wide {
+            slots.push(Slot {
+                page,
+                half: Some(first),
+            });
+            slots.push(Slot {
+                page,
+                half: Some(second),
+            });
+        } else {
+            slots.push(Slot { page, half: None });
+        }
+    }
+    slots
 }
 
 #[cfg(test)]

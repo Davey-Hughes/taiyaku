@@ -935,6 +935,151 @@ fn the_hub_editions_spreads_and_credits_lists_come_from_the_incoming_document() 
     );
 }
 
+/// The `credits` list of one edition of the work at `id`, as the library
+/// holds it.
+fn credits_held(conn: &Connection, id: i64, edition: &str) -> Vec<u32> {
+    crate::project::sidecar(conn, id)
+        .expect("projection")
+        .editions[edition]
+        .credits
+        .clone()
+}
+
+/// The spoke's half of the contract the test above states for the hub.
+/// `taiyaku credits fan.cbz --sidecar taiyaku.json --write` fills a spoke's
+/// list in the file, and the next import must carry it into the library:
+/// `merge_spoke` restores the list the library held over the incoming one,
+/// which is right for `align --write`, whose fresh edition has none, and
+/// wrong for a document that speaks for its own list. Both directions are
+/// checked, because an import that kept whichever list was longer would pass
+/// either one alone.
+#[test]
+fn a_spoke_editions_credits_list_comes_from_the_incoming_document() {
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let path = Path::new("/x/taiyaku.json");
+
+    let first = two_edition_doc_with_runs(&[("0-9", Some("0-9"), None)]);
+    let id = sidecar(&conn, &first, path).expect("first import");
+    assert!(credits_held(&conn, id, "en").is_empty());
+
+    let mut filled = first.clone();
+    filled.editions.get_mut("en").expect("spoke").credits = vec![8, 9];
+    reimport(&conn, &filled, path).expect("reimport");
+    assert_eq!(
+        credits_held(&conn, id, "en"),
+        vec![8, 9],
+        "a list written into the document must reach the library"
+    );
+
+    reimport(&conn, &first, path).expect("reimport");
+    assert!(
+        credits_held(&conn, id, "en").is_empty(),
+        "and a list cleared in the document must be cleared in the library"
+    );
+}
+
+/// The same contract where the spoke's edge holds a hand correction, so the
+/// merge answers `CarriedHandRuns` rather than `Replaced`: the list must not
+/// depend on which outcome the merge reports.
+#[test]
+fn a_spoke_whose_hand_runs_are_carried_still_takes_the_documents_credits() {
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let path = Path::new("/x/taiyaku.json");
+
+    let first = two_edition_doc_with_runs(&[("0-9", Some("0-9"), None)]);
+    let id = sidecar(&conn, &first, path).expect("first import");
+    conn.execute("UPDATE run SET by = 'hand' WHERE ordinal = 0", [])
+        .expect("correction");
+
+    let mut filled = first.clone();
+    filled.editions.get_mut("en").expect("spoke").credits = vec![8, 9];
+    let (_, outcomes) = reimport(&conn, &filled, path).expect("reimport");
+
+    assert_eq!(outcomes, vec![taiyaku_core::Merged::CarriedHandRuns(1)]);
+    assert_eq!(credits_held(&conn, id, "en"), vec![8, 9]);
+}
+
+/// An edition the document aligns to nothing is kept as the library holds
+/// it, since no alignment means no `merge_spoke` to decide what a re-solve
+/// does to it. Its `credits` list is the document's all the same while the
+/// bytes are the ones the library holds: the list names pages, and `taiyaku
+/// credits --write` fills it for an unaligned edition like any other.
+#[test]
+fn an_unaligned_editions_credits_list_comes_from_the_incoming_document() {
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let path = Path::new("/x/taiyaku.json");
+
+    let first = doc_with_unaligned_edition("aa", "extra");
+    let id = sidecar(&conn, &first, path).expect("first import");
+
+    let mut filled = first.clone();
+    filled.editions.get_mut("extra").expect("edition").credits = vec![3];
+    reimport(&conn, &filled, path).expect("reimport");
+    assert_eq!(credits_held(&conn, id, "extra"), vec![3]);
+
+    reimport(&conn, &first, path).expect("reimport");
+    assert!(credits_held(&conn, id, "extra").is_empty());
+}
+
+/// The held edition is the one that stays when the document aligns it to
+/// nothing, so a document whose copy is other bytes names pages of an
+/// archive the library does not hold under that edition. Its list is not
+/// taken.
+#[test]
+fn an_unaligned_edition_of_other_bytes_keeps_the_credits_the_library_holds() {
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let path = Path::new("/x/taiyaku.json");
+
+    let mut first = doc_with_unaligned_edition("aa", "extra");
+    first.editions.get_mut("extra").expect("edition").credits = vec![3];
+    let id = sidecar(&conn, &first, path).expect("first import");
+
+    let mut other = first.clone();
+    {
+        let extra = other.editions.get_mut("extra").expect("edition");
+        extra.members[0].sha256 = "yy".to_string();
+        extra.credits = vec![7];
+    }
+    reimport(&conn, &other, path).expect("reimport");
+
+    let held = crate::project::sidecar(&conn, id).expect("projection");
+    assert_eq!(held.editions["extra"].members[0].sha256, "xx");
+    assert_eq!(held.editions["extra"].credits, vec![3]);
+}
+
+/// Where the spoke's bytes changed, or the hub moved and the stored edge was
+/// dropped, the incoming edition replaces the held one whole, and its list
+/// with it: the held list names pages of bytes that are gone.
+#[test]
+fn a_replaced_spoke_takes_the_incoming_documents_credits_list() {
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let path = Path::new("/x/taiyaku.json");
+
+    let mut first = two_edition_doc_with_runs(&[("0-9", Some("0-9"), None)]);
+    first.editions.get_mut("en").expect("spoke").credits = vec![8, 9];
+    let id = sidecar(&conn, &first, path).expect("first import");
+
+    let mut replaced = first.clone();
+    {
+        let en = replaced.editions.get_mut("en").expect("spoke");
+        en.members[0].sha256 = "e2".to_string();
+        en.credits = vec![1];
+    }
+    reimport(&conn, &replaced, path).expect("reimport");
+    assert_eq!(credits_held(&conn, id, "en"), vec![1]);
+
+    let mut moved = two_edition_doc_with_runs_and_hub_sha(&[("0-9", Some("0-9"), None)], "zz");
+    moved.editions.get_mut("en").expect("spoke").credits = vec![2, 5];
+    let (again, _) = reimport(&conn, &moved, path).expect("reimport");
+    assert_eq!(again, id);
+    assert_eq!(credits_held(&conn, id, "en"), vec![2, 5]);
+}
+
 /// **End to end at the library layer.** Adding a volume to the hub and
 /// re-solving is the ordinary case for an ongoing series, and it must not
 /// refuse: `merge_spoke`'s from-side guard (see its `# Errors`) compares
@@ -1001,6 +1146,235 @@ fn a_hand_run_on_a_spoke_whose_hub_moved_is_dropped_and_reported() {
     assert_eq!(
         hand, 0,
         "the stale hand run must not survive under the new hub"
+    );
+}
+
+/// The document `two_edition_doc_with_runs` gives where the hub's page 4 is a
+/// spread, solved over that: its runs name `4R` and `4L`, which a hub held
+/// without the flag does not present.
+fn doc_with_a_spread_on_the_hub() -> taiyaku_core::Sidecar {
+    let mut doc = two_edition_doc_with_runs(&[
+        ("0-4R", Some("0-4"), None),
+        ("4L", None, None),
+        ("5-9", Some("5-9"), None),
+    ]);
+    doc.editions.get_mut("raw").expect("hub").spreads = vec![4];
+    doc
+}
+
+/// The spans and authors of the one stored edge's runs, checked to read
+/// against the editions stored beside it.
+fn runs_held(conn: &Connection, id: i64) -> Vec<(String, Option<String>, bool)> {
+    let held = crate::project::sidecar(conn, id).expect("projection");
+    held.runs_of(&held.alignments[0])
+        .expect("the stored edge reads against the editions stored with it");
+    held.alignments[0]
+        .runs
+        .iter()
+        .map(|r| {
+            (
+                r.a.to_string(),
+                r.b.map(|b| b.to_string()),
+                r.by == Some(Source::Hand),
+            )
+        })
+        .collect()
+}
+
+fn read(a: &str, b: Option<&str>, by_hand: bool) -> (String, Option<String>, bool) {
+    (a.to_string(), b.map(str::to_string), by_hand)
+}
+
+/// A library can hold a spread its document does not and the other way
+/// round, over the same files. A hand run on page 2 names the same picture
+/// either way, so it is carried; one on page 4 names a slot that is gone, so
+/// the document's run stands there and the loss is reported.
+#[test]
+fn a_changed_spread_flag_costs_only_the_hand_runs_on_its_page() {
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let path = Path::new("/x/taiyaku.json");
+
+    let held = two_edition_doc_with_runs(&[
+        ("0-1", Some("0-1"), None),
+        ("2", Some("3"), Some("hand")),
+        ("3", None, None),
+        ("4", Some("5"), Some("hand")),
+        ("5", None, None),
+        ("6-9", Some("6-9"), None),
+    ]);
+    let id = sidecar(&conn, &held, path).expect("first import");
+
+    let (again, outcomes) = reimport(&conn, &doc_with_a_spread_on_the_hub(), path)
+        .expect("changed spread flags must not fail the import");
+
+    assert_eq!(again, id);
+    assert_eq!(
+        outcomes,
+        vec![
+            taiyaku_core::Merged::CarriedHandRuns(1),
+            taiyaku_core::Merged::DroppedHandRuns(1)
+        ]
+    );
+    assert_eq!(
+        runs_held(&conn, id),
+        [
+            read("0-1", Some("0-1"), false),
+            read("2", Some("3"), true),
+            read("3", None, false),
+            read("4R", Some("4"), false),
+            read("4L", None, false),
+            read("5-9", Some("5-9"), false),
+        ]
+    );
+}
+
+/// The store may hold two edges for one pair. The import leaves one, so a
+/// correction on the other is gone and has to be reported so, not counted
+/// among those carried.
+#[test]
+fn a_hand_run_on_a_second_edge_of_the_pair_is_reported_dropped() {
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let path = Path::new("/x/taiyaku.json");
+
+    let mut held = two_edition_doc_with_runs(&[
+        ("0-1", Some("0-1"), None),
+        ("2", Some("3"), Some("hand")),
+        ("3-9", None, None),
+    ]);
+    let second = reverse_edge_doc().alignments.remove(0);
+    assert_eq!((second.from.as_str(), second.to.as_str()), ("en", "raw"));
+    held.alignments.push(second);
+    let id = sidecar(&conn, &held, path).expect("first import");
+    assert_eq!(edges(&conn, id).len(), 2, "the store must hold both edges");
+
+    let (_, outcomes) = reimport(&conn, &doc_with_a_spread_on_the_hub(), path).expect("reimport");
+
+    assert_eq!(
+        outcomes,
+        vec![
+            taiyaku_core::Merged::CarriedHandRuns(1),
+            taiyaku_core::Merged::DroppedHandRuns(1)
+        ]
+    );
+    let hand: Vec<_> = (runs_held(&conn, id).into_iter())
+        .filter(|(_, _, by_hand)| *by_hand)
+        .collect();
+    assert_eq!(hand, [read("2", Some("3"), true)]);
+}
+
+/// The same two edges under the document's own flags, where the merge itself
+/// would go through and take the second edge with it.
+#[test]
+fn a_hand_run_on_a_second_edge_is_reported_dropped_with_no_flag_changed() {
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let path = Path::new("/x/taiyaku.json");
+
+    let mut held = two_edition_doc_with_runs(&[("0-9", Some("0-9"), Some("hand"))]);
+    held.alignments
+        .push(reverse_edge_doc().alignments.remove(0));
+    let id = sidecar(&conn, &held, path).expect("first import");
+    assert_eq!(edges(&conn, id).len(), 2, "the store must hold both edges");
+
+    let solved = two_edition_doc_with_runs(&[("0-9", Some("0-9"), None)]);
+    let (_, outcomes) = reimport(&conn, &solved, path).expect("reimport");
+
+    assert_eq!(
+        outcomes,
+        vec![
+            taiyaku_core::Merged::CarriedHandRuns(1),
+            taiyaku_core::Merged::DroppedHandRuns(1)
+        ]
+    );
+    assert_eq!(runs_held(&conn, id), [read("0-9", Some("0-9"), true)]);
+}
+
+/// The same where the library holds the spread and the document does not,
+/// on the spoke's side: a correction on another page is carried whole and
+/// nothing is reported dropped.
+#[test]
+fn a_hand_run_away_from_a_spread_only_the_library_holds_is_carried() {
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let path = Path::new("/x/taiyaku.json");
+
+    let document = two_edition_doc_with_runs(&[("0-9", Some("0-9"), None)]);
+    let mut held = two_edition_doc_with_runs(&[
+        ("0-1", Some("0-1"), None),
+        ("2", Some("3"), Some("hand")),
+        ("3", None, None),
+        ("4", Some("4R"), None),
+        ("5-9", Some("5-9"), None),
+    ]);
+    held.editions.get_mut("en").expect("spoke").spreads = vec![4];
+    let id = sidecar(&conn, &held, path).expect("first import");
+
+    let (_, outcomes) = reimport(&conn, &document, path).expect("reimport");
+
+    assert_eq!(outcomes, vec![taiyaku_core::Merged::CarriedHandRuns(1)]);
+    assert_eq!(
+        runs_held(&conn, id),
+        [
+            read("0-1", Some("0-1"), false),
+            read("2", Some("3"), true),
+            read("3", None, false),
+            read("4-9", Some("4-9"), false),
+        ]
+    );
+}
+
+/// A direction decides which half of a spread is first, so a run held in one
+/// is not read in the other, spreads or none: the corrections go, and are
+/// reported.
+#[test]
+fn a_document_that_reads_the_other_way_drops_the_hand_runs() {
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let path = Path::new("/x/taiyaku.json");
+
+    let first = two_edition_doc_with_runs(&[("0-9", Some("0-9"), Some("hand"))]);
+    let id = sidecar(&conn, &first, path).expect("first import");
+    let mut turned = two_edition_doc_with_runs(&[("0-9", Some("0-9"), None)]);
+    turned.work.reading = taiyaku_core::Direction::LeftToRight;
+
+    let (_, outcomes) = reimport(&conn, &turned, path).expect("reimport");
+    assert_eq!(outcomes, vec![taiyaku_core::Merged::DroppedHandRuns(1)]);
+    let held = crate::project::sidecar(&conn, id).expect("projection");
+    assert_eq!(held.alignments[0].runs, turned.alignments[0].runs);
+}
+
+/// One hand run over the whole volume, and a spread flag on page 4 of the
+/// hub that the library did not hold: the import must neither fail nor lose
+/// the nine pairs the flag does not touch. The run lost one, so it is
+/// reported as dropped and not as carried.
+#[test]
+fn a_hand_run_across_a_changed_page_is_cut_around_it_and_reported() {
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let path = Path::new("/x/taiyaku.json");
+
+    let original = two_edition_doc_with_runs(&[("0-9", Some("0-9"), None)]);
+    let id = sidecar(&conn, &original, path).expect("first import");
+    conn.execute("UPDATE run SET by = 'hand' WHERE ordinal = 0", [])
+        .expect("correction");
+
+    let (again, outcomes) = reimport(&conn, &doc_with_a_spread_on_the_hub(), path)
+        .expect("changed spread flags must not fail the import");
+    assert_eq!(again, id);
+    assert_eq!(outcomes, vec![taiyaku_core::Merged::DroppedHandRuns(1)]);
+
+    let held = crate::project::sidecar(&conn, id).expect("projection");
+    assert_eq!(held.editions["raw"].spreads, vec![4]);
+    assert_eq!(
+        runs_held(&conn, id),
+        [
+            read("0-3", Some("0-3"), true),
+            read("4R", Some("4"), false),
+            read("4L", None, false),
+            read("5-9", Some("5-9"), true),
+        ]
     );
 }
 

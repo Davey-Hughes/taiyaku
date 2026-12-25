@@ -206,8 +206,8 @@ fn a_spoke_joins_an_existing_document() {
 /// the same slots under a different name, in a format whose stated
 /// purpose is to diff in git and be corrected by hand. On a run list whose
 /// spans do not resolve at all it stops being cosmetic: the rebuild
-/// aborts on `index`'s `expect`, where the path that was taken stores an
-/// edge a later `runs_of` reports as unreadable.
+/// refuses the merge, where the path that was taken stores an edge a
+/// later `runs_of` reports as unreadable.
 ///
 /// That this codebase's only caller happens to hand over spans
 /// `entries_from_runs` wrote is a fact about today, not the contract.
@@ -1306,6 +1306,530 @@ fn a_merge_against_changed_hub_archives_is_refused() {
     assert_eq!(s.editions.len(), 2);
 }
 
+/// `two_edition` with one hand correction on its edge: page 5 of `a` pairs
+/// with page 9 of `b`.
+fn two_edition_corrected() -> Sidecar {
+    let mut s = two_edition();
+    s.correct("a", "b", whole(5), Some(whole(9)), None)
+        .expect("corrects");
+    s
+}
+
+fn run(a: &str, b: Option<&str>, by: Option<Source>) -> RunEntry {
+    RunEntry {
+        a: SlotSpan::parse(a).unwrap(),
+        b: b.map(|b| SlotSpan::parse(b).unwrap()),
+        margin: None,
+        by,
+        note: None,
+    }
+}
+
+fn solved(from: &str, to: &str, runs: Vec<RunEntry>) -> Alignment {
+    Alignment {
+        runs,
+        ..edge(from, to)
+    }
+}
+
+/// Same archives is not same slots: a spread flag makes its page two slots,
+/// and a run names slots. Here the document's `a` has no spread and the
+/// edition just aligned has one at page 4, so the fresh runs name `4R` and
+/// `4L`, which the document's `a` does not present. Carrying the stored hand
+/// run onto them would resolve one table's spans in the other.
+#[test]
+fn a_hub_that_gained_a_spread_under_the_same_bytes_is_refused() {
+    let mut s = two_edition_corrected();
+    let before = s.clone();
+    let mut from_side = edition("a.cbz", "00");
+    from_side.spreads = vec![4];
+
+    let err = s
+        .merge_spoke(
+            Direction::RightToLeft,
+            Anchor::Hub,
+            &from_side,
+            "b",
+            edition("b.cbz", "01"),
+            solved(
+                "a",
+                "b",
+                vec![
+                    run("0-4R", Some("0-4"), None),
+                    run("4L", None, None),
+                    run("5-29", Some("5-29"), None),
+                ],
+            ),
+        )
+        .expect_err("the document's hub presents other slots than the one just aligned");
+
+    assert!(err.contains("`a`"), "must name the edition: {err}");
+    assert!(err.contains("spreads"), "must say what differs: {err}");
+    assert_eq!(s, before, "a refused merge must change nothing");
+}
+
+/// The other direction, which reads past the end where the one above finds
+/// no slot: the document's hub holds a spread the edition just aligned does
+/// not, so `"9"` is the eleventh slot of the held table and the spoke has
+/// ten.
+#[test]
+fn a_hub_that_lost_a_spread_under_the_same_bytes_is_refused() {
+    let mut s = Sidecar::from_json(
+        r#"{
+          "taiyaku": 1,
+          "work": { "title": "T", "reading": "rtl" },
+          "editions": {
+            "a": { "label": "A", "members": [{ "path": "a.cbz", "sha256": "00", "pages": 10 }],
+                   "spreads": [4] },
+            "b": { "label": "B", "members": [{ "path": "b.cbz", "sha256": "01", "pages": 10 }] }
+          },
+          "hub": "a",
+          "alignments": [
+            { "from": "a", "to": "b", "by": "solver", "runs": [
+              { "a": "0-1", "b": "0-1" },
+              { "a": "2", "b": "3", "by": "hand" },
+              { "a": "3-4R", "b": "4-5" },
+              { "a": "4L-8", "b": "6-9" },
+              { "a": "9" }
+            ] }
+          ]
+        }"#,
+    )
+    .expect("parses");
+    let before = s.clone();
+
+    let err = s
+        .merge_spoke(
+            Direction::RightToLeft,
+            Anchor::Hub,
+            &edition_with_pages("a.cbz", "00", 10),
+            "b",
+            edition_with_pages("b.cbz", "01", 10),
+            solved("a", "b", vec![run("0-9", Some("0-9"), None)]),
+        )
+        .expect_err("the document's hub presents other slots than the one just aligned");
+
+    assert!(err.contains("`a`"), "must name the edition: {err}");
+    assert_eq!(s, before, "a refused merge must change nothing");
+}
+
+/// Another flag on page 4 moves every slot after it and takes none of them
+/// away: the hand run on page 9 names the picture it was made on, so it is
+/// carried, and the merged edge reads in the new table.
+#[test]
+fn a_spoke_whose_spreads_changed_beside_hand_runs_carries_them() {
+    let mut s = two_edition_corrected();
+    let hand: Vec<RunEntry> = (s.alignments[0].runs.iter())
+        .filter(|e| e.by == Some(Source::Hand))
+        .cloned()
+        .collect();
+    let mut spoke = edition("b.cbz", "01");
+    spoke.spreads = vec![4];
+
+    let merged = s
+        .merge_spoke(
+            Direction::RightToLeft,
+            Anchor::Hub,
+            &edition("a.cbz", "00"),
+            "b",
+            spoke,
+            solved(
+                "a",
+                "b",
+                vec![
+                    run("0-3", Some("0-3"), None),
+                    run("4", Some("4R"), None),
+                    run("5-29", Some("5-29"), None),
+                ],
+            ),
+        )
+        .expect("no hand run names a slot of page 4");
+
+    assert_eq!(merged, Merged::CarriedHandRuns(hand.len()));
+    for run in &hand {
+        assert!(s.alignments[0].runs.contains(run), "lost {run:?}");
+    }
+    s.runs_of(&s.alignments[0]).expect("the merged edge reads");
+}
+
+/// The same bytes with another page count: a page number after the change
+/// may name another picture, and nothing says from where, so every hand run
+/// is at risk, not only one past the old end.
+#[test]
+fn a_spoke_recounted_under_the_same_bytes_with_hand_runs_is_refused() {
+    let mut s = two_edition_corrected();
+    let before = s.clone();
+
+    let err = s
+        .merge_spoke(
+            Direction::RightToLeft,
+            Anchor::Hub,
+            &edition("a.cbz", "00"),
+            "b",
+            edition_with_pages("b.cbz", "01", 31),
+            edge("a", "b"),
+        )
+        .expect_err("the page numbers may not be the ones corrected");
+
+    assert!(err.contains("hand"), "must say what is at risk: {err}");
+    assert_eq!(s, before, "a refused merge must change nothing");
+}
+
+/// What a change of spread flags leaves of a hand run, on each side and both
+/// ways round: the slots of a changed page go unless the run holds the whole
+/// page against a whole page changed alike or against nothing, every other
+/// pair stays, and a run is counted as cut when it lost any.
+#[test]
+fn hand_runs_keep_every_pair_whose_two_slots_still_stand() {
+    let pages = |spreads: &[u32]| {
+        let mut e = edition_with_pages("x.cbz", "00", 10);
+        e.spreads = spreads.to_vec();
+        e
+    };
+    let (flat, wide) = (pages(&[]), pages(&[4]));
+    let hand = |a, b| run(a, b, Some(Source::Hand));
+    type Case<'a> = (
+        [&'a Edition; 4],
+        RunEntry,
+        &'a [(&'a str, Option<&'a str>)],
+        usize,
+    );
+    // Each case: `a` and `b` before, `a` and `b` after, the run, what is left.
+    let cases: [Case<'_>; 18] = [
+        (
+            [&flat, &flat, &wide, &flat],
+            hand("3", Some("5")),
+            &[("3", Some("5"))],
+            0,
+        ),
+        (
+            [&flat, &flat, &wide, &flat],
+            hand("0-9", Some("0-9")),
+            &[("0-3", Some("0-3")), ("5-9", Some("5-9"))],
+            1,
+        ),
+        (
+            [&flat, &flat, &flat, &wide],
+            hand("1-3", Some("3-5")),
+            &[("1", Some("3")), ("3", Some("5"))],
+            1,
+        ),
+        ([&flat, &flat, &wide, &flat], hand("4", Some("7")), &[], 1),
+        ([&flat, &flat, &flat, &wide], hand("7", Some("4")), &[], 1),
+        (
+            [&flat, &flat, &wide, &flat],
+            hand("3-5", None),
+            &[("3-5", None)],
+            0,
+        ),
+        (
+            [&wide, &flat, &flat, &flat],
+            hand("4R-4L", None),
+            &[("4", None)],
+            0,
+        ),
+        (
+            [&wide, &flat, &flat, &flat],
+            hand("4L-5", None),
+            &[("5", None)],
+            1,
+        ),
+        (
+            [&flat, &flat, &flat, &wide],
+            hand("3-5", None),
+            &[("3-5", None)],
+            0,
+        ),
+        (
+            [&wide, &flat, &flat, &flat],
+            hand("4L-6", Some("5-7")),
+            &[("5-6", Some("6-7"))],
+            1,
+        ),
+        (
+            [&flat, &flat, &wide, &wide],
+            hand("3-5", Some("3-5")),
+            &[("3-5", Some("3-5"))],
+            0,
+        ),
+        (
+            [&flat, &flat, &wide, &wide],
+            hand("4", Some("4")),
+            &[("4R-4L", Some("4R-4L"))],
+            0,
+        ),
+        (
+            [&wide, &wide, &flat, &flat],
+            hand("4R-4L", Some("4R-4L")),
+            &[("4", Some("4"))],
+            0,
+        ),
+        ([&wide, &wide, &flat, &flat], hand("4R", Some("4R")), &[], 1),
+        (
+            [&wide, &wide, &flat, &flat],
+            hand("4L-5", Some("4L-5")),
+            &[("5", Some("5"))],
+            1,
+        ),
+        (
+            [&flat, &flat, &wide, &wide],
+            hand("3-5", Some("4-6")),
+            &[("5", Some("6"))],
+            1,
+        ),
+        (
+            [&wide, &wide, &flat, &flat],
+            hand("4L-5", Some("4R-4L")),
+            &[],
+            1,
+        ),
+        (
+            [&wide, &flat, &wide, &flat],
+            hand("4R-4L", Some("4-5")),
+            &[("4R-4L", Some("4-5"))],
+            0,
+        ),
+    ];
+    for ([a_was, b_was, a_now, b_now], hand, left, cut) in cases {
+        let expected: Vec<RunEntry> = (left.iter())
+            .map(|(a, b)| run(a, *b, Some(Source::Hand)))
+            .collect();
+        assert_eq!(
+            hand_runs_over_new_spreads(
+                std::slice::from_ref(&hand),
+                (a_was, b_was),
+                (a_now, b_now),
+                Direction::RightToLeft
+            ),
+            (expected, cut),
+            "{hand:?}"
+        );
+    }
+
+    let one = [hand("3", Some("5"))];
+    let mut recounted = flat.clone();
+    recounted.members[0].pages = 11;
+    let mut other = flat.clone();
+    other.members[0].sha256 = "ff".into();
+    for changed in [&recounted, &other] {
+        for (was, now) in [
+            ((&flat, &flat), (changed, &flat)),
+            ((&flat, &flat), (&flat, changed)),
+        ] {
+            assert_eq!(
+                hand_runs_over_new_spreads(&one, was, now, Direction::RightToLeft),
+                (Vec::new(), 1),
+                "page numbers of other files or other counts are not the ones corrected"
+            );
+        }
+    }
+}
+
+/// A document may store two edges for one pair, and a merge leaves one. A
+/// hand run on the other is refused over, whichever way that edge is stored,
+/// and an edge the solver alone wrote is no reason to.
+#[test]
+fn a_hand_run_on_a_second_edge_of_the_pair_refuses_the_merge() {
+    let merge = |s: &mut Sidecar| {
+        s.merge_spoke(
+            Direction::RightToLeft,
+            Anchor::Hub,
+            &edition("a.cbz", "00"),
+            "b",
+            edition("b.cbz", "01"),
+            edge("a", "b"),
+        )
+    };
+    for (from, to) in [("a", "b"), ("b", "a")] {
+        let mut s = two_edition();
+        s.alignments.push(solved(
+            from,
+            to,
+            vec![run("0-29", Some("0-29"), Some(Source::Hand))],
+        ));
+        let before = s.clone();
+        let err = merge(&mut s).expect_err("the second edge holds a correction");
+        assert!(err.contains("more than one edge"), "{err}");
+        assert_eq!(s, before, "a refused merge must change nothing");
+
+        s.alignments[1].runs[0].by = None;
+        assert_eq!(merge(&mut s), Ok(Merged::Replaced));
+        assert_eq!(s.alignments.len(), 1);
+    }
+}
+
+/// A spoke re-solved with another flag on a page a hand run names has no
+/// slot for that run any more. Refused like a replaced spoke, and for a hand
+/// run on any edge that mentions the spoke.
+#[test]
+fn a_spoke_whose_spreads_changed_under_hand_runs_is_refused() {
+    let mut s = two_edition_corrected();
+    let before = s.clone();
+    let mut spoke = edition("b.cbz", "01");
+    spoke.spreads = vec![9];
+
+    let err = s
+        .merge_spoke(
+            Direction::RightToLeft,
+            Anchor::Hub,
+            &edition("a.cbz", "00"),
+            "b",
+            spoke,
+            edge("a", "b"),
+        )
+        .expect_err("the hand run was made against other slots of `b`");
+
+    assert!(err.contains("`b`"), "must name the spoke: {err}");
+    assert!(err.contains("hand"), "must say what is at risk: {err}");
+    assert!(err.contains("spread"), "must say what changed: {err}");
+    assert_eq!(s, before, "a refused merge must change nothing");
+}
+
+/// A `spreads` list is compared by the slots it gives, not as written: a
+/// page listed twice, another order, or a page past the end is the same
+/// table, and a hand-edited list must not cost the corrections beside it.
+#[test]
+fn spreads_written_another_way_for_the_same_slots_still_carry_hand_runs() {
+    let mut s = two_edition_corrected();
+    s.editions.get_mut("a").unwrap().spreads = vec![4, 7];
+    s.editions.get_mut("b").unwrap().spreads = vec![4, 7];
+    let hand: Vec<RunEntry> = (s.alignments[0].runs.iter())
+        .filter(|e| e.by == Some(Source::Hand))
+        .cloned()
+        .collect();
+    let mut from_side = edition("a.cbz", "00");
+    from_side.spreads = vec![7, 4, 4, 30];
+    let mut spoke = edition("b.cbz", "01");
+    spoke.spreads = vec![4, 7, 7, 99];
+
+    let merged = s
+        .merge_spoke(
+            Direction::RightToLeft,
+            Anchor::Hub,
+            &from_side,
+            "b",
+            spoke,
+            edge("a", "b"),
+        )
+        .expect("both editions present the slots the document holds");
+
+    assert_eq!(merged, Merged::CarriedHandRuns(hand.len()));
+    for run in &hand {
+        assert!(s.alignments[0].runs.contains(run), "lost {run:?}");
+    }
+}
+
+/// A `credits` list names pages, which a spread flag does not renumber, so
+/// a spoke re-solved under other spread flags keeps its list where one of
+/// other bytes would lose it.
+#[test]
+fn a_spoke_whose_spreads_changed_keeps_its_credits() {
+    let mut s = two_edition();
+    s.editions.get_mut("b").unwrap().credits = vec![7, 21];
+    let mut spoke = edition("b.cbz", "01");
+    spoke.spreads = vec![4];
+
+    let merged = s
+        .merge_spoke(
+            Direction::RightToLeft,
+            Anchor::Hub,
+            &edition("a.cbz", "00"),
+            "b",
+            spoke,
+            edge("a", "b"),
+        )
+        .expect("no hand run is at risk");
+
+    assert_eq!(merged, Merged::Replaced);
+    assert_eq!(s.editions["b"].spreads, vec![4]);
+    assert_eq!(s.editions["b"].credits, vec![7, 21]);
+}
+
+/// A span the tables do not hold is an error to report, not an abort: the
+/// run lists reach `carry_hand_runs` from documents, which a person edits.
+/// Each side is tried, in a solved run and in a hand run, and a paired run
+/// whose target runs out before its source does.
+#[test]
+fn carrying_onto_a_span_the_tables_do_not_hold_is_an_error() {
+    let a_slots = edition_with_pages("a.cbz", "00", 10).slots(Direction::RightToLeft);
+    let b_slots = edition_with_pages("b.cbz", "01", 10).slots(Direction::RightToLeft);
+    let hand = [run("2", Some("3"), Some(Source::Hand))];
+    let carry =
+        |solved: &[RunEntry], hand: &[RunEntry]| carry_hand_runs(solved, hand, &a_slots, &b_slots);
+
+    assert!(carry(&[run("0-9", Some("0-9"), None)], &hand).is_ok());
+    for (solved, hand, names) in [
+        (run("0-4R", Some("0-4"), None), hand[0].clone(), "`4R`"),
+        (run("0-12", Some("0-9"), None), hand[0].clone(), "`12`"),
+        (run("0-4", Some("5L-9"), None), hand[0].clone(), "`5L`"),
+        (
+            run("0-9", Some("0-9"), None),
+            run("10", None, Some(Source::Hand)),
+            "`10`",
+        ),
+        (
+            run("0-9", Some("0-9"), None),
+            run("2", Some("3R"), Some(Source::Hand)),
+            "`3R`",
+        ),
+        (run("0-9", Some("5-9"), None), hand[0].clone(), "slot 14"),
+    ] {
+        let err = carry(std::slice::from_ref(&solved), std::slice::from_ref(&hand))
+            .expect_err("a span outside the tables cannot be carried onto");
+        assert!(err.contains(names), "{solved:?} / {hand:?}: {err}");
+    }
+}
+
+/// The same refusal through `merge_spoke`, which must not have written
+/// anything by the time it comes: `reimport` counts the hand runs a refused
+/// merge leaves on the stored edge, so a merge that dropped the edge and
+/// then refused would report a correction lost as none.
+#[test]
+fn a_merge_that_cannot_carry_its_hand_runs_changes_nothing() {
+    let mut s = two_edition_corrected();
+    let before = s.clone();
+
+    let err = s
+        .merge_spoke(
+            Direction::RightToLeft,
+            Anchor::Hub,
+            &edition("a.cbz", "00"),
+            "b",
+            edition("b.cbz", "01"),
+            solved("a", "b", vec![run("0-29", Some("20-29"), None)]),
+        )
+        .expect_err("the solved run pairs thirty slots with ten");
+
+    assert!(err.contains("`a` -> `b`"), "must name the edge: {err}");
+    assert!(err.contains("hand"), "must say what is at risk: {err}");
+    assert_eq!(s, before, "a refused merge must change nothing");
+}
+
+/// The merged list is in slot order, which a page number and "is it a
+/// half" cannot give for the two halves of one spread: a hand run on the
+/// half read first belongs ahead of the solved piece that starts on the
+/// other. Both reading directions, because each puts a different half first.
+#[test]
+fn a_hand_run_on_a_spreads_first_half_sorts_ahead_of_the_piece_on_its_second() {
+    let mut a = edition_with_pages("a.cbz", "00", 10);
+    a.spreads = vec![4];
+    let b = edition_with_pages("b.cbz", "01", 11);
+    for (reading, first, order) in [
+        (Direction::RightToLeft, "4R", ["0-3", "4R", "4L-9"]),
+        (Direction::LeftToRight, "4L", ["0-3", "4L", "4R-9"]),
+    ] {
+        let merged = carry_hand_runs(
+            &[run("0-9", Some("0-10"), None)],
+            &[run(first, Some("4"), Some(Source::Hand))],
+            &a.slots(reading),
+            &b.slots(reading),
+        )
+        .expect("every span resolves");
+        let spans: Vec<String> = merged.iter().map(|e| e.a.to_string()).collect();
+        assert_eq!(spans, order, "{reading:?}");
+    }
+}
+
 fn whole(page: u32) -> Slot {
     Slot { page, half: None }
 }
@@ -1993,6 +2517,45 @@ fn edition_of(members: &[(&str, u32)], spreads: &[u32]) -> Edition {
         spreads: spreads.to_vec(),
         credits: Vec::new(),
     }
+}
+
+/// An edition's slots follow its members' page counts and its `spreads`
+/// list read as a set: a page listed twice or out of order is one spread,
+/// and an index at or past the page count flags nothing. Both reading
+/// directions, which differ only in which half of a spread comes first.
+#[test]
+fn an_editions_slots_follow_its_spreads_read_as_a_set_in_both_directions() {
+    let edition = edition_of(&[("aa", 2), ("bb", 0), ("cc", 3)], &[3, 1, 3, 5, 9]);
+
+    assert_eq!(
+        edition.slots(Direction::RightToLeft),
+        [
+            whole(0),
+            right(1),
+            left(1),
+            whole(2),
+            right(3),
+            left(3),
+            whole(4)
+        ]
+    );
+    assert_eq!(
+        edition.slots(Direction::LeftToRight),
+        [
+            whole(0),
+            left(1),
+            right(1),
+            whole(2),
+            left(3),
+            right(3),
+            whole(4)
+        ]
+    );
+    assert!(
+        edition_of(&[], &[0])
+            .slots(Direction::RightToLeft)
+            .is_empty()
+    );
 }
 
 fn page_of(sha256: &str, nth: u32, page: u32, half: Option<Half>) -> MemberPage {

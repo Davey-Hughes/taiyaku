@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use taiyaku_core::{
-    Calibration, Direction, PageHash, PageRange, Run, Slot, calibrate, expand, solve,
+    Calibration, Direction, PageHash, PageRange, Run, Slot, expand, solve_calibrated,
 };
 
 use crate::fingerprint::PagePrint;
@@ -152,8 +152,8 @@ pub fn score(x: (&str, &Slots), y: (&str, &Slots)) -> Scored {
     } else {
         (&x.1.hashes, &y.1.hashes)
     };
-    let runs = solve(a, b);
-    let floor = calibrate(a, b)
+    let (runs, calibration) = solve_calibrated(a, b);
+    let floor = calibration
         .filter(Calibration::accepted)
         .map(|cal| cal.floor);
     let a_slots = u32::try_from(a.len()).expect("a file's slot count fits u32");

@@ -449,11 +449,30 @@ runs, it is refused outright, naming the spoke and how many corrections are
 at risk, rather than silently discarding them: a hand correction addresses
 slots of a specific archive, and carrying it across a replacement would
 resurrect a run pointing into slots of an edition that no longer exists.
+The same bytes under another `spreads` list are other slots, but only the pages
+whose flag changed lose theirs. A spoke re-solved with different spread flags
+carries every hand run that names no such page, and is refused where one does.
+A merge is also refused whenever the edition it was solved against does not
+present the slots the document's copy does, naming both `spreads` lists, and
+where a hand run cannot be carried because a span names a slot its edition does
+not present. A merge leaves one edge between the two editions, so it is refused
+as well where a second one holds a hand run.
 Where the spoke is replaced and holds no hand runs, the merge proceeds
 exactly as it would have before hand runs existed. What should become of a
 correction addressing bytes that no longer exist — once a spoke a hand run
 addressed is legitimately replaced — is not answered by any of this;
 refusing is what stops it being answered silently.
+
+An import into the library does not refuse over a hand run, because `serve`
+must start: for each pair of hub and spoke the document aligns, it takes the
+document's alignment and carries what it can. Under other spread flags a hand
+run keeps every pair of slots that both still stand, and a whole page paired
+with nothing or with a whole page changed the same way, and is cut around the
+rest; over other bytes, other page counts or the other reading direction, it is
+dropped. `library import` prints how many were carried whole and how many were
+not (`carried_hand_runs`, `dropped_hand_runs`), and `serve` warns of the second
+when it starts. A hand run between two editions the document does not align
+is left as it is and not counted, though its slots may have moved.
 
 A correction is 1:1: asserting that slot `a` of one edition pairs with slot
 `b` of another takes `b`'s target from whichever slot held it before, so a

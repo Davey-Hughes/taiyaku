@@ -268,8 +268,15 @@ impl Edition {
     /// disagree with the first.
     #[must_use]
     pub fn slots(&self, reading: Direction) -> Vec<Slot> {
-        let pages = self.total_pages();
-        let wide: Vec<bool> = (0..pages).map(|p| self.spreads.contains(&p)).collect();
+        // One pass over `spreads` to mark the pages, where asking the list
+        // about each page is the two lengths multiplied, and every reader
+        // of a slot asks for this table. An index past the end marks nothing.
+        let mut wide = vec![false; self.total_pages() as usize];
+        for &page in &self.spreads {
+            if let Some(flag) = wide.get_mut(page as usize) {
+                *flag = true;
+            }
+        }
         crate::expand(&wide, reading)
     }
 
@@ -286,6 +293,14 @@ impl Edition {
     #[must_use]
     pub fn member_page(&self, slot: u32, reading: Direction) -> Option<MemberPage> {
         let at = *self.slots(reading).get(slot as usize)?;
+        self.member_page_of(at)
+    }
+
+    /// [`Edition::member_page`] for a slot read out of this edition's table
+    /// already, so a caller holding the table builds no second one. `None`
+    /// for a page the edition does not hold.
+    #[must_use]
+    pub fn member_page_of(&self, at: Slot) -> Option<MemberPage> {
         let (position, page) = self.locate(at.page)?;
         let member = &self.members[position];
         let nth = self.members[..position]
@@ -567,8 +582,8 @@ pub enum Merged {
     /// the guard at `merge_spoke`'s from-side check refuses precisely
     /// because the stored runs address a page sequence that no longer
     /// exists — but whatever the refusal, the stored edge is what could not
-    /// be trusted, not what should keep blocking a start. The count is how
-    /// many hand-corrected runs the dropped edge held: a human decision, not
+    /// be trusted, not what should keep blocking a start. The count is of the
+    /// dropped edge's hand-corrected runs not kept whole: a human decision, not
     /// a tool's output, so — like `CarriedHandRuns` and unlike
     /// `DroppedCredits` — it is always reported rather than dropped quietly.
     DroppedHandRuns(usize),
@@ -744,24 +759,27 @@ impl Sidecar {
     /// - `anchor` is `Anchor::Hub` and `alignment.from` is not this
     ///   document's hub;
     /// - this document has no edition named `alignment.from`, or its stored
-    ///   content (member `sha256`s, in order) does not match `from_side`;
+    ///   content (member `sha256`s, in order) or the slots it presents (its
+    ///   `spreads` and page counts) do not match `from_side`;
     /// - `name` and `alignment.from` are the same edition;
     /// - a stored edge between them is recorded in the other direction and
-    ///   holds a hand-corrected run, which this call cannot invert safely; or
-    /// - `name`'s stored content differs from `edition`'s (a spoke being
-    ///   replaced) while some alignment mentioning `name` holds a
-    ///   hand-corrected run — carrying it onto different bytes would point
-    ///   it at pages that may no longer exist.
+    ///   holds a hand-corrected run, which this call cannot invert safely;
+    /// - a stored edge between them other than the first holds a
+    ///   hand-corrected run, since the merge leaves one edge;
+    /// - `name`'s stored content differs from `edition`'s while some alignment
+    ///   mentioning `name` holds a hand-corrected run, or its slots differ
+    ///   where such a run names one — carrying it across would point it at
+    ///   pages or slots that are not there; or
+    /// - a hand-corrected run cannot be carried because a span of it, or of
+    ///   `alignment`, names a slot its edition does not present.
     ///
     /// # Panics
     ///
     /// Does not panic in practice, though the body has an `.expect("just
-    /// inserted")` and four indexing operations. The `.expect` follows
-    /// `self.editions.insert(name.to_string(), edition)` on the same key; the
-    /// two `members[i]` in the content check take `i` from a `zip` over both
-    /// member lists; and `self.editions[&start]` and `self.editions[name]` run
-    /// only when `carried > 0`, once `start` is confirmed present and `name`
-    /// inserted, the self-pairing check having refused `name == start`.
+    /// inserted")` and two indexing operations. The `.expect` follows
+    /// `self.editions.insert(name.to_string(), edition)` on the same key, and
+    /// the two `members[i]` in the content check take `i` from a `zip` over
+    /// both member lists.
     pub fn merge_spoke(
         &mut self,
         reading: Direction,
@@ -816,6 +834,24 @@ impl Sidecar {
                 from_side.members.len()
             ));
         }
+        // Slots, not bytes alone. A run names slots, and a spread flag makes
+        // its page two of them, so the same archives under other flags are a
+        // table the stored runs were not written against. Compared as tables
+        // because a `spreads` list can be written two ways for one table.
+        let a_slots = from_side.slots(reading);
+        if stored.slots(reading) != a_slots {
+            return Err(format!(
+                "`{start}` holds the same archives in this document as the edition just \
+                 aligned, but not the same slots, and a run written against one is misread \
+                 against the other: its `spreads` are {:?} over {} page(s) here, and were \
+                 measured as {:?} over {}. Correct the document, or re-solve the work rather \
+                 than merging into it.",
+                stored.spreads,
+                stored.total_pages(),
+                from_side.spreads,
+                from_side.total_pages()
+            ));
+        }
         if name == start {
             return Err(format!(
                 "`{name}` is the edition being aligned against; an edition cannot be its \
@@ -865,6 +901,23 @@ impl Sidecar {
                 edge.from, edge.to, edge.from, edge.from, edge.to, edge.from, edge.to
             ));
         }
+        // One edge is carried from and every edge of the pair is replaced, so
+        // a hand run on another would go without a word.
+        let on_others = (self.alignments.iter())
+            .filter(|e| (e.from == start && e.to == name) || (e.from == name && e.to == start))
+            .skip(1)
+            .flat_map(|e| &e.runs)
+            .filter(|r| r.by == Some(Source::Hand))
+            .count();
+        if on_others > 0 {
+            return Err(format!(
+                "more than one edge is stored between `{start}` and `{name}`, and {on_others} \
+                 hand-corrected run(s) are on others than the first. A merge leaves one edge and \
+                 carries the first one's corrections, so this refuses rather than losing the \
+                 rest silently. Leave one edge between the two in the document, holding the \
+                 corrections to keep."
+            ));
+        }
         let hand: Vec<RunEntry> = stored_edge
             .map(|e| {
                 e.runs
@@ -888,6 +941,26 @@ impl Sidecar {
                     .zip(&edition.members)
                     .any(|(here, there)| here.sha256 != there.sha256)
         });
+        // Other spread flags over the same bytes take away the slots of the
+        // pages they change and leave every other slot naming its picture, so
+        // only a hand run on a changed page is at risk. `spoke_replaced` alone
+        // still decides the `credits` list below, which names pages.
+        let b_slots = edition.slots(reading);
+        let respread = (self.editions.get(name))
+            .filter(|_| !spoke_replaced)
+            .map(|held| (held.slots(reading), same_files(held, &edition)))
+            .filter(|(held_slots, _)| *held_slots != b_slots);
+        let at_risk = |edge: &Alignment, run: &RunEntry| match &respread {
+            Some((held_slots, true)) => {
+                let on_name = if edge.from == name {
+                    Some(run.a)
+                } else {
+                    run.b
+                };
+                on_name.is_some_and(|span| !same_slots(span, held_slots, &b_slots))
+            }
+            _ => true,
+        };
         // A hand-corrected run addresses `name`'s slots no matter which
         // alignment stores it, and `start` <-> `name` is not the only one
         // that can. `Sidecar::correct` writes a *direct* edge to whichever
@@ -895,13 +968,15 @@ impl Sidecar {
         // edge to rewrite, and that edge's hand runs are just as much at risk
         // as the ones on the edge being replaced here — so every alignment
         // mentioning `name` is checked, not only `stored_edge`.
-        if spoke_replaced {
+        if spoke_replaced || respread.is_some() {
             let at_risk: Vec<(&str, &str, usize)> = self
                 .alignments
                 .iter()
                 .filter(|a| a.from == name || a.to == name)
                 .filter_map(|a| {
-                    let hand = a.runs.iter().filter(|r| r.by == Some(Source::Hand)).count();
+                    let hand = (a.runs.iter())
+                        .filter(|r| r.by == Some(Source::Hand) && at_risk(a, r))
+                        .count();
                     (hand > 0).then_some((a.from.as_str(), a.to.as_str(), hand))
                 })
                 .collect();
@@ -911,11 +986,16 @@ impl Sidecar {
                     .iter()
                     .map(|&(from, to, n)| format!("`{from}` -> `{to}` ({n})"))
                     .collect();
+                let moved = if respread.is_some() {
+                    "other spread flags would point it at other slots"
+                } else {
+                    "different bytes would point it at pages that no longer exist"
+                };
                 return Err(format!(
                     "`{name}` in this document holds {total} hand-corrected run(s), on {}, \
                      and the edition being merged is not the one they were made against. A \
                      correction addresses slots of the edition it was made on, so carrying it \
-                     onto different bytes would point it at pages that no longer exist. \
+                     onto {moved}. \
                      Re-solve the work, or remove the `\"by\": \"hand\"` run(s) deliberately.",
                     edges.join(", ")
                 ));
@@ -937,6 +1017,25 @@ impl Sidecar {
             0
         };
 
+        // Carried onto the freshly solved edge by *replacing* the solver's run
+        // wherever a hand run covers the same source slots, so the two cannot
+        // both claim one slot. The hand run wins: that is the whole point of
+        // the field. Done ahead of the first write, so a run list that cannot
+        // be carried onto refuses a merge that has changed nothing. Both
+        // tables hold every slot `hand` names as it was named: the guards
+        // above refused any other while `hand` holds a run.
+        let mut alignment = alignment;
+        let carried = hand.len();
+        if carried > 0 {
+            alignment.runs =
+                carry_hand_runs(&alignment.runs, &hand, &a_slots, &b_slots).map_err(|e| {
+                    format!(
+                        "the {carried} hand-corrected run(s) on `{start}` -> `{name}` cannot be \
+                         carried onto the alignment just solved: {e}"
+                    )
+                })?;
+        }
+
         let replaced = self.editions.insert(name.to_string(), edition).is_some();
         if !spoke_replaced {
             // Unchanged bytes, so the list still names pages that exist —
@@ -953,24 +1052,6 @@ impl Sidecar {
         // meaning, because `spoke_replaced` refused before this line runs.
         self.alignments
             .retain(|a| !(a.from == start && a.to == name || a.from == name && a.to == start));
-        let mut alignment = alignment;
-        // Carried onto the freshly solved edge by *replacing* the solver's run
-        // wherever a hand run covers the same source slots, so the two cannot
-        // both claim one slot. The hand run wins: that is the whole point of
-        // the field.
-        let carried = hand.len();
-        if carried > 0 {
-            // Slot tables, not page numbers: see `carry_hand_runs` for why
-            // splitting needs them even though overlap detection alone would
-            // not. `start`'s content was checked against `from_side` above and
-            // `name`'s is unchanged in this branch (`spoke_replaced` is
-            // false whenever `hand` is non-empty and this line is reached),
-            // so both are the tables `hand` and the fresh solve were built
-            // against.
-            let a_slots = self.editions[&start].slots(reading);
-            let b_slots = self.editions[name].slots(reading);
-            alignment.runs = carry_hand_runs(&alignment.runs, &hand, &a_slots, &b_slots);
-        }
         self.alignments.push(alignment);
         Ok(match (carried, replaced) {
             // A caller that has lost a list needs to hear that rather than
@@ -1507,6 +1588,128 @@ fn split_around(start: u32, end: u32, cuts: &[(u32, u32)], mut push: impl FnMut(
     }
 }
 
+/// Whether two editions are the same files with the same page counts, so a
+/// page number names one picture in both. Paths are not compared.
+fn same_files(a: &Edition, b: &Edition) -> bool {
+    let file = |m: &Member| (m.sha256.clone(), m.pages);
+    (a.members.iter().map(file)).eq(b.members.iter().map(file))
+}
+
+/// The indices `span` covers in `slots`, or `None` where it names a slot they
+/// do not hold or runs backwards.
+fn indices(span: SlotSpan, slots: &[Slot]) -> Option<std::ops::RangeInclusive<usize>> {
+    let (start, end) = (slot_index(slots, span.start)?, slot_index(slots, span.end)?);
+    (start <= end).then_some(start..=end)
+}
+
+/// Whether `span` covers the same slots in two tables of one edition.
+fn same_slots(span: SlotSpan, was: &[Slot], now: &[Slot]) -> bool {
+    match (indices(span, was), indices(span, now)) {
+        (Some(before), Some(after)) => was[before] == now[after],
+        _ => false,
+    }
+}
+
+/// The whole page `was` starts with, where its flag changed: how many slots of
+/// `was` it takes, and what it covers in `now`. `None` where `was` starts with
+/// one half alone, or with a page that is the same in both.
+fn whole_page_now(was: &[Slot], now: &[Slot]) -> Option<(usize, SlotSpan)> {
+    let page = was[0].page;
+    let taken = match was[0].half {
+        None => 1,
+        Some(_) => 2,
+    };
+    if was.get(taken - 1)?.page != page {
+        return None;
+    }
+    let mut on_page = now.iter().filter(|slot| slot.page == page);
+    let start = *on_page.next()?;
+    let end = on_page.next().copied().unwrap_or(start);
+    ((taken == 1) != (start == end)).then_some((taken, SlotSpan { start, end }))
+}
+
+/// What is left of hand-corrected `runs` once the two editions they pair (`a`
+/// side first) are flagged with other spreads, and how many lost a slot.
+///
+/// A slot on a page whose flag did not change names the same picture, so its
+/// pair stands. One on a page that became or stopped being a spread is gone,
+/// and which half was meant is not recorded, so the run is cut around it. A
+/// whole page stands where its other side is a whole page changed alike, or
+/// nothing: both halves say no less.
+/// Where files or page counts differ, nothing is kept.
+#[must_use]
+pub fn hand_runs_over_new_spreads(
+    runs: &[RunEntry],
+    was: (&Edition, &Edition),
+    now: (&Edition, &Edition),
+    reading: Direction,
+) -> (Vec<RunEntry>, usize) {
+    if !same_files(was.0, now.0) || !same_files(was.1, now.1) {
+        return (Vec::new(), runs.len());
+    }
+    let (a_was, b_was) = (was.0.slots(reading), was.1.slots(reading));
+    let (a_now, b_now) = (now.0.slots(reading), now.1.slots(reading));
+
+    let mut kept = Vec::new();
+    let mut cut = 0;
+    for run in runs {
+        let on_a = indices(run.a, &a_was).map(|at| &a_was[at]);
+        let on_b = run.b.map(|b| indices(b, &b_was).map(|at| &b_was[at]));
+        let (Some(on_a), Some(on_b)) = (on_a, on_b.map_or(Some(None), |b| b.map(Some))) else {
+            cut += 1;
+            continue;
+        };
+        if on_b.is_some_and(|b| b.len() != on_a.len()) {
+            cut += 1;
+            continue;
+        }
+        // The stretches still standing. A changed flag swaps its own page's
+        // slots and puts none between others, so neighbours that stand are
+        // neighbours still.
+        let mut stretches: Vec<(SlotSpan, Option<SlotSpan>)> = Vec::new();
+        let (mut at, mut lost, mut joined) = (0, false, false);
+        while at < on_a.len() {
+            let (a, b) = (&on_a[at..], on_b.map(|b| &b[at..]));
+            let (taken, a, b) = if a_now.contains(&a[0]) && b.is_none_or(|b| b_now.contains(&b[0]))
+            {
+                let one = |slot| SlotSpan {
+                    start: slot,
+                    end: slot,
+                };
+                (1, one(a[0]), b.map(|b| one(b[0])))
+            } else if let Some((from, a)) = whole_page_now(a, &a_now)
+                && let Some(b) = b.map_or(Some(None), |b| {
+                    whole_page_now(b, &b_now)
+                        .filter(|(to, _)| from == *to)
+                        .map(|(_, b)| Some(b))
+                })
+            {
+                (from, a, b)
+            } else {
+                (at, lost, joined) = (at + 1, true, false);
+                continue;
+            };
+            match stretches.last_mut() {
+                Some((on_a, on_b)) if joined => {
+                    on_a.end = a.end;
+                    if let (Some(on_b), Some(b)) = (on_b, b) {
+                        on_b.end = b.end;
+                    }
+                }
+                _ => stretches.push((a, b)),
+            }
+            (at, joined) = (at + taken, true);
+        }
+        cut += usize::from(lost);
+        kept.extend(stretches.into_iter().map(|(a, b)| RunEntry {
+            a,
+            b,
+            ..run.clone()
+        }));
+    }
+    (kept, cut)
+}
+
 /// Splice hand-corrected runs into a freshly solved run list.
 ///
 /// A hand run's source span is authoritative, so any solved run overlapping it
@@ -1546,91 +1749,115 @@ fn split_around(start: u32, end: u32, cuts: &[(u32, u32)], mut push: impl FnMut(
 /// The caller (`merge_spoke`) guarantees this: a hub edge is always stored
 /// `start` -> `name`, and a direct edge stored the other way round is refused
 /// before this is called, rather than silently inverted or misfiled.
+///
+/// # Errors
+///
+/// If a span of `solved` or `hand` names a slot its table does not hold, or a
+/// paired run of `solved` reaches past the end of `b_slots`. Both lists come
+/// out of documents, which a person edits.
 fn carry_hand_runs(
     solved: &[RunEntry],
     hand: &[RunEntry],
     a_slots: &[Slot],
     b_slots: &[Slot],
-) -> Vec<RunEntry> {
-    let index = |slots: &[Slot], slot: Slot| -> u32 {
-        slot_position(
-            slot_index(slots, slot)
-                .expect("hand and solved runs are addressed in this edition's own slots"),
-        )
+) -> Result<Vec<RunEntry>, String> {
+    const A: &str = "the source edition";
+    const B: &str = "the target edition";
+    let index = |slots: &[Slot], slot: Slot, side: &str| -> Result<u32, String> {
+        slot_index(slots, slot)
+            .map(slot_position)
+            .ok_or_else(|| format!("{side} has no slot `{}`", show_slot(slot)))
+    };
+    let span = |slots: &[Slot], span: SlotSpan, side: &str| -> Result<(u32, u32), String> {
+        Ok((
+            index(slots, span.start, side)?,
+            index(slots, span.end, side)?,
+        ))
+    };
+    let at = |slots: &[Slot], i: i64, side: &str| -> Result<Slot, String> {
+        usize::try_from(i)
+            .ok()
+            .and_then(|i| slots.get(i))
+            .copied()
+            .ok_or_else(|| {
+                format!(
+                    "a run reaches slot {i} of {side}, which has {}",
+                    slots.len()
+                )
+            })
     };
 
     // Hand spans in slot indices, sorted by where they start, so a solved run
     // overlapping more than one of them is split around all of them in a single
     // pass rather than one at a time.
-    let mut hand_spans: Vec<(u32, u32)> = hand
+    let mut hand_spans = hand
         .iter()
-        .map(|h| (index(a_slots, h.a.start), index(a_slots, h.a.end)))
-        .collect();
+        .map(|h| span(a_slots, h.a, A))
+        .collect::<Result<Vec<(u32, u32)>, String>>()?;
     hand_spans.sort_unstable();
 
     // The hand runs' own targets, in slot indices. A surviving solved piece
     // whose target overlaps one of these has to give up the overlap: see the
     // second-pass paragraph above.
-    let mut hand_b_spans: Vec<(u32, u32)> = hand
+    let mut hand_b_spans = hand
         .iter()
-        .filter_map(|h| {
-            h.b.map(|b| (index(b_slots, b.start), index(b_slots, b.end)))
-        })
-        .collect();
+        .filter_map(|h| h.b)
+        .map(|b| span(b_slots, b, B))
+        .collect::<Result<Vec<(u32, u32)>, String>>()?;
     hand_b_spans.sort_unstable();
 
     // Build one output piece from a template entry (for `margin`/`by`/`note`)
     // plus an `a`-range and the `b`-offset it was solved at. `forced_gap` is
     // what the eviction pass uses to turn a piece into a gap without losing
     // the `a`-range it still occupies.
-    let build =
-        |entry: &RunEntry, a_from: u32, a_to: u32, b_offset: Option<i64>, forced_gap: bool| {
-            RunEntry {
-                a: SlotSpan {
-                    start: a_slots[a_from as usize],
-                    end: a_slots[a_to as usize],
-                },
-                b: if forced_gap {
-                    None
-                } else {
-                    b_offset.map(|offset| {
-                        // Non-negative: a_from, a_to >= s_start by split_around's
-                        // contract, and offset = index(b_slots, ..) - s_start, so
-                        // x + offset >= index(b_slots, ..) >= 0 -- within
-                        // slot_position_signed's bound. `as usize` below only
-                        // widens a u32, which cannot lose information.
-                        let at_b = |x: u32| -> Slot {
-                            b_slots[slot_position_signed(i64::from(x) + offset) as usize]
-                        };
-                        let (start, end) = (at_b(a_from), at_b(a_to));
-                        SlotSpan { start, end }
-                    })
-                },
-                margin: if forced_gap { None } else { entry.margin },
-                by: entry.by,
-                note: entry.note.clone(),
-            }
-        };
+    let build = |entry: &RunEntry,
+                 a_from: u32,
+                 a_to: u32,
+                 b_offset: Option<i64>,
+                 forced_gap: bool|
+     -> Result<RunEntry, String> {
+        Ok(RunEntry {
+            a: SlotSpan {
+                start: at(a_slots, i64::from(a_from), A)?,
+                end: at(a_slots, i64::from(a_to), A)?,
+            },
+            b: match b_offset {
+                // A paired run longer on its `a` side than `b_slots` has
+                // room for ends past the table: a document can say so.
+                Some(offset) if !forced_gap => Some(SlotSpan {
+                    start: at(b_slots, i64::from(a_from) + offset, B)?,
+                    end: at(b_slots, i64::from(a_to) + offset, B)?,
+                }),
+                _ => None,
+            },
+            margin: if forced_gap { None } else { entry.margin },
+            by: entry.by,
+            note: entry.note.clone(),
+        })
+    };
 
     // First pass: carve each solved run around the hand runs' own source
     // spans. A `cut` piece here is dropped — the hand run itself supplies
     // that stretch, appended once below.
     let mut spliced = Vec::new();
     for entry in solved {
-        let s_start = index(a_slots, entry.a.start);
-        let s_end = index(a_slots, entry.a.end);
+        let (s_start, s_end) = span(a_slots, entry.a, A)?;
         // A paired run's two sides advance together one slot at a time, so
         // the offset from an `a` index to its `b` index at the run's own
         // start is the offset everywhere inside it.
-        let b_offset = entry
-            .b
-            .map(|b| i64::from(index(b_slots, b.start)) - i64::from(s_start));
+        let b_offset = match entry.b {
+            Some(b) => Some(i64::from(index(b_slots, b.start, B)?) - i64::from(s_start)),
+            None => None,
+        };
         split_around(s_start, s_end, &hand_spans, |from, to, cut| {
             if !cut {
                 spliced.push(build(entry, from, to, b_offset, false));
             }
         });
     }
+    let spliced = spliced
+        .into_iter()
+        .collect::<Result<Vec<RunEntry>, String>>()?;
 
     // Second pass: evict whatever the first pass left holding a target one of
     // the hand runs now claims. `hand_b_spans` is translated into each
@@ -1638,13 +1865,12 @@ fn carry_hand_runs(
     // slots and its `a` slots are not the same indices.
     let mut evicted = Vec::new();
     for piece in &spliced {
-        let a_start = index(a_slots, piece.a.start);
-        let a_end = index(a_slots, piece.a.end);
+        let (a_start, a_end) = span(a_slots, piece.a, A)?;
         let Some(b) = piece.b else {
-            evicted.push(piece.clone());
+            evicted.push(Ok(piece.clone()));
             continue;
         };
-        let offset = i64::from(index(b_slots, b.start)) - i64::from(a_start);
+        let offset = i64::from(index(b_slots, b.start, B)?) - i64::from(a_start);
         let cuts: Vec<(u32, u32)> = hand_b_spans
             .iter()
             .filter_map(|&(hs, he)| {
@@ -1665,10 +1891,14 @@ fn carry_hand_runs(
         });
     }
 
-    let mut out = evicted;
+    let mut out = evicted
+        .into_iter()
+        .collect::<Result<Vec<RunEntry>, String>>()?;
     out.extend(hand.iter().cloned());
-    out.sort_by_key(|e| (e.a.start.page, e.a.start.half.is_some()));
-    out
+    // By position in `a_slots`: a page number cannot order the two halves of
+    // one spread, and the reading direction decides which comes first.
+    out.sort_by_cached_key(|e| slot_index(a_slots, e.a.start));
+    Ok(out)
 }
 
 /// The document from `docs/sidecar.md`, verbatim: the real alignment of
