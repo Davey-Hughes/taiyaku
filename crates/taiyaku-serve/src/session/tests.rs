@@ -787,7 +787,7 @@ async fn inventing_a_new_name_every_time_does_not_buy_unlimited_hashing() {
 
     // And the rows stop accumulating with the hashing, which is the other half
     // of what an unmetered key would cost: one `login_attempt` row per invented
-    // name, swept only at startup.
+    // name, kept until the next sweep.
     let rows: i64 = state
         .library
         .conn()
@@ -2521,7 +2521,7 @@ fn wrong_change(cookie: &str) -> Request<Body> {
 
 /// The key `change_password` counts account 1's wrong guesses under.
 fn change_key() -> String {
-    account::attempt_key(NO_PEER, "  change-password 1")
+    account::password_change_key(NO_PEER, 1)
 }
 
 /// `a_login_that_waited_for_a_permit_reads_the_lockout_again`, on the
@@ -3296,12 +3296,13 @@ async fn a_basic_request_with_a_wrong_password_records_its_failure_holding_its_p
     );
 }
 
-/// The same on the password change, which records one failure.
+/// The same on the password change, which records two: the change's own and the
+/// account's (O279).
 ///
 /// A request by cookie can make a commit of its own before the handler takes
 /// a permit, when the guard slides a session that is due, which is a write.
 /// The permit is free at that, since the request has none yet. The failure's
-/// record is the last commit it makes.
+/// two records are the last commits it makes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_password_change_records_its_failure_holding_its_permit() {
     let tmp = crate::test_support::Fixture::new("verify-record-change");
@@ -3311,9 +3312,8 @@ async fn a_password_change_records_its_failure_holding_its_permit() {
     let (told, free) = told_and_free_at_each_commit(&state, wrong_change(&cookie)).await;
 
     assert_eq!(told, StatusCode::FORBIDDEN);
-    assert_eq!(
-        free.last(),
-        Some(&false),
+    assert!(
+        free.ends_with(&[false, false]),
         "a permit was free while a password change's failure was being recorded, so \
          the change gave its own back before the record (free at each commit: {free:?})"
     );
@@ -3352,12 +3352,11 @@ async fn told_while_each_commit_takes_the_last_permit(
     answered.map(|statuses| statuses[0])
 }
 
-/// **A password change gives its permit back before it hashes the new
-/// password.** `set_password` hashes while it holds the library's connection,
-/// and its commit is where this sees the permit: a change still holding the
-/// last one would wait there for itself.
+/// **A password change gives its permit back before it takes the library's
+/// connection to write the new hash**, whose commit is where this sees the
+/// permit: a change still holding the last one would wait there for itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_password_change_hashes_the_new_password_holding_no_permit() {
+async fn a_password_change_writes_the_new_password_holding_no_permit() {
     let tmp = crate::test_support::Fixture::new("verify-change-hash");
     let state = Arc::new(crate::test_support::state(&tmp));
     let cookie = crate::test_support::fixture_session_cookie(&state.library);
@@ -3797,9 +3796,7 @@ async fn a_basic_request_at_a_real_account_is_verified_in_its_permits_memory() {
 /// verifying anything. Sent over Basic, a change would be verified once in
 /// the guard and again in the handler, and this would be a test of two
 /// places. The second request gives the right current password and the
-/// change is made, which only this verify could have allowed. The new
-/// password is then hashed, and a hash runs in the memories the process keeps
-/// for hashing and not in a permit's.
+/// change is made, which only this verify could have allowed.
 #[tokio::test]
 async fn a_password_change_is_verified_in_its_permits_memory() {
     let tmp = crate::test_support::Fixture::new("verify-site-change");
@@ -3823,6 +3820,32 @@ async fn a_password_change_is_verified_in_its_permits_memory() {
     );
 
     assert_verified_in_one_memory(&state);
+}
+
+/// A change's new password is hashed in its permit's memory: after a verify at
+/// the cheap password's small cost, that memory has grown to a new hash's.
+#[tokio::test]
+async fn a_password_change_hashes_in_its_permits_memory() {
+    let tmp = crate::test_support::Fixture::new("change-hash-memory");
+    let state = Arc::new(crate::test_support::state(&tmp));
+    on_a_cheap_password(&state);
+    let cookie = crate::test_support::fixture_session_cookie(&state.library);
+
+    // Verifies the right password first, as the change does, so that only the
+    // hash of the new one can tell the two memories apart.
+    let basic = basic_as(
+        crate::test_support::FIXTURE_NAME,
+        crate::test_support::FIXTURE_PASSWORD,
+    );
+    assert_eq!(answer_to(&state, basic).await.status(), StatusCode::OK);
+    let after_a_verify = state.auth.verifies.spare_memories();
+    let right = change_with(&cookie, crate::test_support::FIXTURE_PASSWORD);
+    assert_eq!(
+        answer_to(&state, right).await.status(),
+        StatusCode::NO_CONTENT
+    );
+
+    assert_ne!(state.auth.verifies.spare_memories(), after_a_verify);
 }
 
 /// **A server makes no more working memories than it has permits, however
@@ -4176,6 +4199,91 @@ async fn a_cookie_naming_no_live_session_does_not_wait_for_the_write_lock_to_swe
     assert!(took < NO_WAIT, "the request took {took:?}");
 }
 
+thread_local! {
+    /// The `DELETE`s of a session this thread's traced connection has begun.
+    static SESSION_DELETES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A trace callback that counts each `DELETE` of a session as it begins.
+fn count_session_deletes(event: rusqlite::trace::TraceEvent<'_>) {
+    if let rusqlite::trace::TraceEvent::Stmt(_, sql) = event
+        && sql.contains("DELETE FROM session")
+    {
+        SESSION_DELETES.with(|deletes| deletes.set(deletes.get() + 1));
+    }
+}
+
+/// How many `DELETE`s of a session `state`'s shared connection begins while
+/// `look` runs on this thread, whether or not one matches a row.
+fn session_deletes_during(state: &crate::ServeState, look: impl FnOnce()) -> usize {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+
+    SESSION_DELETES.with(|deletes| deletes.set(0));
+    state
+        .library
+        .conn()
+        .trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(count_session_deletes),
+        )
+        .expect("installs the trace");
+    look();
+    state
+        .library
+        .conn()
+        .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+        .expect("clears the trace");
+    SESSION_DELETES.with(std::cell::Cell::get)
+}
+
+/// O272: a cookie naming no session sends no `DELETE` to the shared
+/// connection, since one takes the store's write lock even where it matches
+/// nothing and anyone can send such a cookie. A cookie naming an expired
+/// session still sends the one that sweeps its row.
+#[test]
+fn only_a_cookie_naming_an_expired_session_sends_a_delete() {
+    let fixture = crate::test_support::Fixture::new("sweep-read-first");
+    let state = crate::test_support::state(&fixture);
+    let expired = credential::mint_token();
+    state
+        .library
+        .conn()
+        .execute(
+            "INSERT INTO session (token_sha256, user_id, expires)
+             VALUES (?1, 1, datetime('now', '-1 hour'))",
+            [credential::token_sha256(&expired)],
+        )
+        .expect("inserts an expired session");
+    let held = |state: &crate::ServeState| -> i64 {
+        state
+            .library
+            .conn()
+            .query_row("SELECT COUNT(*) FROM session", [], |row| row.get(0))
+            .expect("counts the sessions")
+    };
+    let before = held(&state);
+
+    let for_no_session = session_deletes_during(&state, || {
+        let answered = a_read(&state, &credential::mint_token());
+        assert_eq!(granted_by(answered), Err("unknown"));
+    });
+    let after_no_session = held(&state);
+    let for_an_expired_one = session_deletes_during(&state, || {
+        assert_eq!(granted_by(a_read(&state, &expired)), Err("unknown"));
+    });
+
+    assert_eq!(
+        (for_no_session, for_an_expired_one),
+        (0, 1),
+        "(deletes sent for a cookie naming no session, for one naming an expired session)"
+    );
+    assert_eq!(
+        (after_no_session, held(&state)),
+        (before, before - 1),
+        "(sessions held after the first cookie, after the second)"
+    );
+}
+
 /// O272: an API-key request is answered without waiting for the store's write
 /// lock to record the key's use.
 #[tokio::test]
@@ -4526,20 +4634,162 @@ async fn an_unknown_name_counts_against_no_account() {
     );
 }
 
-/// O279: the password change's caller is signed in, so a wrong current
-/// password is not counted against the account.
+/// A long name, at the login route and through Basic, is refused as any unknown
+/// name is and counted under both keys, and its row stays short: the pair's key
+/// holds the long name's digest (`account::attempt_key`).
 #[tokio::test]
-async fn a_wrong_current_password_counts_against_no_account() {
+async fn a_long_name_is_counted_and_leaves_no_long_key() {
+    let tmp = crate::test_support::Fixture::new("limiter-long-name");
+    let state = Arc::new(crate::test_support::state(&tmp));
+    let long = "n".repeat(64 * 1024);
+
+    for request in [wrong_login(&long), wrong_basic(&long)] {
+        assert_eq!(
+            status_from(&state, "203.0.113.1", request).await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    assert_eq!(
+        (
+            count_under(&state, &account::attempt_key("203.0.113.1", &long)),
+            count_under(&state, &account::address_key("203.0.113.1")),
+        ),
+        (2, 2),
+        "(the pair's count, the address's count)"
+    );
+    let longest: i64 = state
+        .library
+        .conn()
+        .query_row(
+            "SELECT MAX(LENGTH(CAST(key AS BLOB))) FROM login_attempt",
+            [],
+            |row| row.get(0),
+        )
+        .expect("reads the longest key");
+    assert!(
+        longest < 128,
+        "a key of {longest} bytes: the row grows with the name the caller sent"
+    );
+}
+
+/// O279: a wrong current password at the password change counts against the
+/// account from whatever address it comes, beside that address's own count, and
+/// past the ceiling the right one still changes it.
+#[tokio::test]
+async fn a_wrong_current_password_counts_against_its_account() {
     let tmp = crate::test_support::Fixture::new("alarm-change");
     let state = Arc::new(crate::test_support::state(&tmp));
     on_a_cheap_password(&state);
     let cookie = crate::test_support::fixture_session_cookie(&state.library);
 
+    for peer in ["203.0.113.1", "203.0.113.2", "203.0.113.3"] {
+        for _ in 0..10 {
+            assert_eq!(
+                status_from(&state, peer, wrong_change(&cookie)).await,
+                StatusCode::FORBIDDEN,
+                "a wrong change from {peer}"
+            );
+        }
+        assert_eq!(
+            count_under(&state, &account::password_change_key(peer, 1)),
+            10,
+            "the change's own count from {peer}"
+        );
+    }
+    assert_eq!(account_count(&state), 30, "the account's count");
+
+    let right = change_with(&cookie, crate::test_support::FIXTURE_PASSWORD);
     assert_eq!(
-        status_from(&state, "203.0.113.1", wrong_change(&cookie)).await,
-        StatusCode::FORBIDDEN
+        status_from(&state, "203.0.113.4", right).await,
+        StatusCode::NO_CONTENT,
+        "the right current password from a fourth address"
     );
-    assert_eq!(account_count(&state), 0);
+}
+
+/// A key asked for with a password is created though a cookie naming no session
+/// comes beside it.
+#[tokio::test]
+async fn a_password_beside_a_dead_cookie_creates_a_key() {
+    let tmp = crate::test_support::Fixture::new("key-dead-cookie");
+    let state = Arc::new(crate::test_support::state(&tmp));
+    let basic = basic_as(
+        crate::test_support::FIXTURE_NAME,
+        crate::test_support::FIXTURE_PASSWORD,
+    );
+    let request = Request::post("/api/keys")
+        .header("cookie", format!("{COOKIE_NAME}=never-was-a-session"))
+        .header("authorization", &basic.headers()["authorization"])
+        .header("host", "test")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"name":"phone"}"#))
+        .unwrap();
+    assert_eq!(answer_to(&state, request).await.status(), StatusCode::OK);
+}
+
+/// A key asked for by a request the guard let in before a reset is not created
+/// after it, whichever way the request signed in: a reset leaves the account's
+/// keys, so that one would outlive it.
+///
+/// The handler is called with what the guard leaves on such a request, since
+/// through the router the guard would refuse it after the reset.
+#[tokio::test]
+async fn a_key_asked_for_before_a_reset_is_not_created_after_it() {
+    for by_password in [false, true] {
+        for after_a_reset in [false, true] {
+            let what = format!("by_password {by_password}, after_a_reset {after_a_reset}");
+            let tmp = crate::test_support::Fixture::new("key-under-a-reset");
+            let (state, _admin, bobs, bob) = two_accounts(&tmp);
+            let mut extensions = axum::http::Extensions::new();
+            extensions.insert(crate::auth::Principal {
+                user_id: bob,
+                role: crate::auth::Role::User,
+                can_download: true,
+                can_stream: true,
+                can_stamp: false,
+                access: account::Access::Every,
+            });
+            let mut headers = HeaderMap::new();
+            if by_password {
+                let conn = state.library.conn();
+                let (_, phc) = account::by_name(&conn, "bob")
+                    .expect("reads")
+                    .expect("exists");
+                extensions.insert(crate::auth::By::Password);
+                extensions.insert(crate::auth::VerifiedHash(phc));
+            } else {
+                extensions.insert(crate::auth::By::Cookie);
+                headers.insert("cookie", bobs.parse().expect("a header value"));
+            }
+            if after_a_reset {
+                reset(&state.library.conn(), bob);
+            }
+
+            let answer = create_key(
+                axum::extract::State(Arc::clone(&state)),
+                extensions,
+                headers,
+                axum::Json(NamedBody {
+                    name: "phone".to_string(),
+                }),
+            )
+            .await;
+
+            let held = account::keys_of(&state.library.conn(), bob)
+                .expect("lists")
+                .len();
+            let expected = if after_a_reset {
+                (StatusCode::UNAUTHORIZED, 0)
+            } else {
+                (StatusCode::OK, 1)
+            };
+            assert_eq!(
+                (answer.status(), held),
+                expected,
+                "{what}: (the answer, keys held)"
+            );
+        }
+    }
 }
 
 /// O279: the account's count refuses nothing, so a write of it that the store
@@ -4792,4 +5042,455 @@ fn the_snapshot_leaves_the_shared_connection_as_it_found_it() {
         Err("unknown")
     );
     assert!(idle(&state), "an unknown cookie left a transaction open");
+}
+
+/// Plants an expired session and a lapsed login-attempt window in `library`.
+fn plant_what_a_sweep_takes(library: &taiyaku_library::Library) {
+    library
+        .conn()
+        .execute_batch(
+            "INSERT INTO session (token_sha256, user_id, expires)
+             VALUES ('expired', 1, datetime('now', '-1 hour'));
+             INSERT INTO login_attempt (key, window_start, count)
+             VALUES ('lapsed', datetime('now', '-1 day'), 3);",
+        )
+        .expect("plants an expired session and a lapsed window");
+}
+
+/// How many rows `library` holds in `session` and in `login_attempt`.
+fn sessions_and_windows(library: &taiyaku_library::Library) -> (i64, i64) {
+    library
+        .conn()
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM session), (SELECT COUNT(*) FROM login_attempt)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("counts the sessions and the windows")
+}
+
+/// A running server's sweep deletes the expired session and the lapsed
+/// window, says each, and leaves a live session and a live window; with nothing
+/// to take it says nothing. Where the store is a file it runs on a connection of
+/// its own: the first sweep here is made while the test holds the shared one,
+/// and a sweep that wanted that would not answer.
+#[test]
+fn a_sweep_takes_what_has_expired_and_says_so() {
+    let (_router, state, _fixture) = crate::test_support::router_over_a_file_backed_library();
+    account::open_session(
+        &state.library.conn(),
+        1,
+        &credential::mint_token(),
+        None,
+        None,
+    )
+    .expect("opens a live session");
+    account::note_failure(
+        &state.library.conn(),
+        &account::attempt_key("203.0.113.1", "nobody"),
+    )
+    .expect("notes a live window");
+    let live = sessions_and_windows(&state.library);
+    plant_what_a_sweep_takes(&state.library);
+
+    let shared = state.library.conn();
+    let (done, swept) = std::sync::mpsc::channel();
+    std::thread::spawn({
+        let state = Arc::clone(&state);
+        move || {
+            let _ = done.send(sweep(&state.library));
+        }
+    });
+    let said = swept.recv_timeout(LIMIT);
+    // Before the assert, so a sweep that waited for it is let go.
+    drop(shared);
+    let said = said.expect("the sweep waited for the connection every request shares");
+    let left = sessions_and_windows(&state.library);
+    let said_again = sweep(&state.library);
+
+    assert_eq!(
+        said,
+        [
+            "swept 1 expired session(s)",
+            "swept 1 lapsed login-attempt window(s)"
+        ]
+    );
+    assert_eq!(left, live, "(sessions, windows) the sweep left");
+    assert!(
+        said_again.is_empty(),
+        "a sweep with nothing to take said {said_again:?}"
+    );
+}
+
+/// A sweep the store refuses is a line for stderr and nothing more, and the
+/// other sweep is still made, whichever of the two is refused.
+#[test]
+fn a_refused_sweep_is_said_and_the_other_is_still_made() {
+    for (dropped, other, said_of) in [
+        (
+            "login_attempt",
+            "session",
+            [
+                "swept 1 expired session(s)",
+                "could not sweep lapsed login attempts: ",
+            ],
+        ),
+        (
+            "session",
+            "login_attempt",
+            [
+                "could not sweep expired sessions: ",
+                "swept 1 lapsed login-attempt window(s)",
+            ],
+        ),
+    ] {
+        let fixture = crate::test_support::Fixture::new(&format!("sweep-refused-{dropped}"));
+        let state = crate::test_support::state(&fixture);
+        plant_what_a_sweep_takes(&state.library);
+        let held = || -> i64 {
+            state
+                .library
+                .conn()
+                .query_row(&format!("SELECT COUNT(*) FROM {other}"), [], |row| {
+                    row.get(0)
+                })
+                .expect("counts the rows of the table left")
+        };
+        let before = held();
+        state
+            .library
+            .conn()
+            .execute(&format!("DROP TABLE {dropped}"), [])
+            .expect("drops the table one sweep reads");
+
+        let said = sweep(&state.library);
+
+        assert_eq!(said.len(), 2, "no {dropped}: {said:?}");
+        for (line, start) in said.iter().zip(said_of) {
+            assert!(line.starts_with(start), "no {dropped}: {said:?}");
+        }
+        assert_eq!(held(), before - 1, "no {dropped}: the rows of {other}");
+    }
+}
+
+/// Whether `library` holds no row a sweep takes within a second of the paused
+/// clock, looked at each millisecond.
+async fn swept_soon(library: &taiyaku_library::Library, live: (i64, i64)) -> bool {
+    for _ in 0..1000 {
+        if sessions_and_windows(library) == live {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    sessions_and_windows(library) == live
+}
+
+/// The sweep `spawn_sweeper` starts runs an hour after it is spawned, not at
+/// once and not a second sooner, since `serve` has just swept, and again an
+/// hour after that. The paused clock stands still while a sweep runs on the
+/// blocking pool, so a look after a wait sees that sweep done.
+#[tokio::test(start_paused = true)]
+async fn the_spawned_sweep_runs_each_hour_after_the_first() {
+    const HOUR: std::time::Duration = SWEEP_EVERY;
+    let fixture = crate::test_support::Fixture::new("sweep-spawned");
+    let state = Arc::new(crate::test_support::state(&fixture));
+    let live = sessions_and_windows(&state.library);
+    plant_what_a_sweep_takes(&state.library);
+    let begun = tokio::time::Instant::now();
+
+    let schedule = spawn_sweeper(Arc::clone(&state), HOUR);
+    tokio::time::sleep_until(begun + HOUR.saturating_sub(std::time::Duration::from_secs(1))).await;
+    let early = sessions_and_windows(&state.library) == live;
+    tokio::time::sleep_until(begun + HOUR).await;
+    let first = swept_soon(&state.library, live).await;
+    plant_what_a_sweep_takes(&state.library);
+    tokio::time::sleep_until(begun + 2 * HOUR).await;
+    let second = swept_soon(&state.library, live).await;
+    schedule.abort();
+
+    assert!(!early, "a sweep came sooner than an hour");
+    assert!(first, "the first sweep comes an hour after the spawn");
+    assert!(second, "the next sweep comes an hour after the first");
+}
+
+/// What a test has happen once between a verify and the write it leads to, on
+/// the thread that is about to write ([`VerifyLimit::before_the_write`]).
+#[derive(Default)]
+pub(super) struct BeforeTheWrite(std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>);
+
+impl std::fmt::Debug for BeforeTheWrite {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BeforeTheWrite")
+    }
+}
+
+impl BeforeTheWrite {
+    fn set(&self, run: impl FnOnce() + Send + 'static) {
+        *self.0.lock().expect("no test panics holding it") = Some(Box::new(run));
+    }
+
+    pub(super) fn run(&self) {
+        let run = self.0.lock().expect("no test panics holding it").take();
+        if let Some(run) = run {
+            run();
+        }
+    }
+
+    fn is_spent(&self) -> bool {
+        self.0.lock().expect("no test panics holding it").is_none()
+    }
+}
+
+/// How `state` answers `request` when `change` commits after the request's
+/// password has verified and before anything is written on that.
+async fn answered_across(
+    state: &Arc<ServeState>,
+    request: Request<Body>,
+    change: impl FnOnce(&rusqlite::Connection) + Send + 'static,
+) -> (StatusCode, HeaderMap, String) {
+    let library = Arc::clone(&state.library);
+    let seam = state.auth.verifies.clone();
+    seam.before_the_write().set(move || change(&library.conn()));
+    let answered = told_whole(state, request).await;
+    assert!(
+        seam.before_the_write().is_spent(),
+        "the request never reached the write, so nothing changed under it: {answered:?}"
+    );
+    answered
+}
+
+/// All of how `state` answers `request`.
+async fn told_whole(
+    state: &Arc<ServeState>,
+    request: Request<Body>,
+) -> (StatusCode, HeaderMap, String) {
+    let response = answer_to(state, request).await;
+    let (status, headers) = (response.status(), response.headers().clone());
+    (
+        status,
+        headers,
+        crate::test_support::body_string(response).await,
+    )
+}
+
+/// An administrator's reset of account `id`'s password, as the Users screen
+/// makes one.
+fn reset(conn: &rusqlite::Connection, id: i64) {
+    let patch = account::Patch {
+        password: Some("the reset".to_string()),
+        ..account::Patch::default()
+    };
+    account::update(conn, id, &patch, None).expect("resets the password");
+}
+
+/// Account `id`'s own change of its password, made from the session `keep`.
+fn change_own(conn: &rusqlite::Connection, id: i64, keep: &str) {
+    let verified: String = conn
+        .query_row("SELECT password_hash FROM user WHERE id = ?1", [id], |r| {
+            r.get(0)
+        })
+        .expect("reads the hash");
+    let next = credential::hash_password("changed elsewhere").expect("hashes");
+    assert!(
+        account::change_password(conn, id, &verified, &next, Some(keep)).expect("writes"),
+        "the change under the request was itself refused"
+    );
+}
+
+/// The token in a `name=token` cookie.
+fn token_in(cookie: &str) -> String {
+    cookie
+        .strip_prefix(&format!("{COOKIE_NAME}="))
+        .expect("a session cookie")
+        .to_string()
+}
+
+/// How many sessions account `id` has.
+fn sessions_held(state: &ServeState, id: i64) -> usize {
+    account::sessions_of(&state.library.conn(), id, None)
+        .expect("lists the sessions")
+        .len()
+}
+
+/// A login that verified a password which is changed, reset or gone before the
+/// session is opened opens none: every session of the old password's ends when
+/// the change commits, and one opened after it would outlive the change.
+///
+/// It is told what a wrong password is told, and counted as one, so neither the
+/// answer nor the lockout says that the password had been right.
+#[tokio::test]
+async fn a_login_whose_password_changes_while_it_is_checked_is_a_wrong_password() {
+    type Change = fn(&rusqlite::Connection, i64, &str);
+    let changes: [(&str, Change, usize); 4] = [
+        ("an administrator's reset", |conn, id, _| reset(conn, id), 0),
+        ("the account's own change", change_own, 1),
+        (
+            "the host's password command",
+            |conn, id, _| {
+                account::set_password(conn, id, "from the host", None).expect("sets it");
+            },
+            0,
+        ),
+        (
+            "the account's removal",
+            |conn, id, _| {
+                account::remove(conn, id).expect("removes it");
+            },
+            0,
+        ),
+    ];
+    for (what, change, kept) in changes {
+        let tmp = crate::test_support::Fixture::new("login-under-a-change");
+        let (state, _admin, bobs, bob) = two_accounts(&tmp);
+        let wrong = told_whole(&state, wrong_login("bob")).await;
+        assert_eq!(wrong.0, StatusCode::UNAUTHORIZED, "{what}");
+
+        let token = token_in(&bobs);
+        let told = answered_across(&state, login_as("bob", "bobs-password"), move |conn| {
+            change(conn, bob, &token);
+        })
+        .await;
+
+        assert_eq!(told, wrong, "{what}: not what a wrong password is told");
+        assert_eq!(sessions_held(&state, bob), kept, "{what}: sessions left");
+        let counted = |key: &str| count_under(&state, key);
+        assert_eq!(
+            (
+                counted(&account::attempt_key(NO_PEER, "bob")),
+                counted(&account::address_key(NO_PEER)),
+                counted(&account::account_key(bob)),
+            ),
+            (2, 2, 2),
+            "{what}: the (pair's, address's, account's) count after a wrong password \
+             and this"
+        );
+    }
+}
+
+/// A password change that verified a current password which is reset, changed
+/// from another browser, or gone before the new one is written writes nothing:
+/// the holder of the password that was replaced would otherwise replace it in
+/// turn. The session it came by has ended with the rest, and the browser that
+/// did change the password keeps its own; an API key outlives both.
+///
+/// It is told what a wrong current password is told, and counted as one.
+#[tokio::test]
+async fn a_password_change_whose_password_changes_while_it_is_checked_is_a_wrong_password() {
+    type Change = fn(&rusqlite::Connection, i64, &str);
+    let changes: [(&str, Change, Option<&str>, StatusCode); 3] = [
+        (
+            "an administrator's reset",
+            |conn, id, _| reset(conn, id),
+            Some("the reset"),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "a change from another browser",
+            change_own,
+            Some("changed elsewhere"),
+            StatusCode::OK,
+        ),
+        (
+            "the account's removal",
+            |conn, id, _| {
+                account::remove(conn, id).expect("removes it");
+            },
+            None,
+            StatusCode::UNAUTHORIZED,
+        ),
+    ];
+    for (what, change, stands, the_other_browser) in changes {
+        let tmp = crate::test_support::Fixture::new("change-under-a-change");
+        let (state, _admin, bobs, bob) = two_accounts(&tmp);
+        let other = credential::mint_token();
+        let key = {
+            let conn = state.library.conn();
+            account::open_session(&conn, bob, &other, None, None).expect("opens");
+            account::create_key(&conn, bob, "phone").expect("creates a key")
+        };
+        let wrong = told_whole(&state, wrong_change(&bobs)).await;
+        assert_eq!(wrong.0, StatusCode::FORBIDDEN, "{what}");
+
+        let keep = other.clone();
+        let told = answered_across(&state, change_with(&bobs, "bobs-password"), move |conn| {
+            change(conn, bob, &keep);
+        })
+        .await;
+
+        assert_eq!(told, wrong, "{what}: not what a wrong password is told");
+        assert_eq!(
+            count_under(&state, &account::password_change_key(NO_PEER, bob)),
+            2,
+            "{what}: the count after a wrong password and this"
+        );
+        assert_eq!(
+            count_under(&state, &account::account_key(bob)),
+            2,
+            "{what}: the account's count after a wrong password and this"
+        );
+        assert_eq!(
+            answer_to(&state, by_cookie(&bobs)).await.status(),
+            StatusCode::UNAUTHORIZED,
+            "{what}: the session the refused change came by"
+        );
+        assert_eq!(
+            answer_to(&state, by_cookie(&format!("{COOKIE_NAME}={other}")))
+                .await
+                .status(),
+            the_other_browser,
+            "{what}: the other browser's session"
+        );
+        let Some(stands) = stands else { continue };
+        for (password, status) in [
+            (stands, StatusCode::NO_CONTENT),
+            ("a new one", StatusCode::UNAUTHORIZED),
+            ("bobs-password", StatusCode::UNAUTHORIZED),
+        ] {
+            assert_eq!(
+                answer_to(&state, login_as("bob", password)).await.status(),
+                status,
+                "{what}: signing in with {password:?}"
+            );
+        }
+        assert!(
+            account::by_api_key(&state.library.conn(), &key)
+                .expect("reads")
+                .is_some(),
+            "{what}: the API key ended with the password"
+        );
+    }
+}
+
+/// Nobody can spend an account's allowance at its own password change by
+/// failing to sign in, whatever name they give: not under a name that spells the
+/// change's key.
+#[tokio::test]
+async fn no_sign_in_spends_a_password_changes_allowance() {
+    let tmp = crate::test_support::Fixture::new("change-allowance");
+    let (state, _admin, bobs, bob) = two_accounts(&tmp);
+
+    for name in [
+        format!("  change-password {bob}"),
+        account::password_change_key(NO_PEER, bob),
+    ] {
+        for _ in 0..account::LOCKOUT_AFTER {
+            assert_eq!(
+                answer_to(&state, wrong_login(&name)).await.status(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+        assert_eq!(
+            answer_to(&state, wrong_login(&name)).await.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "{name:?} was not locked out, so its failures were counted nowhere"
+        );
+    }
+
+    assert_eq!(
+        answer_to(&state, change_with(&bobs, "bobs-password"))
+            .await
+            .status(),
+        StatusCode::NO_CONTENT,
+        "failed sign-ins locked an account out of changing its password"
+    );
 }

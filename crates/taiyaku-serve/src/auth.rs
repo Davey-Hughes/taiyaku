@@ -435,7 +435,7 @@ pub(crate) fn access_of(extensions: &axum::http::Extensions) -> Access {
 /// dialog, which the web app cannot style, cannot pre-fill and cannot recover
 /// from. So `/opds` gets the header and `/api` gets plain JSON, and the reader
 /// routes itself to its own login screen.
-fn refuse(path: &str) -> Response {
+pub(crate) fn refuse(path: &str) -> Response {
     if path.starts_with("/opds") {
         (
             StatusCode::UNAUTHORIZED,
@@ -490,12 +490,13 @@ pub(crate) async fn guard(
         other => other,
     };
 
-    let (principal, by, slid_cookie) = match resolved {
+    let (principal, by, slid_cookie, verified) = match resolved {
         Ok(Resolved::Yes {
             principal,
             by,
             slid_cookie,
-        }) => (principal, by, slid_cookie),
+            verified,
+        }) => (principal, by, slid_cookie, verified),
         Ok(Resolved::TooMany) => return too_many(),
         Ok(Resolved::CrossSite) => return cross_site(),
         // A `JoinError` lands in `_`, which is a panic in resolution: refusing
@@ -505,6 +506,9 @@ pub(crate) async fn guard(
     let mut request = request;
     request.extensions_mut().insert(principal);
     request.extensions_mut().insert(by);
+    if let Some(verified) = verified {
+        request.extensions_mut().insert(verified);
+    }
     let mut response = next.run(request).await;
 
     // **The cookie slides where the row slid, in `from_cookie`**: `Max-Age`
@@ -533,6 +537,8 @@ enum Resolved {
         principal: Principal,
         by: By,
         slid_cookie: bool,
+        /// For [`By::Password`] alone.
+        verified: Option<VerifiedHash>,
     },
     No,
     TooMany,
@@ -564,6 +570,12 @@ struct BasicPassword {
     /// The address's limiter key.
     wide: String,
 }
+
+/// The stored hash a request's password verified against, in the request's
+/// extensions beside [`By::Password`], for a write that must not go through once
+/// the account holds another. No `Debug`, so no log line can print it.
+#[derive(Clone)]
+pub(crate) struct VerifiedHash(pub(crate) String);
 
 /// Which credential answered for this request.
 ///
@@ -682,6 +694,7 @@ fn resolve(state: &ServeState, offered: &Offered) -> Resolved {
                     principal,
                     by: By::Cookie,
                     slid_cookie: slid,
+                    verified: None,
                 };
             }
             // A real session refused for its origin is not a signed-out reader,
@@ -733,7 +746,7 @@ fn from_basic(state: &ServeState, header: &str, client: std::net::IpAddr) -> Res
         // the name would lock a reader out of their own library.
         let conn = state.library.conn();
         // The shared connection, not the read pool: `by_api_key` also writes
-        // the key's `last_used` on every hit, which a pooled read-only
+        // the key's `last_used` when that is due, which a pooled read-only
         // connection refuses.
         let Ok(Some(found)) = account::by_api_key(&conn, &secret) else {
             return Resolved::No;
@@ -745,6 +758,7 @@ fn from_basic(state: &ServeState, header: &str, client: std::net::IpAddr) -> Res
             principal: Principal::from_account(&found, access),
             by: By::Key,
             slid_cookie: false,
+            verified: None,
         };
     }
 
@@ -864,6 +878,7 @@ fn verify_basic(
         principal: Principal::from_account(&found, access),
         by: By::Password,
         slid_cookie: false,
+        verified: Some(VerifiedHash(phc)),
     }
 }
 

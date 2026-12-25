@@ -618,8 +618,8 @@ async fn list_works(
 ) -> Response {
     let access = crate::auth::access_of(&request_extensions);
 
-    // A SELECT per work against `state.library` — `serve_page`'s reasoning
-    // about the async worker applies unchanged.
+    // SELECTs against `state.library` — `serve_page`'s reasoning about the
+    // async worker applies unchanged.
     let built = tokio::task::spawn_blocking(move || {
         let conn = state.library.read();
         let visible = if access == Access::Every {
@@ -628,7 +628,10 @@ async fn list_works(
             Some(taiyaku_library::browse::visible_editions(&conn, &access)?)
         };
         let held = state.works.snapshot();
-        held.iter()
+        // Every work's series and volume in one statement, not one per work.
+        let filed = crate::works::filed(&conn)?;
+        let list = held
+            .iter()
             // Before the grant, because `Access::Every` asks no grant and
             // only the registry's mark leaves a missing work out for it.
             .filter(|w| !w.is_missing())
@@ -637,12 +640,13 @@ async fn list_works(
             // for one — so it is dropped here, and a work present in it always
             // has a non-empty edition set for `summary` to fall back on.
             .filter_map(|w| match &visible {
-                None => Some(crate::works::summary(&conn, w, None)),
+                None => Some(crate::works::summary(&filed, w, None)),
                 Some(map) => map
                     .get(&w.id)
-                    .map(|keys| crate::works::summary(&conn, w, Some(keys))),
+                    .map(|keys| crate::works::summary(&filed, w, Some(keys))),
             })
-            .collect::<Result<Vec<_>, String>>()
+            .collect::<Vec<_>>();
+        Ok::<_, String>(list)
     })
     .await;
 
