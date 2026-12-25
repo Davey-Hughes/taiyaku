@@ -212,6 +212,7 @@ scratch/
 
 # ---- iOS (SwiftPM + XcodeGen) -----------------------------------------------
 clients/ios/*.xcodeproj
+clients/ios/TouchProbe/*.xcodeproj
 clients/ios/.build/
 clients/ios/Packages/**/.build/
 clients/ios/.swiftpm/

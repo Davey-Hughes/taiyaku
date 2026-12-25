@@ -52,6 +52,11 @@ comes next. This file adds the conventions and traps they leave out.
   with the regular bundle ID: `--main` is the only way to the regular app.
   `--release` the lane once the branch is merged or dropped
   ([clients/ios/README.md](clients/ios/README.md#trying-a-branch-on-a-device)).
+- No CI job builds the touch probe (`clients/ios/TouchProbe`). After a change to
+  the `/book` reader's initialiser, or to anything else the probe calls, build
+  it by hand: `xcodegen generate`, then the `xcodebuild` command that
+  [clients/ios/README.md](clients/ios/README.md#testing-the-book-reader-with-real-touches)
+  gives, with `build-for-testing` in place of `test`.
 - Before trusting a new test, apply the defect it names by hand and watch it
   fail (docs/ci.md, "Hand-mutation, and the two ways it lies").
 - `scripts/mutants.sh --since main` mutation-tests the branch and is not a

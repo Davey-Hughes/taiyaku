@@ -42,7 +42,7 @@ extension ReaderOnScreenTests {
 
             let scrollView = try reader.scrollView()
             reader.saved.removeAll()
-            nudge(scrollView)
+            nudge(scrollView, setting.layout)
             reader.controller.navigateToSearchHit(hit(setting))
 
             try await expectThePlaceOnScreenIsSaved(reader)
@@ -73,13 +73,15 @@ extension ReaderOnScreenTests {
             #expect(reader.controller.currentSnapshot.blockIndex == onScreen, sourceLocation: sourceLocation)
         }
 
-        /// Moves the text a few points along the way it runs.
-        private func nudge(_ scrollView: UIScrollView) {
+        /// Moves the text along the way it runs: a few points, and in paged layout a whole page. The reader puts a
+        /// paged book that stands between two pages back at once, and the jump would then meet no move.
+        private func nudge(_ scrollView: UIScrollView, _ layout: BookLayoutMode) {
             var offset = scrollView.contentOffset
+            let distance = layout == .paged ? scrollView.bounds.width : 10
             if scrollView.contentSize.width > scrollView.bounds.width + 1 {
-                offset.x += offset.x > 0 ? -10 : 10
+                offset.x += offset.x > 0 ? -distance : distance
             } else {
-                offset.y += 10
+                offset.y += distance
             }
             scrollView.contentOffset = offset
         }

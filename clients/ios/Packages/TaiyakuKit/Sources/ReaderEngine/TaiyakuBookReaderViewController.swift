@@ -288,6 +288,11 @@ import WebKit
 @MainActor
 public final class TaiyakuBookReaderViewController: UIViewController {
     private static let bridgeWorld = WKContentWorld.world(name: "taiyaku-book-reader")
+    /// The longest the reader waits, once the web page has scrolled to the place a document opens at, for
+    /// the scroll view to follow before it is ready anyway.
+    private static let scrollFollowWait: TimeInterval = 1
+    /// How far apart a swipe's page turn and a tap can be and still come from one touch.
+    private static let oneTouchWindow: TimeInterval = 0.05
     private static let maxBackStackDepth = 20
 
     private final class WeakScriptMessageProxy: NSObject, WKScriptMessageHandler {
@@ -329,7 +334,6 @@ public final class TaiyakuBookReaderViewController: UIViewController {
 
     private var webView: WKWebView!
     private var tapGesture: UITapGestureRecognizer!
-    private var pagedPanGesture: UIPanGestureRecognizer!
     private var hasNetworkBlock = false
     private var networkBlockTask: Task<Void, Never>?
     private var isSystemChromeVisible = false
@@ -365,15 +369,52 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     private var documentGeneration: UInt64 = 0
     private var lastHandledReadyGeneration: UInt64?
     private var isDocumentReady = false
+    /// While the web page is asked to scroll or to lay itself out, and in scroll layout during a step as
+    /// well. A tap's turn of a page is `isPageTransitioning` instead: the rule that keeps a paged book at a
+    /// page sleeps through the first and stays awake through the second.
     private var isProgrammaticScroll = false
+    /// From the start of a paged book's relayout until the scroll view stands at the page that results.
+    private var isRelayingOut = false
+    /// Goes up with every relayout, so that the end of one does not count as the end of the next.
+    private var relayoutGeneration: UInt64 = 0
+    /// What has become of the last swipe in a paged book.
+    private var swipe = Swipe.over
+    /// Set while the reader corrects the scroll view's offset, a move that the scroll view's delegate, the
+    /// reader itself, is told of like any other.
+    private var isCorrectingOffset = false
     private var isPageTransitioning = false
+    /// Goes up when a transition starts or is cut short, so that one cut short does not end the next.
+    private var pageTransitionGeneration: UInt64 = 0
+    /// The page a turn started from, laid over the web view until WebKit has painted the page turned to.
+    private var pageCover: UIView?
+    /// Goes up with every turn and when a swipe takes the cover down, so that the paint one turn waited
+    /// for does not lift the cover of the next.
+    private var pageCoverGeneration: UInt64 = 0
+    /// The scroll offset of the page that `pageCover` shows.
+    private var pageCoverOffsetX: CGFloat = 0
+    /// WebKit's recognisers for a double tap that the reader has switched off. Weak, because WebKit makes new
+    /// ones as it goes.
+    private let switchedOffDoubleTaps = NSHashTable<UITapGestureRecognizer>.weakObjects()
+    /// Whether the last touch came down on a paged book's page that was still on its way to its place.
+    private var didTouchStopAPage = false
+    /// When the last drag began, by the system's uptime, if the document was not ready then.
+    private var earlyDragBegan: TimeInterval?
+    /// When a swipe last turned a page or pulled past the first or the last one, by the system's uptime.
+    private var lastSwipeTurn: TimeInterval?
+    /// The longest a turn waits for WebKit to paint the new page before it shows it anyway.
+    private var paintWait: TimeInterval = 0.18
+    /// The cover on its way out, fading or sliding.
+    private var leavingPageCover: UIView?
     private var hasStartedInitialLoad = false
     private var hasReportedFirstContentReady = false
     private var isCleanedUp = false
-    private var panStartOffsetX: CGFloat = 0
 
     internal var isDocumentReadyForTesting: Bool {
         isDocumentReady
+    }
+
+    internal func setPaintWaitForTesting(_ wait: TimeInterval) {
+        paintWait = wait
     }
 
     internal var hasActiveSearchHighlightForTesting: Bool {
@@ -391,6 +432,15 @@ public final class TaiyakuBookReaderViewController: UIViewController {
 
     internal func routeTapPayloadForTesting(_ payload: [String: Any], at point: CGPoint, timestampMs: Int) {
         routeTapPayload(payload, at: point, timestampMs: timestampMs)
+    }
+
+    internal var isOffsetUnsettledForTesting: Bool {
+        isOffsetUnsettled
+    }
+
+    /// What a finger coming down sets off.
+    internal func prepareForTouchForTesting() {
+        prepareForTouch()
     }
 
     internal func navigationPolicyForTesting(url: URL, isLinkActivated: Bool, isMainFrame: Bool) -> WKNavigationActionPolicy {
@@ -538,11 +588,15 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             startInitialLoad()
             return
         }
-        let decision = resizeDebounceState.noteLayoutMetrics(metrics)
+        let decision = resizeDebounceState.noteLayoutMetrics(
+            metrics,
+            needsExactWidth: preferences.layoutMode == .paged
+        )
         if decision.shouldCapturePlace {
             needsResizePlaceCapture = true
         }
         if decision.shouldScheduleDebounce {
+            voidSwipe()
             scheduleResizeStyleFlush()
         }
     }
@@ -636,7 +690,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         if styleChanged && isDocumentReady {
             // Re-capture the live reading position so style changes after scrolling never snap back
             // to an earlier cached anchor inside the bridge script.
-            applyStyleLive(keepsPlace: false)
+            applyStyleLive(keepsPlace: newPreferences.layoutMode == .paged)
         }
     }
 
@@ -1059,6 +1113,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         cancelDelayedTurn()
         schemeHandler.cancelAllTasks()
         if let webView {
+            settlePageTransition(liftingCover: true)
             webView.configuration.userContentController.removeAllUserScripts()
             webView.configuration.userContentController.removeScriptMessageHandler(
                 forName: TaiyakuBookHTMLGenerator.messageName,
@@ -1114,12 +1169,6 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         view.addGestureRecognizer(tap)
         self.tapGesture = tap
 
-        let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePagedPan(_:)))
-        pan.delegate = self
-        pan.maximumNumberOfTouches = 1
-        view.addGestureRecognizer(pan)
-        self.pagedPanGesture = pan
-
         updateGestureAvailability()
     }
 
@@ -1145,9 +1194,21 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     }
 
     private func updateGestureAvailability() {
+        guard let scrollView = webView?.scrollView else { return }
         let isPaged = preferences.layoutMode == .paged
-        pagedPanGesture?.isEnabled = isPaged
-        webView?.scrollView.isScrollEnabled = !isPaged
+        scrollView.isScrollEnabled = true
+        scrollView.isPagingEnabled = isPaged
+        // Without the bounce a book of one page cannot be pulled past its ends.
+        scrollView.alwaysBounceHorizontal = isPaged
+        // WebKit's own setting, which holds in a scrolling book as well.
+        scrollView.isDirectionalLockEnabled = true
+        if !isPaged {
+            // WebKit switches only some of its own on again.
+            for tap in switchedOffDoubleTaps.allObjects {
+                tap.isEnabled = true
+            }
+            switchedOffDoubleTaps.removeAllObjects()
+        }
     }
 
     private func applyThemeBackdrop() {
@@ -1161,11 +1222,14 @@ public final class TaiyakuBookReaderViewController: UIViewController {
 
     private func reloadDocument(targetAnchor: TaiyakuBookAnchor, suppressProgressEmit: Bool) {
         guard !isCleanedUp, webView != nil else { return }
+        // The page that is leaving belongs to the document that goes.
+        settlePageTransition(liftingCover: true)
         documentGeneration &+= 1
         lastHandledReadyGeneration = nil
         isDocumentReady = false
         currentScrollProgress = 0.0
         needsResizePlaceCapture = false
+        isRelayingOut = false
         if pendingSearchHit == nil {
             hasActiveSearchHighlight = false
         }
@@ -1211,9 +1275,15 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         resizeDebounceWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, !self.isCleanedUp else { return }
-            guard let metrics = self.resizeDebounceState.consumePendingFlush() else { return }
+            guard let metrics = self.resizeDebounceState.consumePendingFlush() else {
+                // The size changed and changed back. UIKit pulls a page near the content's end inwards when
+                // the view grows, and does not bring it back.
+                self.returnToCurrentPage()
+                return
+            }
             guard self.isDocumentReady else { return }
-            let keepsPlace = !self.needsResizePlaceCapture
+            // In a paged book the bridge has the place of the reader's last turn or jump.
+            let keepsPlace = self.preferences.layoutMode == .paged || !self.needsResizePlaceCapture
             self.needsResizePlaceCapture = false
             self.applyStyleLive(keepsPlace: keepsPlace, metricsOverride: metrics)
         }
@@ -1235,6 +1305,9 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         )
         let expectedGeneration = documentGeneration
         let isPaged = preferences.layoutMode == .paged
+        isProgrammaticScroll = true
+        isRelayingOut = isPaged
+        voidSwipe()
         let js = """
         window.__taiyakuBookBridge && window.__taiyakuBookBridge.applyStyle(
           \(Self.jsStringLiteral(css)),
@@ -1245,7 +1318,8 @@ public final class TaiyakuBookReaderViewController: UIViewController {
           \(keepsPlace ? "true" : "false")
         )
         """
-        isProgrammaticScroll = true
+        relayoutGeneration &+= 1
+        let relayout = relayoutGeneration
         webView.evaluateJavaScript(js, in: nil, in: Self.bridgeWorld) { [weak self] result in
             guard let self, self.documentGeneration == expectedGeneration, !self.isCleanedUp else { return }
             self.isProgrammaticScroll = false
@@ -1253,6 +1327,14 @@ public final class TaiyakuBookReaderViewController: UIViewController {
                 self.updateMetrics(from: dict)
             }
             self.emitSnapshot()
+            guard isPaged else { return }
+            self.afterScrollViewFollows { [weak self] in
+                guard let self, self.relayoutGeneration == relayout else { return }
+                // A swipe can have begun since the relayout did.
+                self.voidSwipe()
+                self.isRelayingOut = false
+                self.returnToCurrentPage()
+            }
         }
     }
 
@@ -1309,30 +1391,96 @@ public final class TaiyakuBookReaderViewController: UIViewController {
 
             if let searchHit = self.pendingSearchHit {
                 self.pendingSearchHit = nil
-                self.isDocumentReady = true
-                self.applySearchHitJS(searchHit, emitProgress: shouldEmit)
-                self.notifyFirstContentReadyIfNeeded()
-                if let pending = self.scrubCoordinator.chapterDidBecomeReady(loadedChapterIndex: 0) {
-                    self.applyScrubAction(pending)
-                }
+                self.openDocument(atSearchHit: searchHit, emitProgress: shouldEmit)
                 return
             }
+            self.openDocument(at: target, highlightLanding: highlightLanding, emitProgress: shouldEmit)
+        }
+    }
 
-            self.scrollToAnchor(target, highlightLanding: highlightLanding, emitProgress: false) { [weak self] in
+    private func openDocument(atSearchHit searchHit: TaiyakuBookSearchHit, emitProgress: Bool) {
+        isDocumentReady = true
+        applySearchHitJS(searchHit, emitProgress: emitProgress)
+        finishOpeningDocument()
+    }
+
+    /// Scrolls the loaded document to `target`, and is ready once the scroll view stands there.
+    ///
+    /// The web page scrolls first and the scroll view follows with one of WebKit's next commits: a turn
+    /// made before then would be undone by it.
+    private func openDocument(at target: TaiyakuBookAnchor, highlightLanding: Bool, emitProgress: Bool) {
+        let expectedGeneration = documentGeneration
+        scrollToAnchor(target, highlightLanding: highlightLanding, emitProgress: false) { [weak self] in
+            guard let self, self.documentGeneration == expectedGeneration, !self.isCleanedUp else { return }
+            self.isProgrammaticScroll = true
+            self.afterScrollViewFollows { [weak self] in
                 guard let self, self.documentGeneration == expectedGeneration, !self.isCleanedUp else { return }
                 self.isProgrammaticScroll = false
+                // A place asked for while the scroll view caught up is where the document opens.
+                // Either is the reader's own jump, which reports its place as on an open document.
+                if let searchHit = self.pendingSearchHit {
+                    self.pendingSearchHit = nil
+                    self.pendingNavigationAnchor = nil
+                    self.openDocument(atSearchHit: searchHit, emitProgress: true)
+                    return
+                }
+                if let next = self.pendingNavigationAnchor {
+                    self.pendingNavigationAnchor = nil
+                    let highlightNext = self.pendingHighlightLanding
+                    self.pendingHighlightLanding = false
+                    self.openDocument(at: next, highlightLanding: highlightNext, emitProgress: true)
+                    return
+                }
                 self.isDocumentReady = true
+                self.returnToCurrentPage()
                 self.currentAnchor = target
                 self.emitSnapshot()
-                if shouldEmit {
+                if emitProgress {
                     self.emitProgressUpdate()
                 }
-                self.notifyFirstContentReadyIfNeeded()
-                if let pending = self.scrubCoordinator.chapterDidBecomeReady(loadedChapterIndex: 0) {
-                    self.applyScrubAction(pending)
+                self.finishOpeningDocument()
+            }
+        }
+    }
+
+    private func finishOpeningDocument() {
+        notifyFirstContentReadyIfNeeded()
+        if let pending = scrubCoordinator.chapterDidBecomeReady(loadedChapterIndex: 0) {
+            applyScrubAction(pending)
+        }
+    }
+
+    /// Runs `action` once the scroll view stands at the page that the web page has scrolled to, or after
+    /// `Self.scrollFollowWait` when that takes longer.
+    private func afterScrollViewFollows(_ action: @escaping @MainActor () -> Void) {
+        let expectedGeneration = documentGeneration
+        let deadline = ProcessInfo.processInfo.systemUptime + Self.scrollFollowWait
+        func check() {
+            webView.afterPaintCommit(fallbackWorld: Self.bridgeWorld) { [weak self] in
+                guard let self, self.documentGeneration == expectedGeneration, !self.isCleanedUp else { return }
+                if self.scrollViewStandsAtCurrentPage || ProcessInfo.processInfo.systemUptime >= deadline {
+                    action()
+                } else {
+                    check()
                 }
             }
         }
+        check()
+    }
+
+    /// Whether the scroll view has reached `currentPageIndex`. Only pages are told apart: a scrolling
+    /// document has none, and counts as there.
+    private var scrollViewStandsAtCurrentPage: Bool {
+        guard preferences.layoutMode == .paged else { return true }
+        let distance = webView.scrollView.contentOffset.x - pagedOffsetX(forPage: currentPageIndex)
+        return abs(distance) < max(1, webView.bounds.width) / 2
+    }
+
+    /// The width of all the pages. The scroll view takes the web page's width a few frames after the reader
+    /// has the page count, so until then the count says more.
+    private var pagedContentWidth: Double {
+        let width = max(1.0, Double(webView.bounds.width))
+        return max(Double(webView.scrollView.contentSize.width), Double(currentPageCount) * width)
     }
 
     private func notifyFirstContentReadyIfNeeded() {
@@ -1393,7 +1541,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
           var bridge = window.__taiyakuBookBridge;
           if (!bridge) { return null; }
           bridge.highlightSearchMatch(\(edition), \(hit.blockIndex), \(hit.utf16Start), \(hit.utf16End));
-          return bridge.computeAnchor();
+          return bridge.savePlace();
         })()
         """
         isProgrammaticScroll = true
@@ -1404,23 +1552,35 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         }
     }
 
+    /// Reads the anchor of `pageOverride`, the page the reader has just turned to, or of the page on screen.
+    ///
+    /// WebKit hands the web page a new scroll offset some time after the scroll view takes it. The page
+    /// number that comes back with a turn's anchor can therefore be that of the page before, and taking it
+    /// would undo the turn.
     private func syncAnchorFromWebView(pageOverride: Int? = nil, emitProgress: Bool) {
         guard isDocumentReady, !isCleanedUp else { return }
         let expectedGeneration = documentGeneration
         let js = pageOverride.map {
-            "window.__taiyakuBookBridge && window.__taiyakuBookBridge.computeAnchor(\($0))"
-        } ?? "window.__taiyakuBookBridge && window.__taiyakuBookBridge.computeAnchor()"
+            "window.__taiyakuBookBridge && window.__taiyakuBookBridge.savePlace(\($0))"
+        } ?? "window.__taiyakuBookBridge && window.__taiyakuBookBridge.savePlace()"
         webView.evaluateJavaScript(js, in: nil, in: Self.bridgeWorld) { [weak self] result in
             guard let self, self.documentGeneration == expectedGeneration, !self.isCleanedUp else { return }
-            self.adoptAnchor(from: result, emitProgress: emitProgress)
+            // A later turn has a sync of its own on the way.
+            if let pageOverride, self.currentPageIndex != pageOverride { return }
+            self.adoptAnchor(from: result, keepingPage: pageOverride, emitProgress: emitProgress)
         }
     }
 
-    /// Makes the bridge's `computeAnchor` answer the current place, in the active edition's blocks.
-    private func adoptAnchor(from result: Result<Any, any Error>, emitProgress: Bool) {
+    /// Makes the bridge's `savePlace` answer the current place, in the active edition's blocks.
+    ///
+    /// - Parameter keepingPage: The page a turn has set, as the answer can carry the number of the page before.
+    private func adoptAnchor(from result: Result<Any, any Error>, keepingPage: Int? = nil, emitProgress: Bool) {
         guard isDocumentReady else { return }
         if case let .success(value) = result, let dict = value as? [String: Any] {
             updateMetrics(from: dict)
+            if let keepingPage {
+                currentPageIndex = min(keepingPage, currentPageCount - 1)
+            }
             let rawBlock = (dict["blockIndex"] as? NSNumber)?.intValue ?? currentAnchor.blockIndex
             let rawOffset = (dict["charOffsetInBlock"] as? NSNumber)?.intValue ?? 0
             let returnedEdition = (dict["editionKey"] as? String) ?? activeEditionKey
@@ -1499,78 +1659,34 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         interaction: VolumeBoundaryInteraction,
         beganUptime: TimeInterval? = nil
     ) {
-        guard isDocumentReady, !isCleanedUp, !isPageTransitioning else { return }
+        guard isDocumentReady, !isCleanedUp else { return }
         let isVertical = isVerticalMode()
         let scrollView = webView.scrollView
 
         if preferences.layoutMode == .paged {
+            // Until a relayout or a jump has put the book at its place, there is no page to turn from. A turn's
+            // offset would mix the new width with the old pages, and the relayout would take the place from it.
+            guard !isOffsetUnsettled else { return }
             let targetPage = forward ? currentPageIndex + 1 : currentPageIndex - 1
             if targetPage < 0 || targetPage >= currentPageCount {
+                // No page follows, so the turn that is still on its way is left to finish.
                 onReachVolumeBoundary?(forward ? .next : .previous, anchor, interaction)
                 return
             }
+            settlePageTransition()
             markUserNavigationBegan(beganUptime ?? ProcessInfo.processInfo.systemUptime)
-            let width = max(1.0, Double(webView.bounds.width))
-            let contentWidth = max(Double(scrollView.contentSize.width), Double(currentPageCount) * width)
-            let targetX = BookChapterBoundaryDetector.contentOffsetX(
-                forPage: targetPage,
-                viewportWidth: width,
-                contentWidth: contentWidth,
-                pageCount: currentPageCount,
-                isRTL: isVertical
-            )
-            let targetOffset = CGPoint(x: targetX, y: 0)
+            let targetOffset = CGPoint(x: pagedOffsetX(forPage: targetPage), y: 0)
             let transition = UIAccessibility.isReduceMotionEnabled ? .instant : preferences.pageTransition
+            currentPageIndex = targetPage
 
-            switch transition {
-            case .instant:
-                isProgrammaticScroll = true
-                scrollView.setContentOffset(targetOffset, animated: false)
-                currentPageIndex = targetPage
-                isProgrammaticScroll = false
-                syncAnchorFromWebView(pageOverride: targetPage, emitProgress: true)
-
-            case .slide:
-                isPageTransitioning = true
-                isProgrammaticScroll = true
-                UIView.animate(
-                    withDuration: 0.24,
-                    delay: 0,
-                    options: [.curveEaseOut, .beginFromCurrentState]
-                ) {
-                    scrollView.setContentOffset(targetOffset, animated: false)
-                } completion: { [weak self] _ in
-                    guard let self, !self.isCleanedUp else { return }
-                    self.isPageTransitioning = false
-                    self.isProgrammaticScroll = false
-                    self.currentPageIndex = targetPage
-                    self.syncAnchorFromWebView(pageOverride: targetPage, emitProgress: true)
-                }
-
-            case .fade:
-                let snapshot = webView.snapshotView(afterScreenUpdates: false)
-                if let snapshot {
-                    snapshot.frame = webView.frame
-                    view.addSubview(snapshot)
-                }
-                isPageTransitioning = true
-                isProgrammaticScroll = true
-                scrollView.setContentOffset(targetOffset, animated: false)
-                currentPageIndex = targetPage
-                UIView.animate(withDuration: 0.2, delay: 0, options: [.curveEaseOut]) {
-                    snapshot?.alpha = 0
-                } completion: { [weak self] _ in
-                    snapshot?.removeFromSuperview()
-                    guard let self, !self.isCleanedUp else { return }
-                    self.isPageTransitioning = false
-                    self.isProgrammaticScroll = false
-                    self.syncAnchorFromWebView(pageOverride: targetPage, emitProgress: true)
-                }
-            }
+            showPage(at: targetOffset, with: transition)
+            // The next turn can cut this one's animation short, so its place is not left for the end of it.
+            syncAnchorFromWebView(pageOverride: targetPage, emitProgress: true)
             return
         }
 
         // Scroll mode page-step along the active reading axis.
+        settlePageTransition()
         if isVertical {
             let width = max(120.0, Double(webView.bounds.width))
             let step = width * 0.88
@@ -1602,18 +1718,230 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         }
     }
 
+    private func beginPageTransition() -> UInt64 {
+        pageTransitionGeneration &+= 1
+        isPageTransitioning = true
+        return pageTransitionGeneration
+    }
+
+    private func endPageTransition(_ generation: UInt64) {
+        guard generation == pageTransitionGeneration else { return }
+        isPageTransitioning = false
+        leavingPageCover = nil
+    }
+
+    /// Puts the page that is still moving where it is going, so that the next turn starts at once.
+    ///
+    /// A cover that still waits for WebKit's paint stays, for the next turn to move on under it, unless
+    /// `liftingCover` takes it down as well.
+    private func settlePageTransition(liftingCover: Bool = false) {
+        if liftingCover {
+            pageCoverGeneration &+= 1
+            pageCover?.removeFromSuperview()
+            pageCover = nil
+        }
+        guard isPageTransitioning else { return }
+        let leaving = leavingPageCover
+        endPageTransition(pageTransitionGeneration)
+        pageTransitionGeneration &+= 1
+        webView.layer.removeAllAnimations()
+        webView.transform = .identity
+        leaving?.layer.removeAllAnimations()
+        leaving?.removeFromSuperview()
+    }
+
+    /// Moves to `targetOffset` under a cover of what is on screen, and brings the new page in with
+    /// `transition` once WebKit has painted it.
+    ///
+    /// The scroll view takes the offset at once, and WebKit has painted only a little way past the old
+    /// viewport: shown straight away, most of the new page is blank for a moment, and a page animated out
+    /// by its offset goes blank as soon as WebKit drops it.
+    private func showPage(at targetOffset: CGPoint, with transition: BookPageTransition) {
+        let scrollView = webView.scrollView
+        let cover = layPageCover()
+        // A cover that has stood through several turns shows a page further off than one page. It still
+        // leaves by one page's width, so that the new page follows it edge to edge.
+        let width = webView.bounds.width
+        let distance = min(max(targetOffset.x - pageCoverOffsetX, -width), width)
+        let generation = beginPageTransition()
+        // A scroll view still running to a swipe's page would carry this one along.
+        if scrollView.isDecelerating {
+            scrollView.setContentOffset(scrollView.contentOffset, animated: false)
+        }
+        scrollView.setContentOffset(targetOffset, animated: false)
+        pageCoverGeneration &+= 1
+        let coverGeneration = pageCoverGeneration
+        let bringPageIn: @MainActor () -> Void = { [weak self] in
+            guard let self, self.pageCoverGeneration == coverGeneration else { return }
+            self.pageCover = nil
+            // Turns that end at the page the cover shows have nothing to bring in.
+            guard let cover, transition != .instant, distance != 0 else {
+                cover?.removeFromSuperview()
+                self.endPageTransition(generation)
+                return
+            }
+            self.leavingPageCover = cover
+            let isSlide = transition == .slide
+            if isSlide {
+                self.webView.transform = CGAffineTransform(translationX: distance, y: 0)
+            }
+            let changes = {
+                if isSlide {
+                    cover.transform = CGAffineTransform(translationX: -distance, y: 0)
+                    self.webView.transform = .identity
+                } else {
+                    cover.alpha = 0
+                }
+            }
+            let completion: (Bool) -> Void = { [weak self] _ in
+                cover.removeFromSuperview()
+                self?.endPageTransition(generation)
+            }
+            // Without `.allowUserInteraction` UIKit gives a web view that slides no touches, and the next tap
+            // or swipe is lost.
+            UIView.animate(
+                withDuration: isSlide ? 0.24 : 0.2,
+                delay: 0,
+                options: [.curveEaseOut, .allowUserInteraction],
+                animations: changes,
+                completion: completion
+            )
+        }
+        afterPaint(ofPage: currentPageIndex, bringPageIn)
+    }
+
+    /// Runs `action` once WebKit has painted `page`, or after `paintWait` when that takes longer.
+    ///
+    /// The web page learns of a new scroll offset only when the transaction that moved the scroll view
+    /// commits, and a paint asked for before then comes back without the new page. So each paint is asked
+    /// for together with the page that the web page stands at, and counts only when that is `page`. The
+    /// first question goes alone: a paint asked for that early would only hold up the one that matters.
+    private func afterPaint(ofPage page: Int, _ action: @escaping @MainActor () -> Void) {
+        @MainActor
+        final class Wait {
+            var isOver = false
+        }
+        let wait = Wait()
+        let finish: @MainActor () -> Void = {
+            guard !wait.isOver else { return }
+            wait.isOver = true
+            action()
+        }
+        let paintWait = paintWait
+        let deadline = ProcessInfo.processInfo.systemUptime + paintWait
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(paintWait))
+            finish()
+        }
+
+        let expectedGeneration = documentGeneration
+        let coverGeneration = pageCoverGeneration
+        func ask(alsoForPaint: Bool) {
+            @MainActor
+            final class Round {
+                var isAtPage: Bool?
+                var isPainted = false
+            }
+            let round = Round()
+            webView.evaluateJavaScript(
+                "window.__taiyakuBookBridge && window.__taiyakuBookBridge.pageOnScreen()",
+                in: nil,
+                in: Self.bridgeWorld
+            ) { result in
+                guard !wait.isOver else { return }
+                // The page of a later turn, or of another document, is not one that this wait will see.
+                guard !self.isCleanedUp,
+                      self.documentGeneration == expectedGeneration,
+                      self.pageCoverGeneration == coverGeneration
+                else {
+                    finish()
+                    return
+                }
+                // A page that cannot say where it stands is taken to be there, as the scroll view is.
+                let isAtPage: Bool
+                if case let .success(value) = result, let onScreen = (value as? NSNumber)?.intValue {
+                    isAtPage = onScreen == page
+                } else {
+                    isAtPage = true
+                }
+                round.isAtPage = isAtPage
+                if !alsoForPaint {
+                    ask(alsoForPaint: true)
+                } else if round.isPainted {
+                    isAtPage ? finish() : ask(alsoForPaint: true)
+                }
+            }
+            guard alsoForPaint else { return }
+            let remaining = max(1, Int((deadline - ProcessInfo.processInfo.systemUptime) * 1_000))
+            webView.afterPaintCommit(fallbackWorld: Self.bridgeWorld, timeoutMilliseconds: remaining) {
+                // A paint without the page is followed by the next question, so that a page which never
+                // comes is asked for once a paint and no faster.
+                round.isPainted = true
+                guard !wait.isOver, let isAtPage = round.isAtPage else { return }
+                isAtPage ? finish() : ask(alsoForPaint: true)
+            }
+        }
+        ask(alsoForPaint: false)
+    }
+
+    /// Lays what is on screen over the web view, or keeps the cover of a turn that WebKit has not painted
+    /// yet: a new one would show that turn's blank page.
+    private func layPageCover() -> UIView? {
+        if let pageCover { return pageCover }
+        guard let cover = webView.snapshotView(afterScreenUpdates: false) else { return nil }
+        cover.frame = webView.frame
+        cover.backgroundColor = view.backgroundColor
+        cover.isOpaque = true
+        cover.isUserInteractionEnabled = false
+        view.addSubview(cover)
+        pageCover = cover
+        pageCoverOffsetX = webView.scrollView.contentOffset.x
+        return cover
+    }
+
     // MARK: - Tap & Gesture Handling
+
+    /// Runs as a finger comes down, before the touch can become a tap or a swipe.
+    ///
+    /// WebKit takes two quick taps for a double tap. Where that finds nothing to magnify, WebKit centres the
+    /// tapped point in an animation during which UIKit gives the app no touch: `keepAtAPage` holds the page, but
+    /// the next tap is lost. WebKit switches some of its recognisers on again with each paint, so every touch
+    /// switches them off.
+    private func prepareForTouch() {
+        didTouchStopAPage = false
+        guard preferences.layoutMode == .paged else { return }
+        let scrollView = webView.scrollView
+        // While the offset is unsettled it is no page's place, though no page is in flight.
+        didTouchStopAPage = !isPageTransitioning && !isOffsetUnsettled && BookPagedRest.isCaughtInFlight(
+            offsetX: Double(scrollView.contentOffset.x),
+            viewportWidth: max(1.0, Double(webView.bounds.width)),
+            contentWidth: pagedContentWidth
+        )
+        for view in [scrollView] + scrollView.subviews {
+            for case let tap as UITapGestureRecognizer in view.gestureRecognizers ?? []
+            where tap.numberOfTapsRequired == 2 && tap.numberOfTouchesRequired == 1 && tap.isEnabled {
+                tap.isEnabled = false
+                switchedOffDoubleTaps.add(tap)
+            }
+        }
+    }
 
     @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
         guard gesture.state == .ended, !isCleanedUp, isDocumentReady else { return }
+        // Stopping the page is all that such a touch is for.
+        guard !didTouchStopAPage else { return }
         let viewPoint = gesture.location(in: view)
         let webPoint = gesture.location(in: webView)
         let timestampMs = Int((ProcessInfo.processInfo.systemUptime * 1_000.0).rounded())
         let expectedGeneration = documentGeneration
         let js = "window.__taiyakuBookBridge && window.__taiyakuBookBridge.handleTapAt(\(webPoint.x), \(webPoint.y))"
 
+        let tapUptime = ProcessInfo.processInfo.systemUptime
         webView.evaluateJavaScript(js, in: nil, in: Self.bridgeWorld) { [weak self] result in
             guard let self, self.documentGeneration == expectedGeneration, !self.isCleanedUp else { return }
+            // One touch can end as a swipe and as a tap: a tap may move 45 points, and a flick need not go
+            // that far. The swipe has turned the page, and the tap would turn it again.
+            if let turn = self.lastSwipeTurn, abs(tapUptime - turn) <= Self.oneTouchWindow { return }
             let payload: [String: Any]
             if case let .success(value) = result, let dict = value as? [String: Any] {
                 payload = dict
@@ -1663,6 +1991,8 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             performPageTurn(forward: forward, anchor: anchor, interaction: .tap, beganUptime: tapUptime)
 
         case let .delayedTurnPage(forward):
+            // By the time the turn is made, the relayout or jump that the tap came in can be over.
+            guard !isOffsetUnsettled else { return }
             let work = DispatchWorkItem { [weak self] in
                 guard let self, !self.isCleanedUp else { return }
                 self.pendingDelayedTurnWorkItem = nil
@@ -1826,99 +2156,167 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         emitSnapshot()
     }
 
-    @objc private func handlePagedPan(_ pan: UIPanGestureRecognizer) {
-        guard preferences.layoutMode == .paged, isDocumentReady, !isPageTransitioning else { return }
-        let scrollView = webView.scrollView
-        let width = max(1.0, webView.bounds.width)
-        let isVertical = isVerticalMode()
-
-        switch pan.state {
-        case .began:
-            cancelDelayedTurn()
-            markUserNavigationBegan()
-            panStartOffsetX = scrollView.contentOffset.x
-
-        case .changed:
-            let translationX = pan.translation(in: view).x
-            let rawOffset = panStartOffsetX - translationX
-            let contentWidth = max(scrollView.contentSize.width, CGFloat(currentPageCount) * width)
-            // UIScrollView maps both LTR and vertical-rl content across 0...(contentWidth - width).
-            let minX: CGFloat = 0
-            let maxX = max(0, contentWidth - width)
-            let clamped: CGFloat
-            if rawOffset < minX {
-                clamped = minX + (rawOffset - minX) * 0.25
-            } else if rawOffset > maxX {
-                clamped = maxX + (rawOffset - maxX) * 0.25
-            } else {
-                clamped = rawOffset
+    /// The end of a finger's drag on a paged book, with the scroll view about to run to `targetOffsetX`.
+    ///
+    /// The page counts as turned here and not once it is at rest: a tap that comes during the run turns the
+    /// page after it, and a book closed during the run opens at it.
+    private func pagedDragWillEnd(offsetX: CGFloat, velocityX: CGFloat, targetOffsetX: CGFloat, fingerAt: CGPoint) {
+        guard !isCleanedUp, isDocumentReady, preferences.layoutMode == .paged, !isOffsetUnsettled,
+              swipe != .overtaken
+        else {
+            return
+        }
+        // UIKit has a pull past an end run to that end, so this holds for pulls as well. From a page out of reach
+        // `fingerScrollDidRest` takes the scroll view back.
+        guard isInReachOfASwipe(offsetX: targetOffsetX) else { return }
+        if let isNext = BookPagedRest.pullPastEnd(
+            offsetX: Double(offsetX),
+            velocityX: Double(velocityX),
+            viewportWidth: max(1.0, Double(webView.bounds.width)),
+            contentWidth: pagedContentWidth,
+            isRTL: isVerticalMode()
+        ) {
+            lastSwipeTurn = ProcessInfo.processInfo.systemUptime
+            let anchor = VolumeBoundaryAnchor(
+                normalizedX: Double(fingerAt.x / max(1, view.bounds.width)),
+                normalizedY: Double(fingerAt.y / max(1, view.bounds.height))
+            )
+            onReachVolumeBoundary?(isNext ? .next : .previous, anchor, .swipe)
+            return
+        }
+        let page = pagedPageIndex(atOffsetX: targetOffsetX)
+        if page != currentPageIndex {
+            lastSwipeTurn = ProcessInfo.processInfo.systemUptime
+            if let earlyDragBegan {
+                markUserNavigationBegan(earlyDragBegan)
             }
-            isProgrammaticScroll = true
-            scrollView.contentOffset = CGPoint(x: clamped, y: 0)
-            isProgrammaticScroll = false
+        }
+        restOnPagedPage(page)
+    }
 
-        case .ended, .cancelled, .failed:
-            let velocityX = Double(pan.velocity(in: view).x) / 1_000.0
-            let effectiveVelocity = isVertical ? velocityX : -velocityX
-            let translationForward = isVertical ? Double(pan.translation(in: view).x) : -Double(pan.translation(in: view).x)
-            let commitThreshold = Double(width) * 0.2
-            let delta: Int
-            if pan.state == .ended && (effectiveVelocity > 0.35 || translationForward > commitThreshold) {
-                delta = 1
-            } else if pan.state == .ended && (effectiveVelocity < -0.35 || translationForward < -commitThreshold) {
-                delta = -1
-            } else {
-                delta = 0
-            }
+    /// Takes `page` as the page the book is at, when a swipe has turned to it.
+    private func restOnPagedPage(_ page: Int) {
+        guard page != currentPageIndex else { return }
+        currentPageIndex = page
+        syncAnchorFromWebView(pageOverride: page, emitProgress: true)
+    }
 
-            let targetPage = currentPageIndex + delta
-            if targetPage < 0 || targetPage >= currentPageCount {
-                let anchor = VolumeBoundaryAnchor(
-                    normalizedX: Double(pan.location(in: view).x / max(1, view.bounds.width)),
-                    normalizedY: Double(pan.location(in: view).y / max(1, view.bounds.height))
-                )
-                snapToPage(currentPageIndex, animated: true)
-                onReachVolumeBoundary?(targetPage >= currentPageCount ? .next : .previous, anchor, .swipe)
-                return
-            }
-            snapToPage(targetPage, animated: !UIAccessibility.isReduceMotionEnabled)
+    private func isInReachOfASwipe(offsetX: CGFloat) -> Bool {
+        BookPagedRest.isInReachOfASwipe(page: pagedPageIndex(atOffsetX: offsetX), currentPage: currentPageIndex)
+    }
 
-        default:
+    /// How a swipe stands, from the start of its drag until the scroll view is at rest.
+    private enum Swipe {
+        case over
+        case underWay
+        /// A relayout has begun since the drag did. The swipe turns no page from here on.
+        case overtaken
+    }
+
+    /// Voids a swipe that a relayout overtakes, be it still a drag or already a run: the book stays at the
+    /// reader's page, and the relayout puts the scroll view there, which ends a run.
+    ///
+    /// After a relayout UIKit resumes the drag of a finger that is still down, at the offset the drag had in the
+    /// old layout. In the new one that is another page's place, often many pages away, where the book would
+    /// stand until the lift. Switching the pan recogniser off ends the drag, and the finger begins no other
+    /// before it is lifted. UIKit tells of that end from inside the call and names a page as at any lift;
+    /// `overtaken` has the reader pass over it. UIKit is not asked whether a finger drags: at a relayout's end
+    /// it can say no of a drag that it resumes.
+    private func voidSwipe() {
+        guard preferences.layoutMode == .paged else { return }
+        if swipe == .underWay {
+            swipe = .overtaken
+        }
+        let pan = webView.scrollView.panGestureRecognizer
+        guard pan.isEnabled else { return }
+        pan.isEnabled = false
+        pan.isEnabled = true
+    }
+
+    /// Whether a paged book's scroll offset says nothing, for the moment, about the page the book is at.
+    ///
+    /// So it is while the web page is asked for a place, and from a new width of the view until the pages are
+    /// laid out for it and the scroll view has followed. The offsets in between are no page's place, and
+    /// taking one for a page would lose the reader's own before the web page has noted it. The width is
+    /// compared because UIKit can move the scroll view before `viewDidLayoutSubviews` tells of the new size.
+    private var isOffsetUnsettled: Bool {
+        if isProgrammaticScroll || isRelayingOut { return true }
+        guard let laidOut = resizeDebounceState.lastAppliedMetrics else { return true }
+        return abs(laidOut.width - Double(webView.bounds.width)) > 1
+    }
+
+    /// Keeps a paged book at a page: a move of the scroll view that `BookPagedRest` does not let stand is put
+    /// back in the call that tells of it, which also ends the animation it belongs to.
+    ///
+    /// WebKit scrolls the book by itself, as when it brings a double-tapped paragraph to the middle, and
+    /// would leave it between two pages.
+    private func keepAtAPage(_ scrollView: UIScrollView) {
+        guard !isCleanedUp, isDocumentReady, !isCorrectingOffset, !isOffsetUnsettled else { return }
+        isCorrectingOffset = true
+        defer { isCorrectingOffset = false }
+        // The content is as tall as the view, and the scroll view bounces that way all the same.
+        if scrollView.contentOffset.y != 0 {
+            scrollView.contentOffset.y = 0
+        }
+        let action = BookPagedRest.action(
+            offsetX: Double(scrollView.contentOffset.x),
+            viewportWidth: max(1.0, Double(webView.bounds.width)),
+            contentWidth: pagedContentWidth,
+            currentPage: currentPageIndex,
+            pageCount: currentPageCount,
+            isRTL: isVerticalMode(),
+            isDragging: isMovedByFinger(scrollView),
+            isDecelerating: scrollView.isDecelerating,
+            isTurningByTap: isPageTransitioning
+        )
+        switch action {
+        case .leave:
             break
+        case let .putBack(toX: x), let .stop(atX: x):
+            scrollView.setContentOffset(CGPoint(x: x, y: 0), animated: false)
         }
     }
 
-    private func snapToPage(_ page: Int, animated: Bool) {
-        let clampedPage = min(max(0, page), max(0, currentPageCount - 1))
-        let width = max(1.0, Double(webView.bounds.width))
-        let contentWidth = max(Double(webView.scrollView.contentSize.width), Double(currentPageCount) * width)
-        let targetX = BookChapterBoundaryDetector.contentOffsetX(
-            forPage: clampedPage,
-            viewportWidth: width,
-            contentWidth: contentWidth,
+    /// `isDragging` alone does not say so: it stays set while the scroll view runs on after the finger's lift.
+    private func isMovedByFinger(_ scrollView: UIScrollView) -> Bool {
+        scrollView.isDragging && !scrollView.isDecelerating
+    }
+
+    /// Puts the scroll view at the reader's page once its offset is settled again, unless a finger moves it.
+    ///
+    /// Nothing is put back while the offset is unsettled, and a scroll view that something moved in that
+    /// time tells of no further move that could be.
+    private func returnToCurrentPage() {
+        guard preferences.layoutMode == .paged, isDocumentReady, !isOffsetUnsettled else { return }
+        let scrollView = webView.scrollView
+        guard !isMovedByFinger(scrollView) else { return }
+        isCorrectingOffset = true
+        defer { isCorrectingOffset = false }
+        scrollView.setContentOffset(CGPoint(x: pagedOffsetX(forPage: currentPageIndex), y: 0), animated: false)
+        // After a change of size UIKit can go on counting a swipe's page from where the scroll view stood
+        // before it, many pages away. Switching paging off and on has it count from here.
+        scrollView.isPagingEnabled = false
+        scrollView.isPagingEnabled = true
+    }
+
+    private func pagedOffsetX(forPage page: Int) -> CGFloat {
+        CGFloat(BookChapterBoundaryDetector.contentOffsetX(
+            forPage: page,
+            viewportWidth: max(1.0, Double(webView.bounds.width)),
+            contentWidth: pagedContentWidth,
+            pageCount: currentPageCount,
+            isRTL: isVerticalMode()
+        ))
+    }
+
+    private func pagedPageIndex(atOffsetX offsetX: CGFloat) -> Int {
+        BookChapterBoundaryDetector.pageIndex(
+            forOffsetX: Double(offsetX),
+            viewportWidth: max(1.0, Double(webView.bounds.width)),
+            contentWidth: pagedContentWidth,
             pageCount: currentPageCount,
             isRTL: isVerticalMode()
         )
-        let targetOffset = CGPoint(x: targetX, y: 0)
-        if !animated {
-            isProgrammaticScroll = true
-            webView.scrollView.setContentOffset(targetOffset, animated: false)
-            isProgrammaticScroll = false
-            currentPageIndex = clampedPage
-            syncAnchorFromWebView(pageOverride: clampedPage, emitProgress: true)
-            return
-        }
-        isPageTransitioning = true
-        isProgrammaticScroll = true
-        UIView.animate(withDuration: 0.22, delay: 0, options: [.curveEaseOut]) {
-            self.webView.scrollView.setContentOffset(targetOffset, animated: false)
-        } completion: { [weak self] _ in
-            guard let self, !self.isCleanedUp else { return }
-            self.isPageTransitioning = false
-            self.isProgrammaticScroll = false
-            self.currentPageIndex = clampedPage
-            self.syncAnchorFromWebView(pageOverride: clampedPage, emitProgress: true)
-        }
     }
 
     // MARK: - Helpers
@@ -2168,15 +2566,46 @@ extension TaiyakuBookReaderViewController: WKNavigationDelegate {
 
 extension TaiyakuBookReaderViewController: UIScrollViewDelegate {
     public func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
-        guard !isCleanedUp, isDocumentReady, !isProgrammaticScroll else { return }
+        guard !isCleanedUp else { return }
+        // Such a drag can end once the document is ready, and turn a page. It is not marked here, or the report
+        // of the place that the document opens at would carry its start, though no finger turned to that place.
+        earlyDragBegan = isDocumentReady ? nil : ProcessInfo.processInfo.systemUptime
+        if preferences.layoutMode == .paged {
+            swipe = .underWay
+        }
+        guard isDocumentReady else { return }
+        if preferences.layoutMode == .paged {
+            // The finger moves the page itself, which a cover would hide.
+            settlePageTransition(liftingCover: true)
+            cancelDelayedTurn()
+            markUserNavigationBegan()
+            return
+        }
+        guard !isProgrammaticScroll else { return }
         markUserNavigationBegan()
     }
 
+    public func scrollViewWillEndDragging(
+        _ scrollView: UIScrollView,
+        withVelocity velocity: CGPoint,
+        targetContentOffset: UnsafeMutablePointer<CGPoint>
+    ) {
+        pagedDragWillEnd(
+            offsetX: scrollView.contentOffset.x,
+            velocityX: velocity.x,
+            targetOffsetX: targetContentOffset.pointee.x,
+            fingerAt: scrollView.panGestureRecognizer.location(in: view)
+        )
+    }
+
     public func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        if preferences.layoutMode == .paged {
+            keepAtAPage(scrollView)
+            return
+        }
         guard !isCleanedUp,
               isDocumentReady,
               !isProgrammaticScroll,
-              preferences.layoutMode == .scroll,
               scrollView.isDragging || scrollView.isDecelerating
         else {
             return
@@ -2198,38 +2627,52 @@ extension TaiyakuBookReaderViewController: UIScrollViewDelegate {
     }
 
     public func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
-        guard !isCleanedUp, isDocumentReady, !isProgrammaticScroll, !decelerate else { return }
-        syncAnchorFromWebView(emitProgress: true)
+        guard !decelerate else { return }
+        fingerScrollDidRest(scrollView)
     }
 
     public func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        fingerScrollDidRest(scrollView)
+    }
+
+    private func fingerScrollDidRest(_ scrollView: UIScrollView) {
         guard !isCleanedUp, isDocumentReady, !isProgrammaticScroll else { return }
+        if preferences.layoutMode == .paged {
+            if swipe == .underWay {
+                swipe = .over
+            }
+            // A run that the reader cuts short, for a tap's turn or to correct the offset, ends between pages.
+            guard !isOffsetUnsettled, !isPageTransitioning, !isCorrectingOffset else { return }
+            guard swipe != .overtaken, isInReachOfASwipe(offsetX: scrollView.contentOffset.x) else {
+                returnToCurrentPage()
+                return
+            }
+            // A page caught in flight and let go again can rest elsewhere than the swipe was heading.
+            restOnPagedPage(pagedPageIndex(atOffsetX: scrollView.contentOffset.x))
+            return
+        }
         syncAnchorFromWebView(emitProgress: true)
     }
 
     public func scrollViewDidScrollToTop(_ scrollView: UIScrollView) {
-        guard !isCleanedUp, isDocumentReady, !isProgrammaticScroll else { return }
+        guard !isCleanedUp, isDocumentReady, !isProgrammaticScroll, !isPageTransitioning else { return }
         syncAnchorFromWebView(emitProgress: true)
     }
 }
 
 extension TaiyakuBookReaderViewController: UIGestureRecognizerDelegate {
-    public func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        if gestureRecognizer === pagedPanGesture {
-            guard preferences.layoutMode == .paged, isDocumentReady, !isPageTransitioning else {
-                return false
-            }
-            let velocity = pagedPanGesture.velocity(in: view)
-            return abs(velocity.x) > abs(velocity.y) * 0.85
-        }
-        return true
-    }
-
     public func gestureRecognizer(
         _ gestureRecognizer: UIGestureRecognizer,
         shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
     ) -> Bool {
         gestureRecognizer === tapGesture
+    }
+
+    public func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        if gestureRecognizer === tapGesture {
+            prepareForTouch()
+        }
+        return true
     }
 }
 #endif

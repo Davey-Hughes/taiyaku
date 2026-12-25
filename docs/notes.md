@@ -46451,3 +46451,439 @@ offset, the inset and the content size with its caller.
 - **What a test can see.** A `UIWindow` in the package's simulator tests runs no
   scroll animation, not even a plain `setContentOffset(_:animated:)`, so
   `PullReturnTests` looks at where the list is sent, not at where it ends.
+
+## iOS /book reader: the blank frame on a page turn (2026-12-22)
+
+The `/book` reader lays a whole book out as one web page of columns and turns
+a page by moving the web view's scroll view one viewport. WebKit keeps painted
+only a little more than the viewport, so the new page arrives mostly blank and
+is whole a frame or two later. The EPUB file reader covers a turn with a
+picture of the old page for this reason; the `/book` reader did not.
+
+Measured in the iPad Pro 13-inch (M5) simulator, 1032 by 1376 points, with a
+small app that hosts `TaiyakuBookReaderViewController` alone: a generated
+English book of 6,496 blocks (397 pages), warm paper, Baskerville 18, two
+columns, turned every 700 ms from block 1,234 on. A corner square changes
+colour at each turn, and `simctl io recordVideo` records the screen. Each
+recording is read at 60 frames a second; a frame counts as partly blank when
+three or more of eight bands across the page hold no ink while another holds
+some. 15 or 16 turns were read from each recording.
+
+Before the change, with `instant`, the app's own samples of the screen showed
+the first frame after a forward turn with ink in the left three of the eight
+bands only, and after a backward turn in the right two. With `slide`, the old
+page went blank about 40 ms into the 240 ms slide: the scroll view's offset is
+at its target from the start, so WebKit drops what the animation is still
+showing. `fade` begins over the blank page, which its first frames hide.
+
+The cover has to stay until WebKit has painted the new page, and
+`takeSnapshot` with `afterScreenUpdates` answers after WebKit's next paint,
+whichever that is. `WKWebView` tells its web process the new scroll offset
+from a handler that runs as the Core Animation transaction commits
+(`_scheduleVisibleContentRectUpdateAfterScrollInView` in WebKit's
+`WKWebViewIOS.mm`), so a paint asked for in the same turn of the run loop as
+the scroll comes back without the new page.
+
+| `instant` turn | Turns with a partly blank frame | Frames from the turn to the whole new page, median (range) |
+|---|---|---|
+| No cover, as before | 13 of 16 | 1 (0 to 2) |
+| Cover, lifted on a paint asked for at once | 11 of 16 | 3 (0 to 3) |
+| Cover, `CATransaction.flush()` and then the paint | 2 of 16 | 3 (1 to 4) |
+| Cover, the paint asked for one main-queue block later | 0 of 15 | 2 (1 to 8) |
+| Cover, two paints in a row | 0 of 15 | 4 (3 to 11) |
+| Cover, the web page asked where it stands, then the paint | 0 of 31 | 4 (0 to 5) |
+| Cover, each paint asked for with that question, after a first question alone | 0 of 32 | 2 (0 to 11) |
+
+The last row is what the reader does. The row above it is as sure and two
+frames slower: by the time the page has answered, the paint that matters is
+often done, and the one then asked for is a second. The main-queue row is as
+fast, but nothing found in WebKit says why a block queued there should run
+after the commit, so it was not relied on. With the last row's wait, `fade`
+(15 turns), `slide` (15) and `instant` turns 120 ms apart (16) had no partly
+blank frame either. `slide` now moves the cover out and the web view in by
+their transforms. The last row and these three were recorded on the code as it
+stood after its review; a recording of the same wait before the review gave
+0 of 32 and 2 (0 to 8).
+
+No test tells a cover lifted on the paint from one lifted on the web page's
+answer alone: a test's window is not drawn on the simulator's screen, so only
+the recordings show what was painted. `A turn shows the new page when it is
+painted, not when the wait for that runs out` does fail when no paint is ever
+counted.
+
+The end of a swipe was the reader's own work too. Its pan moved the page with
+the finger, and at the lift the scroll view jumped to the new page under a
+picture of the old one, which slid out while the page slid in. Four forms of
+that slide were tried on an iPad:
+
+| After the finger's lift | On the iPad |
+|---|---|
+| A wait for the paint, then a 0.22 s ease-out | "a bit jerky" |
+| The same slide at once | its momentum was off as the page came to a halt, and a bare flick began to slide and then changed at once |
+| A 0.4 s spring at the finger's speed, and a wait for the paint after a flick | "something holding the swipe from going", and "at the end of the swipe also the text resizes itself" |
+| A 0.25 s curve at the finger's speed, no wait | better, but the momentum still not as expected, and no second swipe until the page had stopped |
+
+No staged swipe of the first two forms or of the last had a partly blank frame.
+But those swipes called the pan handler themselves, and twice they passed on
+something that was then felt on the iPad. A fifth curve was not tried. Momentum
+that follows the finger, and a second swipe that catches the page in flight,
+are what a scroll view's own paging does, so the hand-built swipe is gone and
+the web view's scroll view pages the book ("iOS /book reader: the scroll view
+pages a paged book (2026-12-24)"). What stays of it is that a touch that swipes
+a page is not a tap as well. A tap may move 45 points
+(`UITapGestureRecognizer`'s `allowableMovement`, read from the simulator) and
+the reader lets its tap recognise beside the scroll view's pan, so a tap within
+50 ms of a swipe's page turn is dropped.
+
+Taps were recorded again after the last of these: 16 `instant` turns, none with
+a partly blank frame and the whole page 0 to 4 frames after the tap (once 12),
+and 16 `slide` turns, none with a partly blank frame.
+
+The same recordings were not made on an iPad, where WebKit may paint slower or
+faster. The EPUB file reader still asks for its paint at once, like the second
+row; whether it shows a blank frame was not measured.
+
+Repeating the turn tests showed a second fault, older than the cover. The
+reader called itself ready when the web page had scrolled to the saved place,
+which is before WebKit has moved the scroll view there, and a turn made in
+between was undone when it did: the reader stood at page 1 and the screen at
+page 0. Before the change, `Every page turn moves one page` failed that way in
+1 of 30 cases (10 repeats of its three transitions). With the cover, it and
+`Turns made before the first is painted all count` failed in 5 of 48 cases (8
+repeats). Made ready one paint later, those two, `A page turn is not lost
+while the last one is still moving` and `A turn keeps the old page up until
+WebKit has painted the new one` passed all 120 cases of 10 repeats.
+
+One paint is a guess at when the scroll view has moved, and the wait for it
+gives up after 180 ms. So a paged reader now looks at the scroll view after
+each of WebKit's commits and is ready when it stands at the page that the web
+page scrolled to, or after a second. `The reader waits for a scroll view that
+is slow to follow` keeps the web page busy for 500 ms after it has scrolled,
+and fails when ready comes with the first paint or its timeout. A jump asked
+for during that wait used to be dropped, as it was during the shorter wait
+before; the document now opens at it. With both, the reader's on-screen suite
+passed 8 repeats. A document that opens at a search hit is ready without any
+of this, and `navigateToBlock` on an open document does not wait for the
+scroll view either. A turn asked for before the web page has answered turns
+nothing, and one made within a frame or two of the answer can still be undone
+(O982 in `docs/status.md` has the figures).
+
+## iOS /book reader: the scroll view pages a paged book (2026-12-24)
+
+A swipe in a paged `/book` is the web view's own scroll view at work
+(`isPagingEnabled`), after four forms of a hand-built one ("iOS /book reader:
+the blank frame on a page turn (2026-12-22)"). A tap still turns the page with
+the reader's cover and transition. The first build that paged this way felt
+right on an iPad, and taps on it went wrong in two ways, both WebKit's work.
+What follows was measured with `clients/ios/TouchProbe`, which sends real
+touches, in the iPad Pro 13-inch (M5) simulator (iOS 26.5), 1032 by 1376
+points, on its made-up book of 6,496 blocks in two columns (397 pages) or set
+vertically (599), and with a log in the reader on an iPad Pro (M5).
+
+**A page stuck between two pages.** WebKit takes two quick taps for a double
+tap, and where the text needs no zoom it brings the tapped paragraph to the
+middle of the view with an animated `setContentOffset` (the call's stack, from
+`SmartMagnificationController` to `-[WKWebView
+_scrollToRect:origin:minimumScrollDistance:]`). By its source that method
+returns at once when the scroll view's scrolling is off, as it was in paged
+layout until the scroll view did the paging. In two columns it left the book
+258 points past a page's place, a quarter of the width, until the next touch.
+Of 5 steps of taps at a hand's pace, 300 to 600 ms from touch to touch, 4 ended
+stuck, with 10 such moves in all and 24 pages for 28 taps. With WebKit's
+two-tap recognisers switched off in every frame, a test of the cause, 9 steps
+of 9 turned every page.
+
+**Taps that pause.** With those moves put back, quick taps on the iPad still
+paused after a few pages. The reader was not what held them up: 57 taps of a
+run each turned their page, which was on the screen 19 to 52 ms later. But at a
+pace of about 145 ms, four gaps of 391 to 458 ms opened, each after a move that
+was put back from about 720 points away. Where a double tap finds nothing to
+magnify, as in the outer margin, WebKit centres the tapped point inside a
+`UIView` animation of 0.25 s. Putting the page back leaves nothing to see of
+it, and no touch reaches the app while it runs. How UIKit drops them is not
+known. In the simulator two steps of 12 taps in the outer margin turned 8 pages
+each, every lost tap after such a move.
+
+**What the reader does.** A move that is no finger's, not the scroll view
+running on after one, and not the reader's own is put back in the call that
+tells of it (`keepAtAPage`, by the rule in `BookPagedRest`): in two runs all 5
+steps at a hand's pace turned every page, though WebKit asked for 12 animated
+moves in each. That an animated move is put back, the probe alone shows: in the
+window of the package's tests an animated `setContentOffset` never moves the
+scroll view, so `A move that is nobody's is put back` makes one without an
+animation. One of the runs had four faster steps as well, whose taps reached
+the app 50 to 67 ms apart, with 8 such moves. Two of those turned 5 pages for 6
+taps and 5 for 8. In each, only 5 touches reached the app, and each of them
+turned a page; where the others went was not looked into. And at every touch
+the reader switches WebKit's one-finger two-tap recognisers off
+(`prepareForTouch`): 12 pages for 12 taps in both margin steps, and on the iPad
+58 touches with no move to put back. Once is not enough, because WebKit
+switches one on again as it paints. When the book leaves paged layout the
+reader switches those on that it has switched off. Left to WebKit, two of the
+three were on in scroll layout (`Scroll layout after paged has as many of
+WebKit's double taps as a book opened in it`). Either of the two, the put-back
+and the switch, falls short alone: the first leaves the pause, and the second
+rests on WebKit keeping its recognisers where they are. `scrollsToTop` is left
+on, as UIKit has it. By the code that does no harm: a tap on the status bar
+scrolls up, and a paged book has no up, since its content is as tall as the
+view and the reader sets the vertical offset back to 0 at every move (`A paged
+book has no up or down`). Such a tap was not tried.
+
+**Two things UIKit does that the reader's code rests on**, both seen in records
+of the probe's touches. `isDragging` stays set while the scroll view runs on
+after the finger's lift: in all of 16 runs, for up to half a second, until the
+run was over or a touch that came during it had lifted. Taken as it is, it
+would have the reader treat every run as a finger's drag and never stop one at
+its page. So a scroll view that decelerates counts as moved by no finger
+(`isMovedByFinger`; `A run that has all but arrived is stopped at its page`).
+And UIKit tells of a run's end from inside an unanimated `setContentOffset`
+that cuts the run short. With each of four taps made during a run it did so 165
+to 214 points short of the page the run was heading for, when the reader was
+already at the page after that one. To take the nearest page there would undo
+the tap's turn, so the reader takes none from such a call (`A run that a tap's
+turn cuts short does not take the turn back`, `A run that the reader's
+correction cuts short turns nothing`).
+
+Two other fixes failed. `touch-action: manipulation` on `html, body` left 17
+animated moves and 6 of 9 steps stuck: WebKit's touch-action recogniser holds
+back only the first of its two-tap recognisers and the two-finger one. Making
+them wait for the reader's tap ended the moves and lost every second tap in 8
+steps of 9 (3 of 6, 4 of 8), because UIKit does not reset the reader's
+recogniser until the one that waits for it is done.
+
+**The probe's steps before and after.** One whole run each, on 2026-12-23 and
+2026-12-24, with taps that turn with `slide`. "Before" is the reader with the
+hand-built swipe, "after" the reader with the scroll view's paging in, before
+the later fixes told below, among them that a swipe which a relayout overtakes
+is void, that no far page is taken from the scroll view, and that a change of
+size keeps the page. Every required step of the second run passed. Eight of its
+printed steps, which cannot fail a run, went another way than their names say,
+among them the turn of the device under a finger in both books, which is a
+required step since.
+
+| Required step | Before | After |
+|---|---|---|
+| 12 taps 150 ms apart in the outer margin, at 0.978 of the width | 5 | 12 |
+| The same at 0.99 | 4 | 12 |
+| 6 taps 250 ms apart in the text | 3 | 6 |
+| 6 taps 350 ms apart in the text; in the vertical book | 3; 3 | 6; 6 |
+| 4 times a tap and a swipe begun during its slide, 8 pages | 4 | 8 |
+
+The other 16 required steps that both runs had were right in both, the 14 new
+ones of the second are described below, and in both runs every required step
+ended 0.00 points off a page's place. The taps lost before were the reader's
+own doing: UIKit gives the app no touch made during an animation that does not
+allow them, and a tap's slide now does (`.allowUserInteraction`). Of the
+printed steps, 8 taps held 183 ms each with no time between them turned 2 pages
+in this run, 2 in an earlier one and 8 in two repeats. That is the entry about
+text selected by taps held about 175 ms under "Left as it is" in the design
+(`docs/superpowers/specs/2026-12-23-ios-book-native-paging-design.md`). Four
+more printed steps came out short in this run and were not looked into: 8 taps
+held 133 ms turned 7 pages, 6 taps that slide 25 points to the right in 50 ms
+went 4 pages back, 8 taps that slide by turns turned 6, and 4 swipes with a tap
+a tenth of a second after each lift turned 4 pages of 8. The other three are
+below: a flick of 60 points, and the two turns of the device. An earlier run
+lost two of the six taps that flick 25 points up and one slanted swipe; both
+steps passed in every run after it, so a step that fails is worth repeating
+alone, on a quiet Mac.
+
+**The checks that no test in the package makes**, all with the probe:
+
+- **The ends of the book.** A slow pull of 45% of the width past the first and
+  the last page, in both books and in a book of one page, let go about 199
+  points past the end at about 0.12 points a millisecond, asked for the volume
+  there once and came back to its page. So did a flick of 120 points, let go 42
+  points past at 1.25 to 1.34. Both passed in four runs of four. A flick of 60
+  points did not always ask: 6 of 48 in five runs asked for nothing. In each of
+  the six UIKit had not moved the scroll view yet when the finger lifted, and
+  the reader counts a flick only from more than half a point past the end (`A
+  flick asks for a volume only from more than half a point past an end`).
+  Whether a hand's flick can be that short was not tried. The velocity UIKit
+  gives does not fall while the simulator's finger rests: one that had stopped
+  for 500 ms after a drag at 500 points a second still let go at 0.30.
+- **Changes of the window's width.** After four of them (672 points, 1032, 832,
+  1032) the next swipe turns one page in both books. Without the
+  `isPagingEnabled` switched off and on in `returnToCurrentPage` that swipe
+  took the vertical book 17 pages back; the horizontal one did not show the
+  fault. Why UIKit keeps the old page is not known. A second fence was built
+  after that: the reader takes no page from the scroll view, at the lift or at
+  rest, that is more than two from its own (`isInReachOfASwipe`). In a window
+  as wide as the screen a drag moves the book by less than a width, and the run
+  after it ends within one more; the second page is for one that a finger
+  catches in flight. With that bound in and the switch taken out, UIKit headed
+  17 pages off again in the vertical book. The reader stayed at its page and
+  saved nothing, and the scroll view was back there 33 ms after the run ended.
+  But the swipe was lost and the run across the 17 pages took 0.9 s. So the
+  bound keeps the place, held by its own tests (`A swipe that UIKit ends many
+  pages away turns nothing`, `A swipe reaches two pages from the reader's page
+  and no further`), and the switch keeps the swipe, held by the probe's step,
+  which without it turned 0 pages for 1. With a finger holding the page aside
+  from before the last change until after its layout, the lift left the book at
+  the page it was laid out at, and the next swipe turned one page (9 times of
+  9). A layout took 249 to 394 ms in the whole run. In earlier runs it took up
+  to 5.6 s, with the test asking for the elements on the screen meanwhile;
+  whether that is why was not checked.
+- **A change of size and back brings the book back to its page.** The design
+  asks that it stay at the same block. Main's reader does not keep it: with its
+  controller and page generator in the same probe, a narrowing and widening cost
+  a page 12 times of 12, and a turn of the device and back a page or two 8 times
+  of 8. This branch's reader did the same, 50 pairs of 50 in seven runs: the
+  four changes above took the horizontal book from page 75 to 74 and then 73 of
+  397, where the first block on the screen went from 1229 to 1214 and 1197. The
+  bridge took the place anew at each relayout, as the first character of the
+  page it found, and at another width that character is seldom the first of its
+  page. So a paged book is laid out around the place that the reader last went
+  to: the bridge notes it with each turn (`savePlace`) and each jump
+  (`goToBlock`), and a relayout leaves it as it is. With that the book was back
+  at its page after 6 pairs of 6 in each book and after 3 turns of the device
+  and back of 3 in each. In the package's test host a change of the text's size
+  cost a page like one of the window's, and costs none with this; there the
+  place that the reader has saved was also on the page shown at every size (`A
+  size changed and changed back three times leaves the same page on screen`). To
+  take the place anew only at the first relayout after a turn or a jump was
+  tried there and is not enough: a vertical book still lost a page, and after a
+  jump to a block in the middle of a page the narrower page did not show that
+  block. The vertical book lost its page because the bridge reckoned from the
+  pages' old width while the web page had the view's new one, which put the
+  place 126 characters too early when the window became 360 points narrower. It
+  reckons from the web page's own width instead (`A place read before the pages
+  have the window's new width is the page's own`). The probe's lines hid the
+  lost pages as long as they gave only the block that the reader remembers,
+  which a layout does not refresh. They give the page and the first block on the
+  screen as well, and the step with the four changes fails when a page is lost.
+- **The device turned while a finger holds the page between two pages.** The
+  book stays at the page it is laid out at, 7 times of 7 in each book: from the
+  page it opens at, that is page 80 of 425 in the horizontal one and page 99 of
+  526 in the vertical one. The block that the reader remembers does not change.
+  As long as the reader left such a drag alone, it lost its place 12 times of
+  15. The book was laid out at the right page. A tenth to two tenths of a
+  second later (167 ms in the record that was read line by line) UIKit resumed
+  the drag, without telling the reader of a new one, at the offset it had at
+  the old width. At the new width that is another page, and the lift rested
+  there: from block 1234 to 857 in the horizontal book, and to 1988 in the
+  vertical one. So the reader voids a swipe that a relayout overtakes
+  (`voidSwipe`), in two ways. It switches the scroll view's pan recogniser off
+  and on when it hears of the new size, which ends the drag. And it takes no
+  page from the drag's end, which UIKit tells of from inside that switch. In a
+  run without the switch the place was kept as well, but the scroll view stood
+  between two pages, nearly 24 pages off in the horizontal book, for the eight
+  seconds until the lift. A page that a swipe has already turned to when the
+  relayout begins is kept too, though the scroll view may still be nearer to
+  the page before (`A run that a relayout overtakes leaves the page it was
+  heading for on screen`). With real touches, in a temporary step that narrowed
+  the window while the scroll view was running to the page, the book was laid
+  out 3 times of 3 in each book at the page that the same change gives it at
+  rest. A finger that only rested in the margin never lost the place (5 turns of
+  5 in each book).
+- **Blank frames.** A recording of the simulator's screen during 48 turns by
+  swipes, slants, flicks and taps, read at 60 frames a second by the rule of
+  the section on the blank frame, showed no partly blank frame between the
+  opening of the book and the end of the steps.
+- **A selection dragged to the page's edge.** WebKit scrolls towards the edge,
+  88 moves in about 4.5 seconds, and each was put back; the text up to the edge
+  was selected and the page stayed. Without the put-back the scroll view ended
+  3 pages on and 154 points off a page's place.
+- **Arrow keys and space.** XCUITest's keys reach the app, but in all runs but
+  one nothing scrolled, in paged layout or in scroll layout, so those say
+  nothing. In that one, WebKit began to scroll at the first right arrow, 60
+  moves a second, and went on for 165 seconds, through fourteen more keys and a
+  jump to the first page, until the next finger came down, as if the key were
+  still held. Every move was put back: no frame showed the page off its place,
+  and the reader's page changed by the jump alone. Why the keys scrolled in
+  that run and in no other is not known.
+- **Reduce Motion.** With it on, 35 of the 36 required steps passed in one run.
+  The other is the step whose swipes begin during a tap's slide: no page slid
+  aside in any frame, so it could not be sent as named, and its 8 pages were
+  turned all the same. The probe leaves that step out under Reduce Motion
+  since.
+- **Fade.** The same step with `fade`: the four swipes came down while the old
+  page was still fading out, and all 8 touches reached the app and turned a
+  page. The probe leaves this step out with `fade`. For this one run the
+  condition in `tapsThenSwipes` that does so was taken out by hand, and the
+  step's line then read `NOT SENT AS NAMED`, because the step looks for a slide.
+- **A double tap on a word** selects nothing in either book, as on main, whose
+  reader was run for this in the same probe at the same spot: on "crowded" in
+  the horizontal book and on "の" in the vertical one. **Copy** did not appear. A
+  long press there selects the word, with either reader.
+- **VoiceOver's three-finger scroll was not measured.** `accessibilityScroll`
+  answers `false` and moves nothing, in the package's test host and in the
+  probe's app. A test of it there cannot fail, so the package has none. It
+  needs VoiceOver itself, on a device.
+
+**Three faults around a change of size**, found after the rule was in. A tap's
+turn asked for within the 80 ms before a new width is laid out turned the page
+at the new width over the old layout: a 60-block book went from block 42 to 28
+and reported 43. Such a tap turns nothing (`A tap's turn before the book has
+the window's new width turns nothing`), and so does one made during a jump (`A
+turn asked for during a jump leaves the book where the jump lands`). In Compare
+editions, where a tap waits 200 ms, it is refused when it is made (`A
+compare-mode tap before the book has the window's new width turns nothing later
+either`). The cost is that taps turn nothing from a change of width until the
+scroll view has followed the new layout: in the probe's book the layout came
+249 to 394 ms after the change in one whole run, and up to 5.6 s in others, and
+by the code the wait for the scroll view after it ends within about a second.
+After a change of height alone or of the text's settings they turn nothing from
+the start of the relayout.
+The second fault: a window that went from 1024 points to 1027, 1025 and 1026 in
+one go was never laid out again, because 1025 is within a point of the width
+laid out and 1026 within a point of 1025, and from then on neither a tap nor a
+swipe turned a page. The third: a window that went from 1030 points to 1031 at
+the end of a resize was laid out for 1030, and page n then stood n points off
+its place. Main has the same lines, which were read and not run. One rule holds
+for both: a point is too little to start a resize, but the last size of one
+that is under way counts however near it is to the size before, and the pages
+are laid out for it unless they have just that width (`A resize is laid out for
+the size it ends at, to the point`).
+
+**Seen and left.** None of these was fixed.
+
+- A window that becomes a single point wider or narrower, with no larger change
+  in the 80 ms before it, is not laid out again, and page n stands n points off
+  its place until the next change. Run in the package's test host, from 1024
+  points to 1025. By reading, one condition in the resize state would close it.
+- A layout of the probe's 6,496 blocks took up to 5.6 s in some runs, above.
+  The scroll view is off a page's place until it is over.
+- A size that changes while a document loads, or while an edition is swapped,
+  is recorded as laid out and never is, so every page is cut in the wrong place
+  until the next change. Staged in the test host; main has the same lines,
+  which were read and not run.
+- After a finger has rested ten seconds in the margin while the device is
+  turned, taps can turn nothing once it is turned back. In the vertical book
+  none of ten taps in two rounds turned a page, though all ten reached the app;
+  in the horizontal one the first of five was lost in one round of two. Main's
+  reader loses the same taps, and the void swipe above changes nothing in it.
+  The cause was not looked into; a selection that the long press leaves is a
+  guess.
+- A swipe that begins while the book is being laid out anew is lost, also when
+  the finger lifts after the layout: the reader voids it at the layout's end.
+- A drag of less than 45 points that a relayout voids can still count as a tap
+  and turn a page, when the finger lifts after the relayout and within a tap's
+  time. By reading, not run.
+- Two changes of size under a finger were not run with real touches: one of the
+  text's size while a finger holds the page, which the package's tests hold (`A
+  drag that a relayout overtakes turns nothing`), and one of the window's
+  height alone, which by reading goes the same way.
+- The probe's step with the turned device passes without the switch of the pan
+  recogniser as well, as told above. What holds the switch is `A drag that a
+  relayout overtakes turns nothing`, which looks for it, and the probe's
+  record, which shows where the scroll view stood until the lift.
+- A turn whose place the web page has not given yet when the document is
+  replaced is lost: the new document opens one page back. By reading, not run;
+  the span is one script call.
+- A page that holds nothing but a full-page illustration has no place of its
+  own, because a place is a paragraph or a heading. A relayout there goes to
+  the page of the text block that follows. Where no text follows, as with an
+  illustration at the end of the book, the place is the book's first block: a
+  relayout goes to the start of the book. The turn to the page has saved that
+  start as the place already; on the book's last page the book is saved as
+  finished too, and a finished book opens at its start in any case. By reading,
+  not run; it is older than this work.
+- In a window less than half as wide as the screen, such as a third of a split
+  one, a finger can draw the book more than two widths in one drag. The lift
+  can then name a page out of the reader's reach, and the book springs back to
+  where the drag began. No place is lost. By reading, not run.
+- The EPUB file reader shares the state that notes a resize, so it too lays a
+  chapter out for the size a resize ends at. But a resize there that comes back
+  to within a point of the size laid out, by a last step of a point or less, is
+  no longer flushed, and the place noted at its start is not put back. By
+  reading, not run.

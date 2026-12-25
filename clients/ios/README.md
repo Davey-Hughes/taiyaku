@@ -341,6 +341,45 @@ paint incomplete {"run":1}
 - `paint skipped` says what was left out and why. When it is only the rest of the cold first flips, all of Single Page's rounds were run before that. Even in those, a flip that never painted leaves out the flips that would have followed it at that page. Closing the volume ends the run, and a reader that changes to another layout, as when the window gets too narrow for Compare Editions, ends that layout's part.
 - The last line is `paint done` when every press was made and painted, and `paint incomplete` otherwise.
 
+## Testing the /book reader with real touches
+
+`clients/ios/TouchProbe` is an app that shows the `/book` reader alone, over a book it makes up, and a UI test that taps and swipes it. `ReaderOnScreenTests` calls the reader's own code. The probe's touches reach the reader through UIKit and WebKit, as a finger's do, so it also finds the faults that come from those two. No CI job runs it: when you change how the `/book` reader turns pages, run it yourself, on an iPad simulator:
+
+```bash
+cd clients/ios/TouchProbe
+xcodegen generate
+xcodebuild test -project TouchProbe.xcodeproj -scheme TouchProbe \
+  -destination 'platform=iOS Simulator,name=<an iPad simulator>' \
+  -derivedDataPath <build directory>
+```
+
+- `testHorizontalBook` opens the book in English, whose pages go left to right. It takes about 32 minutes.
+- `testVerticalBook` opens it in Japanese, set vertically: the next page is on the left, and a swipe to the right goes forward. It takes about 9 minutes.
+- `testBookOfOnePage` pulls a book of a single page past both its ends. It takes under a minute.
+
+Each test is a row of steps. All of them run, whatever the ones before them did, and each prints one line:
+
+```text
+STEP 2 swipes forward on a slant of 13 degrees: expected 2, got 2; reader at page 110, scroll view at page 110; 0.00 points off a page's place, 0.00 slid aside, 0 covers; 2 fingers down, 2 touches arrived, 0 double taps; lines 597 to 707 of probe-en.txt
+```
+
+- **Required steps** fail the test when the reader turned another number of pages, or when it came to rest more than half a point off a page's place. They also fail it when the scroll view stands at another page than the one the reader reports, when a cover is left over the page or a transform holds it aside, or when the reader asked for the next or the previous volume and should not have, or did not and should have. They are taps, swipes both ways, swipes each followed by a tap once the page is at rest, swipes that begin while a tap's page is still sliding, taps that slide 14 points, flicks of 25 points left, down and up, swipes on a slant of 13 and 24 degrees, `paced` taps in the text and in the outer margin, a swipe forward after four changes of the window's width, the second and the fourth of which have to bring the book back to its page, the device turned while a finger holds the page between two pages, and a slow pull and a short flick past the first and the last page, each of which has to ask for the volume there and come back to its page. The test fails once, at its end, and names each step that went wrong.
+- **Printed steps** never fail the test for what the reader did: the `rapid` steps, whose fingers come down the moment the last one lifts and of which the simulator loses some that slide, the `paced` taps that slide 6 points, swipes each followed by a tap a tenth of a second after the lift, flicks of 25 points to the right, the slant of 37 degrees, the four taps after all that, a finger that holds the page between two pages while the window changes its width, a selection dragged to the page's edge, arrow keys and space, flicks of 60 points past an end of the book of one page, and a double tap on a word, sent to a point that has a word on a 13-inch iPad's screen (1032 by 1376 points) and can fall between two lines on another. The selection and the double tap also print whether **Copy** appears. The keys always reach the app, but WebKit does not always scroll for them: without a count of the moves it made, the line says nothing about them.
+- `NOT SENT AS NAMED` fails the test for either kind of step: the simulator sent something else than the step's name says, so its result says nothing about the reader. A `paced` step gets it when a gap between two taps is more than 15% longer or shorter than its name's, and the swipes that begin during a slide get it when one came down before the first frame of its slide or after the last. Both get it when the number of fingers that came down is not the number the step sends. A step that changes the window's width under a finger gets it when the book was not laid out for a new width just once. The line gives the pace, or the times, that were measured, with a dash for a time that does not exist.
+- `not laid out for another width` also fails the test for either kind of step. A step that begins after changes of the window's width is not run when the book was not laid out for one of them within half a minute, as when the app did not hear of the change. The step that turns the device has been run by the time the device is turned back, so when the book is not laid out for that, it gets a second `STEP` line.
+- `expected` and `got` count pages, forward as positive. A step that changes the window's width under a finger has `expected to stay at page` instead, with the page the reader was at once the book was laid out for the new width.
+- Steps that change the width, and `RESIZE` lines, say where the book stands and where it `was` before the change: the page, the `first block on the screen` and the `block the reader remembers`. A page lost to a change of width shows in the first two. It does not show in the third, which a layout leaves as it is. A dash stands for a first block that the web page did not name.
+- `asked for the next volume` counts what the reader asked for at an end of the book. Behind it are how far past the end the finger let go and the velocity UIKit gave the reader, which it tells a flick by. The velocity's sign is that of the scroll view's offset.
+- `the scroll view left a page's place` counts the moves that no finger made, which are WebKit's or come of a change of width. The reader puts them back.
+- `RESIZE` lines, between the steps, say how long the book took to be laid out for a new width, and where it then stood. The number of pages changes with the width, so compare a page with one that has the same number of pages behind it. A line with `and back` does that for a window made narrower and then as wide as before: with the book at another page than before, the step after it fails.
+- `fingers down` counts the fingers that came down on the page, and `touches arrived` the touches the app was given for them. When the second is lower, look first for an animation of the reader's that does not allow touches: UIKit gives the app none of the touches made during one.
+- `double taps` counts how often a recogniser of WebKit's that wants two taps fired.
+- `probe-en.txt`, `probe-ja.txt` and, for the book of one page, `probe-en-1.txt` hold what the app saw: every touch, every frame in which the page was not at rest, and `STUCK` when that lasted a second after the last touch. They are in `Documents` under the directory that `xcrun simctl get_app_container <simulator> dev.taiyaku.probe.TouchProbe data` prints, and the next run writes over them.
+
+To run some of the steps, put parts of their names in front of `xcodebuild`, as in `TEST_RUNNER_PROBE_ONLY='paced,swipes forward'`. A test with no such step is skipped. `TEST_RUNNER_PROBE_REQUIRED=1` leaves the printed steps out, with or without `TEST_RUNNER_PROBE_ONLY`. `TEST_RUNNER_PROBE_TRANSITION=instant` or `fade` changes how a tap turns the page; without it, pages slide. With either, the step whose swipes begin during a slide is left out, and its line says so. Any other value fails the test. With Reduce Motion on in the simulator no page slides whatever the transition, and that step is left out as well.
+
+`XCUICoordinate.tap()` waits for the app to be idle before each tap, so it cannot keep a pace. The steps that need one send their touches together, as one event. The simulator plays the fingers of an event one after another and leaves out the time between them, so a pause is a finger on a spot of the app's that the reader is not told of. These steps use two event classes of XCUIAutomation's that Apple does not declare, `XCPointerEventPath` and `XCSynthesizedEventRecord`. If an Xcode release drops one of them, the test fails and names it.
+
 ## Reading progress sync
 
 When synced with a Taiyaku server that returns `save` ids on positions, every progress save carries a random `save` id and the server save ids the reader has already seen (`knew`):

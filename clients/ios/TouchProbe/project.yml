@@ -1,0 +1,58 @@
+name: TouchProbe
+options:
+  bundleIdPrefix: dev.taiyaku.probe
+  deploymentTarget:
+    iOS: "17.0"
+packages:
+  TaiyakuKit:
+    path: ../Packages/TaiyakuKit
+targets:
+  TouchProbe:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: Sources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.taiyaku.probe.TouchProbe
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "5.0"
+        GENERATE_INFOPLIST_FILE: "YES"
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: "YES"
+        INFOPLIST_KEY_UILaunchScreen_Generation: "YES"
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        INFOPLIST_KEY_UIStatusBarHidden: "YES"
+    dependencies:
+      - package: TaiyakuKit
+        product: CoreModels
+      - package: TaiyakuKit
+        product: TaiyakuAPI
+      - package: TaiyakuKit
+        product: ReaderEngine
+  TouchProbeUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: UITests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.taiyaku.probe.TouchProbeUITests
+        SWIFT_OBJC_BRIDGING_HEADER: UITests/ProbeTouches.h
+        SWIFT_VERSION: "5.0"
+        GENERATE_INFOPLIST_FILE: "YES"
+        TEST_TARGET_NAME: TouchProbe
+    dependencies:
+      - target: TouchProbe
+schemes:
+  TouchProbe:
+    build:
+      targets:
+        TouchProbe: all
+        TouchProbeUITests: [test]
+    test:
+      targets:
+        - TouchProbeUITests
