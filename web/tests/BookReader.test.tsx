@@ -876,6 +876,29 @@ describe('book volume handoffs', () => {
     expect(captureKeys(remove.mock.calls)).toContainEqual(capture)
   })
 
+  it('looks for the reader’s hand only while the book is interactive', async () => {
+    const HANDS = ['wheel', 'touchstart', 'pointerdown', 'keydown']
+    const add = vi.spyOn(window, 'addEventListener')
+    const remove = vi.spyOn(window, 'removeEventListener')
+    const { reader } = await handoffReader({ staged: true })
+    rerender(reader({ staged: false, inputLocked: true }))
+    const early = add.mock.calls.map(([, listener]) => listener)
+    rerender(reader({ staged: false, inputLocked: false }))
+    // The one listener that hears them all.
+    const typesOf = (calls: typeof add.mock.calls, listener: unknown) =>
+      calls.filter((call) => call[1] === listener).map(([type]) => type)
+    const hand = add.mock.calls
+      .map(([, listener]) => listener)
+      .find((listener) =>
+        HANDS.every((type) => typesOf(add.mock.calls, listener).includes(type)),
+      )
+    expect(hand).toBeDefined()
+    expect(early).not.toContain(hand)
+    expect(typesOf(remove.mock.calls, hand)).toEqual([])
+    rerender(reader({ staged: false, inputLocked: true }))
+    expect(typesOf(remove.mock.calls, hand)).toEqual(HANDS)
+  })
+
   it('lands a staged backward handoff on the carried edition’s trailing figure and accepts its error', async () => {
     paged()
     const shown = paging([0, 0, 1, 1], 0, [2])

@@ -46066,6 +46066,37 @@ page's stylesheet arrived after the book's data.
   Proposals and Config pages; a reader's is still asked for at once.
 - **Not tried:** Safari itself, a Mac, an iPhone or an iPad.
 
+## A place saved by a move of 3 px (O984, 2026-12-24)
+
+"A place saved that nobody scrolled to", above, forgave a move of a pixel as a
+font lands. In Chromium on Linux the move can be 3.
+
+- **The cause.** Traced in the real app, *Botchan* opened at block 15 with every
+  font delayed by 150 to 450 ms. The reader placed the text at -4,203. In the
+  opens that saved, it went to -4,200 as a font landed, its length 12,571 px as
+  before, and `onScroll` took that for the reader. The last fonts then changed
+  the length to 12,581 px, which it already took for the font's doing. In the
+  opens that saved nothing, the length changed with the first move.
+- **How far it goes.** Opened at seven blocks (3, 8, 12, 15, 20, 30 and 45), the
+  text made such a move from six of them, by 3 px every time.
+- **What the screen shows is no guide.** The text does move by those 3 px: each
+  block on the screen stands 3 px further on, with its place in the text as it
+  was.
+- **The change.** What tells a scroll by hand apart is the hand. Until a wheel, a
+  touch, a pressed pointer or a key has been seen, a move of less than a line is
+  taken for the browser's. After one, only a move of up to a pixel is, as
+  before, so a font landing after a mere tap can still save. The hand is not
+  forgotten again, since a flick scrolls on after it. One seen while the book
+  takes no input, as when it is staged behind the volume before it, does not
+  count. A key held or a wheel still turning as the book takes over does.
+- **Measured** against a release server, main and the changed build side by
+  side: a save in 7 opens of 16 on main and in none of 16 with the change, nothing
+  touched in either.
+- **Scrolls by hand are kept.** With half the font files held back, five wheel
+  turns of 1 px, one of 3 px, one of 600 px and an arrow key each saved the same
+  block on both builds in all three engines, 3 tries of 3.
+- **Not tried:** a Mac, a phone or a tablet, and a finger.
+
 ## An edition left by a key change (O709, 2026-12-22)
 
 A directory's key, a rule or an accepted proposal set after the first scan

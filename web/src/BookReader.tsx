@@ -710,15 +710,28 @@ const HOLDING: Looked = { kind: 'looking' }
 const scrolledTo = (text: HTMLElement | null, spot?: ScrollSpot) =>
   spot?.left === text?.scrollLeft && spot?.top === text?.scrollTop
 
+/** What a scroll by hand can begin with. */
+const HAND_EVENTS = ['wheel', 'touchstart', 'pointerdown', 'keydown'] as const
+
 /**
- * Whether `text` is within a pixel of `spot`. As a font lands, Chromium's
- * scroll anchoring can round a place that far off, and sends a scroll no
- * different from the reader's.
+ * Whether `text` is no further from `spot` than a font landing can put it.
+ * Chromium's scroll anchoring then moves the text a few pixels, and sends a
+ * scroll no different from the reader's. So until the reader's hand is seen,
+ * anything under a line is taken for the browser's, which costs no place worth
+ * saving; after it a pixel is, or a slow scroll by hand would be lost.
  */
-const nudgedFrom = (text: HTMLElement, spot?: ScrollSpot) =>
-  spot !== undefined &&
-  spot.top === text.scrollTop &&
-  Math.abs(spot.left - text.scrollLeft) <= 1
+const nudgedFrom = (
+  text: HTMLElement,
+  spot: ScrollSpot | undefined,
+  handSeen: boolean,
+) => {
+  if (spot === undefined || spot.top !== text.scrollTop) return false
+  const by = Math.abs(spot.left - text.scrollLeft)
+  return (
+    by <= 1 ||
+    (!handSeen && by < Number.parseFloat(getComputedStyle(text).lineHeight))
+  )
+}
 
 /** What a look-up is on: until its answer, the character tapped. */
 const litRange = ({ range, word }: LookingUp): TextRange =>
@@ -848,6 +861,23 @@ export function BookReader({
   // Where a font that has landed left the text, nudged, its scroll still to be
   // heard: the last one's comes when no font is loading any more.
   const nudgeScroll = useRef<ScrollSpot>(undefined)
+  // Whether the reader has touched anything while this book took input: a hand
+  // on the volume before it is not one on a staged book. Never unset: a flick
+  // goes on scrolling long after the finger that began it.
+  const handSeen = useRef(false)
+  useLayoutEffect(() => {
+    if (!interactive) return
+    const seen = () => {
+      handSeen.current = true
+    }
+    const options = { capture: true, passive: true }
+    for (const type of HAND_EVENTS) window.addEventListener(type, seen, options)
+    return () => {
+      for (const type of HAND_EVENTS) {
+        window.removeEventListener(type, seen, options)
+      }
+    }
+  }, [interactive])
   // The match a step placed, until a hand move or a navigation ends the hold,
   // which the text laid out again keeps (`Place.relaid`): what `steppedFrom`
   // goes on from, whether or not its words can be seen.
@@ -2779,7 +2809,7 @@ export function BookReader({
       // A late face can move the leading column in scrolled vertical text
       // and change where a flow ends in paged text.
       sizeFlows(host)
-      nudgeScroll.current = nudgedFrom(host, placedAt.current)
+      nudgeScroll.current = nudgedFrom(host, placedAt.current, handSeen.current)
         ? { left: host.scrollLeft, top: host.scrollTop }
         : undefined
       const faces = event
@@ -4368,7 +4398,7 @@ export function BookReader({
           onScroll={(event) => {
             const host = text.current
             // A nudge leaves `placedAt` as it was, so a slow scroll by hand
-            // is the reader's once it is more than a pixel from there. With
+            // is the reader's once it is further than that from there. With
             // the text's length changed the scroll is `fontReflow`'s, below.
             const placing =
               placingSync.current ||
@@ -4376,7 +4406,7 @@ export function BookReader({
               (host !== null &&
                 vertical &&
                 !pagedPref &&
-                nudgedFrom(host, placedAt.current) &&
+                nudgedFrom(host, placedAt.current, handSeen.current) &&
                 (document.fonts?.status === 'loading' ||
                   scrolledTo(host, nudgeScroll.current)) &&
                 progressRange.current === scrollRange(host))
