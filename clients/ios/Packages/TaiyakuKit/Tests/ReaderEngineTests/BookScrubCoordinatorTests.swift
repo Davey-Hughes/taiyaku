@@ -557,4 +557,42 @@ struct BookScrubCoordinatorTests {
         _ = state.noteLayoutMetrics(BookViewportMetrics(width: 600, height: 400))
         #expect(state.consumePendingFlush() == nil)
     }
+
+    @Test("A resize that ends on a small step is flushed at the size it ends at", arguments: [1031.0, 1030.5])
+    func resizeEndsOnASmallStep(_ last: Double) {
+        var state = BookResizeDebounceState()
+        state.recordApplied(BookViewportMetrics(width: 1024, height: 600))
+        _ = state.noteLayoutMetrics(BookViewportMetrics(width: 1030, height: 600))
+
+        let end = state.noteLayoutMetrics(BookViewportMetrics(width: last, height: 600))
+        #expect(end.shouldCapturePlace == false)
+        // A resize that goes on in small steps is still one resize.
+        #expect(end.shouldScheduleDebounce == true)
+        #expect(state.consumePendingFlush() == BookViewportMetrics(width: last, height: 600))
+    }
+
+    @Test("A resize that comes back to within a point is flushed only where the width has to be exact")
+    func resizeComesBackToWithinAPoint() {
+        for (needsExactWidth, last, isFlushed) in [
+            (false, 1025.0, false), (true, 1025.0, true), (true, 1024.0, false),
+        ] {
+            var state = BookResizeDebounceState()
+            state.recordApplied(BookViewportMetrics(width: 1024, height: 600))
+            for width in [1027, last] {
+                _ = state.noteLayoutMetrics(BookViewportMetrics(width: width, height: 600), needsExactWidth: needsExactWidth)
+            }
+            let expected = isFlushed ? BookViewportMetrics(width: last, height: 600) : nil
+            #expect(state.consumePendingFlush() == expected, "exact \(needsExactWidth), back to \(last)")
+        }
+    }
+
+    @Test("A small change of size starts no resize")
+    func smallChangeStartsNoResize() {
+        var state = BookResizeDebounceState()
+        state.recordApplied(BookViewportMetrics(width: 1024, height: 600))
+        let change = state.noteLayoutMetrics(BookViewportMetrics(width: 1025, height: 600))
+        #expect(change.shouldCapturePlace == false)
+        #expect(change.shouldScheduleDebounce == false)
+        #expect(state.consumePendingFlush() == nil)
+    }
 }

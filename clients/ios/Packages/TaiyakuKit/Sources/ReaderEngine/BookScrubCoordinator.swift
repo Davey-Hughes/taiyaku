@@ -329,6 +329,7 @@ public struct BookResizeDebounceState: Sendable, Equatable {
 
     public private(set) var lastAppliedMetrics: BookViewportMetrics?
     public private(set) var pendingMetrics: BookViewportMetrics?
+    private var needsExactWidth = false
 
     public init() {}
 
@@ -337,17 +338,26 @@ public struct BookResizeDebounceState: Sendable, Equatable {
         pendingMetrics = nil
     }
 
-    public mutating func noteLayoutMetrics(_ metrics: BookViewportMetrics) -> UpdateDecision {
+    /// Notes the size that the view has. A point is too little to start a resize, but one that is under way can
+    /// end on so small a step, and the size to lay out for is the last one.
+    ///
+    /// - Parameter needsExactWidth: Whether the text is in pages as wide as the view. Page n of a book laid out
+    ///   for a width that is a point off stands n points off its place, so a resize back to within a point of the
+    ///   width laid out is flushed as well.
+    public mutating func noteLayoutMetrics(
+        _ metrics: BookViewportMetrics,
+        needsExactWidth: Bool = false
+    ) -> UpdateDecision {
+        self.needsExactWidth = needsExactWidth
         guard let applied = lastAppliedMetrics else {
             lastAppliedMetrics = metrics
             pendingMetrics = nil
             return UpdateDecision(shouldCapturePlace: false, shouldScheduleDebounce: false)
         }
-        let baseline = pendingMetrics ?? applied
-        guard Self.differsSignificantly(baseline, metrics) else {
+        let isFirstFrameOfSequence = pendingMetrics == nil
+        guard isFirstFrameOfSequence ? Self.differsSignificantly(applied, metrics) : metrics != pendingMetrics else {
             return UpdateDecision(shouldCapturePlace: false, shouldScheduleDebounce: false)
         }
-        let isFirstFrameOfSequence = pendingMetrics == nil
         pendingMetrics = metrics
         return UpdateDecision(shouldCapturePlace: isFirstFrameOfSequence, shouldScheduleDebounce: true)
     }
@@ -355,7 +365,10 @@ public struct BookResizeDebounceState: Sendable, Equatable {
     public mutating func consumePendingFlush() -> BookViewportMetrics? {
         guard let pending = pendingMetrics else { return nil }
         pendingMetrics = nil
-        if let applied = lastAppliedMetrics, !Self.differsSignificantly(applied, pending) {
+        if let applied = lastAppliedMetrics,
+           !Self.differsSignificantly(applied, pending),
+           !(needsExactWidth && applied.width != pending.width)
+        {
             return nil
         }
         lastAppliedMetrics = pending

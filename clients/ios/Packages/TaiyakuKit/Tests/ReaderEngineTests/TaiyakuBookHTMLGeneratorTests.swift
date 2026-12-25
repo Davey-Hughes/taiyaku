@@ -386,6 +386,7 @@ struct TaiyakuBookHTMLGeneratorTests {
         let expectedMethods = [
             "prepare",
             "computeAnchor",
+            "savePlace",
             "scrollToBlock",
             "applyStyle",
             "highlightSentencePair",

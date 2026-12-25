@@ -3,6 +3,7 @@ import CoreModels
 import Foundation
 import Testing
 import UIKit
+import WebKit
 @testable import ReaderEngine
 @testable import TaiyakuAPI
 
@@ -10,10 +11,12 @@ extension ReaderOnScreenTests {
     @Suite
     @MainActor
     struct TaiyakuBookReaderOnScreenTests {
-        private func makeSampleBook() -> (TaiyakuBookDocument, [Edition]) {
-            let blockCount = 14
+        private func makeSampleBook(
+            blockCount: Int = 14,
+            sentencesInABlock: Int = 16
+        ) -> (TaiyakuBookDocument, [Edition]) {
             let enBlocks = (0..<blockCount).map { index in
-                let text = "English block \(index). " + String(repeating: "Readable prose sentence for scrolling checks. ", count: 16)
+                let text = "English block \(index). " + String(repeating: "Readable prose sentence for scrolling checks. ", count: sentencesInABlock)
                 return TaiyakuBookBlock(
                     text: text,
                     heading: index == 0,
@@ -21,7 +24,7 @@ extension ReaderOnScreenTests {
                 )
             }
             let jaBlocks = (0..<blockCount).map { index in
-                let text = "日本語ブロック\(index)。" + String(repeating: "対応する本文のスクロール確認用の文章です。", count: 16)
+                let text = "日本語ブロック\(index)。" + String(repeating: "対応する本文のスクロール確認用の文章です。", count: sentencesInABlock)
                 return TaiyakuBookBlock(
                     text: text,
                     heading: index == 0,
@@ -879,6 +882,2227 @@ extension ReaderOnScreenTests {
             controller.scrubToBookProgress(0.5, began: expectedBegan)
             try await wait { !emitted.isEmpty }
             #expect(emitted.last?.1 == expectedBegan)
+        }
+
+        /// A tap that says where it was, since a test cannot move a finger.
+        private final class StagedTap: UITapGestureRecognizer {
+            var stagedLocation: CGPoint = .zero
+
+            override var state: UIGestureRecognizer.State {
+                get { .ended }
+                set {}
+            }
+
+            override func location(in view: UIView?) -> CGPoint { stagedLocation }
+        }
+
+        /// A drag that says where its finger is: at `place` in `home`.
+        private final class StagedPan: UIPanGestureRecognizer {
+            var place: CGPoint = .zero
+            weak var home: UIView?
+
+            override func location(in view: UIView?) -> CGPoint { home?.convert(place, to: view) ?? place }
+        }
+
+        /// A scroll view in a state that a test cannot bring about without a finger. The reader's delegate methods
+        /// work on the scroll view that they are given.
+        private final class StagedScrollView: UIScrollView {
+            let finger = StagedPan()
+            /// Running on after a finger's lift, when UIKit calls a scroll view dragged as well.
+            var isRunningOn = false
+            /// Told of the end of a run that a new offset cuts short, as UIKit's delegate is: from inside the
+            /// call, with the old offset still in place.
+            var runIsCutShort: ((UIScrollView) -> Void)?
+
+            override var isDragging: Bool { isRunningOn }
+            override var isDecelerating: Bool { isRunningOn }
+            override var panGestureRecognizer: UIPanGestureRecognizer { finger }
+
+            override func setContentOffset(_ contentOffset: CGPoint, animated: Bool) {
+                runIsCutShort?(self)
+                super.setContentOffset(contentOffset, animated: animated)
+            }
+        }
+
+        /// Notes each time a gesture recogniser is switched off or on.
+        @MainActor
+        private final class Switches {
+            private(set) var made: [Bool] = []
+            private var watch: NSKeyValueObservation?
+
+            init(of recognizer: UIGestureRecognizer) {
+                watch = recognizer.observe(\.isEnabled, options: [.new]) { [weak self] _, change in
+                    let isOn = change.newValue ?? true
+                    MainActor.assumeIsolated { self?.made.append(isOn) }
+                }
+            }
+        }
+
+        /// A character of the book, by its block and its place in that.
+        private struct Place: Comparable {
+            let block: Int
+            let offset: Int
+
+            static func < (one: Place, other: Place) -> Bool {
+                (one.block, one.offset) < (other.block, other.offset)
+            }
+        }
+
+        /// A book on screen, paged unless it is opened in scroll layout, with every report it makes: one edition,
+        /// unless it is compared with another.
+        @MainActor
+        private final class PagedBook {
+            let controller: TaiyakuBookReaderViewController
+            private(set) var reports: [ReadingProgress] = []
+            /// When the turn behind each of the reports began, by the system's uptime.
+            private(set) var reportedStarts: [TimeInterval] = []
+            private(set) var isReady = false
+            /// The page that the scroll view stood at when the reader said it was ready.
+            private(set) var pageOnScreenWhenReady: Int?
+
+            typealias Boundary = (
+                direction: VolumeBoundaryDirection,
+                anchor: VolumeBoundaryAnchor?,
+                interaction: VolumeBoundaryInteraction
+            )
+
+            /// Every time the reader said that a turn ran past the first or the last page.
+            private(set) var boundaries: [Boundary] = []
+
+            var boundaryReports: Int { boundaries.count }
+
+            init(
+                _ book: TaiyakuBookDocument,
+                _ editions: [Edition],
+                _ transition: BookPageTransition,
+                edition: String = "en",
+                openingAt locator: BookLocator? = nil,
+                twoColumns: Bool = false,
+                comparedWith companion: String? = nil,
+                layout: BookLayoutMode = .paged
+            ) {
+                controller = TaiyakuBookReaderViewController(
+                    volumeID: "v1",
+                    book: book,
+                    editions: editions,
+                    activeEditionKey: edition,
+                    companionEditionKey: companion,
+                    isOffline: false,
+                    initialLocator: locator,
+                    preferences: BookReaderPreferences(
+                        fontSize: 32,
+                        pageTransition: transition,
+                        layoutMode: layout,
+                        twoColumnOnWideScreens: twoColumns,
+                        editionViewMode: companion == nil ? .oneEdition : .compare
+                    ),
+                    imageLoader: { _, _, _ in nil }
+                )
+                controller.onProgressChange = { [weak self] progress, began in
+                    self?.reports.append(progress)
+                    self?.reportedStarts.append(began)
+                }
+                controller.onFirstContentReady = { [weak self] in
+                    self?.pageOnScreenWhenReady = self?.pageOnScreen
+                    self?.isReady = true
+                }
+                controller.onReachVolumeBoundary = { [weak self] direction, anchor, interaction in
+                    self?.boundaries.append((direction, anchor, interaction))
+                }
+            }
+
+            var page: Int { controller.currentSnapshot.pageIndex }
+
+            var web: WKWebView? { controller.view.subviews.compactMap { $0 as? WKWebView }.first }
+
+            /// What lies over the web view, if anything does.
+            var cover: UIView? { controller.view.subviews.last { !($0 is WKWebView) } }
+
+            func isAnimating(_ view: UIView?) -> Bool { view?.layer.animationKeys()?.isEmpty == false }
+
+            /// Whether the scroll view has the width of all the pages, which it takes from the web page with
+            /// the next frames it is sent.
+            var hasItsWidth: Bool {
+                guard let web else { return false }
+                let pages = CGFloat(controller.currentSnapshot.pageCount) * web.bounds.width
+                return abs(web.scrollView.contentSize.width - pages) < 0.5
+            }
+
+            /// Where the scroll view stands at `page`, by the function that the reader's own turns use.
+            func offsetX(ofPage page: Int) -> CGFloat {
+                guard let web else { return -1 }
+                return CGFloat(BookChapterBoundaryDetector.contentOffsetX(
+                    forPage: page,
+                    viewportWidth: Double(web.bounds.width),
+                    contentWidth: Double(web.scrollView.contentSize.width),
+                    pageCount: controller.currentSnapshot.pageCount,
+                    isRTL: controller.currentSnapshot.isVertical
+                ))
+            }
+
+            /// Whether the scroll view stands where the reader's page is.
+            var standsAtItsPage: Bool {
+                guard let web else { return false }
+                return abs(web.scrollView.contentOffset.x - offsetX(ofPage: page)) < 0.5
+            }
+
+            func beginDrag() {
+                guard let scrollView = web?.scrollView else { return }
+                controller.scrollViewWillBeginDragging(scrollView)
+            }
+
+            /// What UIKit says when a finger lets go of `scrollView`, which is about to run to `targetX`.
+            func letGo(of scrollView: UIScrollView, towardsOffsetX targetX: CGFloat, velocityX: CGFloat = 0) {
+                var target = CGPoint(x: targetX, y: 0)
+                controller.scrollViewWillEndDragging(
+                    scrollView,
+                    withVelocity: CGPoint(x: velocityX, y: 0),
+                    targetContentOffset: &target
+                )
+            }
+
+            /// Lets go of the page where it is, with the scroll view about to run to `page`.
+            func release(towardsPage page: Int, velocityX: CGFloat = 0) {
+                guard let scrollView = web?.scrollView else { return }
+                letGo(of: scrollView, towardsOffsetX: offsetX(ofPage: page), velocityX: velocityX)
+            }
+
+            /// Swipes to `target`, two pages at a time: the reader takes no page further off than that from one
+            /// swipe.
+            func swipe(toPage target: Int) {
+                while page != target {
+                    let start = page
+                    endDrag(toPage: start + min(2, max(-2, target - start)))
+                    guard page != start else { return }
+                }
+            }
+
+            /// Puts the scroll view at `page` and says that it has come to rest there.
+            func comeToRest(atPage page: Int) {
+                guard let scrollView = web?.scrollView else { return }
+                scrollView.setContentOffset(CGPoint(x: offsetX(ofPage: page), y: 0), animated: false)
+                controller.scrollViewDidEndDecelerating(scrollView)
+            }
+
+            /// The end of a drag that turns to `page`, from the finger's lift until the page is at rest.
+            func endDrag(toPage page: Int, velocityX: CGFloat = 0) {
+                release(towardsPage: page, velocityX: velocityX)
+                comeToRest(atPage: page)
+            }
+
+            /// Lets go of a page that is pulled past an end by `share` of the width. That is the nearer end,
+            /// unless `atLeftEnd` picks one: a book of one page stands at both. The finger is a quarter of the
+            /// width from the left and a quarter of the height from the bottom.
+            ///
+            /// A staged scroll view stands for the web view's own, which the reader puts back when a test pulls it.
+            func pull(pastBy share: CGFloat, velocityX: CGFloat = 0, atLeftEnd: Bool? = nil) {
+                guard let scrollView = web?.scrollView else { return }
+                let width = scrollView.bounds.width
+                let rightEnd = max(0, scrollView.contentSize.width - width)
+                let isLeft = atLeftEnd ?? (scrollView.contentOffset.x < rightEnd / 2)
+                let pulled = StagedScrollView(frame: scrollView.frame)
+                pulled.contentOffset.x = isLeft ? -share * width : rightEnd + share * width
+                pulled.finger.home = controller.view
+                pulled.finger.place = CGPoint(
+                    x: controller.view.bounds.width * 0.25,
+                    y: controller.view.bounds.height * 0.75
+                )
+                letGo(of: pulled, towardsOffsetX: isLeft ? 0 : rightEnd, velocityX: velocityX)
+            }
+
+            /// A tap in the part of the page that turns to the next one, or in the part that turns back. The
+            /// first is on the right, and in a vertical book on the left.
+            func tap(forward: Bool) {
+                tap(at: forward != controller.currentSnapshot.isVertical ? 0.9 : 0.1)
+            }
+
+            /// A tap at `share` of the width from the left, halfway down.
+            func tap(at share: CGFloat) {
+                let tap = StagedTap()
+                tap.stagedLocation = CGPoint(
+                    x: controller.view.bounds.width * share,
+                    y: controller.view.bounds.height / 2
+                )
+                _ = controller.perform(NSSelectorFromString("handleTap:"), with: tap)
+            }
+
+            /// How many of WebKit's recognisers for a double tap of one finger are switched on.
+            var enabledDoubleTaps: Int {
+                guard let scrollView = web?.scrollView else { return 0 }
+                return ([scrollView] + scrollView.subviews)
+                    .flatMap { $0.gestureRecognizers ?? [] }
+                    .compactMap { $0 as? UITapGestureRecognizer }
+                    .filter { $0.numberOfTapsRequired == 2 && $0.numberOfTouchesRequired == 1 && $0.isEnabled }
+                    .count
+            }
+
+            /// Moves the scroll view by `share` of the width as a run in flight would, past the reader's rule
+            /// for moves that are nobody's.
+            func leaveInFlight(by share: CGFloat) {
+                guard let scrollView = web?.scrollView else { return }
+                let delegate = scrollView.delegate
+                scrollView.delegate = nil
+                scrollView.contentOffset.x += share * scrollView.bounds.width
+                scrollView.delegate = delegate
+            }
+
+            /// The page that the scroll view stands at, whatever the reader takes it to be.
+            var pageOnScreen: Int {
+                guard let web else { return -1 }
+                return Int((web.scrollView.contentOffset.x / max(1, web.bounds.width)).rounded())
+            }
+
+            func firstBlock(ofPage page: Int) async -> Int? {
+                await firstCharacter(ofPage: page)?.block
+            }
+
+            /// The first character of `page`, or of the page on screen.
+            func firstCharacter(ofPage page: Int? = nil) async -> Place? {
+                let anchor = await controller.evaluateBridgeJSForTesting(
+                    "window.__taiyakuBookBridge.computeAnchor(\(page.map(String.init) ?? ""))"
+                ) as? [String: Any]
+                guard let block = anchor?["blockIndex"] as? NSNumber,
+                      let offset = anchor?["charOffsetInBlock"] as? NSNumber
+                else {
+                    return nil
+                }
+                return Place(block: block.intValue, offset: offset.intValue)
+            }
+
+            /// The place that the reader reported last.
+            var reportedPlace: Place? {
+                guard let locator = reports.last?.bookLocator, let block = locator.blockIndex else { return nil }
+                return Place(block: block, offset: locator.charOffsetInBlock ?? 0)
+            }
+
+            /// What `expression` comes to in the web page.
+            func number(_ expression: String) async -> Double? {
+                (await controller.evaluateBridgeJSForTesting(expression) as? NSNumber)?.doubleValue
+            }
+        }
+
+        @Test("A paged book is a whole number of pages wide", arguments: ["en", "ja"], [false, true])
+        func wholePagesWide(_ edition: String, _ twoColumns: Bool) async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant, edition: edition, twoColumns: twoColumns)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady }
+            let isVertical = edition == "ja"
+            try #require(reader.controller.currentSnapshot.isVertical == isVertical)
+            let pageCount = reader.controller.currentSnapshot.pageCount
+            try #require(pageCount > 1)
+            let web = try #require(reader.web)
+            // Two columns are asked for, and are laid out only on a screen this wide.
+            try #require(web.bounds.width >= TaiyakuBookPolicy.wideViewportMinWidth)
+            let width = Double(web.bounds.width)
+            let scrollWidth = try #require(await reader.number(
+                "Math.max(document.documentElement.scrollWidth, document.body.scrollWidth)"
+            ))
+            // The scroll view takes the web page's width with the next frames it is sent.
+            try await wait { Double(web.scrollView.contentSize.width) > scrollWidth - 0.5 }
+            let content = Double(web.scrollView.contentSize.width)
+
+            if twoColumns, !isVertical {
+                let column = try #require(await reader.number("parseFloat(getComputedStyle(document.body).columnWidth)"))
+                #expect(column < width / 2)
+            }
+            // The book is open at its first page, so a line's place on screen is its place in the book.
+            let lastPage = await reader.number(
+                """
+                (function() {
+                  var blocks = document.querySelectorAll('[data-block]');
+                  var lines = blocks[blocks.length - 1].getClientRects();
+                  var line = lines[lines.length - 1];
+                  var fromStart = \(isVertical) ? \(width) - line.right : line.left;
+                  return Math.floor(fromStart / \(width));
+                })()
+                """
+            )
+            // A page after the last block's would be a blank one.
+            #expect(lastPage == Double(pageCount - 1))
+            #expect(abs(content - (content / width).rounded() * width) < 0.5, "content \(content), page \(width)")
+            for page in 0..<pageCount {
+                let offset = BookChapterBoundaryDetector.contentOffsetX(
+                    forPage: page,
+                    viewportWidth: width,
+                    contentWidth: content,
+                    pageCount: pageCount,
+                    isRTL: isVertical
+                )
+                #expect(abs(offset - (offset / width).rounded() * width) < 0.5, "page \(page) at \(offset)")
+                // A vertical book's first page is at the right-hand end of the content.
+                let fromStart = isVertical ? content - width - offset : offset
+                #expect(abs(fromStart - Double(page) * width) < 0.5, "page \(page) at \(offset)")
+            }
+        }
+
+        @Test("Every page turn moves one page", arguments: BookPageTransition.allCases)
+        func everyTurnMovesOnePage(_ transition: BookPageTransition) async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, transition)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady }
+            try #require(reader.controller.currentSnapshot.pageCount > 6)
+
+            for turn in 1...4 {
+                let reported = reader.reports.count
+                reader.controller.turnToNextPage()
+                try await wait { reader.reports.count > reported }
+                try await Task.sleep(for: .milliseconds(300))
+                #expect(reader.page == turn)
+                #expect(reader.pageOnScreen == turn)
+            }
+        }
+
+        @Test("A page turn is not lost while the last one is still moving", arguments: BookPageTransition.allCases)
+        func quickTurnsAllCount(_ transition: BookPageTransition) async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, transition)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady }
+            try #require(reader.controller.currentSnapshot.pageCount > 6)
+
+            for _ in 0..<5 {
+                reader.controller.turnToNextPage()
+                try await Task.sleep(for: .milliseconds(60))
+            }
+            reader.controller.turnToPreviousPage()
+            let block = try #require(await reader.firstBlock(ofPage: 4))
+            // Nothing laid over the page for a turn may outlive it.
+            try await wait {
+                reader.controller.view.subviews.count == 1 && reader.reports.last?.bookLocator?.blockIndex == block
+            }
+
+            #expect(reader.page == 4)
+            #expect(reader.pageOnScreen == 4)
+        }
+
+        @Test("A turn keeps the old page up until WebKit has painted the new one", arguments: BookPageTransition.allCases)
+        func turnCoversThePageUntilPainted(_ transition: BookPageTransition) async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, transition)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady }
+            try #require(reader.controller.currentSnapshot.pageCount > 6)
+            let web = try #require(reader.web)
+            _ = await reader.controller.evaluateBridgeJSForTesting("""
+            (function() {
+              var bridge = window.__taiyakuBookBridge, pageOnScreen = bridge.pageOnScreen;
+              window.__answers = [];
+              bridge.pageOnScreen = function() {
+                var page = pageOnScreen();
+                window.__answers.push(page);
+                return page;
+              };
+            })()
+            """)
+
+            reader.controller.turnToNextPage()
+            // The scroll view stands at the new page, of which WebKit has painted only the near edge.
+            #expect(reader.pageOnScreen == 1)
+            let cover = try #require(reader.cover)
+            #expect(cover.frame == web.frame)
+            #expect(cover.isOpaque)
+            #expect(cover.alpha == 1)
+            #expect(cover.transform == .identity)
+
+            try await wait { reader.cover == nil }
+            #expect(reader.page == 1)
+            #expect(reader.pageOnScreen == 1)
+            // A paint asked for while the web page still stands at the old page comes back without the new
+            // one, so the reader asks where the page stands until it says the new page, and at least twice.
+            let answers = await reader.controller.evaluateBridgeJSForTesting("window.__answers") as? [Int] ?? []
+            #expect(answers.count >= 2)
+            #expect(answers.last == 1)
+        }
+
+        @Test("Turns made before the first is painted all count", arguments: BookPageTransition.allCases)
+        func turnsUnderACoverAllCount(_ transition: BookPageTransition) async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, transition)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady }
+            try #require(reader.controller.currentSnapshot.pageCount > 6)
+
+            reader.controller.turnToNextPage()
+            let first = try #require(reader.cover)
+            reader.controller.turnToNextPage()
+            reader.controller.turnToNextPage()
+            // A cover taken now would show the page that WebKit has yet to paint.
+            #expect(reader.cover === first)
+
+            if transition == .slide {
+                try await wait { reader.isAnimating(first) }
+                // The cover shows the page three back, and still leaves by one page's width: further, and
+                // a gap would open between it and the page that follows it in.
+                #expect(first.transform.tx == -(reader.web?.bounds.width ?? 0))
+            }
+            try await wait { reader.cover == nil }
+            #expect(reader.page == 3)
+            #expect(reader.pageOnScreen == 3)
+        }
+
+        @Test("A turn there and back under one cover brings no page in", arguments: [BookPageTransition.slide, .fade])
+        func turnBackUnderACoverOnlyLiftsIt(_ transition: BookPageTransition) async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, transition)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady }
+            try #require(reader.controller.currentSnapshot.pageCount > 6)
+
+            reader.controller.turnToNextPage()
+            let cover = try #require(reader.cover)
+            reader.controller.turnToPreviousPage()
+
+            // The cover shows the page that the reader is back at: sliding or fading would show it twice.
+            try await wait { reader.cover == nil || reader.isAnimating(cover) }
+            #expect(reader.cover == nil)
+            #expect(reader.page == 0)
+            #expect(reader.pageOnScreen == 0)
+        }
+
+        @Test("A turn shows the new page when it is painted, not when the wait for that runs out", arguments: ["en", "ja"])
+        func paintLiftsTheCover(_ edition: String) async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant, edition: edition)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady }
+            try #require(reader.controller.currentSnapshot.pageCount > 6)
+            // The Japanese edition is set vertically, with its pages running right to left.
+            try #require(reader.controller.currentSnapshot.isVertical == (edition == "ja"))
+            // Longer than `wait` goes on looking.
+            reader.controller.setPaintWaitForTesting(60)
+
+            reader.controller.turnToNextPage()
+            try #require(reader.cover != nil)
+            try await wait { reader.cover == nil }
+            #expect(reader.page == 1)
+            let onScreen = await reader.controller.evaluateBridgeJSForTesting("window.__taiyakuBookBridge.pageOnScreen()")
+            #expect(onScreen as? Int == 1)
+        }
+
+        @Test("A tap past the last page leaves the turn before it to finish")
+        func turnPastTheEndLeavesTheLastTurnAlone() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .slide)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady }
+            let lastPage = reader.controller.currentSnapshot.pageCount - 1
+            try #require(lastPage > 6)
+            while reader.page < lastPage - 1 {
+                reader.controller.turnToNextPage()
+                try await wait { reader.cover == nil }
+            }
+
+            reader.controller.turnToNextPage()
+            let cover = try #require(reader.cover)
+            reader.controller.turnToNextPage()
+            #expect(reader.boundaryReports == 1)
+            #expect(reader.page == lastPage)
+
+            // The slide to the last page is still the reader's to end: a swipe that starts during it has to
+            // find it and stop it, or the finger moves a page that is sliding under it.
+            try await wait { reader.isAnimating(cover) }
+            reader.beginDrag()
+            #expect(reader.cover == nil)
+            #expect(!reader.isAnimating(reader.web))
+        }
+
+        @Test("The reader is ready only once the scroll view stands at the saved place")
+        func readyWaitsForTheScrollView() async throws {
+            let (book, editions) = makeSampleBook()
+            let locator = BookLocator(chapterIndex: 0, chapterProgress: 0, bookProgress: 0.6, blockIndex: 9)
+            let reader = PagedBook(book, editions, .instant, openingAt: locator)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady }
+
+            // The web page scrolls to the place first and the scroll view follows with WebKit's next commit.
+            // A turn made in between is undone when the scroll view moves.
+            #expect(reader.page > 0)
+            #expect(reader.pageOnScreenWhenReady == reader.page)
+        }
+
+        /// Keeps the web page busy, each time it has scrolled to a block, for longer than the reader waits for
+        /// one paint: the commit that moves the scroll view cannot come before the page is free.
+        private var slowAfterScrolling: WKUserScript {
+            WKUserScript(
+                source: """
+                (function() {
+                  var bridge = window.__taiyakuBookBridge, scrollToBlock = bridge.scrollToBlock;
+                  bridge.scrollToBlock = function() {
+                    var result = scrollToBlock.apply(bridge, arguments);
+                    setTimeout(function() { var end = Date.now() + 500; while (Date.now() < end) {} }, 0);
+                    return result;
+                  };
+                })()
+                """,
+                injectionTime: .atDocumentEnd,
+                forMainFrameOnly: true,
+                in: WKContentWorld.world(name: "taiyaku-book-reader")
+            )
+        }
+
+        @Test("The reader waits for a scroll view that is slow to follow")
+        func readyWaitsForASlowScrollView() async throws {
+            let (book, editions) = makeSampleBook()
+            let locator = BookLocator(chapterIndex: 0, chapterProgress: 0, bookProgress: 0.6, blockIndex: 9)
+            let reader = PagedBook(book, editions, .instant, openingAt: locator)
+            reader.controller.loadViewIfNeeded()
+            try #require(reader.web).configuration.userContentController.addUserScript(slowAfterScrolling)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady }
+
+            #expect(reader.page > 0)
+            #expect(reader.pageOnScreenWhenReady == reader.page)
+        }
+
+        @Test("A jump made while the scroll view catches up is where the book opens")
+        func jumpWhileOpeningIsKept() async throws {
+            let (book, editions) = makeSampleBook()
+            let locator = BookLocator(chapterIndex: 0, chapterProgress: 0, bookProgress: 0.6, blockIndex: 9)
+            let reader = PagedBook(book, editions, .instant, openingAt: locator)
+            reader.controller.loadViewIfNeeded()
+            try #require(reader.web).configuration.userContentController.addUserScript(slowAfterScrolling)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            // The web page has scrolled to the saved place, and the reader is not ready yet.
+            try await wait { reader.page > 0 || reader.isReady }
+            try #require(!reader.isReady)
+
+            reader.controller.navigateToBlock(0)
+            try await wait { reader.isReady }
+            try await wait { reader.pageOnScreen == 0 }
+            #expect(reader.page == 0)
+            #expect(reader.controller.currentSnapshot.blockIndex == 0)
+        }
+
+        @Test("A document loaded anew ends the turn under way", arguments: [BookPageTransition.slide, .fade])
+        func reloadSettlesATurn(_ transition: BookPageTransition) async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, transition)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady && reader.hasItsWidth }
+            let web = try #require(reader.web)
+            reader.controller.turnToNextPage()
+            let cover = try #require(reader.cover)
+            try await wait { reader.isAnimating(cover) }
+
+            reader.controller.selectActiveEdition("ja")
+            try #require(!reader.controller.isDocumentReadyForTesting)
+            #expect(reader.cover == nil)
+            #expect(!reader.isAnimating(web))
+        }
+
+        @Test("A drag takes down the cover of the turn before it")
+        func dragLiftsThePageCover() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady && reader.hasItsWidth }
+            try #require(reader.controller.currentSnapshot.pageCount > 6)
+
+            reader.controller.turnToNextPage()
+            try #require(reader.cover != nil)
+            reader.beginDrag()
+
+            // The finger moves the page itself, which a cover would hide.
+            #expect(reader.cover == nil)
+        }
+
+        @Test("A swipe's end sets the page and reports it at once", arguments: ["en", "ja"])
+        func swipeReportsItsPageAtTheRelease(_ edition: String) async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant, edition: edition)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady && reader.hasItsWidth }
+            try #require(reader.controller.currentSnapshot.pageCount > 6)
+            try #require(reader.controller.currentSnapshot.isVertical == (edition == "ja"))
+            let scrollView = try #require(reader.web).scrollView
+            let block = try #require(await reader.firstBlock(ofPage: 1))
+            let reported = reader.reports.count
+
+            reader.release(towardsPage: 1)
+            #expect(reader.page == 1)
+            // The page still has its run ahead of it. Told of only at the end of that, it would be lost with a
+            // book that is closed before.
+            try await wait { reader.reports.count > reported }
+            #expect(abs(scrollView.contentOffset.x - reader.offsetX(ofPage: 0)) < 0.5)
+            #expect(reader.reports.last?.bookLocator?.blockIndex == block)
+
+            reader.comeToRest(atPage: 1)
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(reader.page == 1)
+            #expect(reader.reports.count == reported + 1)
+            #expect(abs(scrollView.contentOffset.x - reader.offsetX(ofPage: 1)) < 0.5)
+        }
+
+        @Test("A page that comes to rest short of where it was heading is the one reported", arguments: [true, false])
+        func restCorrectsThePage(_ afterARun: Bool) async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady && reader.hasItsWidth }
+            try #require(reader.controller.currentSnapshot.pageCount > 6)
+            let scrollView = try #require(reader.web).scrollView
+            let block = try #require(await reader.firstBlock(ofPage: 1))
+            let reported = reader.reports.count
+
+            // A finger that catches the page in flight can let it go at another page.
+            reader.release(towardsPage: 2)
+            #expect(reader.page == 2)
+            if afterARun {
+                reader.comeToRest(atPage: 1)
+            } else {
+                scrollView.setContentOffset(CGPoint(x: reader.offsetX(ofPage: 1), y: 0), animated: false)
+                reader.controller.scrollViewDidEndDragging(scrollView, willDecelerate: false)
+            }
+            #expect(reader.page == 1)
+            try await wait { reader.reports.count > reported }
+            #expect(reader.page == 1)
+            #expect(reader.reports.last?.bookLocator?.blockIndex == block)
+        }
+
+        @Test("A swipe that ends where it began reports nothing")
+        func swipeBackToItsPageReportsNothing() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady && reader.hasItsWidth }
+            try #require(reader.controller.currentSnapshot.pageCount > 6)
+            let reported = reader.reports.count
+            var changes = 0
+            reader.controller.onStateChange = { _ in changes += 1 }
+
+            reader.beginDrag()
+            reader.release(towardsPage: 0)
+            #expect(reader.page == 0)
+            // A report comes only once the web page has answered. Coming to rest at once would call back one
+            // that the release had wrongly asked for.
+            try await Task.sleep(for: .milliseconds(300))
+            reader.comeToRest(atPage: 0)
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(reader.reports.count == reported)
+            #expect(changes == 0)
+            #expect(reader.page == 0)
+        }
+
+        @Test("A swipe during a tap's slide turns a page")
+        func swipeDuringSlideTurnsAPage() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .slide)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady && reader.hasItsWidth }
+            try #require(reader.controller.currentSnapshot.pageCount > 6)
+
+            reader.controller.turnToNextPage()
+            let cover = try #require(reader.cover)
+            try await wait { reader.isAnimating(cover) }
+            reader.beginDrag()
+            // The slide ends where it was going, and the finger takes the page from there.
+            #expect(reader.cover == nil)
+            #expect(!reader.isAnimating(reader.web))
+            #expect(reader.pageOnScreen == 1)
+            reader.endDrag(toPage: 2)
+            #expect(reader.page == 2)
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(reader.page == 2)
+            #expect(reader.pageOnScreen == 2)
+        }
+
+        @Test("A touch that swipes a page is not a tap as well")
+        func swipeIsNotAlsoATap() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady && reader.hasItsWidth }
+            try #require(reader.controller.currentSnapshot.pageCount > 6)
+
+            // A tap may move 45 points and a swipe need not go that far, so UIKit reports both.
+            reader.endDrag(toPage: 1)
+            reader.tap(forward: true)
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(reader.page == 1)
+            #expect(reader.pageOnScreen == 1)
+
+            // The tap may be reported first: it asks the web page what was tapped, and is answered after
+            // the swipe has turned the page.
+            reader.tap(forward: true)
+            reader.endDrag(toPage: 2)
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(reader.page == 2)
+            #expect(reader.pageOnScreen == 2)
+
+            // A finger that slides a little and turns nothing has tapped.
+            reader.endDrag(toPage: 2)
+            reader.tap(forward: true)
+            try await wait { reader.page == 3 }
+            try await wait { reader.cover == nil }
+            #expect(reader.pageOnScreen == 3)
+        }
+
+        @Test("A touch switches WebKit's double taps off in a paged book")
+        func touchSwitchesDoubleTapsOff() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady }
+            try await wait { reader.enabledDoubleTaps > 0 }
+
+            // UIKit asks this as a finger comes down, and no other call tells the reader of a touch that early.
+            let tap = try #require(
+                reader.controller.view.gestureRecognizers?.compactMap { $0 as? UITapGestureRecognizer }.first
+            )
+            #expect(tap.delegate?.gestureRecognizer?(tap, shouldReceive: UITouch()) == true)
+            #expect(reader.enabledDoubleTaps == 0)
+        }
+
+        @Test("A touch leaves WebKit's double taps alone in a scrolling book")
+        func touchLeavesDoubleTapsOnInAScrollingBook() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady }
+            var preferences = reader.controller.preferences
+            preferences.layoutMode = .scroll
+            reader.controller.applyPreferences(preferences)
+            try await wait { reader.controller.isDocumentReadyForTesting && reader.enabledDoubleTaps > 0 }
+            let enabled = reader.enabledDoubleTaps
+
+            reader.controller.prepareForTouchForTesting()
+            #expect(reader.enabledDoubleTaps == enabled)
+        }
+
+        @Test("Scroll layout after paged has as many of WebKit's double taps as a book opened in it")
+        func scrollLayoutHasItsDoubleTapsBack() async throws {
+            let (book, editions) = makeSampleBook()
+            let fresh = PagedBook(book, editions, .instant, layout: .scroll)
+            var window = show(fresh.controller)
+            try await wait { fresh.isReady && fresh.enabledDoubleTaps > 0 }
+            // WebKit switches recognisers of its own with each paint.
+            try await Task.sleep(for: .milliseconds(500))
+            let enabled = fresh.enabledDoubleTaps
+            fresh.controller.cleanup()
+            window.isHidden = true
+
+            let reader = PagedBook(book, editions, .instant)
+            window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady && reader.enabledDoubleTaps > 0 }
+            reader.controller.prepareForTouchForTesting()
+            try #require(reader.enabledDoubleTaps == 0)
+            var preferences = reader.controller.preferences
+            preferences.layoutMode = .scroll
+            reader.controller.applyPreferences(preferences)
+            try await wait { reader.controller.isDocumentReadyForTesting }
+            try await Task.sleep(for: .milliseconds(500))
+            #expect(reader.enabledDoubleTaps == enabled)
+        }
+
+        @Test("Paged again after scrolling, a touch switches WebKit's double taps off")
+        func touchSwitchesDoubleTapsOffAfterScrolling() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady }
+            var preferences = reader.controller.preferences
+            for layout in [BookLayoutMode.scroll, .paged] {
+                reader.controller.prepareForTouchForTesting()
+                preferences.layoutMode = layout
+                reader.controller.applyPreferences(preferences)
+                try await wait { reader.controller.isDocumentReadyForTesting && reader.enabledDoubleTaps > 0 }
+            }
+
+            reader.controller.prepareForTouchForTesting()
+            #expect(reader.enabledDoubleTaps == 0)
+        }
+
+        @Test("A tap's slide lets touches through")
+        func slideLetsTouchesThrough() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .slide)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady && reader.hasItsWidth }
+            let web = try #require(reader.web)
+            let middle = CGPoint(x: window.bounds.midX, y: window.bounds.midY)
+
+            reader.controller.turnToNextPage()
+            let cover = try #require(reader.cover)
+            try await wait { reader.isAnimating(cover) }
+            // UIKit looks past a view while an animation that allows no touches moves it.
+            let touched = try #require(window.hitTest(middle, with: nil))
+            #expect(touched.isDescendant(of: web))
+        }
+
+        @Test("A touch that stops a page in flight turns nothing")
+        func touchThatStopsAPageTurnsNothing() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .slide)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady && reader.hasItsWidth }
+            try #require(reader.controller.currentSnapshot.pageCount > 6)
+
+            reader.leaveInFlight(by: 0.2)
+            reader.controller.prepareForTouchForTesting()
+            reader.tap(forward: true)
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(reader.page == 0)
+
+            // Half as far off, the page has all but arrived, and the touch is a tap.
+            reader.leaveInFlight(by: -0.1)
+            reader.controller.prepareForTouchForTesting()
+            reader.tap(forward: true)
+            try await wait { reader.page == 1 }
+
+            // During a tap's turn there is no run that a touch could stop.
+            reader.controller.turnToNextPage()
+            reader.leaveInFlight(by: 0.2)
+            reader.controller.prepareForTouchForTesting()
+            reader.tap(forward: true)
+            try await wait { reader.page == 3 }
+        }
+
+        @Test("A pull past an end asks for the next volume", arguments: ["en", "ja"])
+        func pullPastTheLastPage(_ edition: String) async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant, edition: edition)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady && reader.hasItsWidth }
+            try #require(reader.controller.currentSnapshot.pageCount > 6)
+            let isVertical = edition == "ja"
+            try #require(reader.controller.currentSnapshot.isVertical == isVertical)
+            let lastPage = reader.controller.currentSnapshot.pageCount - 1
+            reader.swipe(toPage: lastPage)
+            // Long enough for a tap not to be taken for a part of that swipe.
+            try await Task.sleep(for: .milliseconds(300))
+            try #require(reader.page == lastPage)
+            let outwards: CGFloat = isVertical ? -1 : 1
+
+            reader.pull(pastBy: 0.05)
+            #expect(reader.boundaryReports == 0)
+            reader.pull(pastBy: 0.05, velocityX: 0.36 * outwards)
+            #expect(reader.boundaryReports == 1)
+            reader.pull(pastBy: 0.11)
+            #expect(reader.boundaryReports == 2)
+            // Taken as a tap in the part of the page that turns back too, the same touch would turn a page.
+            reader.tap(forward: false)
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(reader.boundaryReports == 2)
+            #expect(reader.page == lastPage)
+            #expect(abs((reader.web?.scrollView.contentOffset.x ?? -1) - reader.offsetX(ofPage: lastPage)) < 0.5)
+            for boundary in reader.boundaries {
+                #expect(boundary.direction == .next)
+                #expect(boundary.interaction == .swipe)
+                // The banner is laid out by where the finger was.
+                #expect(boundary.anchor == VolumeBoundaryAnchor(normalizedX: 0.25, normalizedY: 0.75))
+            }
+        }
+
+        @Test("A book of one page can be pulled both ways")
+        func pullABookOfOnePage() async throws {
+            let (book, editions) = makeSampleBook(blockCount: 1, sentencesInABlock: 1)
+            let reader = PagedBook(book, editions, .instant)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady && reader.hasItsWidth }
+            try #require(reader.controller.currentSnapshot.pageCount == 1)
+
+            reader.pull(pastBy: 0.11, atLeftEnd: false)
+            #expect(reader.boundaries.map(\.direction) == [.next])
+            reader.pull(pastBy: 0.11, atLeftEnd: true)
+            #expect(reader.boundaries.map(\.direction) == [.next, .previous])
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(reader.page == 0)
+            #expect(reader.pageOnScreen == 0)
+            try expectAMoveIsPutBack(reader)
+        }
+
+        @Test("A drag that ends before the book is ready changes nothing")
+        func dragBeforeTheBookIsReady() async throws {
+            let (book, editions) = makeSampleBook()
+            let locator = BookLocator(chapterIndex: 0, chapterProgress: 0, bookProgress: 0.6, blockIndex: 9)
+            let reader = PagedBook(book, editions, .instant, openingAt: locator)
+            reader.controller.loadViewIfNeeded()
+            let web = try #require(reader.web)
+            web.configuration.userContentController.addUserScript(slowAfterScrolling)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            // The web page has scrolled to the saved place, and the reader is not ready yet.
+            try await wait { reader.page > 0 || reader.isReady }
+            try #require(!reader.isReady)
+            let page = reader.page
+
+            reader.beginDrag()
+            reader.pull(pastBy: 0.11)
+            #expect(reader.boundaryReports == 0)
+            reader.release(towardsPage: 0)
+            #expect(reader.page == page)
+            // The scroll view still stands at the first page, until it follows the web page.
+            reader.controller.scrollViewDidEndDragging(web.scrollView, willDecelerate: false)
+            reader.controller.scrollViewDidEndDecelerating(web.scrollView)
+            #expect(reader.page == page)
+
+            try await wait { reader.isReady }
+            #expect(reader.page == page)
+            #expect(reader.pageOnScreen == page)
+            #expect(reader.reports.allSatisfy { $0.bookLocator?.blockIndex == 9 })
+        }
+
+        @Test("A drag that outlasts the book's opening is reported with its own start")
+        func dragThatOutlastsTheOpening() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try #require(!reader.controller.isDocumentReadyForTesting)
+            let before = ProcessInfo.processInfo.systemUptime
+            reader.beginDrag()
+            let after = ProcessInfo.processInfo.systemUptime
+
+            try await wait { reader.isReady && reader.hasItsWidth }
+            try #require(reader.controller.currentSnapshot.pageCount > 6)
+            // The place that the book opens at is not the drag's doing.
+            #expect(!reader.reports.isEmpty)
+            #expect(reader.reportedStarts.allSatisfy { $0 < before })
+            var reported = reader.reports.count
+            reader.endDrag(toPage: 1)
+            try await wait { reader.reports.count > reported }
+            let start = try #require(reader.reportedStarts.last)
+            #expect(before <= start && start <= after, "\(start), not from \(before) to \(after)")
+
+            reported = reader.reports.count
+            reader.beginDrag()
+            reader.endDrag(toPage: 2)
+            try await wait { reader.reports.count > reported }
+            #expect(try #require(reader.reportedStarts.last) > after)
+        }
+
+        @Test("A drag that ends while an edition is being swapped changes nothing")
+        func dragWhileAnEditionIsSwapped() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady && reader.hasItsWidth }
+            try #require(reader.controller.currentSnapshot.pageCount > 6)
+            let web = try #require(reader.web)
+            reader.swipe(toPage: 3)
+            let block = try #require(await reader.firstBlock(ofPage: 3))
+            try await wait { reader.reports.last?.bookLocator?.blockIndex == block }
+            let reported = reader.reports.count
+
+            reader.controller.selectActiveEdition("ja")
+            try #require(!reader.controller.isDocumentReadyForTesting)
+            let page = reader.page
+            reader.beginDrag()
+            reader.pull(pastBy: 0.11)
+            #expect(reader.boundaryReports == 0)
+            reader.release(towardsPage: 0)
+            reader.controller.scrollViewDidEndDragging(web.scrollView, willDecelerate: false)
+            reader.controller.scrollViewDidEndDecelerating(web.scrollView)
+            #expect(reader.page == page)
+
+            try await wait { reader.controller.isDocumentReadyForTesting && reader.hasItsWidth }
+            // The sample's editions are aligned block by block.
+            #expect(reader.controller.currentSnapshot.blockIndex == block)
+            #expect(abs(web.scrollView.contentOffset.x - reader.offsetX(ofPage: reader.page)) < 0.5)
+            #expect(reader.reports.dropFirst(reported).allSatisfy {
+                $0.editionKey == "ja" && $0.bookLocator?.blockIndex == block
+            })
+        }
+
+        @Test("A paged book's scroll view pages, and a scrolling one does not")
+        func onlyAPagedBookPages() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady && reader.hasItsWidth }
+            let scrollView = try #require(reader.web).scrollView
+            let untouched = WKWebView()
+            func expectPaging(sourceLocation: SourceLocation = #_sourceLocation) {
+                #expect(scrollView.isScrollEnabled, sourceLocation: sourceLocation)
+                #expect(scrollView.isPagingEnabled, sourceLocation: sourceLocation)
+                #expect(scrollView.alwaysBounceHorizontal, sourceLocation: sourceLocation)
+                #expect(scrollView.isDirectionalLockEnabled, sourceLocation: sourceLocation)
+            }
+            expectPaging()
+
+            var preferences = reader.controller.preferences
+            preferences.layoutMode = .scroll
+            reader.controller.applyPreferences(preferences)
+            try await wait { reader.controller.isDocumentReadyForTesting }
+            #expect(!scrollView.isPagingEnabled)
+            #expect(scrollView.isScrollEnabled)
+            // A scrolling book moves as WebKit has it.
+            #expect(scrollView.alwaysBounceHorizontal == untouched.scrollView.alwaysBounceHorizontal)
+            #expect(scrollView.isDirectionalLockEnabled == untouched.scrollView.isDirectionalLockEnabled)
+
+            preferences.layoutMode = .paged
+            reader.controller.applyPreferences(preferences)
+            try await wait { reader.controller.isDocumentReadyForTesting }
+            expectPaging()
+            try expectAMoveIsPutBack(reader)
+        }
+
+        /// Expects a line of `block` on the page that the web page shows, which it learns of a moment after the
+        /// scroll view has come there.
+        private func expectOnScreen(
+            _ block: Int,
+            in reader: PagedBook,
+            sourceLocation: SourceLocation = #_sourceLocation
+        ) async throws {
+            var isOnScreen = false
+            for _ in 0..<40 where !isOnScreen {
+                let answer = await reader.controller.evaluateBridgeJSForTesting(
+                    """
+                    Array.from(document.querySelector('[data-block="\(block)"]').getClientRects())
+                      .some(function(line) { return line.right > 1 && line.left < window.innerWidth - 1; })
+                    """
+                )
+                isOnScreen = (answer as? NSNumber)?.boolValue ?? false
+                if !isOnScreen { try await Task.sleep(for: .milliseconds(25)) }
+            }
+            #expect(isOnScreen, "block \(block), page \(reader.page)", sourceLocation: sourceLocation)
+        }
+
+        @Test("A move that is nobody's is put back", arguments: ["en", "ja"])
+        func moveThatIsNobodysIsPutBack(_ edition: String) async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant, edition: edition)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady && reader.hasItsWidth }
+            try #require(reader.controller.currentSnapshot.pageCount > 6)
+            let scrollView = try #require(reader.web).scrollView
+            reader.endDrag(toPage: 2)
+            let place = reader.offsetX(ofPage: 2)
+            try #require(abs(scrollView.contentOffset.x - place) < 0.5)
+
+            // As WebKit does with a double tap: it brings the tapped paragraph to the middle.
+            scrollView.setContentOffset(CGPoint(x: place + scrollView.bounds.width / 4, y: 0), animated: false)
+            #expect(abs(scrollView.contentOffset.x - place) < 0.5, "at \(scrollView.contentOffset.x), not \(place)")
+            #expect(!scrollView.isDecelerating)
+            #expect(reader.page == 2)
+        }
+
+        @Test("A paged book has no up or down")
+        func pagedBookHasNoUpOrDown() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady && reader.hasItsWidth }
+            let scrollView = try #require(reader.web).scrollView
+
+            scrollView.contentOffset.y = 40
+            #expect(scrollView.contentOffset.y == 0)
+        }
+
+        /// Something that has a paged book laid out afresh.
+        enum Relayout: CaseIterable {
+            case fontSize, windowSize
+        }
+
+        /// Opens a paged book at `page` and waits until it has reported the first block of that page, which it
+        /// returns.
+        private func open(_ reader: PagedBook, atPage page: Int) async throws -> Int {
+            try await wait { reader.isReady && reader.hasItsWidth }
+            try #require(reader.controller.currentSnapshot.pageCount > page)
+            reader.swipe(toPage: page)
+            let block = try #require(await reader.firstBlock(ofPage: page))
+            try await wait { reader.reports.last?.bookLocator?.blockIndex == block }
+            return block
+        }
+
+        /// Gives a relayout the time it can take, and expects the scroll view at the reader's page after it.
+        private func expectTheRelayoutEndsAtAPage(
+            _ reader: PagedBook,
+            sourceLocation: SourceLocation = #_sourceLocation
+        ) async throws {
+            // Longer than the reader waits for a scroll view to follow the web page.
+            for _ in 0..<120 where !(reader.hasItsWidth && reader.standsAtItsPage) {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            #expect(reader.hasItsWidth, sourceLocation: sourceLocation)
+            #expect(
+                reader.standsAtItsPage,
+                "at \(reader.web?.scrollView.contentOffset.x ?? -1), page \(reader.page)",
+                sourceLocation: sourceLocation
+            )
+        }
+
+        /// Expects a tap to turn one page and a swipe after it one more, both in the same direction.
+        private func expectATapAndASwipeTurnPages(
+            _ reader: PagedBook,
+            forward: Bool,
+            sourceLocation: SourceLocation = #_sourceLocation
+        ) async throws {
+            // The scroll view can stand at its page while the reader still waits for it, and a tap that comes
+            // before the reader takes the relayout to be over turns nothing.
+            try await wait(sourceLocation: sourceLocation) { !reader.controller.isOffsetUnsettledForTesting }
+            let page = reader.page
+            let step = forward ? 1 : -1
+            reader.tap(forward: forward)
+            // The web page is asked what was tapped, and the turn follows its answer.
+            for _ in 0..<40 where reader.page == page {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            #expect(reader.page == page + step, "a tap", sourceLocation: sourceLocation)
+            reader.beginDrag()
+            reader.endDrag(toPage: page + 2 * step)
+            #expect(reader.page == page + 2 * step, "a swipe", sourceLocation: sourceLocation)
+            #expect(reader.standsAtItsPage, sourceLocation: sourceLocation)
+        }
+
+        /// Moves the scroll view a quarter of the width off, as WebKit does with a double tap, and expects it
+        /// back at the reader's page.
+        private func expectAMoveIsPutBack(
+            _ reader: PagedBook,
+            sourceLocation: SourceLocation = #_sourceLocation
+        ) throws {
+            let scrollView = try #require(reader.web).scrollView
+            let page = reader.page
+            scrollView.contentOffset.x += scrollView.bounds.width / 4
+            #expect(reader.standsAtItsPage, "at \(scrollView.contentOffset.x)", sourceLocation: sourceLocation)
+            #expect(reader.page == page, sourceLocation: sourceLocation)
+        }
+
+        @Test("A relayout keeps the block and ends at a page", arguments: ["en", "ja"], Relayout.allCases)
+        func relayoutKeepsTheBlock(_ edition: String, _ relayout: Relayout) async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant, edition: edition)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            // WebKit moves a vertical book when the view gets a new width, before the pages have it. Put back
+            // at page 9, that move would take the book two pages towards its start.
+            let block = try await open(reader, atPage: edition == "ja" ? 9 : 3)
+
+            switch relayout {
+            case .fontSize:
+                let pageCount = reader.controller.currentSnapshot.pageCount
+                var preferences = reader.controller.preferences
+                preferences.fontSize = 20
+                reader.controller.applyPreferences(preferences)
+                try await wait { reader.controller.currentSnapshot.pageCount != pageCount }
+            case .windowSize:
+                window.frame = CGRect(x: 0, y: 0, width: 768, height: 1024)
+                try #require(!reader.hasItsWidth)
+            }
+            try await expectTheRelayoutEndsAtAPage(reader)
+            try await expectOnScreen(block, in: reader)
+            // The rule sleeps until the reader takes the relayout to be over.
+            try await wait { !reader.controller.isOffsetUnsettledForTesting }
+            try expectAMoveIsPutBack(reader)
+        }
+
+        /// Begins a relayout of the book, whose text is of size 32 before.
+        private func begin(
+            _ relayout: Relayout,
+            of reader: PagedBook,
+            in window: UIWindow,
+            fontSize: Double = 20
+        ) throws {
+            switch relayout {
+            case .fontSize:
+                var preferences = reader.controller.preferences
+                preferences.fontSize = fontSize
+                reader.controller.applyPreferences(preferences)
+            case .windowSize:
+                window.frame = CGRect(x: 0, y: 0, width: 768, height: 1024)
+                window.layoutIfNeeded()
+            }
+            try #require(reader.controller.isOffsetUnsettledForTesting)
+        }
+
+        /// Ends a drag at `offsetX`, and expects nothing of it but the book at its page.
+        private func expectADragTurnsNothing(
+            _ reader: PagedBook,
+            endingAtOffsetX offsetX: CGFloat,
+            sourceLocation: SourceLocation = #_sourceLocation
+        ) throws {
+            let scrollView = try #require(reader.web).scrollView
+            let page = reader.page
+            reader.letGo(of: scrollView, towardsOffsetX: offsetX)
+            #expect(reader.page == page, "at the lift", sourceLocation: sourceLocation)
+            scrollView.contentOffset.x = offsetX
+            reader.controller.scrollViewDidEndDecelerating(scrollView)
+            #expect(reader.page == page, "at rest", sourceLocation: sourceLocation)
+            #expect(reader.standsAtItsPage, "at \(scrollView.contentOffset.x)", sourceLocation: sourceLocation)
+        }
+
+        @Test("A drag that a relayout overtakes turns nothing", arguments: ["en", "ja"], Relayout.allCases)
+        func dragOvertakenByARelayout(_ edition: String, _ relayout: Relayout) async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant, edition: edition)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            let block = try await open(reader, atPage: 3)
+            let scrollView = try #require(reader.web).scrollView
+            let oldOffsetX = scrollView.contentOffset.x
+            let reported = reader.reports.count
+            let switches = Switches(of: scrollView.panGestureRecognizer)
+
+            reader.beginDrag()
+            try begin(relayout, of: reader, in: window)
+            // This is what ends a finger's drag. No finger is down in a test: that UIKit does not resume the drag
+            // after it, only the touch probe's record of a turned device shows (clients/ios/README.md).
+            #expect(switches.made == [false, true])
+
+            try await expectTheRelayoutEndsAtAPage(reader)
+            try await wait { !reader.controller.isOffsetUnsettledForTesting }
+            try #require(reader.page + 1 < reader.controller.currentSnapshot.pageCount)
+            // Where the page stood before the relayout, as UIKit ends such a drag, and one page on.
+            for offsetX in [oldOffsetX, reader.offsetX(ofPage: reader.page + 1)] {
+                try expectADragTurnsNothing(reader, endingAtOffsetX: offsetX)
+            }
+            // A report that was asked for has come by then.
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(reader.reports.count == reported)
+            #expect(reader.boundaryReports == 0)
+            try await expectOnScreen(block, in: reader)
+        }
+
+        @Test("A drag begun during a relayout turns nothing", arguments: ["en", "ja"])
+        func dragBegunDuringARelayout(_ edition: String) async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant, edition: edition)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            _ = try await open(reader, atPage: 3)
+            let reported = reader.reports.count
+
+            try begin(.fontSize, of: reader, in: window)
+            reader.beginDrag()
+            try await wait { !reader.controller.isOffsetUnsettledForTesting }
+            try expectADragTurnsNothing(reader, endingAtOffsetX: reader.offsetX(ofPage: reader.page + 1))
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(reader.reports.count == reported)
+        }
+
+        @Test(
+            "A run that a relayout overtakes leaves the page it was heading for on screen",
+            arguments: ["en", "ja"], Relayout.allCases
+        )
+        func runOvertakenByARelayout(_ edition: String, _ relayout: Relayout) async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant, edition: edition)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            _ = try await open(reader, atPage: 3)
+            let scrollView = try #require(reader.web).scrollView
+            let place = try #require(await reader.firstCharacter(ofPage: 4))
+
+            // The page is reported at the lift, and the scroll view still stands at the one before.
+            reader.beginDrag()
+            reader.release(towardsPage: 4)
+            try await wait { reader.reportedPlace == place }
+            // In smaller text one page would hold both places.
+            try begin(relayout, of: reader, in: window, fontSize: 40)
+            try await expectTheRelayoutEndsAtAPage(reader)
+            try await wait { !reader.controller.isOffsetUnsettledForTesting }
+
+            let page = reader.page
+            reader.controller.scrollViewDidEndDecelerating(scrollView)
+            #expect(reader.page == page)
+            let first = try #require(await reader.firstCharacter(ofPage: page))
+            let next = try #require(await reader.firstCharacter(ofPage: page + 1))
+            #expect(first <= place && place < next, "\(place) saved, \(first) to \(next) on screen")
+            #expect(reader.reportedPlace == place)
+        }
+
+        @Test("A swipe that UIKit ends many pages away turns nothing", arguments: ["en", "ja"], [17, -17])
+        func swipeEndsFarAway(_ edition: String, _ distance: Int) async throws {
+            // Long enough for a page that far off on either side.
+            let (book, editions) = makeSampleBook(blockCount: 60)
+            let reader = PagedBook(book, editions, .instant, edition: edition)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            let block = try await open(reader, atPage: 20)
+            try #require(reader.controller.currentSnapshot.pageCount > 40)
+            let reported = reader.reports.count
+
+            reader.beginDrag()
+            try expectADragTurnsNothing(reader, endingAtOffsetX: reader.offsetX(ofPage: 20 + distance))
+            // Both ends of the book are as far off.
+            reader.pull(pastBy: 0.11, atLeftEnd: distance < 0)
+            #expect(reader.boundaryReports == 0)
+            // A report that was asked for has come by then.
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(reader.reports.count == reported)
+            try await expectOnScreen(block, in: reader)
+
+            reader.beginDrag()
+            reader.endDrag(toPage: 21)
+            #expect(reader.page == 21)
+        }
+
+        /// What a paged book shows: the page that the reader names, the scroll view's place, and the first
+        /// character on the page on screen. The snapshot's block would hide a place lost, as a relayout leaves
+        /// it as it is.
+        private struct Standing: Equatable {
+            let page: Int
+            let offsetX: CGFloat
+            let first: Place
+        }
+
+        /// What the book shows once it is laid out and the web page knows where the scroll view stands.
+        private func standing(
+            of reader: PagedBook,
+            sourceLocation: SourceLocation = #_sourceLocation
+        ) async throws -> Standing {
+            try await expectTheRelayoutEndsAtAPage(reader, sourceLocation: sourceLocation)
+            try await wait(sourceLocation: sourceLocation) { !reader.controller.isOffsetUnsettledForTesting }
+            var onScreen: Double?
+            for _ in 0..<120 where onScreen != Double(reader.page) {
+                try await Task.sleep(for: .milliseconds(25))
+                onScreen = await reader.number("window.__taiyakuBookBridge.pageOnScreen()")
+            }
+            try #require(onScreen == Double(reader.page), sourceLocation: sourceLocation)
+            return Standing(
+                page: reader.page,
+                offsetX: try #require(reader.web).scrollView.contentOffset.x,
+                first: try #require(await reader.firstCharacter(), sourceLocation: sourceLocation)
+            )
+        }
+
+        /// Has the book laid out for a narrower window or for larger text, and then as it was. Each time the
+        /// place that the reader reported last has to be on the page on screen.
+        private func changeSizeAndBack(
+            _ relayout: Relayout,
+            of reader: PagedBook,
+            in window: UIWindow,
+            narrowerBy points: CGFloat,
+            sourceLocation: SourceLocation = #_sourceLocation
+        ) async throws {
+            let pageCount = reader.controller.currentSnapshot.pageCount
+            for isBack in [false, true] {
+                switch relayout {
+                case .fontSize:
+                    var preferences = reader.controller.preferences
+                    preferences.fontSize = isBack ? 32 : 40
+                    reader.controller.applyPreferences(preferences)
+                case .windowSize:
+                    window.frame.size.width = isBack ? 1024 : 1024 - points
+                    window.layoutIfNeeded()
+                }
+                let laidOut = try await standing(of: reader, sourceLocation: sourceLocation)
+                try #require((reader.controller.currentSnapshot.pageCount == pageCount) == isBack, sourceLocation: sourceLocation)
+                let saved = try #require(reader.reportedPlace, sourceLocation: sourceLocation)
+                let next = try #require(await reader.firstCharacter(ofPage: laidOut.page + 1), sourceLocation: sourceLocation)
+                #expect(
+                    laidOut.first <= saved && saved < next,
+                    "\(saved) saved, \(laidOut.first) to \(next) on screen at page \(laidOut.page)",
+                    sourceLocation: sourceLocation
+                )
+            }
+        }
+
+        @Test(
+            "A size changed and changed back three times leaves the same page on screen",
+            arguments: ["en", "ja"], Relayout.allCases
+        )
+        func changesOfSizeKeepThePage(_ edition: String, _ relayout: Relayout) async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant, edition: edition)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            _ = try await open(reader, atPage: 7)
+            let before = try await standing(of: reader)
+            for points: CGFloat in [360, 200, 360] {
+                try await changeSizeAndBack(relayout, of: reader, in: window, narrowerBy: points)
+            }
+            let after = try await standing(of: reader)
+            #expect(after == before)
+        }
+
+        /// What takes the reader to another place in an open book.
+        enum Move: CaseIterable {
+            case tap, swipe, jump, slider, searchHit
+        }
+
+        @Test(
+            "A move between two changes of size is what the second one keeps",
+            arguments: ["en", "ja"], Move.allCases
+        )
+        func changeOfSizeKeepsTheLastMove(_ edition: String, _ move: Move) async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant, edition: edition)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            _ = try await open(reader, atPage: 7)
+            try await changeSizeAndBack(.windowSize, of: reader, in: window, narrowerBy: 360)
+
+            let page = reader.page
+            let reported = reader.reports.count
+            switch move {
+            case .tap:
+                reader.tap(forward: true)
+            case .swipe:
+                reader.beginDrag()
+                reader.endDrag(toPage: page + 1)
+            case .jump:
+                reader.controller.navigateToBlock(4)
+            case .slider:
+                reader.controller.scrubToBookProgress(0.3)
+            case .searchHit:
+                reader.controller.navigateToSearchHit(TaiyakuBookSearchHit(
+                    id: "hit",
+                    editionKey: edition,
+                    blockIndex: 4,
+                    utf16Start: 0,
+                    utf16End: 3,
+                    excerpt: "hit",
+                    matchRangeInExcerpt: 0..<3
+                ))
+            }
+            try await wait { reader.reports.count > reported }
+            let moved = try await standing(of: reader)
+            switch move {
+            case .tap, .swipe:
+                #expect(moved.page == page + 1)
+            case .jump, .searchHit:
+                #expect(moved.page < page)
+                try await expectOnScreen(4, in: reader)
+            case .slider:
+                #expect(moved.page < page)
+            }
+
+            for points: CGFloat in [360, 200] {
+                try await changeSizeAndBack(.windowSize, of: reader, in: window, narrowerBy: points)
+            }
+            let after = try await standing(of: reader)
+            #expect(after == moved)
+        }
+
+        @Test("A turn made in the same frame as a change of size is kept", arguments: ["en", "ja"])
+        func turnInTheFrameOfAChangeOfSize(_ edition: String) async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant, edition: edition)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            _ = try await open(reader, atPage: 7)
+            let place = try #require(await reader.firstCharacter(ofPage: 8))
+
+            reader.controller.turnToNextPage()
+            window.frame.size.width = 664
+            window.layoutIfNeeded()
+            let laidOut = try await standing(of: reader)
+            #expect(reader.reportedPlace == place)
+            let next = try #require(await reader.firstCharacter(ofPage: laidOut.page + 1))
+            #expect(
+                laidOut.first <= place && place < next,
+                "\(place) turned to, \(laidOut.first) to \(next) on screen at page \(laidOut.page)"
+            )
+        }
+
+        @Test("A place read before the pages have the window's new width is the page's own", arguments: ["en", "ja"])
+        func placeReadBeforeTheRelayout(_ edition: String) async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant, edition: edition)
+            reader.controller.loadViewIfNeeded()
+            // As a relayout begins, the web page is as wide as the view and the pages are as wide as before.
+            try #require(reader.web).configuration.userContentController.addUserScript(WKUserScript(
+                source: """
+                (function() {
+                  var bridge = window.__taiyakuBookBridge, applyStyle = bridge.applyStyle;
+                  bridge.applyStyle = function() {
+                    window.widthRead = window.innerWidth;
+                    window.placeRead = bridge.computeAnchor(9);
+                    return applyStyle.apply(bridge, arguments);
+                  };
+                })()
+                """,
+                injectionTime: .atDocumentEnd,
+                forMainFrameOnly: true,
+                in: WKContentWorld.world(name: "taiyaku-book-reader")
+            ))
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            _ = try await open(reader, atPage: 9)
+            let place = try #require(await reader.firstCharacter(ofPage: 9))
+
+            window.frame.size.width = 664
+            window.layoutIfNeeded()
+            _ = try await standing(of: reader)
+            try #require(await reader.number("window.widthRead") == 664)
+            let read = Place(
+                block: Int(try #require(await reader.number("window.placeRead.blockIndex"))),
+                offset: Int(try #require(await reader.number("window.placeRead.charOffsetInBlock")))
+            )
+            #expect(read == place)
+        }
+
+        @Test("A relayout during a tap's slide ends at a page", arguments: ["en", "ja"])
+        func relayoutDuringATapsSlide(_ edition: String) async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .slide, edition: edition)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            // Far enough into the vertical book for a page taken from an offset of the old width to be another.
+            let start = edition == "ja" ? 8 : 0
+            _ = try await open(reader, atPage: start)
+            let block = try #require(await reader.firstBlock(ofPage: start + 1))
+
+            reader.controller.turnToNextPage()
+            let cover = try #require(reader.cover)
+            if edition == "ja" {
+                // WebKit places a vertical book of a new width by where the web page stands, and that learns
+                // of the turn with the next frame.
+                try await wait { reader.isAnimating(cover) }
+            }
+            window.frame = CGRect(x: 0, y: 0, width: 768, height: 1024)
+            try #require(reader.cover != nil)
+            try await expectTheRelayoutEndsAtAPage(reader)
+            try await expectOnScreen(block, in: reader)
+            try await wait { reader.cover == nil }
+            #expect(reader.standsAtItsPage)
+        }
+
+        @Test("A drag that ends before the book has the window's new width turns nothing", arguments: ["en", "ja"])
+        func dragEndsBeforeTheRelayout(_ edition: String) async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant, edition: edition)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            let block = try await open(reader, atPage: 3)
+            let scrollView = try #require(reader.web).scrollView
+            let reported = reader.reports.count
+            var changes = 0
+            reader.controller.onStateChange = { _ in changes += 1 }
+
+            // The relayout follows a change of size 80 ms later. An offset of the old width is another page's
+            // by the new one.
+            window.frame = CGRect(x: 0, y: 0, width: 500, height: 1024)
+            reader.controller.scrollViewDidEndDecelerating(scrollView)
+            #expect(reader.page == 3)
+            reader.letGo(of: scrollView, towardsOffsetX: scrollView.contentOffset.x)
+            #expect(reader.page == 3)
+            reader.pull(pastBy: 0.11)
+            #expect(reader.boundaryReports == 0)
+            #expect(changes == 0)
+
+            try await expectTheRelayoutEndsAtAPage(reader)
+            // A report that was asked for has come by then.
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(reader.reports.count == reported)
+            try await expectOnScreen(block, in: reader)
+            #expect(reader.standsAtItsPage)
+        }
+
+        @Test("A tap before the book has the window's new width is not taken for one that stops a page")
+        func tapBeforeTheRelayout() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            _ = try await open(reader, atPage: 3)
+            // Long enough for a tap not to be taken for a part of that swipe.
+            try await Task.sleep(for: .milliseconds(300))
+            let scrollView = try #require(reader.web).scrollView
+            var toggles = 0
+            reader.controller.onToggleHUD = { toggles += 1 }
+
+            // Page 3 of the old width stands well off every page's place by the new one.
+            window.frame = CGRect(x: 0, y: 0, width: 700, height: 1024)
+            try #require(BookPagedRest.isCaughtInFlight(
+                offsetX: Double(scrollView.contentOffset.x),
+                viewportWidth: Double(scrollView.bounds.width),
+                contentWidth: Double(scrollView.contentSize.width)
+            ))
+            reader.controller.prepareForTouchForTesting()
+            reader.tap(at: 0.5)
+
+            // The web page is asked what was tapped before it is asked to lay itself out.
+            try await expectTheRelayoutEndsAtAPage(reader)
+            #expect(toggles == 1)
+        }
+
+        @Test("A tap's turn before the book has the window's new width turns nothing", arguments: ["en", "ja"], [true, false])
+        func turnBeforeTheRelayout(_ edition: String, _ forward: Bool) async throws {
+            // Long enough for a place taken from an offset of the wrong width to be many blocks away.
+            let (book, editions) = makeSampleBook(blockCount: 60)
+            let reader = PagedBook(book, editions, .instant, edition: edition)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            let block = try await open(reader, atPage: 40)
+            // Long enough for a tap not to be taken for a part of that swipe.
+            try await Task.sleep(for: .milliseconds(300))
+            let reported = reader.reports.count
+            let pageCount = reader.controller.currentSnapshot.pageCount
+            var turnedTo: [Int] = []
+            reader.controller.onStateChange = { snapshot in
+                // The relayout tells of its page too, with another count of pages.
+                if snapshot.pageCount == pageCount { turnedTo.append(snapshot.pageIndex) }
+            }
+
+            window.frame = CGRect(x: 0, y: 0, width: 700, height: 1024)
+            reader.controller.prepareForTouchForTesting()
+            reader.tap(forward: forward)
+
+            try await expectTheRelayoutEndsAtAPage(reader)
+            // A report that was asked for has come by then.
+            try await Task.sleep(for: .milliseconds(300))
+            try #require(reader.controller.currentSnapshot.pageCount != pageCount)
+            #expect(turnedTo.isEmpty, "\(turnedTo)")
+            #expect(reader.reports.count == reported)
+            try await expectOnScreen(block, in: reader)
+            #expect(reader.standsAtItsPage)
+        }
+
+        @Test("A compare-mode tap before the book has the window's new width turns nothing later either")
+        func compareTapBeforeTheRelayout() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant, comparedWith: "ja")
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            _ = try await open(reader, atPage: 3)
+            try #require(reader.controller.currentSnapshot.effectiveViewMode == .compare)
+            // Long enough for a tap not to be taken for a part of that swipe.
+            try await Task.sleep(for: .milliseconds(300))
+            let reported = reader.reports.count
+            var pages: [Int] = []
+            reader.controller.onStateChange = { pages.append($0.pageIndex) }
+
+            window.frame = CGRect(x: 0, y: 0, width: 700, height: 1024)
+            reader.controller.prepareForTouchForTesting()
+            reader.tap(forward: true)
+
+            try await expectTheRelayoutEndsAtAPage(reader)
+            try await wait { !reader.controller.isOffsetUnsettledForTesting }
+            // A tap's turn is held back here for as long as a second tap could make it a double tap, and the
+            // relayout can be over before that is.
+            try await Task.sleep(for: .milliseconds(TaiyakuBookTapRouter.tapDisambiguationDelayMs + 300))
+            // The relayout tells of the page it ends at, and a turn would tell of another.
+            #expect(Set(pages).count == 1, "\(pages)")
+            #expect(reader.reports.count == reported)
+        }
+
+        @Test("A turn asked for during a jump leaves the book where the jump lands", arguments: ["en", "ja"])
+        func turnDuringAJump(_ edition: String) async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant, edition: edition)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady && reader.hasItsWidth }
+            // The book is open at its first page, so a line's place on screen is its place in the book.
+            let landing = try #require(await reader.number(
+                """
+                (function() {
+                  var line = document.querySelector('[data-block="10"]').getClientRects()[0];
+                  var fromStart = \(edition == "ja") ? window.innerWidth - line.right : line.left;
+                  return Math.floor(fromStart / window.innerWidth);
+                })()
+                """
+            ))
+            try #require(landing > 6)
+
+            reader.controller.navigateToBlock(10)
+            reader.controller.turnToNextPage()
+            #expect(reader.page == 0)
+            #expect(reader.cover == nil)
+            try await wait { reader.reports.contains { $0.bookLocator?.blockIndex == 10 } }
+            // The scroll view follows the web page with one of WebKit's next commits, and a turn's report would
+            // come after the jump's.
+            try await Task.sleep(for: .milliseconds(600))
+            #expect(Double(reader.page) == landing)
+            #expect(reader.standsAtItsPage, "at \(reader.web?.scrollView.contentOffset.x ?? -1), page \(reader.page)")
+            #expect(reader.reports.last?.bookLocator?.blockIndex == 10)
+        }
+
+        @Test("A relayout lasts until the scroll view has followed the web page", arguments: ["en", "ja"])
+        func relayoutWaitsForTheScrollView(_ edition: String) async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant, edition: edition)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            let block = try await open(reader, atPage: 9)
+            let scrollView = try #require(reader.web).scrollView
+            var page: Int?
+            reader.controller.onStateChange = { snapshot in
+                // The web page has answered, and the scroll view stands where the old page was.
+                guard page == nil, !reader.hasItsWidth else { return }
+                page = snapshot.pageIndex
+                reader.controller.scrollViewDidEndDecelerating(scrollView)
+            }
+
+            window.frame = CGRect(x: 0, y: 0, width: 768, height: 1024)
+            try await expectTheRelayoutEndsAtAPage(reader)
+            #expect(try #require(page) == reader.page)
+            try await expectOnScreen(block, in: reader)
+        }
+
+        /// Moves the scroll view a quarter of the width on, once, as soon as WebKit has laid it out and put it at
+        /// the reader's page: too late for the web page to send it back.
+        @MainActor
+        private final class LateMove {
+            private var watch: NSKeyValueObservation?
+            /// Whether the move stood, as it does while the rule sleeps; nil until it was made.
+            private(set) var stood: Bool?
+
+            init(in reader: PagedBook) {
+                watch = reader.web?.scrollView.observe(\.contentOffset) { [weak self] scrollView, _ in
+                    MainActor.assumeIsolated {
+                        guard let self, self.watch != nil,
+                              reader.page > 0, reader.hasItsWidth, reader.standsAtItsPage
+                        else {
+                            return
+                        }
+                        self.watch = nil
+                        // Out of WebKit's own call, which can go on to move the scroll view again.
+                        DispatchQueue.main.async {
+                            scrollView.contentOffset.x += scrollView.bounds.width / 4
+                            self.stood = !reader.standsAtItsPage
+                        }
+                    }
+                }
+            }
+        }
+
+        @Test("A page moved during a relayout is put at its place when that ends")
+        func moveDuringARelayoutIsPutBack() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            _ = try await open(reader, atPage: 3)
+
+            window.frame = CGRect(x: 0, y: 0, width: 768, height: 1024)
+            let move = LateMove(in: reader)
+            try await wait { move.stood != nil }
+            try #require(move.stood == true)
+            try await expectTheRelayoutEndsAtAPage(reader)
+        }
+
+        @Test("A relayout that begins during another one is waited for")
+        func relayoutDuringAnother() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant)
+            reader.controller.loadViewIfNeeded()
+            let web = try #require(reader.web)
+            // Holds up the frame that brings the scroll view a new layout, so that the second relayout begins
+            // before the first is over, and the first ends long before the second.
+            web.configuration.userContentController.addUserScript(WKUserScript(
+                source: """
+                (function() {
+                  var bridge = window.__taiyakuBookBridge, applyStyle = bridge.applyStyle;
+                  bridge.applyStyle = function() {
+                    var result = applyStyle.apply(bridge, arguments);
+                    requestAnimationFrame(function() { var end = Date.now() + 500; while (Date.now() < end) {} });
+                    return result;
+                  };
+                })()
+                """,
+                injectionTime: .atDocumentEnd,
+                forMainFrameOnly: true,
+                in: WKContentWorld.world(name: "taiyaku-book-reader")
+            ))
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            let block = try await open(reader, atPage: 9)
+            var preferences = reader.controller.preferences
+            preferences.theme = .sepia
+            reader.controller.applyPreferences(preferences)
+            // Long enough for the web page to be busy with the first one's frame.
+            try await Task.sleep(for: .milliseconds(60))
+            let pageCount = reader.controller.currentSnapshot.pageCount
+            preferences.fontSize = 20
+            reader.controller.applyPreferences(preferences)
+            try await wait { reader.controller.currentSnapshot.pageCount != pageCount }
+            let page = reader.page
+            try #require(page != 9)
+            try #require(!reader.hasItsWidth)
+
+            // The scroll view stands at page 9 of the old layout until the second one reaches it.
+            for _ in 0..<120 where !reader.hasItsWidth {
+                reader.controller.scrollViewDidEndDecelerating(web.scrollView)
+                try #require(reader.page == page)
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            try await expectTheRelayoutEndsAtAPage(reader)
+            try await expectOnScreen(block, in: reader)
+        }
+
+        @Test("A size that changes and changes back leaves the book at its page", arguments: [1027.0, 1280.0])
+        func sizeThereAndBack(_ width: Double) async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady && reader.hasItsWidth }
+            let lastPage = reader.controller.currentSnapshot.pageCount - 1
+            _ = try await open(reader, atPage: lastPage)
+            let scrollView = try #require(reader.web).scrollView
+            let place = scrollView.contentOffset.x
+            var changes = 0
+            reader.controller.onStateChange = { _ in changes += 1 }
+
+            window.frame.size.width = width
+            window.layoutIfNeeded()
+            // The content ends sooner in a wider view, and UIKit keeps the view inside it.
+            try #require(scrollView.contentOffset.x < place)
+            window.frame.size.width = 1024
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(scrollView.contentOffset.x == place)
+            #expect(reader.page == lastPage)
+            // The pages are laid out for this size, and a relayout would tell of itself.
+            #expect(changes == 0)
+            try await expectATapAndASwipeTurnPages(reader, forward: false)
+        }
+
+        @Test(
+            "A resize is laid out for the size it ends at, to the point",
+            arguments: ["en", "ja"], [[1030.0, 1031], [1027, 1025], [1027, 1025, 1026]]
+        )
+        func resizeEndsOnASmallStep(_ edition: String, _ widths: [Double]) async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant, edition: edition)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            let block = try await open(reader, atPage: 3)
+
+            // The last size is a point from the one before, or from the 1024 that the pages are laid out for, or it
+            // follows one that is: a point is too little to start a relayout on its own. All come in one turn of the
+            // run loop, before a relayout for any is due.
+            for width in widths {
+                window.frame.size.width = width
+                window.layoutIfNeeded()
+            }
+            try await expectTheRelayoutEndsAtAPage(reader)
+            let laidOut = await reader.number("document.body.getBoundingClientRect().width")
+            #expect(laidOut == widths.last)
+            try await expectOnScreen(block, in: reader)
+            try await expectATapAndASwipeTurnPages(reader, forward: true)
+        }
+
+        @Test("A page moved while the book opens is put at its place when it is ready")
+        func moveWhileOpeningIsPutBack() async throws {
+            let (book, editions) = makeSampleBook()
+            let locator = BookLocator(chapterIndex: 0, chapterProgress: 0, bookProgress: 0.6, blockIndex: 9)
+            let reader = PagedBook(book, editions, .instant, openingAt: locator)
+            reader.controller.loadViewIfNeeded()
+            let scrollView = try #require(reader.web).scrollView
+            // The scroll view reaches the saved place shortly before the reader is ready.
+            let move = LateMove(in: reader)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady && move.stood != nil }
+            try #require(move.stood == true)
+            #expect(reader.page > 0)
+            #expect(reader.standsAtItsPage, "at \(scrollView.contentOffset.x), page \(reader.page)")
+        }
+
+        @Test("A move during a tap's turn is put back", arguments: BookPageTransition.allCases)
+        func moveDuringATapsTurnIsPutBack(_ transition: BookPageTransition) async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, transition)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady && reader.hasItsWidth }
+
+            reader.controller.turnToNextPage()
+            try #require(reader.cover != nil)
+            #expect(reader.page == 1)
+            try expectAMoveIsPutBack(reader)
+        }
+
+        @Test("A run that has all but arrived is stopped at its page")
+        func runIsStoppedAtItsPage() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            _ = try await open(reader, atPage: 2)
+            let place = reader.offsetX(ofPage: 2)
+            let scrollView = StagedScrollView()
+            scrollView.contentOffset.x = place - 0.3
+            try #require(scrollView.contentOffset.x < place)
+
+            // Left to run, it would take the next touch as one that stops it, and that tap would turn nothing.
+            scrollView.isRunningOn = true
+            reader.controller.scrollViewDidScroll(scrollView)
+            #expect(scrollView.contentOffset.x == place)
+            #expect(reader.page == 2)
+        }
+
+        @Test("A run that a tap's turn cuts short does not take the turn back")
+        func runCutShortByATapsTurn() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .slide)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            _ = try await open(reader, atPage: 2)
+            let scrollView = StagedScrollView()
+            scrollView.contentOffset.x = reader.offsetX(ofPage: 2) + reader.controller.view.bounds.width * 0.3
+
+            reader.controller.turnToNextPage()
+            try #require(reader.cover != nil)
+            reader.controller.scrollViewDidEndDecelerating(scrollView)
+            #expect(reader.page == 3)
+        }
+
+        @Test("A run that the reader's correction cuts short turns nothing")
+        func runCutShortByACorrection() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            _ = try await open(reader, atPage: 2)
+            let place = reader.offsetX(ofPage: 2)
+            let scrollView = StagedScrollView()
+            // Nearer the next page than its own.
+            scrollView.contentOffset.x = place + reader.controller.view.bounds.width * 0.6
+            var cuts = 0
+            scrollView.runIsCutShort = { scrollView in
+                cuts += 1
+                reader.controller.scrollViewDidEndDecelerating(scrollView)
+            }
+
+            reader.controller.scrollViewDidScroll(scrollView)
+            #expect(cuts == 1)
+            #expect(reader.page == 2)
+            #expect(scrollView.contentOffset.x == place)
+        }
+
+        @Test("A jump lands and stays")
+        func jumpLandsAndStays() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady && reader.hasItsWidth }
+
+            reader.controller.navigateToBlock(10)
+            try await wait { reader.reports.last?.bookLocator?.blockIndex == 10 }
+            try #require(reader.page > 6)
+            // The web page scrolls first, and the scroll view follows with one of WebKit's next commits.
+            try await wait { reader.pageOnScreen == reader.page }
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(reader.pageOnScreen == reader.page)
+            #expect(reader.standsAtItsPage)
+            try await expectOnScreen(10, in: reader)
+            try expectAMoveIsPutBack(reader)
+        }
+
+        @Test("A scrolling book is left alone")
+        func scrollingBookIsLeftAlone() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady && reader.hasItsWidth }
+            let scrollView = try #require(reader.web).scrollView
+            var preferences = reader.controller.preferences
+            preferences.layoutMode = .scroll
+            reader.controller.applyPreferences(preferences)
+            try await wait {
+                reader.controller.isDocumentReadyForTesting && scrollView.contentSize.height > 3 * scrollView.bounds.height
+            }
+
+            scrollView.setContentOffset(CGPoint(x: 0, y: 333), animated: false)
+            #expect(scrollView.contentOffset.y == 333)
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(scrollView.contentOffset.y == 333)
         }
     }
 }

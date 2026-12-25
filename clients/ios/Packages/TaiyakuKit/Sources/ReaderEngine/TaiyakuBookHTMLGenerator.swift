@@ -526,6 +526,9 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
             isVertical: false,
             mode: 'oneEdition'
           };
+          // The place the reader last went to, by a turn or a jump. A paged book is laid out around it: a page
+          // begins with other text at each size, so a place read from the page of the last layout would lie a
+          // little nearer to the book's start each time. For a scrolling book each relayout reads it anew.
           var savedAnchor = null;
           var revealed = {};
 
@@ -572,6 +575,8 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
             var isPaged = !!state.isPaged;
             var isVertical = !!state.isVertical;
             var isRTLAxis = isVertical;
+            // Where a vertical book begins. The web page has the view's new width before the pages do.
+            var rightEdge = window.innerWidth || w;
             return {
               w: w,
               h: h,
@@ -606,8 +611,12 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
                 }
               },
               elementStart: function(rect) {
-                if (isRTLAxis) { return w - rect.right - getScrollX(); }
+                if (isRTLAxis) { return rightEdge - rect.right - getScrollX(); }
                 return isPaged ? (rect.left + getScrollX()) : (rect.top + getScrollY());
+              },
+              elementEnd: function(rect) {
+                if (isRTLAxis) { return rightEdge - rect.left - getScrollX(); }
+                return isPaged ? (rect.right + getScrollX()) : (rect.bottom + getScrollY());
               },
               pageAt: function(start) {
                 return Math.max(0, Math.floor((start + 4) / w));
@@ -626,6 +635,7 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
             if (!body || !root) { return 1; }
             removeById('taiyaku-book-col-pad');
             removeById('taiyaku-book-rtl-end');
+            removeById('taiyaku-book-ltr-end');
             var ax = makeAxis();
             if (!ax.isPaged) { return 1; }
             var sw = getDocScrollWidth(ax.w);
@@ -642,6 +652,19 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
               pad.setAttribute('aria-hidden', 'true');
               pad.style.cssText = 'break-before:column;-webkit-column-break-before:always;width:1px;height:1px;margin:0;padding:0;visibility:hidden;pointer-events:none;';
               body.appendChild(pad);
+            }
+            if (!ax.isRTLAxis) {
+              // A paging scroll view rests its last page at the end of the content, so the content
+              // has to end a whole number of pages wide. Measured after the pad, which widens it.
+              var swNow = getDocScrollWidth(ax.w);
+              var pagesNow = Math.max(1, Math.ceil((swNow - 2) / ax.w));
+              if ((pagesNow * ax.w) - swNow > 0.5) {
+                var end = document.createElement('div');
+                end.setAttribute('id', 'taiyaku-book-ltr-end');
+                end.setAttribute('aria-hidden', 'true');
+                end.style.cssText = 'position:absolute;top:0;left:' + ((pagesNow * ax.w) - 1) + 'px;width:1px;height:1px;pointer-events:none;visibility:hidden;';
+                root.appendChild(end);
+              }
             }
             return pages;
           }
@@ -692,8 +715,7 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
               var block = blocks[i];
               var rect = block.getBoundingClientRect ? block.getBoundingClientRect() : null;
               if (!rect || (rect.width === 0 && rect.height === 0)) { continue; }
-              var end = ax.isRTLAxis ? (ax.w - rect.left - getScrollX()) : (ax.isPaged ? (rect.right + getScrollX()) : (rect.bottom + getScrollY()));
-              if (end > from + 1) {
+              if (ax.elementEnd(rect) > from + 1) {
                 return block;
               }
             }
@@ -844,9 +866,25 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
             return computeMetrics();
           }
 
+          // Reads the place of a page that the reader has turned to, or of the one on screen after a jump, and
+          // keeps it. `computeAnchor` only reads.
+          function savePlace(page) {
+            savedAnchor = computeAnchor(page);
+            return savedAnchor;
+          }
+
+          function goToBlock(blockIndex, charOffset, options) {
+            savedAnchor = {
+              blockIndex: blockIndex,
+              charOffsetInBlock: charOffset,
+              editionKey: options && options.editionKey ? options.editionKey : null
+            };
+            return scrollToBlock(blockIndex, charOffset, options);
+          }
+
           function applyStyle(cssText, viewportWidth, viewportHeight, isPaged, isVertical, keepsPlace) {
             if (!keepsPlace || !savedAnchor) {
-              savedAnchor = computeAnchor();
+              savePlace();
             }
             if (typeof viewportWidth === 'number' && isFinite(viewportWidth) && viewportWidth > 0) {
               state.viewportWidth = viewportWidth;
@@ -1069,7 +1107,9 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
           window.__taiyakuBookBridge = {
             prepare: prepare,
             computeAnchor: computeAnchor,
-            scrollToBlock: scrollToBlock,
+            savePlace: savePlace,
+            pageOnScreen: function() { return computeMetrics().currentPage; },
+            scrollToBlock: goToBlock,
             applyStyle: applyStyle,
             highlightSentencePair: highlightSentencePair,
             clearSentenceHighlight: clearSentenceHighlight,

@@ -1518,50 +1518,11 @@ public final class BookReaderViewController: UIViewController {
         timeoutMilliseconds: Int = 180,
         _ action: @escaping @MainActor () -> Void
     ) {
-        let target = targetWebView ?? webView!
-        @MainActor
-        final class OnceGate {
-            var fired = false
-        }
-
-        let gate = OnceGate()
-        let fireOnce: @MainActor () -> Void = {
-            guard !gate.fired else { return }
-            gate.fired = true
-            action()
-        }
-
-        // Wait for WebKit's UIProcess presentation update and GPU tile commit across the full
-        // visible viewport (with a tiny 16pt output width so memory overhead is negligible).
-        // Unlike JS requestAnimationFrame alone, takeSnapshot(afterScreenUpdates: true) waits
-        // for newly exposed tiles to finish rasterizing and committing before uncovering webView.
-        if target.window != nil && target.bounds.width >= 1 && target.bounds.height >= 1 {
-            let config = WKSnapshotConfiguration()
-            config.rect = target.bounds
-            config.snapshotWidth = 16
-            config.afterScreenUpdates = true
-            target.takeSnapshot(with: config) { _, _ in
-                fireOnce()
-            }
-        } else {
-            target.callAsyncJavaScript(
-                "return await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))));",
-                arguments: [:],
-                in: nil,
-                in: BookWebView.bridgeWorld
-            ) { _ in
-                Task { @MainActor in
-                    fireOnce()
-                }
-            }
-        }
-
-        let timeout = max(1, timeoutMilliseconds)
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(timeout))
-            guard self != nil else { return }
-            fireOnce()
-        }
+        (targetWebView ?? webView!).afterPaintCommit(
+            fallbackWorld: BookWebView.bridgeWorld,
+            timeoutMilliseconds: timeoutMilliseconds,
+            action
+        )
     }
 
     private func removePageFlipSnapshot() {
