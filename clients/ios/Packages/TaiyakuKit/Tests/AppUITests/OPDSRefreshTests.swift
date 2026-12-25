@@ -3776,6 +3776,25 @@ final class OPDSLibrary {
     }
 }
 
+extension AppEnvironment {
+    /// Holds each save of a series back in the middle of its write, until the gate opens or the save is cancelled.
+    /// Nothing else can use the database then, so what a test does on the main actor with it waits as well.
+    func holdSaves(ofSeries title: String) async throws -> CatalogServer.Gate {
+        let gate = CatalogServer.Gate()
+        try await database.dbQueue.write { db in
+            db.add(function: DatabaseFunction("hold_save", argumentCount: 0) { _ in
+                gate.passUnlessCancelled()
+                return nil
+            })
+            try db.execute(sql: """
+                CREATE TRIGGER hold BEFORE INSERT ON series WHEN NEW.title = '\(title)'
+                BEGIN SELECT hold_save(); END
+                """)
+        }
+        return gate
+    }
+}
+
 /// A refresh whose end a test looks for. To await one that waits for the app for good would hang the test, and no time
 /// limit could end it.
 @MainActor
@@ -3833,10 +3852,24 @@ final class CatalogServer: @unchecked Sendable {
             for _ in 0..<32 { exit.signal() }
         }
 
-        fileprivate func pass() {
+        func pass() {
             arrivals.continuation.yield()
             // Longer than `eventually` waits, so that a test that needs the answer held back cannot pass without it.
             _ = exit.wait(timeout: .now() + 30)
+        }
+
+        /// As `pass`, but goes on once the task it is called in is cancelled. An edit cancels a save and then waits on the
+        /// main actor for the database, where nobody could open the gate.
+        func passUnlessCancelled() {
+            arrivals.continuation.yield()
+            let deadline = ContinuousClock.now + .seconds(10)
+            while !Task.isCancelled {
+                if exit.wait(timeout: .now() + .milliseconds(1)) == .success { return }
+                guard ContinuousClock.now < deadline else {
+                    Issue.record("The gate was not opened, and what waited there was not cancelled")
+                    return
+                }
+            }
         }
     }
 

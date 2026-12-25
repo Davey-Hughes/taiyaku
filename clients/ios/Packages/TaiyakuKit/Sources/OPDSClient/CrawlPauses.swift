@@ -3,7 +3,8 @@ import Foundation
 
 /// The pauses that servers have asked a crawl for.
 struct CrawlPauses {
-    /// What a crawl stores it stores at its end, so it cannot wait for a server without limit.
+    /// Apart from the finished series of a first read, nothing is stored before a crawl ends, so a crawl cannot wait
+    /// for a server without limit.
     private let maxInAll: Duration
     private var waited: Duration = .zero
     private var ends: [WebOrigin?: ContinuousClock.Instant] = [:]

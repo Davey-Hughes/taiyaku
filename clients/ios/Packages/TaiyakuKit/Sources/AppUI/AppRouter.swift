@@ -1203,7 +1203,14 @@ public final class AppEnvironment {
     /// Every control that starts an import is disabled while one runs: there is room for one result only, and it
     /// would be taken for that of the files chosen last.
     public private(set) var isImportingLocalArchives = false
-    public var activeReaderSession: ReaderSession?
+    public var activeReaderSession: ReaderSession? {
+        didSet {
+            // A cover that still has to go reloads Library as it goes.
+            guard oldValue != nil, activeReaderSession == nil, !isAwaitingReaderDismiss else { return }
+            // Not at once, because whoever closes the reader can reload Library right after this.
+            Task { showSavedBatches() }
+        }
+    }
     /// The volume that the reader has moved on to from the one in `activeReaderSession`.
     @ObservationIgnored var volumeIDReachedInReader: String?
     /// Monotonic counter incremented on every reader-open request so slow async OPDS opens
@@ -1362,6 +1369,7 @@ public final class AppEnvironment {
         isAwaitingReaderDismiss = false
         presentDeferredConnectRequestIfNeeded()
         tellHeldBackFailures()
+        showSavedBatches()
     }
 
     /// Arms connect sheet dismissal tracking when `RootNavigationView` presents `pendingConnectRequest`.
@@ -1597,6 +1605,14 @@ public final class AppEnvironment {
     @ObservationIgnored private(set) var opdsRefreshesAskedFor: Set<String> = [] {
         didSet { updateScreenAwake() }
     }
+    /// The batches of the first reads that are under way, by source ID.
+    @ObservationIgnored private(set) var firstReadBatches: [String: FirstReadBatches] = [:]
+    /// Whether Library is scrolled away from its top, so that series put in above would move what the person looks at.
+    @ObservationIgnored var isLibraryScrolledDown = false
+    /// How the batches of a first read wait. Tests set this, so that they need no real time.
+    @ObservationIgnored internal var firstReadBatchSleep: @Sendable (Duration) async throws -> Void = {
+        try await Task.sleep(for: $0)
+    }
     /// The OPDS sources whose catalog was read, but whose save failed after it began while the app was away, or the app
     /// left during it.
     @ObservationIgnored private var interruptedOPDSRefreshes: Set<String> = []
@@ -1829,6 +1845,7 @@ public final class AppEnvironment {
     }
 
     private func reloadFromStore(preservingLibraryMembership: Bool) {
+        let start = ContinuousClock.now
         credentialsCache.removeAll(keepingCapacity: true)
         if !preservingLibraryMembership {
             libraryMembershipVersion &+= 1
@@ -1860,9 +1877,23 @@ public final class AppEnvironment {
             )
             reconcileSelectedLibraryScope()
             directionCoordinator.reloadCache()
+            let duration = ContinuousClock.now - start
+            for batches in firstReadBatches.values { batches.libraryDidReload(in: duration) }
         } catch {
             lastErrorMessage = error.localizedDescription
         }
+    }
+
+    /// Reloads Library once for all that the batches of first reads have saved, and returns how long that took. Returns
+    /// nil when the reload fails. Does nothing and returns nil while a book is open or Library is scrolled down, or when
+    /// Library shows all of it.
+    @discardableResult
+    func showSavedBatches() -> Duration? {
+        guard activeReaderSession == nil, !isLibraryScrolledDown,
+              firstReadBatches.values.contains(where: \.hasUnshownSeries) else { return nil }
+        let duration = ContinuousClock().measure { reloadFromStore(preservingLibraryMembership: true) }
+        // They are told of a reload only when it could read the store.
+        return firstReadBatches.values.contains(where: \.hasUnshownSeries) ? nil : duration
     }
 
     private func reconcileSelectedLibraryScope() {
@@ -2665,13 +2696,16 @@ public final class AppEnvironment {
         let accountMayChange = previous != nil
             && (urlOrKindChanged || (replaceCredentials && credentialsActuallyChanged))
         do {
-            // A refresh notes the address at which it finds books. Books without a noted address are from a version
-            // of the app that notes none, which most likely found them at the one that is replaced now.
-            if kind == .opds, formerAddresses[sourceID] == nil, let formerAddress = previous?.baseURL,
-               formerAddress != baseURL,
-               try catalogStore.hasSeries(sourceID: sourceID)
-            {
-                noteAddress(formerAddress, ofSourceID: sourceID)
+            if kind == .opds, let formerAddress = previous?.baseURL, formerAddress != baseURL {
+                if try !catalogStore.hasSeries(sourceID: sourceID) {
+                    // A refresh notes its address before it stores a book, so one that this edit cut off can leave an
+                    // address without books. It leads to none, and would keep the next first read from having batches.
+                    formerAddresses[sourceID] = nil
+                } else if formerAddresses[sourceID] == nil {
+                    // A refresh notes the address at which it finds books. Books without a noted address are from a
+                    // version of the app that notes none, which most likely found them at the one that is replaced now.
+                    noteAddress(formerAddress, ofSourceID: sourceID)
+                }
             }
             let serversToMark: Set<WebOrigin>? = if opdsServerChanged,
                 pendingServerMove(ofSourceID: sourceID)?.isConfirmed != false
@@ -2788,6 +2822,9 @@ public final class AppEnvironment {
         let previousAuthHeader = authHeader(for: source)
         let matchingSyncKeys = progressSyncKeys(forSourceID: source.id)
         let matchingMemoryVolumeIDs = syncMemoryVolumeIDs(forSourceID: source.id)
+        // Interrupts the write of a batch, which the deletion would wait for on the main actor. If the deletion fails, the
+        // final save still brings what the batches lack.
+        firstReadBatches[source.id]?.cancel()
         // Until this succeeds the source stays, and needs its refresh and its password.
         try catalogStore.deleteSource(id: source.id)
         sourceSessionEpoch[source.id, default: 0] &+= 1
@@ -4122,18 +4159,27 @@ public final class AppEnvironment {
         // record the marker tells: a save that was cut off can leave series and no record. A source without series has
         // the marker as well.
         let isFirstRead = opdsRefreshRecords[source.id]?.isOnFirstRead ?? unfinishedFirstReads.contains(source.id)
+        let batches = makeFirstReadBatches(of: source)
+        firstReadBatches[source.id] = batches
+        defer {
+            // After an edit the entry can be that of the read that follows it.
+            if firstReadBatches[source.id] === batches { firstReadBatches[source.id] = nil }
+        }
         var feedCount: Int?
         /// How often the app had left when the save began, or `nil` when it was away then.
         var departuresAtSave: Int?
         do {
             guard let baseURL = source.baseURL else { throw AppEnvironmentError.invalidURL }
-            var index = try await makeOPDSAdapter().buildLibraryIndex(
-                rootURL: baseURL,
-                sourceID: source.id,
-                authHeader: authHeader(for: source),
-                awaitForeground: { [foregroundGate] in try await foregroundGate.wait() },
-                reportProgress: { progress?.report($0) }
-            )
+            var index = try await FirstReadBatches.read(with: batches) { seriesFinished -> OPDSLibraryIndex in
+                try await makeOPDSAdapter().buildLibraryIndex(
+                    rootURL: baseURL,
+                    sourceID: source.id,
+                    authHeader: authHeader(for: source),
+                    awaitForeground: { [foregroundGate] in try await foregroundGate.wait() },
+                    reportProgress: { progress?.report($0) },
+                    seriesFinished: seriesFinished
+                )
+            }
             progress?.noteSaving()
             feedCount = index.feedCount
             departuresAtSave = foregroundGate.departuresInFront
@@ -4204,6 +4250,10 @@ public final class AppEnvironment {
             setRefreshRecord(record, of: source, wasAskedFor: wasAskedFor)
             interruptedOPDSRefreshes.remove(source.id)
         } catch {
+            if batches?.hasUnshownSeries == true {
+                // Nothing else reloads Library for certain after a read that failed or was cut off.
+                reloadFromStore(preservingLibraryMembership: true)
+            }
             guard !Self.isCancellationError(error), !Task.isCancelled else { throw CancellationError() }
             if feedCount != nil, foregroundGate.departures != departuresAtSave {
                 interruptedOPDSRefreshes.insert(source.id)
@@ -4224,6 +4274,23 @@ public final class AppEnvironment {
             interruptedOPDSRefreshes.remove(source.id)
             throw error
         }
+    }
+
+    /// Nil when the source is not on its first read, or when a book of it can be in the library under another address:
+    /// only the whole crawl can tell which books moved.
+    private func makeFirstReadBatches(of source: Source) -> FirstReadBatches? {
+        guard let baseURL = source.baseURL, unfinishedFirstReads.contains(source.id),
+              pendingServerMove(ofSourceID: source.id) == nil,
+              (formerAddresses[source.id] ?? []).allSatisfy({ $0 == Self.serverAndPath(of: baseURL) })
+        else { return nil }
+        let store = FirstReadBatchStore(catalogStore: catalogStore, sourceID: source.id) { [weak self] in
+            self?.noteAddress(baseURL, ofSourceID: source.id)
+        }
+        return FirstReadBatches(
+            sleep: firstReadBatchSleep,
+            save: { try await store.save($0) },
+            show: { [weak self] in self?.showSavedBatches() }
+        )
     }
 
     /// Makes one volume of each two that are the same book, unless the one to go is open.

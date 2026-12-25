@@ -11,7 +11,7 @@ public struct OPDSAdapter: Sendable {
 
     private static let acceptHeader =
         "application/opds+json, application/atom+xml;q=0.9, application/xml;q=0.8, */*;q=0.5"
-    private static let maxChildCrawlConcurrency = 6
+    private static let maxCrawlConcurrency = 6
     /// Two rounds of requests at once before giving up on an unresponsive server.
     private static let maxUnansweredInARow = 12
     /// A linked catalog can be a public one, whose server is not the person's to read from end to end.
@@ -226,12 +226,18 @@ public struct OPDSAdapter: Sendable {
     ///   before each request, and a try without an answer during which that number changed does not count.
     /// - Parameter reportProgress: Called with each change, in order and from any thread. The requests wait for it, so
     ///   it has to return at once.
+    /// - Parameter seriesFinished: Called with each series once its own list is read, in order and from any thread.
+    ///   The crawl waits for it. A series that is not certain to be whole comes with the index alone. The index has all
+    ///   of the books handed over, but a book can be in another series there, if only a list read later names its
+    ///   series. The index can then lack a series, and its ID, that was handed over. It can also have more books or
+    ///   libraries for one.
     public func buildLibraryIndex(
         rootURL: URL,
         sourceID: String,
         authHeader: SourceAuthorization?,
         awaitForeground: @escaping @Sendable () async throws -> Int = { 0 },
-        reportProgress: @escaping @Sendable (OPDSCrawlProgress) -> Void = { _ in }
+        reportProgress: @escaping @Sendable (OPDSCrawlProgress) -> Void = { _ in },
+        seriesFinished: (@Sendable (OPDSFinishedSeries) -> Void)? = nil
     ) async throws -> OPDSLibraryIndex {
         var state = CrawlState(traffic: CrawlTraffic(
             maxRequestsToALinkedServer: Self.maxRequestsToALinkedServer,
@@ -239,6 +245,7 @@ public struct OPDSAdapter: Sendable {
             awaitForeground: awaitForeground,
             reportProgress: reportProgress
         ))
+        state.handover = seriesFinished.map { SeriesHandover(sourceID: sourceID, seriesFinished: $0) }
         state.addOwnServer(of: rootURL)
         let times = state.traffic.times
         let progress = state.traffic.progress
@@ -264,9 +271,8 @@ public struct OPDSAdapter: Sendable {
         state.rootURLKeys = [rootKey, rootBaseKey]
         progress.noteRead(state.rootURLKeys)
         state.record(root, seriesContext: nil)
-        let links = try await crawlNextPages(
+        let links = try await crawlNextPagesAlone(
             after: root,
-            of: nil,
             holdsSeries: CatalogList.holdsSeries(at: rootURL),
             authHeader: authHeader,
             state: &state
@@ -279,6 +285,7 @@ public struct OPDSAdapter: Sendable {
             state: &state
         )
         progress.noteLibraries(discovered.libraries)
+        state.handover?.libraries = discovered.libraries
         var deferredSeriesHubs: [NavigationTarget] = []
         if !discovered.libraries.isEmpty {
             deferredSeriesHubs = setAsideRootListsAfterLibraryDiscovery(
@@ -366,6 +373,8 @@ public struct OPDSAdapter: Sendable {
             // Last, because a series that such a list leads to is then already read under its own name.
             while let (depth, lists) = state.nextListsSetAside() {
                 progress.noteLastLists()
+                // Such a list can hold a part of a series, and nothing in it tells which.
+                state.handover = nil
                 try await crawl(
                     lists,
                     depth: depth,
@@ -388,7 +397,7 @@ public struct OPDSAdapter: Sendable {
         // Another way may have led to a feed that was left out at first.
         state.gaps.reachedLimit = !state.beyondLimit.isSubset(of: state.visitedURLs)
         state.gaps.passedOverLists = state.hasCutOffGroup || !state.passedOver.isSubset(of: state.visitedURLs)
-        state.gaps.limitedServers = state.serversAtLimit.sorted()
+        state.gaps.limitedServers = state.serversAtLimit.union(state.serversKeptForLists).sorted()
         let catalog = normalize(collected: state.collected, sourceID: sourceID)
         let lists = state.visitedURLs.union(state.beyondLimit).subtracting([rootKey, rootBaseKey])
         let addresses = lists.compactMap(URL.init(string:)).map { authHeader?.address(for: $0) ?? $0 }
@@ -611,13 +620,38 @@ public struct OPDSAdapter: Sendable {
         }
     }
 
+    /// How many lists the levels under way are still to ask for. The limits have to leave room for them, because a page
+    /// or a list below that took their place would leave out a whole list of the level.
+    private struct Claims {
+        private(set) var count = 0
+        private var countByHost: [String: Int] = [:]
+
+        func count(onServerOf url: URL) -> Int {
+            countByHost[OPDSAdapter.host(of: url), default: 0]
+        }
+
+        mutating func add(_ url: URL) {
+            count += 1
+            countByHost[OPDSAdapter.host(of: url), default: 0] += 1
+        }
+
+        mutating func remove(_ url: URL) {
+            count -= 1
+            countByHost[OPDSAdapter.host(of: url), default: 0] -= 1
+        }
+    }
+
     private struct CrawlState {
         let traffic: CrawlTraffic
         /// Behind a proxy, a server can write its own links with another scheme or port than the person
         /// typed, so only the host tells whose server it is.
         private var ownHosts: Set<String> = []
         var visitedURLs: Set<String> = []
-        private var visitedBasePaths: Set<String> = []
+        /// How many of the visited addresses have each path, so that one taken back leaves the path to the others.
+        private var visitedBasePaths: [String: Int] = [:]
+        /// Those that count as visited only because a level is still to ask for them.
+        private var reservedURLs: Set<String> = []
+        private(set) var claims = Claims()
         var rootURLKeys: Set<String> = []
         /// How often the crawl has asked for a feed, for `maxFeeds`. A feed that is read again counts again, because
         /// the limit is there to end any crawl.
@@ -633,12 +667,18 @@ public struct OPDSAdapter: Sendable {
         private var recordedFeedURLs: Set<String> = []
         var hasLibrarySeriesStructure = false
         var gaps = OPDSCrawlGaps()
+        /// `nil` when nobody asked for finished series, and once no other can be handed over.
+        var handover: SeriesHandover?
         /// The addresses a limit kept the crawl from, and those it cannot follow.
-        var beyondLimit: Set<String> = []
-        var passedOver: Set<String> = []
+        private(set) var beyondLimit: Set<String> = []
+        private(set) var passedOver: Set<String> = []
         /// Whether a group showed only some of its entries and no way to the others.
-        var hasCutOffGroup = false
+        private(set) var hasCutOffGroup = false
         var serversAtLimit: Set<String> = []
+        /// Linked servers that were not asked for a page or a list below, because the lists claimed on them need the
+        /// rest of their requests. Those lists are still asked for, so these are not in `serversAtLimit`.
+        private(set) var serversKeptForLists: Set<String> = []
+        private var requestCountByHost: [String: Int] = [:]
         /// Lists that may only repeat what the crawl reads elsewhere, by depth.
         private var listsSetAside: [Int: [NavigationTarget]] = [:]
         private var unnamedListsSetAside: [Int: [NavigationTarget]] = [:]
@@ -663,6 +703,7 @@ public struct OPDSAdapter: Sendable {
 
         mutating func noteRequest(for url: URL) {
             fetchedFeedCount += 1
+            requestCountByHost[OPDSAdapter.host(of: url), default: 0] += 1
             requestedURLs.insert(OPDSAdapter.canonicalURLKey(url))
         }
 
@@ -676,16 +717,68 @@ public struct OPDSAdapter: Sendable {
 
         @discardableResult
         mutating func noteVisited(_ key: String) -> Bool {
+            // One that another address led to is read, even if its level never gets to ask for it.
+            reservedURLs.remove(key)
             let inserted = visitedURLs.insert(key).inserted
             if inserted, let basePath = OPDSAdapter.basePathKey(of: key) {
-                visitedBasePaths.insert(basePath)
+                visitedBasePaths[basePath, default: 0] += 1
             }
             return inserted
         }
 
+        /// Marks a list as visited that a level will ask for. Returns `false` if it was visited before.
+        mutating func reserve(_ url: URL) -> Bool {
+            let key = OPDSAdapter.canonicalURLKey(url)
+            // Not left to `noteVisited`, which would take a second link to a reserved list for a sign that it was read.
+            guard !visitedURLs.contains(key) else { return false }
+            noteVisited(key)
+            reservedURLs.insert(key)
+            claims.add(url)
+            return true
+        }
+
+        /// For a reserved list whose turn has come, whether or not its server is asked for it.
+        mutating func takeUpReservation(of url: URL) {
+            reservedURLs.remove(OPDSAdapter.canonicalURLKey(url))
+            claims.remove(url)
+        }
+
+        /// For a reserved list that `maxFeeds` keeps the crawl from. If it stayed visited, the limit would go
+        /// unreported.
+        mutating func cutOffReservation(of url: URL) {
+            let key = OPDSAdapter.canonicalURLKey(url)
+            claims.remove(url)
+            leaveBeyondLimit([key])
+            if reservedURLs.remove(key) != nil { takeBackVisit(of: key) }
+        }
+
+        mutating func leaveBeyondLimit(_ keys: [String]) {
+            beyondLimit.formUnion(keys)
+            handover?.noteGap()
+        }
+
+        /// For a link that the crawl cannot follow. Another way can have led to the list at its address.
+        mutating func passOver(_ url: URL) {
+            let key = OPDSAdapter.canonicalURLKey(url)
+            passedOver.insert(key)
+            if visitedURLs.contains(key) { noteGapIfNotRead(url) } else { handover?.noteGap() }
+        }
+
+        mutating func noteCutOffGroup() {
+            hasCutOffGroup = true
+            handover?.noteGap()
+        }
+
+        private mutating func takeBackVisit(of key: String) {
+            guard visitedURLs.remove(key) != nil else { return }
+            if let basePath = OPDSAdapter.basePathKey(of: key), let count = visitedBasePaths[basePath] {
+                visitedBasePaths[basePath] = count > 1 ? count - 1 : nil
+            }
+        }
+
         func hasVisitedBasePath(of url: URL) -> Bool {
             guard let basePath = OPDSAdapter.basePathKey(of: url.absoluteString) else { return false }
-            return visitedBasePaths.contains(basePath)
+            return visitedBasePaths[basePath] != nil
         }
 
         mutating func recordChildFeed(childKeys: [String], underParentKeys parentKeys: [String]) {
@@ -743,6 +836,20 @@ public struct OPDSAdapter: Sendable {
             }
         }
 
+        /// For a link to a list that the crawl came to before, which it does not read a second time.
+        mutating func noteLinkToVisited(_ url: URL, from libraryID: String?) {
+            noteGapIfNotRead(url)
+            if let libraryID { recordLibraryMembership(forURL: url, libraryID: libraryID) }
+        }
+
+        /// For a list or page that the open series leads to, also by a link that the crawl cannot follow, and that was
+        /// visited before. The series lacks its books if it was not read then, because it got no answer, failed or was
+        /// refused.
+        mutating func noteGapIfNotRead(_ url: URL) {
+            let key = OPDSAdapter.canonicalURLKey(url)
+            if isUnanswered(key) || handover?.isMissing(key) == true { handover?.noteGap() }
+        }
+
         /// Keeps a list of the source's own server that got no answer, or was not asked for because the crawl
         /// had given up on that server. Returns `false` for any other result, which is final.
         mutating func keepIfUnanswered(
@@ -756,8 +863,12 @@ public struct OPDSAdapter: Sendable {
             guard isSkipped || OPDSCrawlGaps.isLostConnection(error) else { return false }
             let key = OPDSAdapter.canonicalURLKey(list.url)
             if !isSkipped { lostErrors[key] = error }
+            var target = list
+            // One that no longer has its series around it when it is read again would pass for the whole of it.
+            if handover?.openSeries != nil { target.isPartOfSeries = true }
+            handover?.noteGap()
             unanswered.append(UnansweredList(
-                target: list,
+                target: target,
                 level: UnansweredList.Level(depth: depth, parentFeedURLKeys: parentFeedURLKeys)
             ))
             unansweredURLs.insert(key)
@@ -780,7 +891,7 @@ public struct OPDSAdapter: Sendable {
         /// Lets `crawl` read these lists though it came to them before.
         mutating func reopen(_ lists: [NavigationTarget]) {
             let keys = lists.map { OPDSAdapter.canonicalURLKey($0.url) }
-            visitedURLs.subtract(keys)
+            keys.forEach { takeBackVisit(of: $0) }
             unansweredURLs.subtract(keys)
         }
 
@@ -819,6 +930,7 @@ public struct OPDSAdapter: Sendable {
             // After a redirect, a link to the new address leads to what was just read.
             noteVisited(OPDSAdapter.canonicalURLKey(feed.baseURL))
             gaps.unreadableItems += feed.unreadableItemCount
+            if feed.unreadableItemCount > 0 { handover?.noteGap() }
             for publication in feed.publications {
                 record(publication, seriesContext: seriesContext, libraryIDs: libraryIDs, attributingToFeedKeys: feedKeys)
             }
@@ -854,6 +966,7 @@ public struct OPDSAdapter: Sendable {
 
         /// The feed, or `nil` once its failure is noted.
         mutating func unlessFailed(_ result: Result<OPDSFeed, any Error>, from url: URL) -> OPDSFeed? {
+            if case .failure = result { handover?.noteMissing(OPDSAdapter.canonicalURLKey(url)) }
             switch result {
             case .success(let feed):
                 return feed
@@ -875,6 +988,7 @@ public struct OPDSAdapter: Sendable {
             let key = OPDSAdapter.canonicalURLKey(url)
             if case .failure(is ServerLimitReached) = result {
                 fetchedFeedCount -= 1
+                requestCountByHost[OPDSAdapter.host(of: url), default: 0] -= 1
                 requestedURLs.remove(key)
                 serversAtLimit.insert(OPDSAdapter.host(of: url))
             } else if case .failure(let error) = result, OPDSAdapter.isServerUnavailable(error) {
@@ -909,6 +1023,19 @@ public struct OPDSAdapter: Sendable {
             serversAtLimit.contains(OPDSAdapter.host(of: url))
         }
 
+        /// Whether a server can be asked for this and still for all the lists claimed on it. Where none are claimed,
+        /// `admitRequest` alone decides, which knows what the server was really asked for.
+        mutating func leavesRoom(for claims: Claims, askingFor url: URL) -> Bool {
+            let claimed = claims.count(onServerOf: url)
+            guard claimed > 0, !isOnOwnServer(url) else { return true }
+            let host = OPDSAdapter.host(of: url)
+            guard requestCountByHost[host, default: 0] + claimed < OPDSAdapter.maxRequestsToALinkedServer else {
+                serversKeptForLists.insert(host)
+                return false
+            }
+            return true
+        }
+
         mutating func record(
             _ publication: OPDSPublication,
             seriesContext: SeriesContext?,
@@ -916,6 +1043,7 @@ public struct OPDSAdapter: Sendable {
             attributingToFeedKeys feedKeys: [String] = []
         ) {
             let key = publication.id
+            handover?.noteBook(at: collectedIndexByID[key] ?? collected.count)
             if let existingIndex = collectedIndexByID[key] {
                 collected[existingIndex] = merge(
                     existing: collected[existingIndex],
@@ -987,7 +1115,7 @@ public struct OPDSAdapter: Sendable {
         }
     }
 
-    /// The pauses before each further try for a list, chosen as it is reserved. A linked server gets no
+    /// The pauses before each further try for a list, chosen as it is asked for. A linked server gets no
     /// further try, so that it keeps no list of the source's own waiting.
     private func pauses(for url: URL, isNeeded: Bool, state: CrawlState) -> [Duration] {
         guard state.isOnOwnServer(url) else { return [] }
@@ -1097,6 +1225,7 @@ public struct OPDSAdapter: Sendable {
     /// - Parameter list: The list that these are pages of, as whose part a page without an answer can be read
     ///   again. `nil` when all else depends on what the pages link to, so that such a page counts as failed.
     /// - Parameter holdsSeries: Whether each list in a feed without a `list` is a series, for the progress.
+    /// - Parameter requests: Those of the level that the feed is in, beside which its pages are asked for.
     private func crawlNextPages(
         after firstPage: OPDSFeed,
         of list: (target: NavigationTarget, depth: Int)?,
@@ -1104,7 +1233,8 @@ public struct OPDSAdapter: Sendable {
         libraryIDs: Set<String> = [],
         attributingToFeedKeys feedKeys: [String] = [],
         parentFeedURLKeys: [String] = [],
-        authHeader: SourceAuthorization?,
+        requests: inout LevelRequests,
+        group: inout LevelRequests.Group,
         state: inout CrawlState
     ) async throws -> (navigation: [OPDSLink], groups: [OPDSGroup]) {
         var navigation = firstPage.navigation
@@ -1130,8 +1260,10 @@ public struct OPDSAdapter: Sendable {
 
         // A page that was read before closes a circle.
         while let pageURL = nextURL, !state.visitedURLs.contains(Self.canonicalURLKey(pageURL)) {
-            guard pagesFetched < maxPagesPerFeed, state.fetchedFeedCount < maxFeeds else {
-                state.beyondLimit.insert(Self.canonicalURLKey(pageURL))
+            // First, because with the answers that this waits for the crawl can give up on the server.
+            try await requests.makeRoomForAPage(in: &group, state: &state)
+            guard pagesFetched < maxPagesPerFeed, state.fetchedFeedCount + state.claims.count < maxFeeds else {
+                state.leaveBeyondLimit([Self.canonicalURLKey(pageURL)])
                 break
             }
             let pageKey = Self.canonicalURLKey(pageURL)
@@ -1140,16 +1272,13 @@ public struct OPDSAdapter: Sendable {
             if state.hasGivenUp(on: pageURL) {
                 result = .failure(ServerGivenUp())
             } else {
-                if state.isAtLimit(pageURL) { break }
+                if state.isAtLimit(pageURL) || !state.leavesRoom(for: state.claims, askingFor: pageURL) {
+                    state.handover?.noteMissing(pageKey)
+                    break
+                }
                 state.noteRequest(for: pageURL)
                 pagesFetched += 1
-                result = try await fetchFeed(
-                    url: pageURL,
-                    isOnOwnServer: state.isOnOwnServer(pageURL),
-                    pauses: pauses(for: pageURL, isNeeded: true, state: state),
-                    authHeader: authHeader,
-                    traffic: state.traffic
-                )
+                result = try await requests.page(at: pageURL, in: &group, state: &state)
                 state.noteAnswer(result, from: pageURL)
             }
             // Read by itself, a page is judged without the others. That makes no difference after pages that link to
@@ -1174,7 +1303,29 @@ public struct OPDSAdapter: Sendable {
             noteSeriesFound(on: page)
             nextURL = page.nextURL
         }
+        // The loop also ends at a page that another list led to before.
+        if let nextURL { state.noteGapIfNotRead(nextURL) }
         return (navigation, groups)
+    }
+
+    /// For a feed that is read before all levels, so that no list is asked for beside its pages.
+    private func crawlNextPagesAlone(
+        after firstPage: OPDSFeed,
+        holdsSeries: Bool = false,
+        authHeader: SourceAuthorization?,
+        state: inout CrawlState
+    ) async throws -> (navigation: [OPDSLink], groups: [OPDSGroup]) {
+        try await withThrowingTaskGroup(of: LevelRequests.Answer.self) { group in
+            var requests = LevelRequests(lists: [], adapter: self, authHeader: authHeader, state: &state)
+            return try await crawlNextPages(
+                after: firstPage,
+                of: nil,
+                holdsSeries: holdsSeries,
+                requests: &requests,
+                group: &group,
+                state: &state
+            )
+        }
     }
 
     private func crawl(
@@ -1190,132 +1341,119 @@ public struct OPDSAdapter: Sendable {
             return
         }
         guard depth < maxDepth else {
-            state.beyondLimit.formUnion(children.map { Self.canonicalURLKey($0.url) })
+            state.leaveBeyondLimit(children.map { Self.canonicalURLKey($0.url) })
             return
         }
 
-        var fetchedByIndex: [Int: Result<OPDSFeed, any Error>] = [:]
-        var nextChildIndex = 0
-        let traffic = state.traffic
-
-        try await withThrowingTaskGroup(of: (index: Int, result: Result<OPDSFeed, any Error>).self) { group in
-            func fetchNextChild() throws {
+        try await withThrowingTaskGroup(of: LevelRequests.Answer.self) { group in
+            // All of them before the first is asked for, so that no link in one reads a later one under another name.
+            var requests = LevelRequests(lists: children, adapter: self, authHeader: authHeader, state: &state)
+            for index in children.indices {
                 try Task.checkCancellation()
-                guard let next = reserveNextChild(
-                    children: children,
-                    nextIndex: &nextChildIndex,
-                    results: &fetchedByIndex,
+                let target = children[index]
+                let targetKey = Self.canonicalURLKey(target.url)
+                let childSeriesContext = target.namesSeries ? target.seriesContext ?? parentSeriesContext : nil
+                var list = target
+                list.seriesContext = childSeriesContext
+                let result = try await requests.list(at: index, in: &group, state: &state)
+                if let result,
+                   state.keepIfUnanswered(list, depth: depth, parentFeedURLKeys: parentFeedURLKeys, result: result)
+                {
+                    continue
+                }
+                guard let result, let firstPage = state.unlessFailed(result, from: target.url) else {
+                    // Another way led to a list that is still to be read, and it keeps its libraries until then.
+                    if state.isUnanswered(targetKey) { continue }
+                    _ = state.takePendingLibraryIDs(for: [targetKey])
+                    state.markFeedRecorded([targetKey])
+                    continue
+                }
+                let baseKey = Self.canonicalURLKey(firstPage.baseURL)
+                let childFeedKeys = targetKey == baseKey ? [targetKey] : [targetKey, baseKey]
+                let initialPending = state.takePendingLibraryIDs(for: childFeedKeys)
+                let effectiveLibraryIDs = (target.activeLibraryID.map { [$0] } ?? Set<String>()).union(initialPending)
+                let grandchildLibraryID = target.activeLibraryID ?? initialPending.sorted().first
+                let isKnownToHoldSeries = CatalogList.holdsSeries(at: target.url)
+                list.holdsSeries = target.holdsSeries || isKnownToHoldSeries
+                // Calibre-Web splits its list of series by letter, and a letter is no series though that list names it.
+                list.isInSeries = target.isInSeries && !isKnownToHoldSeries
+                list.activeLibraryID = grandchildLibraryID
+                if !effectiveLibraryIDs.isEmpty, !parentFeedURLKeys.isEmpty {
+                    state.recordChildFeed(childKeys: childFeedKeys, underParentKeys: parentFeedURLKeys)
+                }
+
+                // One below a selection does not open, or it would count as the first list of its series.
+                let isOutermostSeries = !target.isInSelection && (list.isInSeries || target.isPartOfSeries)
+                    && state.handover?.open(isPart: target.isPartOfSeries) == true
+                state.record(
+                    firstPage,
+                    seriesContext: childSeriesContext,
+                    libraryIDs: effectiveLibraryIDs,
+                    attributingToFeedKeys: childFeedKeys
+                )
+                let links = try await crawlNextPages(
+                    after: firstPage,
+                    of: (list, depth),
+                    libraryIDs: effectiveLibraryIDs,
+                    attributingToFeedKeys: childFeedKeys,
+                    parentFeedURLKeys: parentFeedURLKeys,
+                    requests: &requests,
+                    group: &group,
                     state: &state
-                ) else {
-                    return
+                )
+                let grandchildren = selectNavigationTargets(
+                    navigation: links.navigation,
+                    groups: links.groups,
+                    depth: depth + 1,
+                    namesSeries: target.namesSeries,
+                    holdsSeries: list.holdsSeries,
+                    activeLibraryID: grandchildLibraryID,
+                    isLibraryRoot: target.isLibraryRoot,
+                    isInSeries: list.isInSeries,
+                    isInSelection: target.isInSelection,
+                    ownKeys: childFeedKeys + parentFeedURLKeys,
+                    state: &state
+                )
+                // The lists below ask for as many at once as a level may, so none of this one can be under way.
+                if !grandchildren.isEmpty { try await requests.finish(in: &group, state: &state) }
+                try await crawl(
+                    grandchildren,
+                    depth: depth + 1,
+                    parentSeriesContext: childSeriesContext,
+                    parentFeedURLKeys: childFeedKeys,
+                    authHeader: authHeader,
+                    state: &state
+                )
+                // Credit libraries that hit this URL before its subtree finished recording.
+                let pendingToCredit = initialPending.union(state.takePendingLibraryIDs(for: childFeedKeys))
+                for libraryID in pendingToCredit {
+                    state.recordLibraryMembership(forURL: target.url, libraryID: libraryID)
+                    if baseKey != targetKey {
+                        state.recordLibraryMembership(forURL: firstPage.baseURL, libraryID: libraryID)
+                    }
                 }
-                let url = next.target.url
-                let isOnOwnServer = state.isOnOwnServer(url)
-                let pauses = pauses(for: url, isNeeded: next.target.isLaterPage, state: state)
-                group.addTask {
-                    (
-                        next.index,
-                        try await self.fetchFeed(
-                            url: url,
-                            isOnOwnServer: isOnOwnServer,
-                            pauses: pauses,
-                            authHeader: authHeader,
-                            traffic: traffic
-                        )
-                    )
-                }
-            }
-
-            for _ in 0..<Self.maxChildCrawlConcurrency {
-                try fetchNextChild()
-            }
-            while let child = try await group.next() {
-                state.noteAnswer(child.result, from: children[child.index].url)
-                fetchedByIndex[child.index] = child.result
-                try fetchNextChild()
+                state.markFeedRecorded(childFeedKeys)
+                if isOutermostSeries { handOverOpenSeries(state: &state) }
             }
         }
-        state.beyondLimit.formUnion(children[nextChildIndex...].map { Self.canonicalURLKey($0.url) })
+    }
 
-        for index in children.indices {
-            try Task.checkCancellation()
-            let target = children[index]
-            let targetKey = Self.canonicalURLKey(target.url)
-            let childSeriesContext = target.namesSeries ? target.seriesContext ?? parentSeriesContext : nil
-            var list = target
-            list.seriesContext = childSeriesContext
-            let result = fetchedByIndex.removeValue(forKey: index)
-            if let result,
-               state.keepIfUnanswered(list, depth: depth, parentFeedURLKeys: parentFeedURLKeys, result: result)
-            {
-                continue
-            }
-            guard let result, let firstPage = state.unlessFailed(result, from: target.url) else {
-                // Another way led to a list that is still to be read, and it keeps its libraries until then.
-                if state.isUnanswered(targetKey) { continue }
-                _ = state.takePendingLibraryIDs(for: [targetKey])
-                state.markFeedRecorded([targetKey])
-                continue
-            }
-            let baseKey = Self.canonicalURLKey(firstPage.baseURL)
-            let childFeedKeys = targetKey == baseKey ? [targetKey] : [targetKey, baseKey]
-            let initialPending = state.takePendingLibraryIDs(for: childFeedKeys)
-            let effectiveLibraryIDs = (target.activeLibraryID.map { [$0] } ?? Set<String>()).union(initialPending)
-            let grandchildLibraryID = target.activeLibraryID ?? initialPending.sorted().first
-            let isKnownToHoldSeries = CatalogList.holdsSeries(at: target.url)
-            list.holdsSeries = target.holdsSeries || isKnownToHoldSeries
-            // Calibre-Web splits its list of series by letter, and a letter is no series though that list names it.
-            list.isInSeries = target.isInSeries && !isKnownToHoldSeries
-            list.activeLibraryID = grandchildLibraryID
-            if !effectiveLibraryIDs.isEmpty, !parentFeedURLKeys.isEmpty {
-                state.recordChildFeed(childKeys: childFeedKeys, underParentKeys: parentFeedURLKeys)
-            }
-
-            state.record(
-                firstPage,
-                seriesContext: childSeriesContext,
-                libraryIDs: effectiveLibraryIDs,
-                attributingToFeedKeys: childFeedKeys
-            )
-            let links = try await crawlNextPages(
-                after: firstPage,
-                of: (list, depth),
-                libraryIDs: effectiveLibraryIDs,
-                attributingToFeedKeys: childFeedKeys,
-                parentFeedURLKeys: parentFeedURLKeys,
-                authHeader: authHeader,
-                state: &state
-            )
-            let grandchildren = selectNavigationTargets(
-                navigation: links.navigation,
-                groups: links.groups,
-                depth: depth + 1,
-                namesSeries: target.namesSeries,
-                holdsSeries: list.holdsSeries,
-                activeLibraryID: grandchildLibraryID,
-                isLibraryRoot: target.isLibraryRoot,
-                isInSeries: list.isInSeries,
-                ownKeys: childFeedKeys + parentFeedURLKeys,
-                state: &state
-            )
-            try await crawl(
-                grandchildren,
-                depth: depth + 1,
-                parentSeriesContext: childSeriesContext,
-                parentFeedURLKeys: childFeedKeys,
-                authHeader: authHeader,
-                state: &state
-            )
-            // Credit libraries that hit this URL before its subtree finished recording.
-            let pendingToCredit = initialPending.union(state.takePendingLibraryIDs(for: childFeedKeys))
-            for libraryID in pendingToCredit {
-                state.recordLibraryMembership(forURL: target.url, libraryID: libraryID)
-                if baseKey != targetKey {
-                    state.recordLibraryMembership(forURL: firstPage.baseURL, libraryID: libraryID)
-                }
-            }
-            state.markFeedRecorded(childFeedKeys)
-        }
+    /// Closes the open series, and hands it over if all of it was read and its books are of one series.
+    private func handOverOpenSeries(state: inout CrawlState) {
+        guard let sourceID = state.handover?.sourceID, let openSeries = state.handover?.close() else { return }
+        let books = openSeries.books.sorted().map { state.collected[$0] }
+        let found = normalize(collected: books, sourceID: sourceID)
+        // Before `handover` is copied, or each series would copy the identifiers of all those before it.
+        let isFirstList = state.handover?.noteFound(found.series.map(\.id)) == true
+        guard isFirstList, !openSeries.hasGap, let handover = state.handover,
+              found.series.count == 1, let series = found.series.first, series.itemKind == .series
+        else { return }
+        let libraryIDs = found.seriesLibraryIDs[series.id] ?? []
+        handover.seriesFinished(OPDSFinishedSeries(
+            series: series,
+            volumes: found.volumes,
+            libraries: handover.libraries.filter { libraryIDs.contains($0.id) }
+        ))
     }
 
     /// Reads the lists again that got no answer, each in its place, for as long as a round of that is worth another.
@@ -1386,37 +1524,161 @@ public struct OPDSAdapter: Sendable {
         return groups
     }
 
-    /// Chooses the next child to ask for. One whose server was given up on gets that as its result.
-    private func reserveNextChild(
-        children: [NavigationTarget],
-        nextIndex: inout Int,
-        results: inout [Int: Result<OPDSFeed, any Error>],
-        state: inout CrawlState
-    ) -> (index: Int, target: NavigationTarget)? {
-        while nextIndex < children.count, state.fetchedFeedCount < maxFeeds {
-            let index = nextIndex
-            nextIndex += 1
-            let target = children[index]
-            let key = Self.canonicalURLKey(target.url)
-            guard state.noteVisited(key) else {
-                if let libraryID = target.activeLibraryID {
-                    if state.hasFinishedRecording(target.url) {
-                        state.recordLibraryMembership(forURL: target.url, libraryID: libraryID)
+    /// The requests of one level of the crawl: for its lists, in their order, and beside those for the next pages of
+    /// the list that is being recorded. They keep to `maxCrawlConcurrency` together.
+    private struct LevelRequests {
+        typealias Answer = (index: Int?, result: Result<OPDSFeed, any Error>)
+        typealias Group = ThrowingTaskGroup<Answer, any Error>
+
+        private let lists: [NavigationTarget]
+        private let adapter: OPDSAdapter
+        private let authHeader: SourceAuthorization?
+        /// The indices of the lists that this level was the first to come to.
+        private let reserved: Set<Int>
+        /// What the levels above are still to ask for, which goes before the lists of this one.
+        private let claimsAbove: Claims
+        private var nextIndex = 0
+        private var underWay = 0
+        /// By index, until the list is recorded.
+        private var results: [Int: Result<OPDSFeed, any Error>] = [:]
+
+        /// Reserves the lists. One that was visited before is left out, and only adds its library to what is there.
+        init(
+            lists: [NavigationTarget],
+            adapter: OPDSAdapter,
+            authHeader: SourceAuthorization?,
+            state: inout CrawlState
+        ) {
+            self.lists = lists
+            self.adapter = adapter
+            self.authHeader = authHeader
+            claimsAbove = state.claims
+            var reserved: Set<Int> = []
+            for (index, list) in lists.enumerated() {
+                if state.reserve(list.url) {
+                    reserved.insert(index)
+                } else if let libraryID = list.activeLibraryID {
+                    if state.hasFinishedRecording(list.url) {
+                        state.recordLibraryMembership(forURL: list.url, libraryID: libraryID)
                     } else {
-                        state.recordPendingLibraryMembership(forURL: target.url, libraryID: libraryID)
+                        state.recordPendingLibraryMembership(forURL: list.url, libraryID: libraryID)
                     }
                 }
-                continue
             }
-            if state.hasGivenUp(on: target.url) {
-                results[index] = .failure(ServerGivenUp())
-                continue
-            }
-            if state.isAtLimit(target.url) { continue }
-            state.noteRequest(for: target.url)
-            return (index, target)
+            self.reserved = reserved
         }
-        return nil
+
+        /// Waits for a list and asks for those after it meanwhile. Returns `nil` for one that was visited before or
+        /// that `maxFeeds` cuts off. That limit then cuts off the rest of the level too: with nothing under way, no
+        /// answer can give back a place within it.
+        mutating func list(
+            at index: Int,
+            in group: inout Group,
+            state: inout CrawlState
+        ) async throws -> Result<OPDSFeed, any Error>? {
+            guard reserved.contains(index) else { return nil }
+            while true {
+                askForLists(in: &group, state: &state)
+                if let result = results.removeValue(forKey: index) { return result }
+                guard underWay > 0 else {
+                    cutOffTheRest(state: &state)
+                    return nil
+                }
+                try await takeAnswer(in: &group, state: &state)
+            }
+        }
+
+        /// Returns once a page can be asked for. Until then no further list is, so that the page gets the free place.
+        mutating func makeRoomForAPage(in group: inout Group, state: inout CrawlState) async throws {
+            while underWay >= OPDSAdapter.maxCrawlConcurrency {
+                try await takeAnswer(in: &group, state: &state)
+            }
+        }
+
+        /// Asks for a page, which `makeRoomForAPage` has to come before, and for further lists while it is under way.
+        mutating func page(
+            at url: URL,
+            in group: inout Group,
+            state: inout CrawlState
+        ) async throws -> Result<OPDSFeed, any Error> {
+            send(url, index: nil, isNeeded: true, in: &group, state: state)
+            while true {
+                askForLists(in: &group, state: &state)
+                if let result = try await takeAnswer(in: &group, state: &state) { return result }
+            }
+        }
+
+        /// Waits for the lists under way, and asks for no other.
+        mutating func finish(in group: inout Group, state: inout CrawlState) async throws {
+            while underWay > 0 {
+                try await takeAnswer(in: &group, state: &state)
+            }
+        }
+
+        /// One whose server was given up on, or has no request left for it, gets that as its result.
+        private mutating func askForLists(in group: inout Group, state: inout CrawlState) {
+            while underWay < OPDSAdapter.maxCrawlConcurrency, nextIndex < lists.count {
+                let index = nextIndex
+                guard reserved.contains(index) else {
+                    nextIndex += 1
+                    continue
+                }
+                guard state.fetchedFeedCount + claimsAbove.count < adapter.maxFeeds else { return }
+                nextIndex += 1
+                let list = lists[index]
+                state.takeUpReservation(of: list.url)
+                if state.hasGivenUp(on: list.url) {
+                    results[index] = .failure(ServerGivenUp())
+                } else if state.isAtLimit(list.url) || !state.leavesRoom(for: claimsAbove, askingFor: list.url) {
+                    results[index] = .failure(ServerLimitReached())
+                } else {
+                    state.noteRequest(for: list.url)
+                    send(list.url, index: index, isNeeded: list.isLaterPage, in: &group, state: state)
+                }
+            }
+        }
+
+        /// - Parameter index: That of the list, or `nil` for a page.
+        private mutating func send(_ url: URL, index: Int?, isNeeded: Bool, in group: inout Group, state: CrawlState) {
+            let isOnOwnServer = state.isOnOwnServer(url)
+            let pauses = adapter.pauses(for: url, isNeeded: isNeeded, state: state)
+            let traffic = state.traffic
+            underWay += 1
+            group.addTask { [adapter, authHeader] in
+                (
+                    index,
+                    try await adapter.fetchFeed(
+                        url: url,
+                        isOnOwnServer: isOnOwnServer,
+                        pauses: pauses,
+                        authHeader: authHeader,
+                        traffic: traffic
+                    )
+                )
+            }
+        }
+
+        /// Waits for the next answer and keeps it if it is that of a list. Returns that of a page.
+        @discardableResult
+        private mutating func takeAnswer(
+            in group: inout Group,
+            state: inout CrawlState
+        ) async throws -> Result<OPDSFeed, any Error>? {
+            guard let answer = try await group.next() else { return nil }
+            underWay -= 1
+            guard let index = answer.index else { return answer.result }
+            state.noteAnswer(answer.result, from: lists[index].url)
+            results[index] = answer.result
+            return nil
+        }
+
+        /// For when nothing is under way any more that could give back its place within `maxFeeds`.
+        private mutating func cutOffTheRest(state: inout CrawlState) {
+            for index in nextIndex..<lists.count where reserved.contains(index) {
+                state.cutOffReservation(of: lists[index].url)
+            }
+            nextIndex = lists.count
+        }
     }
 
     private struct NavigationTarget {
@@ -1437,6 +1699,14 @@ public struct OPDSAdapter: Sendable {
         /// that a group names `holdsSeries` all the same, which decides how the lists in it are read. `crawl` drops
         /// this for an address that is known to be a list of series.
         var isInSeries = false
+        /// Whether this is a later page of one series, or a list below it, that is read again by itself. Its books are
+        /// then not all of that series.
+        var isPartOfSeries = false
+        /// Whether this is a selection, such as the books by an author or with a rating, or a list below one. What
+        /// passes for a series there can have only the books of the selection. `namesSeries` does not tell this,
+        /// because a list of series below a selection names them again. Not set for the lists set aside, of which
+        /// nothing is handed over.
+        var isInSelection = false
     }
 
     private func discoverRootLibraries(
@@ -1550,7 +1820,7 @@ public struct OPDSAdapter: Sendable {
         let hubBaseKey = Self.canonicalURLKey(hubFeed.baseURL)
         hubURLKeys.insert(hubBaseKey)
         state.record(hubFeed, seriesContext: nil)
-        return try await crawlNextPages(after: hubFeed, of: nil, authHeader: authHeader, state: &state)
+        return try await crawlNextPagesAlone(after: hubFeed, authHeader: authHeader, state: &state)
     }
 
     private func buildDiscoveredLibraries(
@@ -1685,7 +1955,7 @@ public struct OPDSAdapter: Sendable {
             }
             guard !isRedundantRootLink(link) else { continue }
             guard isCrawlableNavigationLink(link) else {
-                state.passedOver.insert(Self.canonicalURLKey(link.href))
+                state.passOver(link.href)
                 continue
             }
             state.setAside(NavigationTarget(url: link.href, seriesContext: nil, namesSeries: true), depth: 0)
@@ -1697,7 +1967,7 @@ public struct OPDSAdapter: Sendable {
             if contents == .shelf || contents == .selection { continue }
             for link in group.navigation where !isRedundantRootLink(link) {
                 guard isCrawlableNavigationLink(link) else {
-                    state.passedOver.insert(Self.canonicalURLKey(link.href))
+                    state.passOver(link.href)
                     continue
                 }
                 let context = Self.seriesContextIfApplicable(from: link)
@@ -1741,6 +2011,7 @@ public struct OPDSAdapter: Sendable {
     /// or "Hot" too.
     ///
     /// - Parameter isInSeries: Whether the feed is that of one series, or of a list below it.
+    /// - Parameter isInSelection: Whether the feed is a selection, or a list below one.
     /// - Parameter ownKeys: The addresses of the feed and of the one above it. A link back to them is no series.
     private func selectNavigationTargets(
         navigation: [OPDSLink],
@@ -1751,6 +2022,7 @@ public struct OPDSAdapter: Sendable {
         activeLibraryID: String? = nil,
         isLibraryRoot: Bool = false,
         isInSeries: Bool = false,
+        isInSelection: Bool = false,
         ownKeys: [String] = [],
         state: inout CrawlState
     ) -> [NavigationTarget] {
@@ -1787,6 +2059,7 @@ public struct OPDSAdapter: Sendable {
                 holdsSeries: true,
                 activeLibraryID: activeLibraryID,
                 isInSeries: isInSeries,
+                isInSelection: isInSelection,
                 state: &state
             )
         }
@@ -1810,6 +2083,7 @@ public struct OPDSAdapter: Sendable {
                     holdsSeries: false,
                     activeLibraryID: activeLibraryID,
                     isInSeries: isInSeries,
+                    isInSelection: isInSelection,
                     state: &state
                 )
             }
@@ -1868,20 +2142,41 @@ public struct OPDSAdapter: Sendable {
         // Navigation links inside a series list (e.g. /opds/v1.2/series or /opds/v2/series) or a group
         // (e.g. Komga OPDS 2.0 "Series") represent individual series entries and carry title + cover context.
         let booksHosts = hostsWithAllBooks(links: links, groups: groups)
+        var series: Set<String> = []
+        if !isInSeries {
+            let keys = seriesKeys(
+                navigation: navigation,
+                groups: groups,
+                holdsSeries: holdsSeries,
+                activeLibraryID: activeLibraryID,
+                isLibraryRoot: isLibraryRoot,
+                ownKeys: ownKeys,
+                state: state
+            )
+            // Not taken from `targets`, which lack the series that another list led to first.
+            state.traffic.progress.noteSeries(keys, in: activeLibraryID)
+            series = Set(keys)
+        }
         func queue(_ links: [OPDSLink], areSelections: Bool, groupHoldsSeries: Bool) {
             let inSeriesList = holdsSeries || groupHoldsSeries
+            // Wider than `isSelection`, because a series that waits in vain comes with the index all the same.
+            func leadsToSelection(_ link: OPDSLink, key: String) -> Bool {
+                if isInSelection || areSelections { return true }
+                // A series can be called "Genre" or "Hot".
+                if series.contains(key) { return false }
+                return CatalogList.isFacetQueryURL(link.href) || CatalogList(at: link.href) == .selection
+                    || Self.contents(of: link) == .selection
+            }
             for link in links {
                 if shouldSkipFacetURL(link.href) || shouldSkipLibraryAllBooks(link) { continue }
                 if areSelections || isSelection(link, inSeriesList: inSeriesList), booksHosts.contains(Self.host(of: link.href)) { continue }
                 let key = Self.canonicalURLKey(link.href)
                 guard isCrawlableNavigationLink(link) else {
-                    state.passedOver.insert(key)
+                    state.passOver(link.href)
                     continue
                 }
                 guard queuedKeys.insert(key).inserted else {
-                    if let activeLibraryID, state.visitedURLs.contains(key) {
-                        state.recordLibraryMembership(forURL: link.href, libraryID: activeLibraryID)
-                    }
+                    if state.visitedURLs.contains(key) { state.noteLinkToVisited(link.href, from: activeLibraryID) }
                     continue
                 }
                 let context = inSeriesList
@@ -1897,7 +2192,8 @@ public struct OPDSAdapter: Sendable {
                     namesSeries: canNameSeries,
                     holdsSeries: groupHoldsSeries,
                     activeLibraryID: activeLibraryID,
-                    isInSeries: inSeriesList || isInSeries
+                    isInSeries: isInSeries || series.contains(key),
+                    isInSelection: leadsToSelection(link, key: key)
                 ))
             }
         }
@@ -1927,9 +2223,7 @@ public struct OPDSAdapter: Sendable {
             }
             let key = Self.canonicalURLKey(list)
             guard queuedKeys.insert(key).inserted else {
-                if let activeLibraryID, state.visitedURLs.contains(key) {
-                    state.recordLibraryMembership(forURL: list, libraryID: activeLibraryID)
-                }
+                if state.visitedURLs.contains(key) { state.noteLinkToVisited(list, from: activeLibraryID) }
                 continue
             }
             let canNameSeries = namesSeries && !isSelection && !(hasSelections && contents == .allBooks)
@@ -1939,23 +2233,11 @@ public struct OPDSAdapter: Sendable {
                 namesSeries: canNameSeries,
                 holdsSeries: isSeriesGroup,
                 activeLibraryID: activeLibraryID,
-                isInSeries: isInSeries
+                isInSeries: isInSeries,
+                isInSelection: isInSelection || isSelection
             ))
         }
 
-        if !isInSeries {
-            // Not taken from `targets`, which lack the series that another list led to first.
-            let series = seriesKeys(
-                navigation: navigation,
-                groups: groups,
-                holdsSeries: holdsSeries,
-                activeLibraryID: activeLibraryID,
-                isLibraryRoot: isLibraryRoot,
-                ownKeys: ownKeys,
-                state: state
-            )
-            state.traffic.progress.noteSeries(series, in: activeLibraryID)
-        }
         return targets
     }
 
@@ -1966,7 +2248,7 @@ public struct OPDSAdapter: Sendable {
             && !(activeLibraryID != nil && CatalogList.holdsBooksOfALibrary(at: link.href))
     }
 
-    /// The addresses in a feed that are each one series, for the progress.
+    /// The addresses in a feed that are each one series, for the progress and for `isInSeries`.
     ///
     /// - Parameter ownKeys: The addresses of the feed and of the one above it. A link back to them is no series.
     private func seriesKeys(
@@ -2038,7 +2320,7 @@ public struct OPDSAdapter: Sendable {
             let isListOfWorks = !hasListOfAllSeries && CatalogList.holdsSeries(at: link.href)
             guard isListOfWorks || !isRepeated(contents, at: link.href) else { return }
             guard isCrawlableNavigationLink(link) else {
-                state.passedOver.insert(Self.canonicalURLKey(link.href))
+                state.passOver(link.href)
                 return
             }
             let canNameSeries = namesSeries && (contents == nil || isListOfWorks)
@@ -2096,14 +2378,13 @@ public struct OPDSAdapter: Sendable {
         holdsSeries: Bool,
         activeLibraryID: String?,
         isInSeries: Bool,
+        isInSelection: Bool,
         state: inout CrawlState
     ) -> [NavigationTarget] {
         var targets: [NavigationTarget] = []
         for link in hubs {
             if state.visitedURLs.contains(Self.canonicalURLKey(link.href)) {
-                if let activeLibraryID {
-                    state.recordLibraryMembership(forURL: link.href, libraryID: activeLibraryID)
-                }
+                state.noteLinkToVisited(link.href, from: activeLibraryID)
                 continue
             }
             targets.append(NavigationTarget(
@@ -2112,7 +2393,8 @@ public struct OPDSAdapter: Sendable {
                 namesSeries: true,
                 holdsSeries: holdsSeries,
                 activeLibraryID: activeLibraryID,
-                isInSeries: isInSeries
+                isInSeries: isInSeries,
+                isInSelection: isInSelection || CatalogList.isFacetQueryURL(link.href)
             ))
         }
         return targets
@@ -2146,7 +2428,7 @@ public struct OPDSAdapter: Sendable {
             return list
         }
         if group.numberOfItems != nil {
-            state.hasCutOffGroup = true
+            state.noteCutOffGroup()
         }
         return nil
     }

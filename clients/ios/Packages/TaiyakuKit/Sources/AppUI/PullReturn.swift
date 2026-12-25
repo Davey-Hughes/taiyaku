@@ -2,6 +2,13 @@
 import SwiftUI
 import UIKit
 
+extension UIView {
+    /// The nearest scroll view that this view is in.
+    var enclosingScrollView: UIScrollView? {
+        sequence(first: self, next: \.superview).lazy.compactMap { $0 as? UIScrollView }.first
+    }
+}
+
 extension View {
     /// For the content of a scroll view that can be pulled to refresh. Keeps the end of a pull from leaving the list
     /// and the large title lower than their places by the height of the pull's spinner.
@@ -34,10 +41,6 @@ struct PullReturn: UIViewRepresentable {
                 guard size.oldValue != size.newValue else { return }
                 MainActor.assumeIsolated { Self.returnToTop(scrollView) }
             }
-        }
-
-        var enclosingScrollView: UIScrollView? {
-            sequence(first: self as UIView, next: \.superview).lazy.compactMap { $0 as? UIScrollView }.first
         }
 
         /// While a pull's spinner turns, the top inset holds its height, so the list is not below its top then.
