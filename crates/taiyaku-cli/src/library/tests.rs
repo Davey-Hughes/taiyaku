@@ -1394,7 +1394,7 @@ fn scan_summary_names_unreadable_directories_when_present() {
     let mut report = scan_report(3, 1, 2);
     report.unreadable_dirs = vec!["/library/lost+found".to_string()];
     let line = scan_summary(&report);
-    assert!(line.contains("1 unreadable directories"), "{line}");
+    assert!(line.contains("1 paths it could not read"), "{line}");
     assert!(line.contains("/library/lost+found"), "{line}");
 }
 

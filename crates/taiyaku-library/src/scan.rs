@@ -162,9 +162,10 @@ pub fn roots(conn: &Connection) -> Result<Vec<Root>, String> {
 ///
 /// # Errors
 ///
-/// Returns an error if `path` cannot be canonicalised — it must exist — or if
-/// the insert fails, which includes a `path` this library already holds a
-/// root for, and a directory whose library of its own cannot be named because
+/// Returns an error if `path` cannot be canonicalised — it must exist — or is
+/// not UTF-8, or if the insert fails, which includes a `path` this library
+/// already holds a root for, and a directory whose library of its own cannot
+/// be named because
 /// both names [`InLibrary::Own`] tries are taken ([`add_root_checked`]
 /// refuses that one first, saying so).
 pub fn add_root(conn: &Connection, path: &Path) -> Result<Root, String> {
@@ -198,7 +199,21 @@ pub fn add_root_in(conn: &Connection, path: &Path, library: InLibrary<'_>) -> Re
     let canonical = path
         .canonicalize()
         .map_err(|e| format!("{}: {e}", path.display()))?;
+    in_utf8(&canonical)?;
     insert_root(conn, &canonical, library, None)
+}
+
+/// Refuse a directory whose path is not UTF-8. The store holds a path as
+/// text, so such a one would be kept under a lossy spelling that opens
+/// nothing, and that another directory's path could share.
+fn in_utf8(canonical: &Path) -> Result<(), String> {
+    match canonical.to_str() {
+        Some(_) => Ok(()),
+        None => Err(format!(
+            "{}: the path is not UTF-8, which a library directory's must be",
+            canonical.display()
+        )),
+    }
 }
 
 /// [`add_root_in`] for a path already canonical, so crate-only: the directory,
@@ -674,6 +689,7 @@ fn readable_dir(path: &Path) -> Result<PathBuf, AddRootError> {
     std::fs::read_dir(&canonical).map_err(|e| {
         AddRootError::Unusable(format!("{}: cannot be read: {e}", canonical.display()))
     })?;
+    in_utf8(&canonical).map_err(AddRootError::Unusable)?;
     Ok(canonical)
 }
 
@@ -2663,15 +2679,14 @@ pub struct ScanReport {
     pub updated: usize,
     pub gone: usize,
     pub refused: Option<String>,
-    /// Directories beneath the root that could not be listed, one message per
-    /// directory — `std::fs::read_dir`'s own refusal, naming the path.
+    /// Paths beneath the root that would not list, `stat` or read, whose held
+    /// rows stand; and names not UTF-8, whose rows are forgotten.
     ///
     /// **This module's principle — one unreadable file must not leave a library
     /// unscanned — applies to a directory too.** A `lost+found` directory under
     /// a freshly mounted share is `0700`, owned by root, so a non-root scan can
-    /// never list it. Such a directory is skipped, counted and named here — see
-    /// [`measure_dir`] — so `Err` from [`scan_root`] is reserved for the root's
-    /// own directory refusing to list, which has nothing above it to skip to.
+    /// never list it: it is skipped and named here ([`measure_dir`]), and `Err`
+    /// from [`scan_root`] is for the root's own directory refusing to list.
     pub unreadable_dirs: Vec<String>,
     /// Directories a pattern in `root.exclude_globs` named, which this walk
     /// therefore never descended into — no `read_dir`, no `stat`, no
@@ -3584,8 +3599,8 @@ fn scan_root_inner(
         .filter(|other| crate::reach::nested_in(&other.path, &root.path).is_some())
         .map(|other| other.path.clone())
         .collect();
-    let (measured, walk) = measure(&root.path, 0, &excluder, &nested, watch)?;
-    let seen = flatten(&measured);
+    let (measured, mut walk) = measure(&root.path, 0, &excluder, &nested, watch)?;
+    let mut seen = flatten(&measured);
     // Every filesystem operation an entry might need — `sniff`, `member_pages`
     // — happens below, before `BEGIN`. `held_for` is one query rather than one
     // per entry, and both it and the resolving below run outside any
@@ -3614,10 +3629,14 @@ fn scan_root_inner(
             .filter(|(rel_path, entry)| {
                 !under_any(rel_path, &walk.skipped)
                     && !under_any(rel_path, &walk.aliases)
+                    && !under_any(rel_path, &walk.unnamed)
+                    // Rows at or under a path that would not read stand
+                    // whatever this scan applies, so it cannot drop them.
+                    && !under_any(rel_path, &walk.unread)
                     && outer_holder(around.as_ref(), &excluder, rel_path, entry.is_dir).is_none()
             })
             .count()
-            + takeable(conn, root, &all, &excluder)?;
+            + takeable(conn, root, &all, &excluder, &walk.unread)?;
         if held > 1 {
             // A fourth cause, alongside the three below: this root's own
             // `exclude_globs` can cover everything beneath it just as
@@ -3707,19 +3726,33 @@ fn scan_root_inner(
     let of = Some(to_read.len() as u64);
     watch.at(Step::Resolving, 0, of);
     let mut resolved: HashMap<String, Resolved> = HashMap::with_capacity(to_read.len());
+    let mut unread: HashSet<String> = HashSet::new();
     for (read, entry) in (1..).zip(to_read) {
         // Before `BEGIN`, so a cancel here leaves the store as it was.
         if watch.cancelled() {
             return Ok(Some(Outcome::Cancelled(Step::Resolving)));
         }
-        let (facts, uncounted) = resolve(root, entry);
-        if let Some(line) = uncounted {
-            // Not `eprintln!`, which panics when nothing reads stderr.
-            let _ = writeln!(std::io::stderr(), "{line}");
+        match resolve(root, entry) {
+            Ok((facts, uncounted)) => {
+                if let Some(line) = uncounted {
+                    // Not `eprintln!`, which panics when nothing reads stderr.
+                    let _ = writeln!(std::io::stderr(), "{line}");
+                }
+                resolved.insert(entry.rel_path.clone(), facts);
+            }
+            Err(why) => {
+                let _ = writeln!(std::io::stderr(), "{}", later_line(&why));
+                walk.unreadable.push(why);
+                unread.insert(entry.rel_path.clone());
+            }
         }
-        resolved.insert(entry.rel_path.clone(), facts);
         watch.at(Step::Resolving, read, of);
     }
+    // Recorded as files of no format at this size and mtime, these would read
+    // as unchanged to every later scan and never be opened again. Left out as
+    // unread paths are, a row one has stands and the next scan reads the file.
+    seen.retain(|entry| !unread.contains(&entry.rel_path));
+    walk.unread.extend(unread);
 
     let tx = conn
         .unchecked_transaction()
@@ -3770,22 +3803,18 @@ fn scan_root_inner(
         )?;
     }
     let mut carried = Carried::new();
-    let (gone, forgotten_by_exclusion) = forget_unseen(
-        &tx,
-        root,
-        &seen,
-        &held,
-        &excluder,
-        &walk.skipped,
-        &mut carried,
-    )?;
+    // What the walk did not look under: a nested directory, left to its own
+    // scan, and a path that would not read.
+    let unwalked = [walk.skipped.as_slice(), walk.unread.as_slice()].concat();
+    let (gone, forgotten_by_exclusion) =
+        forget_unseen(&tx, root, &seen, &held, &excluder, &unwalked, &mut carried)?;
     report.gone = gone;
     report.forgotten_by_exclusion = forgotten_by_exclusion;
     let recorded: HashMap<&str, &Seen> = seen
         .iter()
         .map(|entry| (entry.rel_path.as_str(), entry))
         .collect();
-    let taken = take_over(&tx, root, &recorded, &excluder, &mut carried)?;
+    let taken = take_over(&tx, root, &recorded, &excluder, &walk.unread, &mut carried)?;
     report.taken_over = taken.recorded;
     report.gone += taken.gone;
     report.forgotten_by_exclusion += taken.excluded;
@@ -3888,6 +3917,25 @@ fn due(held: Option<Held>, seen: &Seen) -> Due {
     }
 }
 
+/// What [`record`] writes for an entry that has not changed.
+const TOUCH: &str = "UPDATE scan_entry
+    SET last_seen = datetime('now'),
+        pages = CASE WHEN ?4 AND sha256 IS NOT NULL THEN pages
+                     ELSE COALESCE(?3, pages) END
+  WHERE root_id = ?1 AND rel_path = ?2";
+
+/// Run a statement the scan's write transaction runs once for every entry.
+///
+/// Through the statement cache, so it is compiled once, inside a transaction
+/// that holds the store's write lock until the last entry is written.
+fn each_entry(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> rusqlite::Result<usize> {
+    conn.prepare_cached(sql)?.execute(params)
+}
+
 /// Write one entry, using facts `scan_root` already resolved rather than
 /// opening anything itself — see [`Resolved`] for why that split exists.
 ///
@@ -3947,12 +3995,9 @@ fn record(
             //
             // It costs nothing: the walk summed it, so no container is opened. `COALESCE`
             // leaves a file's count alone, `CASE` a digested folder's ([`Seen::listed_whole`]).
-            conn.execute(
-                "UPDATE scan_entry
-                    SET last_seen = datetime('now'),
-                        pages = CASE WHEN ?4 AND sha256 IS NOT NULL THEN pages
-                                     ELSE COALESCE(?3, pages) END
-                  WHERE root_id = ?1 AND rel_path = ?2",
+            each_entry(
+                conn,
+                TOUCH,
                 rusqlite::params![root.id, seen.rel_path, dir_pages(seen), !seen.listed_whole],
             )
             .map_err(|e| format!("touching {}: {e}", seen.rel_path))?;
@@ -3963,7 +4008,8 @@ fn record(
             // a changed file's does below, so a paused directory's derive
             // keeps the count its works were written from.
             let holds = "pages IS NOT ?4 AND held_sha256 IS NULL AND sha256 IS NOT NULL";
-            conn.execute(
+            each_entry(
+                conn,
                 &format!(
                     "UPDATE scan_entry
                         SET format = ?3, pages = ?4, title = ?5, counted_by = ?6, layout = ?7,
@@ -4001,7 +4047,8 @@ fn record(
             // first is held: a digest taken since and never written is not the
             // works', and no digest means no reading to hold. Each right-hand
             // side reads the row as it was before this statement.
-            conn.execute(
+            each_entry(
+                conn,
                 "UPDATE scan_entry
                     SET kind = ?3, format = ?4, size = ?5, mtime = ?6, pages = ?7,
                         title = ?8, counted_by = ?9, layout = ?10, cover_entry = ?11,
@@ -4041,7 +4088,8 @@ fn record(
         }
         (Due::Read, Some(resolved)) => {
             report.added += 1;
-            conn.execute(
+            each_entry(
+                conn,
                 "INSERT INTO scan_entry
                      (root_id, rel_path, kind, format, size, mtime, pages, title, counted_by,
                       layout, cover_entry, author, block_starts)
@@ -4079,7 +4127,8 @@ fn record(
         Kind::File => report.files += 1,
     }
     if let (Kind::Dir, Some(count)) = (seen.kind, seen.entry_count) {
-        conn.execute(
+        each_entry(
+            conn,
             "INSERT INTO dir_state (root_id, rel_path, mtime, entry_count, last_walked)
              VALUES (?1, ?2, ?3, ?4, datetime('now'))
              ON CONFLICT(root_id, rel_path) DO UPDATE SET
@@ -4102,23 +4151,24 @@ fn record(
 /// the walk, on every file, on every scan, would be the expensive thing this
 /// module says it avoids.
 ///
-/// A file whose bytes cannot be read is `None` rather than an error, for the
-/// same reason the scan logs a refusal from [`pages_of`] and goes on: one
-/// unreadable file must not leave a whole library unscanned.
-fn format_of(root: &Root, seen: &Seen) -> Option<&'static str> {
+/// A file whose bytes the system will not give is an `Err` naming it, which
+/// says nothing of its format: `scan_root_inner` leaves the entry for the
+/// next scan, and goes on, as it does past a refusal from [`pages_of`].
+fn format_of(root: &Root, seen: &Seen) -> Result<Option<&'static str>, String> {
     match seen.kind {
-        Kind::Dir => taiyaku_read::Format::Dir.token(),
-        Kind::File => taiyaku_read::sniff(&root.path.join(&seen.rel_path))
-            .ok()
-            .and_then(taiyaku_read::Format::token),
+        Kind::Dir => Ok(taiyaku_read::Format::Dir.token()),
+        Kind::File => {
+            taiyaku_read::sniff(&root.path.join(&seen.rel_path)).map(taiyaku_read::Format::token)
+        }
     }
 }
 
 /// What the bytes of an entry [`due`] reads or counts again say, and the
 /// line the scan writes to stderr where its count or its page sizes failed.
-fn resolve(root: &Root, seen: &Seen) -> (Resolved, Option<String>) {
-    let format = format_of(root, seen);
-    facts_of(format, pages_of(root, seen, format))
+/// `Err` as [`format_of`] gives it.
+fn resolve(root: &Root, seen: &Seen) -> Result<(Resolved, Option<String>), String> {
+    let format = format_of(root, seen)?;
+    Ok(facts_of(format, pages_of(root, seen, format)))
 }
 
 /// The facts `count` gives the row of an entry in `format`, and the line the
@@ -4434,7 +4484,7 @@ fn forget_unseen(
     seen: &[Seen],
     held: &HashMap<String, Held>,
     excluder: &Excluder,
-    skipped: &[String],
+    unwalked: &[String],
     carried: &mut Carried,
 ) -> Result<(usize, usize), String> {
     let kept: HashSet<&str> = seen.iter().map(|entry| entry.rel_path.as_str()).collect();
@@ -4443,11 +4493,13 @@ fn forget_unseen(
     let stale: Vec<(&str, Held)> = held
         .iter()
         .filter(|(rel_path, _)| !kept.contains(rel_path.as_str()))
-        // The walk did not look under a nested directory in `skipped`, so it
+        // The walk did not look under a nested directory it skipped, so it
         // cannot say a file there is gone: that directory's scan takes the row
         // over ([`take_over`]). A row recorded through a symlink to one is
-        // forgotten, since no hand-over takes it.
-        .filter(|(rel_path, _)| !under_any(rel_path, skipped))
+        // forgotten, since no hand-over takes it. Nor did it look under a path
+        // that would not read ([`Walk::unread`]): the row stands until a walk
+        // reads the path and finds the file there or gone.
+        .filter(|(rel_path, _)| !under_any(rel_path, unwalked))
         .map(|(rel_path, held)| (rel_path.as_str(), *held))
         .collect();
     let all = roots(conn)?;
@@ -4472,12 +4524,14 @@ fn forget_unseen(
             copy_entry(conn, root.id, rel_path, to, &to_rel).map_err(|e| failed(rel_path, e))?;
             went_to.insert(root.path.join(rel_path).to_string_lossy().into_owned(), to);
         }
-        conn.execute(
+        each_entry(
+            conn,
             "DELETE FROM scan_entry WHERE root_id = ?1 AND rel_path = ?2",
             rusqlite::params![root.id, rel_path],
         )
         .map_err(|e| format!("forgetting {rel_path}: {e}"))?;
-        conn.execute(
+        each_entry(
+            conn,
             "DELETE FROM dir_state WHERE root_id = ?1 AND rel_path = ?2",
             rusqlite::params![root.id, rel_path],
         )
@@ -4568,12 +4622,14 @@ fn relative_to<'a>(rel_path: &'a str, rel: &str) -> &'a str {
 
 /// How many `scan_entry` rows [`take_over`] would drop from the directories
 /// around `root`, for §8.1's count: all it reads but those [`outer_holder`]
-/// gives a directory, which keeps or receives them.
+/// gives a directory, which keeps or receives them, and those at or under a
+/// path in `unread`, which it leaves where they are.
 fn takeable(
     conn: &Connection,
     root: &Root,
     all: &[Root],
     excluder: &Excluder,
+    unread: &[String],
 ) -> Result<usize, String> {
     let mut rows = 0;
     let enclosing = Enclosing::of(all, root);
@@ -4589,13 +4645,14 @@ fn takeable(
             .iter()
             .filter(|(rel_path, kind)| {
                 let own = relative_to(rel_path, &rel);
-                outer_holder(
-                    enclosing.as_ref(),
-                    excluder,
-                    own,
-                    kind == Kind::Dir.as_str(),
-                )
-                .is_none()
+                !under_any(own, unread)
+                    && outer_holder(
+                        enclosing.as_ref(),
+                        excluder,
+                        own,
+                        kind == Kind::Dir.as_str(),
+                    )
+                    .is_none()
             })
             .count();
     }
@@ -4628,6 +4685,7 @@ fn take_over(
     root: &Root,
     recorded: &HashMap<&str, &Seen>,
     excluder: &Excluder,
+    unread: &[String],
     carried: &mut Carried,
 ) -> Result<Taken, String> {
     // Read inside the transaction: the directories as they stand at commit.
@@ -4666,6 +4724,12 @@ fn take_over(
         for (rel_path, kind) in &held {
             let own = relative_to(rel_path, &rel);
             let is_dir = kind == Kind::Dir.as_str();
+            // This walk met the path and could not read it, so it cannot say
+            // the file is gone: the row stays until a walk that reads the path
+            // takes it.
+            if under_any(own, unread) {
+                continue;
+            }
             if let Some(entry) = recorded.get(own) {
                 taken.recorded += 1;
                 carry_reading(conn, outer.id, rel_path, root.id, entry)
@@ -4766,8 +4830,9 @@ struct Measured {
 /// These failures are not treated alike — see [`measure_dir`]'s own doc comment
 /// for which is which and why.
 enum MeasureError {
-    /// `read_dir` or `metadata` refused this directory. Caught by the caller
-    /// for any directory below the root and turned into one more line in
+    /// `read_dir` or `metadata` refused this directory, or its listing failed
+    /// part of the way through. Caught by the caller for any directory below
+    /// the root and turned into one more line in
     /// [`ScanReport::unreadable_dirs`]; propagated as a hard `Err` only when
     /// it is the root's own directory that refused, since there is nothing
     /// above the root to skip to and continue the walk from.
@@ -4816,6 +4881,15 @@ struct Walk {
     /// Active ancestor directories on the current path down, for symlink
     /// cycle detection.
     ancestors: Vec<(DirId, PathBuf)>,
+    /// Paths the walk met and could not read, relative to the root, each with
+    /// its message in `unreadable`. The walk cannot say what is at one or
+    /// beneath it, so the rows there stand until a walk reads it
+    /// (`forget_unseen`, `take_over`), and §8.1 does not count them.
+    unread: Vec<String>,
+    /// The lossy spellings of names that are not UTF-8, relative to the root.
+    /// A row under one opens nothing and is forgotten; §8.1 does not count it,
+    /// since the walk met the name.
+    unnamed: Vec<String>,
 }
 
 impl Walk {
@@ -4913,32 +4987,39 @@ fn measure_dir(
         )));
     }
     let entries = std::fs::read_dir(path)
+        .and_then(whole_listing)
         .map_err(|e| MeasureError::Unreadable(format!("{}: {e}", path.display())))?;
 
     let mut here = 0u32;
     let mut entry_count = 0i64;
     let mut dir_entries = Vec::new();
     let mut file_entries = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
         let child_path = entry.path();
-        let name = child_path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
+        let file_name = child_path.file_name().unwrap_or_default();
+        let name = file_name.to_string_lossy().to_string();
         if name.starts_with('.') {
             continue;
         }
+        let named = file_name.to_str().is_some();
         let child_rel = join_rel(&rel_path, &name);
-        let is_dir = match std::fs::metadata(&child_path) {
-            Ok(child_meta) => child_meta.is_dir(),
-            Err(e) if is_symlink_loop(&e) => {
-                return Err(MeasureError::Cycle(format!(
-                    "{}: symlink cycle",
-                    child_path.display()
-                )));
-            }
-            Err(_) => false,
+        // The listing's own answer, which costs no call on a file system that
+        // gives one: a `stat` here would be one more for every file the walk
+        // goes on to record, and the only one for every page image it merely
+        // counts. A link is followed, since what it names decides.
+        let listed = entry.file_type().ok();
+        let is_dir = match listed {
+            Some(kind) if !kind.is_symlink() => kind.is_dir(),
+            _ => match std::fs::metadata(&child_path) {
+                Ok(child_meta) => child_meta.is_dir(),
+                Err(e) if is_symlink_loop(&e) => {
+                    return Err(MeasureError::Cycle(format!(
+                        "{}: symlink cycle",
+                        child_path.display()
+                    )));
+                }
+                Err(_) => false,
+            },
         };
         // **Before `entry_count`, and before the page/file split.**
         // `dir_state.entry_count` exists to say whether a directory changed;
@@ -4968,8 +5049,7 @@ fn measure_dir(
         // exclusion, so a directory this one's patterns exclude is reported
         // as excluded, as reach treats it.
         if is_dir && !nested.is_empty() {
-            let is_link = entry.file_type().is_ok_and(|kind| kind.is_symlink());
-            if is_link {
+            if listed.is_some_and(|kind| kind.is_symlink()) {
                 if child_path
                     .canonicalize()
                     .is_ok_and(|target| nested.contains(&target))
@@ -4982,9 +5062,25 @@ fn measure_dir(
                 continue;
             }
         }
+        // A row's path is text, and a name that is not UTF-8 has only a lossy
+        // spelling, which opens nothing and which two names can share: the
+        // store then refuses the second, and the scan with it. So the entry
+        // is named and given no row, nor anything beneath it, but for the one
+        // `stand_ins` gives a directory of pages. A page image has no row to
+        // give, and stays in its directory's total.
+        if !named && (is_dir || !taiyaku_read::is_page_name(&name)) {
+            walk.unreadable.push(format!(
+                "{}: the name is not UTF-8, so nothing at or under it is in the library",
+                child_path.display()
+            ));
+            walk.unnamed.push(child_rel.clone());
+            if !is_dir {
+                continue;
+            }
+        }
         entry_count += 1;
         if is_dir {
-            dir_entries.push((child_rel, child_path));
+            dir_entries.push((child_rel, child_path, named));
         } else if taiyaku_read::is_page_name(&name) {
             here += 1;
             walk.found_file(watch);
@@ -4999,10 +5095,16 @@ fn measure_dir(
     let mut pages = here;
     let mut listed_whole = true;
     let mut children = Vec::new();
-    for (child_rel, child_path) in dir_entries {
+    // One row for each lossy spelling of a directory of pages. The derive
+    // reads a directory with pages and nothing beneath it that has any as one
+    // book, so with no row here a series whose volumes' names are not UTF-8
+    // would be one book of all their pages. The row's path opens nothing, so
+    // the derive makes no work of it.
+    let mut stand_ins: Vec<Measured> = Vec::new();
+    for (child_rel, child_path, named) in dir_entries {
         match measure_dir(
             &child_path,
-            child_rel,
+            child_rel.clone(),
             depth + 1,
             excluder,
             nested,
@@ -5014,7 +5116,16 @@ fn measure_dir(
                     pages += child_pages;
                 }
                 listed_whole &= child.listed_whole;
-                children.push(child);
+                // Walked for its pages, which the reader lists and the total
+                // above must agree with; the paths beneath it are lossy too.
+                if named {
+                    children.push(child);
+                } else if child.pages.is_some_and(|pages| pages > 0) {
+                    stand_ins.push(Measured {
+                        children: Vec::new(),
+                        ..child
+                    });
+                }
             }
             // Skipped, not propagated: this directory cannot speak for
             // whatever is unreadable beneath it, but it can still speak for
@@ -5022,6 +5133,7 @@ fn measure_dir(
             Err(MeasureError::Unreadable(message)) => {
                 listed_whole = false;
                 walk.unreadable.push(message);
+                walk.unread.push(child_rel);
             }
             // Cycle and depth failures belong to the walk as a whole rather
             // than this one directory — caught here they would be silently
@@ -5031,9 +5143,32 @@ fn measure_dir(
     }
     walk.ancestors.pop();
     for (child_rel, child_path) in file_entries {
-        if let Some(file) = measure_file(&child_path, child_rel) {
-            children.push(file);
-            walk.found_file(watch);
+        match std::fs::metadata(&child_path) {
+            Ok(child_meta) => {
+                if let Some(file) = measure_file(&child_meta, child_rel) {
+                    children.push(file);
+                    walk.found_file(watch);
+                }
+            }
+            Err(e) if is_absent(&e) => {}
+            // Not known to be gone, and not known to be a file: a directory
+            // `stat` refuses arrives here too, with rows beneath it. Named
+            // beside the directories that would not list, and left out of
+            // this directory's total as one of those is.
+            Err(e) => {
+                listed_whole = false;
+                walk.unreadable
+                    .push(format!("{}: {e}", child_path.display()));
+                walk.unread.push(child_rel);
+            }
+        }
+    }
+    for stand_in in stand_ins {
+        if children
+            .iter()
+            .all(|kept| kept.rel_path != stand_in.rel_path)
+        {
+            children.push(stand_in);
         }
     }
 
@@ -5049,8 +5184,26 @@ fn measure_dir(
     })
 }
 
-/// One file's facts, or `None` if it is not a regular file, or cannot be
-/// stat'ed at all.
+/// Every entry of one directory's listing, or the first error the listing
+/// gave: `readdir` can fail after it has answered, on a network share that
+/// drops out, say. Read as a whole listing, a part of one would have every row
+/// it stopped short of forgotten as gone.
+fn whole_listing<T>(entries: impl Iterator<Item = std::io::Result<T>>) -> std::io::Result<Vec<T>> {
+    entries.collect()
+}
+
+/// Whether `stat` failed because nothing is at the path: a dangling symlink,
+/// a file removed between `read_dir` and the call, or a link through a name
+/// that is not a directory. Any other failure (`EACCES`, `EIO`, `ESTALE`)
+/// says the machine could not look, which is not that the entry is gone.
+fn is_absent(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
+}
+
+/// One file's facts from its `stat`, or `None` if it is not a regular file.
 ///
 /// **A path that cannot be stat'ed is skipped, not an error.** A dangling
 /// symlink, or a file removed between `read_dir` and this call, would
@@ -5068,9 +5221,8 @@ fn measure_dir(
 /// **A file with no read permission is not handled here.** `stat` needs only
 /// execute permission on the containing directory, so it succeeds where a
 /// later `File::open` would not; that refusal surfaces downstream, in
-/// [`format_of`]'s `.ok()`.
-fn measure_file(path: &Path, rel_path: String) -> Option<Measured> {
-    let meta = std::fs::metadata(path).ok()?;
+/// [`format_of`]'s `Err`.
+fn measure_file(meta: &std::fs::Metadata, rel_path: String) -> Option<Measured> {
     // **Regular files and directories only.** `stat` succeeds on a FIFO, a
     // socket and a device node, so the walk would record them — and then
     // `sniff` would `File::open` a FIFO and block until a writer appears.
@@ -5082,7 +5234,7 @@ fn measure_file(path: &Path, rel_path: String) -> Option<Measured> {
         rel_path,
         kind: Kind::File,
         size: meta.len(),
-        mtime: mtime_secs(&meta),
+        mtime: mtime_secs(meta),
         pages: None,
         entry_count: None,
         listed_whole: true,

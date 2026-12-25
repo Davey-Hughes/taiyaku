@@ -671,7 +671,7 @@ describe('ScanReport', () => {
     )
 
     expect(labels).toEqual({
-      unreadable_dirs: 'Directories it could not read',
+      unreadable_dirs: 'Paths it could not read',
       excluded_dirs: 'Directories excluded',
       dirs: 'Directories walked',
       root: 'Directory',

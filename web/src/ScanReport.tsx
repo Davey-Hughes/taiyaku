@@ -294,7 +294,7 @@ function WalkSection({ walk, level }: { walk: Walk; level: ReportLevel }) {
       <dl>
         <Paths
           field="unreadable_dirs"
-          label="Directories it could not read"
+          label="Paths it could not read"
           paths={walk.unreadable_dirs}
         />
         <Paths

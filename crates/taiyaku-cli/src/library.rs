@@ -837,7 +837,7 @@ fn scan_summary(report: &taiyaku_library::scan::ScanReport) -> String {
     if !report.unreadable_dirs.is_empty() {
         let _ = write!(
             line,
-            "; {} unreadable directories: {}",
+            "; {} paths it could not read: {}",
             report.unreadable_dirs.len(),
             report.unreadable_dirs.join(", ")
         );
