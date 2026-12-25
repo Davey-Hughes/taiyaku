@@ -46959,3 +46959,50 @@ cover gliding.
   cover mid-glide, and Back" and the chip filter "alone, pressed while the
   covers glide"), so a frame late enough there would still end the glide
   first. The file runs in Chromium alone.
+
+## The labeller's page field, its saves, and the slot tables (2026-12-24)
+
+- **What a step looks like.** The page field goes to a typed number on Enter or
+  when it loses focus, and to a step at once, told apart by the `input` event's
+  `inputType`. In Playwright's Chromium and WebKit an arrow key or a spinner
+  click sends a plain `Event` with no `inputType`; its Firefox sends an
+  `InputEvent` naming `insertReplacementText`. A typed digit, a full-width one
+  among them, names `insertText` or `insertCompositionText` in all three, and
+  the field holds the plain digit. `Labeller.page.engines.browser.test.tsx` runs
+  the cases in each engine.
+- **A press takes the focus after `pointerdown`.** So a drag begun with a number
+  still in the field went on over the page that number names, and its box was
+  filed there. The page change now drops the press.
+- **A number outside the edition goes to its nearest page.** Past the end that is
+  the last page, recorded as any page chosen is. Below the first it is the
+  cover, which is not recorded, since nobody asked for it and its empty key
+  would call it examined. Escape gives up a number half typed. While a work is
+  opening the field goes nowhere, since the page count is still the last work's.
+- **A validator belongs to one reading of the document.** Kept by work alone, it
+  would let a save made from an older reading go out under a newer one's ETag
+  and overwrite a change made elsewhere in between. The labeller does not get
+  there by itself: it sends what is waiting as a work is left, and reads that
+  work again only after the answer. `truthReading` keeps the readings apart
+  whatever its caller does, and `truthWrite.test.ts` holds it to that.
+- **Picking a work sends what the last one left waiting.** Every work shares one
+  debounce, which keeps its latest call only, and a page already labelled saves
+  itself on arrival: opened inside the 700 ms, it took the place of the edit
+  just made in the work before. A work whose own save is unanswered is read only
+  after the answer, refused or not, since read earlier it comes back without the
+  edit and under the validator that save retires. The wait has no limit, so the
+  labeller says that it is waiting. No other work waits, nothing
+  can be drawn until the reading arrives, and a refusal stays on screen, with
+  its work's name, until another work is picked or a later save from the same
+  reading lands. Each reading has its own, so a second work's refusal is shown
+  beside the first's and not in its place. A failed save is not tried again once
+  its work is left (O1007).
+- **A blur is not always a departure.** A window that loses the focus blurs the
+  field and leaves it `document.activeElement`; a number half typed then stays
+  in the field. `Tab` onto a box drops it and gives the keys to the box.
+- **What a slot table costs.** With the compiled wasm package in Node on the
+  desktop, reading one edition's table slot by slot took 1.1 ms at 210 slots,
+  20 ms at 840 and 207 ms at 2,100 (medians of 25, on a busy machine): each call
+  derives the table again. `wasmResolver` reads it once per edition.
+  `resolver.browser.test.tsx` compares its answers with the compiled binding's.
+- **Not measured:** a real input method, beyond Chromium's DevTools composition;
+  Safari itself; and the time a swap takes in the reader on a phone.

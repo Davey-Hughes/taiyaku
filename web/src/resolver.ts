@@ -132,6 +132,29 @@ export interface Resolver {
 export const ensureWasmInit = once(init)
 
 /**
+ * One edition's slots as the binding lists them, read once per resolver.
+ *
+ * The binding derives an edition's whole slot table again for every
+ * `slotCount`, `slotAt` and `indexOf` it answers (`Edition::slots` in
+ * `taiyaku-core`), so reading the table slot by slot costs its square, and
+ * the reader reads it again each time the edition on show changes. A
+ * resolver's sidecar never changes: a correction or a re-read builds another
+ * resolver. So each table is read once and those three answer from it.
+ */
+interface SlotTable {
+  count: number
+  /** By slot index. A hole is an index the binding gave no slot for. */
+  slots: (Position | undefined)[]
+  /** `slotKey` of a slot to the first index holding it. */
+  indices: Map<string, number>
+}
+
+/** A page and half as one map key: `indexOf` matches on both, exactly. */
+function slotKey(page: number, half: Position['half']): string {
+  return `${page}${half ?? ''}`
+}
+
+/**
  * Parse a sidecar into a `Resolver`. Safe to call concurrently — see
  * `ensureWasmInit` above — but each call still parses its own `WasmSidecar`
  * from the module instance that memo settles on; only the module
@@ -154,20 +177,55 @@ export const ensureWasmInit = once(init)
 export async function wasmResolver(json: string): Promise<Resolver> {
   await ensureWasmInit()
   const sc = WasmSidecar.fromJson(json)
+  const tables = new Map<string, SlotTable>()
+  /**
+   * `edition`'s slot table, read through the binding the first time it is
+   * asked for; `undefined` for an edition the sidecar does not define.
+   */
+  const table = (edition: string): SlotTable | undefined => {
+    const held = tables.get(edition)
+    if (held) return held
+    const count = sc.slotCount(edition)
+    if (count === undefined) return undefined
+    const slots: (Position | undefined)[] = []
+    const indices = new Map<string, number>()
+    for (let index = 0; index < count; index += 1) {
+      const p = sc.slotAt(edition, index)
+      if (p === undefined) {
+        slots.push(undefined)
+        continue
+      }
+      const at: Position = { page: p.page, half: p.half as Position['half'] }
+      p.free()
+      slots.push(at)
+      // The first slot with a page and half answers for it, as the binding's
+      // own scan does.
+      const key = slotKey(at.page, at.half)
+      if (!indices.has(key)) indices.set(key, index)
+    }
+    const built = { count, slots, indices }
+    tables.set(edition, built)
+    return built
+  }
   return {
     editions: () => [...sc.editions()],
-    slotCount: (edition) => sc.slotCount(edition),
+    slotCount: (edition) => table(edition)?.count,
     slotAt: (edition, index) => {
-      const p = sc.slotAt(edition, index)
-      if (p === undefined) return undefined
-      const position: Position = {
-        page: p.page,
-        half: p.half as 'L' | 'R' | undefined,
-      }
-      p.free()
-      return position
+      // `>>> 0` is the conversion the binding's `u32` parameter makes. A copy,
+      // as each call answered before: a caller may keep or change its own.
+      const at = table(edition)?.slots[index >>> 0]
+      return at && { page: at.page, half: at.half }
     },
-    indexOf: (edition, at) => sc.indexOf(edition, at.page, at.half),
+    indexOf: (edition, at) => {
+      // A half that is none of the three the binding accepts is the binding's
+      // to refuse: it throws, and that must not become an `undefined` here.
+      if (at.half != null && at.half !== 'L' && at.half !== 'R') {
+        return sc.indexOf(edition, at.page, at.half)
+      }
+      return table(edition)?.indices.get(
+        slotKey(at.page >>> 0, at.half ?? undefined),
+      )
+    },
     resolve: (from, to, at) => {
       const r = sc.resolveSlot(from, to, at.page, at.half)
       if (r === undefined) return undefined
@@ -202,6 +260,11 @@ export async function wasmResolver(json: string): Promise<Resolver> {
     },
     memberPath: (edition, index) => sc.memberPath(edition, index),
     credits: (edition) => Array.from(sc.credits(edition)),
-    dispose: () => sc.free(),
+    // The tables go with the handle, so a call after this reaches the freed
+    // binding and fails as it would have, not answering from a copy.
+    dispose: () => {
+      tables.clear()
+      sc.free()
+    },
   }
 }

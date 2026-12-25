@@ -136,6 +136,49 @@ const fakeAt = (sha256: string, nth: number, page: number, half?: string) => {
   return new Handle()
 }
 
+/**
+ * A fake `WasmSidecar` whose `slotCount`, `slotAt` and `indexOf` answer from
+ * one slot list per edition, as the binding's three do: `slotAt` hands out a
+ * handle to free, and `indexOf` is the binding's own scan, refusing a half
+ * that is neither `L` nor `R`.
+ */
+function tabledSidecar(
+  editions: Record<string, [page: number, half?: 'L' | 'R'][]>,
+) {
+  const handles: ReturnType<typeof fakePosition>[] = []
+  const sc = fakeSidecar({
+    slotCount: vi.fn((edition: string) => editions[edition]?.length),
+    slotAt: vi.fn((edition: string, index: number) => {
+      const slot = editions[edition]?.[index]
+      if (slot === undefined) return undefined
+      const handle = fakePosition(slot[0], slot[1])
+      handles.push(handle)
+      return handle
+    }),
+    indexOf: vi.fn(scan),
+  })
+  /** The binding's `index_of`: the first slot equal in page and half. */
+  function scan(edition: string, page: number, half?: string) {
+    if (half != null && half !== 'L' && half !== 'R') {
+      throw new Error(`\`${half}\` is not a half; use \`L\`, \`R\`, or nothing`)
+    }
+    const found = editions[edition]?.findIndex(
+      (slot) => slot[0] === page && slot[1] === (half ?? undefined),
+    )
+    return found === undefined || found < 0 ? undefined : found
+  }
+  return { sc, handles, scan }
+}
+
+/** Two whole pages, a spread read right to left, and a last whole page. */
+const WITH_A_SPREAD: [page: number, half?: 'L' | 'R'][] = [
+  [0],
+  [1],
+  [2, 'R'],
+  [2, 'L'],
+  [3],
+]
+
 beforeEach(() => {
   hoisted.init.mockClear()
   hoisted.fromJson.mockReset()
@@ -247,45 +290,175 @@ describe('wasmResolver', () => {
     // handed back — a caller holding the `Position` must never be able to
     // reach into wasm memory through it.
     it('reads page and half into a plain Position and frees the handle', async () => {
-      const p = fakePosition(4, 'R')
-      hoisted.fromJson.mockReturnValue(
-        fakeSidecar({
-          slotAt: vi.fn((edition: string, index: number) =>
-            edition === 'en-mono' && index === 8 ? p : undefined,
-          ),
-        }),
-      )
+      const { sc, handles } = tabledSidecar({ 'en-mono': WITH_A_SPREAD })
+      hoisted.fromJson.mockReturnValue(sc)
       const resolver = await wasmResolver('{}')
-      const position = resolver.slotAt('en-mono', 8)
-      expect(position).toEqual({ page: 4, half: 'R' })
-      expect(p.free).toHaveBeenCalledTimes(1)
+      const position = resolver.slotAt('en-mono', 2)
+      expect(position).toEqual({ page: 2, half: 'R' })
+      expect(handles.length).toBeGreaterThan(0)
+      for (const handle of handles) {
+        expect(handle.free).toHaveBeenCalledTimes(1)
+      }
     })
 
     it('carries an undefined half through for a whole page, not a spread half', async () => {
-      const p = fakePosition(4, undefined)
-      hoisted.fromJson.mockReturnValue(fakeSidecar({ slotAt: vi.fn(() => p) }))
+      const { sc } = tabledSidecar({ 'en-mono': WITH_A_SPREAD })
+      hoisted.fromJson.mockReturnValue(sc)
       const resolver = await wasmResolver('{}')
-      expect(resolver.slotAt('en-mono', 8)).toEqual({
-        page: 4,
+      expect(resolver.slotAt('en-mono', 4)).toEqual({
+        page: 3,
+        half: undefined,
+      })
+    })
+
+    it('is undefined past the last slot and before the first', async () => {
+      const { sc } = tabledSidecar({ 'en-mono': WITH_A_SPREAD })
+      hoisted.fromJson.mockReturnValue(sc)
+      const resolver = await wasmResolver('{}')
+      expect(resolver.slotAt('en-mono', 5)).toBeUndefined()
+      expect(resolver.slotAt('en-mono', -1)).toBeUndefined()
+    })
+
+    it('answers a Position of the caller’s own on every call', async () => {
+      const { sc } = tabledSidecar({ 'en-mono': WITH_A_SPREAD })
+      hoisted.fromJson.mockReturnValue(sc)
+      const resolver = await wasmResolver('{}')
+      const first = resolver.slotAt('en-mono', 2)
+      // Changed by its holder, as nothing forbids: the next answer must not
+      // carry the change.
+      if (first) first.page = 99
+      expect(resolver.slotAt('en-mono', 2)).toEqual({ page: 2, half: 'R' })
+    })
+  })
+
+  // Every `slotCount`, `slotAt` and `indexOf` of the real binding derives the
+  // edition's whole slot table again, so what is pinned here is how many times
+  // the binding is asked at all.
+  describe('the slot table', () => {
+    const everySlot = (
+      resolver: Awaited<ReturnType<typeof wasmResolver>>,
+      edition: string,
+    ) =>
+      Array.from({ length: resolver.slotCount(edition) ?? 0 }, (_, index) =>
+        resolver.slotAt(edition, index),
+      )
+
+    it('reads each edition through the binding once, across a flip away and back', async () => {
+      const { sc } = tabledSidecar({
+        'ja-raw': WITH_A_SPREAD,
+        'en-mono': [[0], [1], [2]],
+      })
+      hoisted.fromJson.mockReturnValue(sc)
+      const resolver = await wasmResolver('{}')
+
+      const first = everySlot(resolver, 'ja-raw')
+      everySlot(resolver, 'en-mono')
+      const back = everySlot(resolver, 'ja-raw')
+
+      expect(back).toEqual(first)
+      expect(back).toEqual([
+        { page: 0, half: undefined },
+        { page: 1, half: undefined },
+        { page: 2, half: 'R' },
+        { page: 2, half: 'L' },
+        { page: 3, half: undefined },
+      ])
+      // One `slotAt` per slot of each edition and one `slotCount` per
+      // edition, however often the reader goes back to either.
+      expect(sc.slotAt).toHaveBeenCalledTimes(5 + 3)
+      expect(sc.slotCount).toHaveBeenCalledTimes(2)
+    })
+
+    it('answers indexOf from the table too, without asking the binding', async () => {
+      const { sc } = tabledSidecar({ 'ja-raw': WITH_A_SPREAD })
+      hoisted.fromJson.mockReturnValue(sc)
+      const resolver = await wasmResolver('{}')
+      everySlot(resolver, 'ja-raw')
+      expect(resolver.indexOf('ja-raw', { page: 2, half: 'L' })).toBe(3)
+      expect(resolver.indexOf('ja-raw', { page: 3 })).toBe(4)
+      expect(sc.indexOf).not.toHaveBeenCalled()
+      expect(sc.slotAt).toHaveBeenCalledTimes(5)
+    })
+
+    // The binding takes an index and a page as `u32`, and a number crossing
+    // into wasm as one is truncated toward zero, `NaN` to 0. The table is
+    // asked through the same conversion, so no number gets a different answer.
+    it('converts an index and a page as the binding’s u32 parameters do', async () => {
+      const { sc } = tabledSidecar({ 'ja-raw': WITH_A_SPREAD })
+      hoisted.fromJson.mockReturnValue(sc)
+      const resolver = await wasmResolver('{}')
+      expect(resolver.slotAt('ja-raw', 2.7)).toEqual({ page: 2, half: 'R' })
+      expect(resolver.slotAt('ja-raw', Number.NaN)).toEqual({
+        page: 0,
+        half: undefined,
+      })
+      expect(resolver.indexOf('ja-raw', { page: 2.7, half: 'L' })).toBe(3)
+    })
+
+    it('keeps a table per resolver, so a replaced resolver reads its own', async () => {
+      const before = tabledSidecar({ 'ja-raw': [[0], [1]] })
+      const after = tabledSidecar({ 'ja-raw': [[0], [1], [2]] })
+      hoisted.fromJson
+        .mockReturnValueOnce(before.sc)
+        .mockReturnValueOnce(after.sc)
+      const old = await wasmResolver('{"before":1}')
+      expect(old.slotCount('ja-raw')).toBe(2)
+      const corrected = await wasmResolver('{"after":1}')
+      expect(corrected.slotCount('ja-raw')).toBe(3)
+      expect(corrected.slotAt('ja-raw', 2)).toEqual({
+        page: 2,
         half: undefined,
       })
     })
   })
 
   describe('indexOf', () => {
-    it('unpacks a Position into edition/page/half for the sidecar call', async () => {
-      const indexOf = vi.fn(() => 12)
-      hoisted.fromJson.mockReturnValue(fakeSidecar({ indexOf }))
+    // Against the fake binding's own scan, for every slot and for positions
+    // no slot holds: the table must answer exactly as the scan does.
+    it('answers as the binding’s scan does, for every slot and for none', async () => {
+      const { sc, scan } = tabledSidecar({ 'ja-raw': WITH_A_SPREAD })
+      hoisted.fromJson.mockReturnValue(sc)
       const resolver = await wasmResolver('{}')
-      const result = resolver.indexOf('en-mono', { page: 4, half: 'L' })
-      expect(indexOf).toHaveBeenCalledExactlyOnceWith('en-mono', 4, 'L')
-      expect(result).toBe(12)
+      const asked: { page: number; half?: 'L' | 'R' }[] = []
+      for (let page = 0; page <= 4; page += 1) {
+        asked.push({ page }, { page, half: 'L' }, { page, half: 'R' })
+      }
+      for (const at of asked) {
+        expect(resolver.indexOf('ja-raw', at), JSON.stringify(at)).toBe(
+          scan('ja-raw', at.page, at.half),
+        )
+      }
+      expect(resolver.indexOf('ja-raw', { page: 2, half: 'R' })).toBe(2)
+      expect(resolver.indexOf('ja-raw', { page: 2, half: 'L' })).toBe(3)
+    })
+
+    // A spread page is two slots, each with a half. The page alone names
+    // neither, and a half on a whole page names nothing.
+    it('is undefined for a spread page asked for without a half, and a whole page with one', async () => {
+      const { sc } = tabledSidecar({ 'ja-raw': WITH_A_SPREAD })
+      hoisted.fromJson.mockReturnValue(sc)
+      const resolver = await wasmResolver('{}')
+      expect(resolver.indexOf('ja-raw', { page: 2 })).toBeUndefined()
+      expect(resolver.indexOf('ja-raw', { page: 1, half: 'L' })).toBeUndefined()
     })
 
     it('is undefined when the sidecar finds no such position', async () => {
       hoisted.fromJson.mockReturnValue(fakeSidecar())
       const resolver = await wasmResolver('{}')
       expect(resolver.indexOf('en-mono', { page: 0 })).toBeUndefined()
+    })
+
+    // `Resolver`'s own doc: a malformed half is a defect, not a gap, and the
+    // binding says so by throwing. The table has no entry for it either, and
+    // answering `undefined` from that would swallow the difference.
+    it('leaves a half that is neither L nor R to the binding, which throws', async () => {
+      const { sc } = tabledSidecar({ 'ja-raw': WITH_A_SPREAD })
+      hoisted.fromJson.mockReturnValue(sc)
+      const resolver = await wasmResolver('{}')
+      expect(() =>
+        resolver.indexOf('ja-raw', { page: 2, half: 'left' as 'L' }),
+      ).toThrow('`left` is not a half')
+      expect(sc.indexOf).toHaveBeenCalledExactlyOnceWith('ja-raw', 2, 'left')
     })
   })
 
@@ -437,6 +610,27 @@ describe('wasmResolver', () => {
       const resolver = await wasmResolver('{}')
       resolver.dispose?.()
       expect(sc.free).toHaveBeenCalledTimes(1)
+    })
+
+    // A freed binding throws when asked. A table outliving it would answer
+    // instead, and a caller still holding a disposed resolver would go on
+    // reading a sidecar that has been replaced.
+    it('drops the slot tables, so a later call reaches the binding again', async () => {
+      const { sc } = tabledSidecar({ 'ja-raw': WITH_A_SPREAD })
+      hoisted.fromJson.mockReturnValue(sc)
+      const resolver = await wasmResolver('{}')
+      resolver.slotCount('ja-raw')
+      resolver.dispose?.()
+      for (const method of [sc.slotCount, sc.slotAt, sc.indexOf]) {
+        method.mockImplementation(() => {
+          throw new Error('null pointer passed to rust')
+        })
+      }
+      expect(() => resolver.slotCount('ja-raw')).toThrow('null pointer')
+      expect(() => resolver.slotAt('ja-raw', 0)).toThrow('null pointer')
+      expect(() => resolver.indexOf('ja-raw', { page: 0 })).toThrow(
+        'null pointer',
+      )
     })
   })
 })

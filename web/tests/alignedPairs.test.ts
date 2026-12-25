@@ -281,6 +281,37 @@ describe('alignedBreaksCached', () => {
     expect(forC).not.toEqual(forB)
   })
 
+  // Comparing two editions is flipping between them, so the one flipped back
+  // to has been walked already and nothing about it has moved.
+  it('does not walk again on a flip back to an edition already walked', () => {
+    const { resolver, calls } = build()
+    const cache = emptyBreaksCache()
+    const forB = alignedBreaksCached(cache, resolver, 'hub', 'b', 'rtl')
+    const forC = alignedBreaksCached(cache, resolver, 'hub', 'c', 'rtl')
+    const after = calls()
+    expect(alignedBreaksCached(cache, resolver, 'hub', 'b', 'rtl')).toBe(forB)
+    expect(alignedBreaksCached(cache, resolver, 'hub', 'c', 'rtl')).toBe(forC)
+    expect(calls()).toBe(after)
+  })
+
+  it('walks again for the same edition read in the other direction', () => {
+    const { resolver, calls } = build()
+    const cache = emptyBreaksCache()
+    alignedBreaksCached(cache, resolver, 'hub', 'b', 'rtl')
+    const after = calls()
+    alignedBreaksCached(cache, resolver, 'hub', 'b', 'ltr')
+    expect(calls()).toBeGreaterThan(after)
+  })
+
+  it('walks again for the same edition under another hub', () => {
+    const { resolver, calls } = build()
+    const cache = emptyBreaksCache()
+    alignedBreaksCached(cache, resolver, 'hub', 'b', 'rtl')
+    const after = calls()
+    alignedBreaksCached(cache, resolver, 'c', 'b', 'rtl')
+    expect(calls()).toBeGreaterThan(after)
+  })
+
   // A correction or a re-read replaces the resolver while every name stays the
   // same. Keying on names alone would keep serving the old alignment's pairing.
   it('walks again when the resolver is replaced under unchanged names', () => {

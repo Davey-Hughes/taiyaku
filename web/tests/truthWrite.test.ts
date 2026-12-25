@@ -13,6 +13,7 @@ import {
   pointOnPage,
   regionsToBoxes,
   saveTruth,
+  truthReading,
   truthWriteGate,
   type TruthPorts,
   visitedPages,
@@ -194,6 +195,141 @@ describe('saveTruth / commitSave', () => {
     })
     expect(notices).toEqual(['writing truth: 412 stale'])
     expect(etags).toEqual([])
+  })
+})
+
+/**
+ * A `put` that records what it was sent and answers only when told to, with
+ * a validator that moves on with every write that lands, as the server's
+ * does: its ETag is a hash of the stored document.
+ */
+function heldPut(): {
+  ports: Pick<TruthPorts, 'put'>
+  puts: { work: string; etag: string }[]
+  /** Answer the oldest unanswered write: landed, or refused as stale. */
+  answer(how?: 'landed' | 'refused'): Promise<void>
+} {
+  const puts: { work: string; etag: string }[] = []
+  const waiting: ((how: 'landed' | 'refused') => void)[] = []
+  let landed = 1
+  return {
+    ports: {
+      put: (work, etag, doc) => {
+        puts.push({ work, etag })
+        return new Promise((resolve, reject) => {
+          waiting.push((how) => {
+            if (how === 'refused') {
+              reject(new Error('writing truth: 412 stale'))
+              return
+            }
+            landed += 1
+            resolve({ doc, etag: `${work}-v${landed}` })
+          })
+        })
+      },
+    },
+    puts,
+    answer: async (how = 'landed') => {
+      waiting.shift()?.(how)
+      // Let the answer run through `commitSave` and on to whatever waited.
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    },
+  }
+}
+
+describe('truthReading', () => {
+  it('sends a write in the call that asks for it when none is on its way', () => {
+    // No `await`: a write flushed as the tab goes away has only this call.
+    const { ports, puts } = heldPut()
+    const reading = truthReading('gotoubun', 'v1')
+    void reading.save(emptyDoc(), ports, () => {})
+    expect(puts).toEqual([{ work: 'gotoubun', etag: 'v1' }])
+  })
+
+  it('holds a write behind the one on its way, and sends it under the validator that one returned', async () => {
+    const { ports, puts, answer } = heldPut()
+    const notices: (string | undefined)[] = []
+    const reading = truthReading('gotoubun', 'v1')
+    void reading.save(emptyDoc(), ports, (n) => notices.push(n))
+    void reading.save(emptyDoc(), ports, (n) => notices.push(n))
+    await answer('landed')
+    // Not two writes under `v1`, the second of which the server refuses: the
+    // first one landing is what retired `v1`.
+    expect(puts).toEqual([
+      { work: 'gotoubun', etag: 'v1' },
+      { work: 'gotoubun', etag: 'gotoubun-v2' },
+    ])
+    await answer('landed')
+    expect(notices).toEqual([undefined, undefined])
+  })
+
+  it('sends a write asked for after an answer under the validator it brought', async () => {
+    const { ports, puts, answer } = heldPut()
+    const reading = truthReading('gotoubun', 'v1')
+    void reading.save(emptyDoc(), ports, () => {})
+    await answer('landed')
+    void reading.save(emptyDoc(), ports, () => {})
+    expect(puts[1]).toEqual({ work: 'gotoubun', etag: 'gotoubun-v2' })
+  })
+
+  it('keeps each reading’s validator and queue to itself', async () => {
+    // Two readings of one work, as leaving it and coming back makes, and one
+    // of another: no write of theirs waits behind, or goes out under, what
+    // another reading holds.
+    const { ports, puts, answer } = heldPut()
+    const first = truthReading('a', 'a-v1')
+    const again = truthReading('a', 'a-v5')
+    const other = truthReading('b', 'b-v1')
+    void first.save(emptyDoc(), ports, () => {})
+    void again.save(emptyDoc(), ports, () => {})
+    void other.save(emptyDoc(), ports, () => {})
+    expect(puts).toEqual([
+      { work: 'a', etag: 'a-v1' },
+      { work: 'a', etag: 'a-v5' },
+      { work: 'b', etag: 'b-v1' },
+    ])
+    await answer('landed')
+    void first.save(emptyDoc(), ports, () => {})
+    expect(puts[3]).toEqual({ work: 'a', etag: 'a-v2' })
+  })
+
+  it('reports a refusal, keeps the validator it had, and still sends the write behind it', async () => {
+    const { ports, puts, answer } = heldPut()
+    const notices: (string | undefined)[] = []
+    const reading = truthReading('gotoubun', 'v1')
+    void reading.save(emptyDoc(), ports, (n) => notices.push(n))
+    void reading.save(emptyDoc(), ports, (n) => notices.push(n))
+    await answer('refused')
+    expect(notices).toEqual(['writing truth: 412 stale'])
+    // Under `v1` again: a refusal names no validator, and inventing one would
+    // overwrite whatever the other session wrote.
+    expect(puts).toEqual([
+      { work: 'gotoubun', etag: 'v1' },
+      { work: 'gotoubun', etag: 'v1' },
+    ])
+  })
+
+  it('does not hold later writes behind one that threw', async () => {
+    const { ports, puts, answer } = heldPut()
+    const reading = truthReading('gotoubun', 'v1')
+    const thrown = reading.save(emptyDoc(), ports, () => {
+      throw new Error('no component left to tell')
+    })
+    void reading.save(emptyDoc(), ports, () => {})
+    await answer('landed')
+    await expect(thrown).rejects.toThrow('no component left to tell')
+    expect(puts).toHaveLength(2)
+  })
+
+  it('refuses out loud, and sends nothing, for a work read without a validator', async () => {
+    const { ports, puts } = heldPut()
+    const notices: (string | undefined)[] = []
+    const reading = truthReading('gotoubun', undefined)
+    await reading.save(emptyDoc(), ports, (n) => notices.push(n))
+    expect(puts).toEqual([])
+    expect(notices).toEqual([
+      expect.stringContaining('These labels are not being saved'),
+    ])
   })
 })
 

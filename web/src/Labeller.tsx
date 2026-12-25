@@ -5,9 +5,11 @@ import {
   useRef,
   useState,
 } from 'react'
+import { flushSync } from 'react-dom'
 import { pageUrl, type Me } from './api'
 import { debounce } from './debounce'
 import { useConstant, useFlushOnHide, useWindowWidth } from './hooks'
+import { controlKind } from './keys'
 import {
   type BoxDefaults,
   cycleAt,
@@ -26,7 +28,6 @@ import { RegionOverlay } from './RegionOverlay'
 import type { TruthDoc } from './truth'
 import {
   boxesToRegions,
-  commitSave,
   frameOfImage,
   openWork,
   pageRegions,
@@ -34,6 +35,8 @@ import {
   regionsToBoxes,
   type SidecarInfo,
   type TruthPorts,
+  type TruthReading,
+  truthReading,
   visitedPages,
   withPage,
   type PixelFrame,
@@ -82,6 +85,19 @@ function isDrag(
 }
 
 /**
+ * Whether a change to the page field was typed rather than stepped.
+ *
+ * The event itself says which. A typed, pasted or deleted character arrives
+ * as an `InputEvent` naming the edit. A spinner arrow, an arrow key or the
+ * wheel sets the whole value and names none, or `insertReplacementText` in
+ * Firefox.
+ */
+function isTyped(event: Event): boolean {
+  const edit = (event as Partial<InputEvent>).inputType
+  return edit !== undefined && edit !== '' && edit !== 'insertReplacementText'
+}
+
+/**
  * What the labeller remembers between sittings.
  *
  * Through `prefs.ts` rather than `localStorage` directly, which that module
@@ -105,6 +121,8 @@ const NO_PREFS: LabellerPrefs = { ...FIRST_BOX, edition: undefined, page: 0 }
 
 /** `App.tsx`'s `NO_WINDOW_WIDTH` — a desktop width, so a document-less environment gets the layout a real screen would rather than the narrowest one. */
 const NO_WINDOW_WIDTH = 1280
+
+const NO_REFUSALS: ReadonlyMap<TruthReading, string> = new Map()
 
 export interface LabellerProps {
   initialBoxes?: readonly LabelBox[]
@@ -142,6 +160,21 @@ export function Labeller({
   ports,
 }: LabellerProps) {
   const [boxes, setBoxes] = useState<LabelBox[]>([...initialBoxes])
+  /**
+   * Which page `boxes` was loaded for, set in the same batch as the load.
+   *
+   * `page` and `edition` change one render before the boxes that follow them:
+   * the load effect runs after the render that shows the new page. For that
+   * one render `boxes` is another page's, and the persistence effect must not
+   * file it under the page on screen. State rather than a ref, because the
+   * load effect runs ahead of the persistence effect in the same pass and a
+   * ref would already name the new page while `boxes` still held the old one.
+   */
+  const [boxesFor, setBoxesFor] = useState<{
+    work: string
+    edition: string
+    page: number
+  }>()
   const [selected, setSelected] = useState<string | undefined>(initialSelected)
   const pageRef = useRef<HTMLDivElement>(null)
   const dragStart = useRef<Point | undefined>(undefined)
@@ -196,25 +229,52 @@ export function Labeller({
   const [sidecarInfo, setSidecarInfo] = useState<SidecarInfo>()
   const [edition, setEdition] = useState<string>()
   const [page, setPage] = useState(remembered.page)
-  const [doc, setDoc] = useState<TruthDoc>()
-  const [etag, setEtag] = useState<string>()
   /**
-   * Which work `doc` and `etag` were loaded for.
+   * What the page field holds while a number is being typed into it, or
+   * `undefined` when it shows the page on screen.
    *
-   * `work` changes the instant the picker does; `doc` and `etag` change one
-   * network round trip later. In between, the component holds one work's id
-   * and another work's document, and every consumer below that pairs the two
-   * would pair them wrongly — the *boxes on screen* would be folded into the
-   * wrong document, and the save scheduled for it would carry the wrong `work`
-   * and the wrong `If-Match`. Normally that is a 412 and a notice, but two
-   * never-labelled works serialise to identical bytes and therefore identical
-   * ETags, so the precondition *passes* and one work's boxes land in the
-   * other's `taiyaku.truth.json` — a box on the wrong art, which
-   * `taiyaku-core`'s `TruthEdition::is_stale_for` calls the sharpest form of
-   * the staleness problem.
+   * Kept apart from `page` because a typed number passes through every prefix
+   * of itself: `13` is `1` first, and an emptied field reads as the number 0.
+   * Arriving on a page by choice records it (see `deliberate` below), so
+   * following the field keystroke by keystroke would write a present, empty
+   * key for page 1, and for the cover, on the way to page 13.
    */
-  const [loadedWork, setLoadedWork] = useState<string>()
+  const [typedPage, setTypedPage] = useState<string>()
+  const [doc, setDoc] = useState<TruthDoc>()
+  /**
+   * The reading `doc` came from: its work, and the validator its writes go
+   * out under. `work` changes the instant the picker does and `doc` a round
+   * trip later, and pairing the two in between would write one work's boxes
+   * into another's `taiyaku.truth.json`. `If-Match` does not catch it: two
+   * never-labelled works serialise to identical bytes, so to one ETag. That
+   * is `TruthEdition::is_stale_for`'s sharpest case, a box on the wrong art.
+   */
+  const [reading, setReading] = useState<TruthReading>()
+  /** Why the works, or the work picked, could not be read. */
   const [notice, setNotice] = useState<string>()
+  /**
+   * Why each reading's last save was refused, for those whose was.
+   *
+   * Apart from `notice`, which opening a work clears: a save sent because its
+   * work was left is answered while the next work opens, and its refusal is
+   * the only word the reader gets that the edit was not kept. By reading,
+   * because the next work's own save can be refused too, and its refusal, or
+   * the save that later lands, says nothing about the edit lost before it.
+   */
+  const [refusals, setRefusals] = useState(NO_REFUSALS)
+  /**
+   * The newest save of each work the server has not answered yet.
+   *
+   * A work read while its own save is unanswered comes back without the edit
+   * and under the validator that save is about to retire.
+   */
+  const answers = useRef(new Map<string, Promise<void>>())
+  /**
+   * Whether the work picked waits for its own save before it is read. Said on
+   * screen, because the wait has no limit and a labelled page looks unlabelled
+   * until it ends.
+   */
+  const [awaitingSave, setAwaitingSave] = useState(false)
   const [frame, setFrame] = useState<PixelFrame>()
 
   /**
@@ -222,7 +282,7 @@ export function Labeller({
    * still in flight. Every read of the document goes through this rather than
    * through `doc`, so there is one place the pairing above is enforced.
    */
-  const shownDoc = loadedWork === work ? doc : undefined
+  const shownDoc = reading?.work === work ? doc : undefined
 
   const pageCount =
     edition !== undefined
@@ -272,13 +332,71 @@ export function Labeller({
     }
   }, [ports])
 
+  // `debounce` keeps the callback it was built with, and a save closes over
+  // `ports`, which changes, so it calls through this ref to reach the current
+  // save, as `App.tsx`'s `writeNotesLatestRef` does.
+  //
+  // The reading is an **argument**, since it describes the edit and not the
+  // moment of the write: read off the latest render, it would send one work's
+  // edits to whichever work was on screen when the timer fired. `truthReading`
+  // (`truthWrite.ts`) says which validator the write goes out under.
+  const performSaveRef = useRef<
+    ((next: TruthDoc, from: TruthReading) => Promise<void>) | null
+  >(null)
+  performSaveRef.current = async (next: TruthDoc, from: TruthReading) => {
+    if (!ports) return
+    const answered = from.save(next, ports, (text) =>
+      setRefusals((shown) => {
+        // Opening a page already labelled saves it again, so another
+        // reading's write often lands within a second of a refusal and says
+        // nothing about the edit that was refused.
+        if (text === undefined && !shown.has(from)) return shown
+        const next = new Map(shown)
+        if (text === undefined) next.delete(from)
+        else next.set(from, text)
+        return next
+      }),
+    )
+    answers.current.set(from.work, answered)
+    const settled = () => {
+      if (answers.current.get(from.work) === answered)
+        answers.current.delete(from.work)
+    }
+    void answered.then(settled, settled)
+    await answered
+  }
+  const scheduleSave = useConstant(() =>
+    debounce<[TruthDoc, TruthReading]>((next, from) => {
+      void performSaveRef.current?.(next, from)
+    }, TRUTH_DEBOUNCE_MS),
+  )
+
   // A work opened: its sidecar (for the edition/page pickers) and its truth
   // document, together — `truthWrite.ts`'s `openWork`, the same two-reads-in-
   // one-call split `startup.ts`'s `openWork` uses for its own four.
   useEffect(() => {
     if (!ports || !work) return
     let cancelled = false
-    openWork(ports, work)
+    // The debounce is shared and keeps only its latest call, so an edit still
+    // waiting in it goes out before the work opened here can schedule a save
+    // of its own over it.
+    setRefusals(NO_REFUSALS)
+    scheduleSave.flush()
+    // Nothing can be edited until the reading arrives: an edit made before
+    // then would belong to no reading, or to one about to be replaced.
+    setReading(undefined)
+    setBoxes([])
+    setSelected(undefined)
+    // Only this work's own save holds the opening, and a failed one holds it
+    // no longer than one that lands.
+    const read = () => {
+      if (!cancelled) setAwaitingSave(false)
+      return openWork(ports, work)
+    }
+    const answered = answers.current.get(work)
+    setAwaitingSave(answered !== undefined)
+    const opening = answered ? answered.then(read, read) : read()
+    opening
       .then((opened) => {
         if (cancelled) return
         setSidecarInfo(opened.info)
@@ -293,11 +411,10 @@ export function Labeller({
           return opened.info.editions[0]
         })
         setDoc(opened.doc)
-        setEtag(opened.etag)
-        // Stamped together with the two above, and never anywhere else: this
-        // is what says the document and the validator now on hand are this
-        // work's.
-        setLoadedWork(work)
+        // Stamped together with the document above, and never anywhere else:
+        // this is what says the document now on hand is this work's, and
+        // which validator it was read with.
+        setReading(truthReading(work, opened.etag))
         setNotice(undefined)
       })
       .catch((err: unknown) => {
@@ -309,7 +426,7 @@ export function Labeller({
     // `remembered.edition` never changes — `remembered` is read once through
     // `useConstant` — so naming it here costs no extra run and keeps this
     // honest rather than suppressed.
-  }, [ports, work, remembered.edition])
+  }, [ports, work, remembered.edition, scheduleSave])
 
   /**
    * Whether the page on screen was *chosen* rather than merely landed on.
@@ -345,6 +462,45 @@ export function Labeller({
     deliberate.current = false
   }, [work, edition])
 
+  /** Forget the press or drag under way: it draws nothing, whatever follows. */
+  const dropPress = () => {
+    dragStart.current = undefined
+    pressedAt.current = undefined
+    dragging.current = false
+    setDrag(undefined)
+  }
+
+  /** Go to a page the reader chose: the one act that sets `deliberate`. */
+  const choosePage = (value: number) => {
+    // Until a work has opened, the page count is still the previous work's or
+    // not known, so a page past this one's end would be recorded in it.
+    if (!shownDoc) return
+    const next = clampPage(value)
+    // A press on the page takes the focus from the page field, which goes to
+    // the number typed there with the button still down. The drag was begun
+    // on the page that was showing, so carried on it would file a box under a
+    // page it was not drawn for.
+    if (next !== page) dropPress()
+    // A number below the first page goes to the cover, as one past the end
+    // goes to the last page. It is not somebody asking for the cover, though,
+    // so nobody is recorded as having examined it.
+    deliberate.current = value >= 0
+    setPage(next)
+  }
+
+  /**
+   * Go to the page typed into the field, when the field loses focus, which
+   * `Enter` makes it do. A field left empty, or holding nothing that reads as a number,
+   * names no page: it goes back to showing the one on screen.
+   */
+  const goToTypedPage = () => {
+    if (typedPage === undefined) return
+    setTypedPage(undefined)
+    const value = Number(typedPage)
+    if (typedPage.trim() === '' || !Number.isFinite(value)) return
+    choosePage(value)
+  }
+
   // Remember where this got to. `deliberate` is untouched by any of it: a page
   // restored on load was chosen in some earlier sitting, not now, so it records
   // no visit until the reader goes somewhere on purpose — the same rule that
@@ -368,6 +524,7 @@ export function Labeller({
     if (!ports || !work || !edition || !hasDoc) return
     const regions = pageRegions(shownDoc, edition, page)
     setBoxes(regionsToBoxes(regions ?? []))
+    setBoxesFor({ work, edition, page })
     setSelected(undefined)
   }, [ports, work, edition, page, hasDoc])
 
@@ -377,9 +534,21 @@ export function Labeller({
   // page held nothing, so this fires and writes a present `[]` key for a page
   // the reader opened and left untouched. A page never navigated to never
   // reaches this effect at all — the absent/empty distinction.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `ports`/`work`/`edition`/`page`/`shownDoc`/`sidecarInfo`/`etag` are read fresh from the closure, not tracked — the trigger is `boxes` changing. Tracking `doc` here would also fire this on the `setDoc` two lines below, looping forever.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `ports`/`work`/`edition`/`page`/`shownDoc`/`reading`/`sidecarInfo`/`boxesFor` are read fresh from the closure, not tracked — the trigger is `boxes` changing. Tracking `doc` here would also fire this on the `setDoc` two lines below, looping forever.
   useEffect(() => {
-    if (!ports || !work || !edition || !shownDoc) return
+    if (!ports || !work || !edition || !shownDoc || !reading) return
+    // Boxes loaded for another page are not this page's (`boxesFor`). An
+    // edition switch from page 2 loads the new edition's page 2 and resets to
+    // page 0 in one pass, and the render between would otherwise key page 0
+    // with page 2's boxes, then rewrite it as a present `[]` once its own
+    // arrive: the landing recorded as an examined, empty cover.
+    if (
+      boxesFor?.work !== work ||
+      boxesFor.edition !== edition ||
+      boxesFor.page !== page
+    ) {
+      return
+    }
     // An automatic landing on an empty page this document has never keyed
     // writes nothing — see `deliberate` above for the present, empty keys
     // this is here to keep out of the ground truth.
@@ -400,64 +569,11 @@ export function Labeller({
       boxesToRegions(boxes),
     )
     setDoc(next)
-    // The work and the validator are handed to the debounce **here**, beside
-    // the document they belong to, rather than read off the latest render when
-    // the timer eventually fires.
-    scheduleSave(next, work, etag)
+    // The reading is handed to the debounce **here**, beside the document
+    // folded from it, rather than read off the latest render when the timer
+    // eventually fires.
+    scheduleSave(next, reading)
   }, [boxes])
-
-  // Which work `work` is *right now*, for a save that is already in flight.
-  //
-  // `performSaveRef.current` below is reassigned on every render, so the
-  // debounce always reaches the newest closure — but the `await` inside it
-  // outlives even that, and the reader may have moved on by the time the
-  // server answers.
-  const workRef = useRef(work)
-  workRef.current = work
-
-  // `debounce` holds the callback it was built with for the life of the
-  // component, and a save closes over `ports`, which changes — so the debounce
-  // calls through this ref to reach the current save rather than the one that
-  // existed when it was first built. `App.tsx`'s `writeNotesLatestRef` is the
-  // identical route, down to the `null` sentinel for "no render has assigned
-  // one yet"; `commitSave` (`truthWrite.ts`) is the policy underneath it.
-  //
-  // The work and the etag, unlike `ports`, are **arguments** rather than
-  // closure reads. They describe the edit rather than the moment the write
-  // happens, and reading them off the latest render would let a burst of
-  // edits in one work be written into whichever work was on screen when the
-  // timer fired.
-  const performSaveRef = useRef<
-    | ((
-        next: TruthDoc,
-        forWork: string,
-        forEtag: string | undefined,
-      ) => Promise<void>)
-    | null
-  >(null)
-  performSaveRef.current = async (
-    next: TruthDoc,
-    forWork: string,
-    forEtag: string | undefined,
-  ) => {
-    if (!ports) return
-    await commitSave(forWork, next, forEtag, ports, {
-      // The other half of the same rule: a validator that came back for one
-      // work must not become the `If-Match` the *next* work is written under.
-      setEtag: (value) => {
-        if (workRef.current === forWork) setEtag(value)
-      },
-      setNotice,
-    })
-  }
-  const scheduleSave = useConstant(() =>
-    debounce<[TruthDoc, string, string | undefined]>(
-      (next, forWork, forEtag) => {
-        void performSaveRef.current?.(next, forWork, forEtag)
-      },
-      TRUTH_DEBOUNCE_MS,
-    ),
-  )
 
   // A pending write must survive the tab going away, not just this component
   // staying mounted — `hooks.ts`'s `useFlushOnHide`, the same two events
@@ -538,9 +654,25 @@ export function Labeller({
       if (event.ctrlKey || event.metaKey || event.altKey) return
       if (event.key === 'Tab') {
         event.preventDefault()
-        setSelected(cycleAt(boxes, cursor.current, selected))
+        const next = cycleAt(boxes, cursor.current, selected)
+        setSelected(next)
+        // The keys after this are the box's, so a control that would take
+        // them gives up the focus. A page number half typed is dropped first,
+        // in its own render: losing the focus would go to it.
+        if (next !== undefined && controlKind(event.target) === 'text') {
+          flushSync(() => setTypedPage(undefined))
+          ;(event.target as HTMLElement).blur()
+        }
         return
       }
+      // **A key typed into a control is that control's** — `keys.ts`'s
+      // `controlKind`, the reader's own rule. This listener is on the window,
+      // so every key typed into the page field arrives here as well: without
+      // this the `1` of page `13` would also set the selected box's kind, and
+      // `Delete` in the field would also remove the box. The work and edition
+      // pickers count for the same reason, since a letter typed on a focused
+      // `select` chooses an option.
+      if (controlKind(event.target) === 'text') return
       if (selected === undefined) return
       const binding = LABEL_KEYS.find(
         (b) => b.apply !== undefined && b.keys.includes(event.key),
@@ -560,6 +692,13 @@ export function Labeller({
     return () => window.removeEventListener('keydown', onKey)
   }, [boxes, selected])
 
+  const alerts = [
+    // Named when it is not about the work on screen.
+    ...Array.from(refusals, ([from, text]) =>
+      from.work === work ? text : `${from.work}: ${text}`,
+    ),
+    notice,
+  ].filter((text) => text !== undefined)
   const selectedBox = boxes.find((box) => box.id === selected)
   const axisOf = selectedBox?.axis
   return (
@@ -629,13 +768,45 @@ export function Labeller({
               type="number"
               min={0}
               max={pageCount !== undefined ? pageCount - 1 : undefined}
-              value={page}
+              value={typedPage ?? page}
               onChange={(e) => {
-                // Typing a page number is the choice `deliberate` is about: a
-                // page reached this way records an empty key on arrival, which
-                // is how "I looked here and there is no text" gets said at all.
-                deliberate.current = true
-                setPage(clampPage(Number(e.target.value)))
+                // A number being typed waits for `Enter` or for the field to
+                // lose focus (`typedPage`). So does an empty field however it
+                // came to be empty: it names no page, and read as a number it
+                // would name the cover.
+                if (isTyped(e.nativeEvent) || e.target.value === '') {
+                  setTypedPage(e.target.value)
+                  return
+                }
+                // A step is a whole page number, and choosing one is the
+                // choice `deliberate` is about: a page reached this way
+                // records an empty key on arrival, which is how "I looked
+                // here and there is no text" gets said at all.
+                setTypedPage(undefined)
+                choosePage(Number(e.target.value))
+              }}
+              onKeyDown={(e) => {
+                if (e.key !== 'Enter' && e.key !== 'Escape') return
+                // The key that ends an input method's composition is the
+                // composition's (`MetadataEditor.tsx` says why both).
+                const { isComposing, keyCode } = e.nativeEvent
+                if (isComposing || keyCode === 229) return
+                // Given up here, the number is not gone to when the field
+                // loses the focus.
+                if (e.key === 'Escape') {
+                  setTypedPage(undefined)
+                  return
+                }
+                // Losing the focus is what goes to the page, and it leaves
+                // the next key to the boxes: a digit pressed to set a kind
+                // would otherwise start another page number here.
+                e.currentTarget.blur()
+              }}
+              onBlur={(e) => {
+                // The window losing the focus blurs the field too, and leaves
+                // it the active element: the number is still being typed.
+                if (document.activeElement === e.currentTarget) return
+                goToTypedPage()
               }}
             />
           </label>
@@ -644,11 +815,16 @@ export function Labeller({
               {visited.size} / {pageCount} pages labelled
             </span>
           )}
-          {notice && (
+          {alerts.length > 0 && (
             <span role="alert" data-testid="truth-notice">
-              {notice}
+              {alerts.join(' ')}
             </span>
           )}
+          {/* Always here, since a live region added with its words in it may not be read out. */}
+          <span role="status" data-testid="truth-waiting">
+            {awaitingSave &&
+              'Waiting for the server to answer this work’s last save. Its boxes appear after that.'}
+          </span>
         </div>
       )}
       <div
@@ -657,6 +833,9 @@ export function Labeller({
         className="label-page"
         style={{ position: 'relative', flex: 1, minHeight: 0 }}
         onPointerDown={(e) => {
+          // A box drawn while a work is still opening would vanish as its
+          // own boxes arrive.
+          if (ports && !shownDoc) return
           dragStart.current = toFractions(e.clientX, e.clientY)
           // Where the press landed, in client pixels, so the move handler can
           // tell a drag from a click. Deliberately *not* captured here — see
@@ -728,12 +907,7 @@ export function Labeller({
         // A drag cancelled by the system — a gesture the browser took over, a
         // window losing focus mid-drag — sends no `pointerup`, so without this
         // the preview outlives the drag it was describing.
-        onPointerCancel={() => {
-          dragStart.current = undefined
-          pressedAt.current = undefined
-          dragging.current = false
-          setDrag(undefined)
-        }}
+        onPointerCancel={dropPress}
       >
         {src && (
           <PageView
