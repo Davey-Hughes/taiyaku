@@ -11,6 +11,7 @@ import {
   vi,
 } from 'vitest'
 import { commands } from 'vitest/browser'
+import { BookReader } from '../src/BookReader'
 import { resumeBlock, topBlock } from '../src/bookPages'
 import '../src/index.css'
 import { botchan } from './support/botchan'
@@ -102,8 +103,8 @@ async function faceHeld() {
   }
 }
 
-/** `text` moved a pixel further on, or back where `by` is 1, and its scroll heard. */
-async function movedAPixel(text: HTMLElement, by: 1 | -1) {
+/** `text` moved `by` pixels, further on where that is below 0, and its scroll heard. */
+async function moved(text: HTMLElement, by: number) {
   const heard = vi.fn()
   text.addEventListener('scroll', heard, { once: true })
   await act(async () => {
@@ -111,6 +112,24 @@ async function movedAPixel(text: HTMLElement, by: 1 | -1) {
   })
   await settled()
   expect(heard).toHaveBeenCalledOnce()
+}
+
+const HANDS = ['wheel', 'touchstart', 'pointerdown', 'keydown']
+
+/** The reader's hand, as the event a scroll by it follows: one the page's own handlers may stop. */
+const handSeen = (type: string) =>
+  act(async () => {
+    document.body.dispatchEvent(new Event(type))
+  })
+
+/** The open reader taking no input, as while a volume is handed over, or taking it again. */
+async function locked(inputLocked: boolean) {
+  rerender(
+    <div style={{ position: 'fixed', inset: 0 }}>
+      <BookReader work="w" onLeave={() => {}} inputLocked={inputLocked} />
+    </div>,
+  )
+  await settled()
 }
 
 /** The blocks saved by a reader that is then closed. */
@@ -162,35 +181,40 @@ describe('a font landing in vertical text, scrolled', () => {
     expect(await savedOnLeaving()).toEqual([slot])
   })
 
-  it.each([1, -1] as const)(
+  // Chromium's scroll anchoring moves the text 3 px as some faces land (O984).
+  it.each([1, -1, 3, -3])(
     'saves no place for a move of %i px as it loads, the text as long as before',
     async (by) => {
       const text = await openedVertically()
       const length = text.scrollWidth
       const lands = await faceHeld()
-      await movedAPixel(text, by)
+      await moved(text, by)
       expect(text.scrollWidth).toBe(length)
       await lands()
       expect(await savedOnLeaving()).toEqual([])
     },
   )
 
-  it.each(['Shippori Mincho B1', 'Literata'])(
-    'saves no place for a move of a pixel heard once the last, of %s, has landed',
-    async (family) => {
+  it.each([
+    ['Shippori Mincho B1', 1],
+    ['Literata', 1],
+    ['Shippori Mincho B1', 3],
+  ])(
+    'saves no place, the last of %s landed, for a move of %i px heard after it',
+    async (family, by) => {
       const text = await openedVertically()
       expect(document.fonts.status).toBe('loaded')
       const left = text.scrollLeft
       const heard = vi.fn()
       text.addEventListener('scroll', heard, { once: true })
       await act(async () => {
-        text.scrollLeft += 1
+        text.scrollLeft += by
         faceReported(family)
         expect(heard).not.toHaveBeenCalled()
       })
       await settled()
       expect(heard).toHaveBeenCalled()
-      expect(text.scrollLeft).toBeCloseTo(left + 1, 0)
+      expect(text.scrollLeft).toBeCloseTo(left + by, 0)
       expect(await savedOnLeaving()).toEqual([])
     },
   )
@@ -198,17 +222,55 @@ describe('a font landing in vertical text, scrolled', () => {
   it('saves a scroll by hand of a pixel once none is loading', async () => {
     const text = await openedVertically()
     expect(document.fonts.status).toBe('loaded')
-    await movedAPixel(text, -1)
+    await moved(text, -1)
     const slot = resumeBlock(text)
     expect(await savedOnLeaving()).toEqual([slot])
   })
 
-  it('saves a scroll by hand as it loads, however slow', async () => {
+  it.each(HANDS)(
+    'saves a scroll by hand as it loads, however slow, after a %s',
+    async (type) => {
+      const text = await openedVertically()
+      const left = text.scrollLeft
+      const lands = await faceHeld()
+      await handSeen(type)
+      for (let i = 0; i < 2; i++) await moved(text, -1)
+      expect(text.scrollLeft).toBeCloseTo(left - 2, 0)
+      const slot = resumeBlock(text)
+      await lands()
+      expect(await savedOnLeaving()).toEqual([slot])
+    },
+  )
+
+  it('saves no place for a move of 3 px as it loads, after a hand while the book took no input', async () => {
     const text = await openedVertically()
-    const left = text.scrollLeft
+    await locked(true)
+    for (const type of HANDS) await handSeen(type)
+    await locked(false)
     const lands = await faceHeld()
-    for (let i = 0; i < 2; i++) await movedAPixel(text, -1)
-    expect(text.scrollLeft).toBeCloseTo(left - 2, 0)
+    await moved(text, 3)
+    await lands()
+    expect(await savedOnLeaving()).toEqual([])
+  })
+
+  it('saves a slow scroll as it loads, after a hand from before the book took no input', async () => {
+    const text = await openedVertically()
+    await handSeen('wheel')
+    await locked(true)
+    await locked(false)
+    const lands = await faceHeld()
+    for (let i = 0; i < 2; i++) await moved(text, -1)
+    const slot = resumeBlock(text)
+    await lands()
+    expect(await savedOnLeaving()).toEqual([slot])
+  })
+
+  // As assistive technology can scroll, with no event before it.
+  it('saves a scroll of just over a line as it loads, with no hand seen', async () => {
+    const text = await openedVertically()
+    const lands = await faceHeld()
+    const line = Number.parseFloat(getComputedStyle(text).lineHeight)
+    await moved(text, -Math.ceil(line) - 1)
     const slot = resumeBlock(text)
     await lands()
     expect(await savedOnLeaving()).toEqual([slot])
