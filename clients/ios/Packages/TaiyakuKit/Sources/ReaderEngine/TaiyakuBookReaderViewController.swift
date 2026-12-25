@@ -116,81 +116,55 @@ public enum TaiyakuBookTapHit: Sendable, Equatable {
     case image(editionKey: String, imageIndex: Int, alt: String, isFullPage: Bool)
 }
 
-public struct TaiyakuBookPriorTap: Sendable, Equatable {
-    public let location: TaiyakuBookTapPoint
-    public let timestampMs: Int
-    public let sentence: TaiyakuBookSentenceRef?
-
-    public init(
-        location: TaiyakuBookTapPoint,
-        timestampMs: Int,
-        sentence: TaiyakuBookSentenceRef? = nil
-    ) {
-        self.location = location
-        self.timestampMs = timestampMs
-        self.sentence = sentence
-    }
-}
-
 public struct TaiyakuBookTapContext: Sendable, Equatable {
     public let location: TaiyakuBookTapPoint
     public let viewportWidth: Double
-    public let timestampMs: Int
     public let mode: BookEditionViewMode
     public let layoutMode: BookLayoutMode
     public let isRTL: Bool
     public let hasHighlightedSentencePair: Bool
-    public let highlightedSentence: TaiyakuBookSentenceRef?
     public let hideInterlinearTranslation: Bool
     public let hit: TaiyakuBookTapHit
-    public let priorTap: TaiyakuBookPriorTap?
 
     public init(
         location: TaiyakuBookTapPoint,
         viewportWidth: Double,
-        timestampMs: Int,
         mode: BookEditionViewMode,
         layoutMode: BookLayoutMode,
         isRTL: Bool,
         hasHighlightedSentencePair: Bool,
-        highlightedSentence: TaiyakuBookSentenceRef? = nil,
         hideInterlinearTranslation: Bool = false,
-        hit: TaiyakuBookTapHit,
-        priorTap: TaiyakuBookPriorTap?
+        hit: TaiyakuBookTapHit
     ) {
         self.location = location
         self.viewportWidth = viewportWidth
-        self.timestampMs = timestampMs
         self.mode = mode
         self.layoutMode = layoutMode
         self.isRTL = isRTL
         self.hasHighlightedSentencePair = hasHighlightedSentencePair
-        self.highlightedSentence = highlightedSentence
         self.hideInterlinearTranslation = hideInterlinearTranslation
         self.hit = hit
-        self.priorTap = priorTap
     }
 }
 
 public enum TaiyakuBookTapDecision: Sendable, Equatable {
     case turnPage(forward: Bool)
-    case delayedTurnPage(forward: Bool)
     case toggleHUD
     case followInternalLink(editionKey: String, blockIndex: Int, isNote: Bool)
     case openExternalURL(URL)
     case openFigure(editionKey: String, imageIndex: Int, alt: String)
     case toggleInterlinearReveal(sentenceIndex: Int)
-    case highlightSentencePair(editionKey: String, sentenceIndex: Int)
     case clearSentenceHighlight
     case none
 }
 
-/// Pure-Swift tap decision engine for `/book` reading modes, separating immediate link/figure
-/// actions from Compare double-tap sentence-pair disambiguation.
+/// Pure-Swift tap decision engine for `/book` reading modes: links, figures and hidden interlinear lines
+/// take their own taps, and every other tap goes by its place on the page.
 public enum TaiyakuBookTapRouter: Sendable {
-    public static let tapDisambiguationDelayMs: Int = 200
-    public static let doubleTapWindowMs: Int = 300
-    public static let doubleTapReachPt: Double = 24.0
+    /// A touch held this long on text, a link or margin is a hold and not a tap: the finger is choosing a word. It is
+    /// UIKit's default for a long press. `TouchDownRecorder.longestTap` is another limit, for telling a tap made
+    /// without a touch.
+    public static let longestTap: TimeInterval = 0.5
 
     public static func decide(_ context: TaiyakuBookTapContext) -> TaiyakuBookTapDecision {
         switch context.hit {
@@ -213,32 +187,7 @@ public enum TaiyakuBookTapRouter: Sendable {
         case .page(hasSelection: true):
             return .none
 
-        case let .sentence(editionKey, _, sentenceIndex):
-            if context.mode == .compare,
-               isDoubleTap(
-                   current: context.location,
-                   timestampMs: context.timestampMs,
-                   prior: context.priorTap
-               )
-            {
-                let tappedRef = TaiyakuBookSentenceRef(editionKey: editionKey, sentenceIndex: sentenceIndex)
-                if context.hasHighlightedSentencePair {
-                    if let activeRef = context.highlightedSentence, activeRef != tappedRef {
-                        return .highlightSentencePair(editionKey: editionKey, sentenceIndex: sentenceIndex)
-                    }
-                    return .clearSentenceHighlight
-                }
-                return .highlightSentencePair(editionKey: editionKey, sentenceIndex: sentenceIndex)
-            }
-            if context.hasHighlightedSentencePair {
-                return .clearSentenceHighlight
-            }
-            return zoneDecision(for: context)
-
-        case .page(hasSelection: false):
-            if context.hasHighlightedSentencePair {
-                return .clearSentenceHighlight
-            }
+        case .sentence, .page(hasSelection: false):
             return zoneDecision(for: context)
         }
     }
@@ -248,33 +197,20 @@ public enum TaiyakuBookTapRouter: Sendable {
         return scheme == "http" || scheme == "https"
     }
 
-    private static func isDoubleTap(
-        current: TaiyakuBookTapPoint,
-        timestampMs: Int,
-        prior: TaiyakuBookPriorTap?
-    ) -> Bool {
-        guard let prior else { return false }
-        let dt = timestampMs - prior.timestampMs
-        guard dt >= 0, dt <= doubleTapWindowMs else { return false }
-        guard current.x.isFinite, current.y.isFinite, prior.location.x.isFinite, prior.location.y.isFinite else {
-            return false
-        }
-        return hypot(current.x - prior.location.x, current.y - prior.location.y) <= doubleTapReachPt
-    }
-
     private static func zoneDecision(for context: TaiyakuBookTapContext) -> TaiyakuBookTapDecision {
+        let middle: TaiyakuBookTapDecision = context.hasHighlightedSentencePair ? .clearSentenceHighlight : .toggleHUD
         guard context.layoutMode == .paged else {
-            return .toggleHUD
+            return middle
         }
         let safeWidth = (context.viewportWidth.isFinite && context.viewportWidth > 0) ? context.viewportWidth : 1.0
         let xFraction = context.location.x / safeWidth
         switch BookTapZoneCalculator.action(forXFraction: xFraction, isRTL: context.isRTL) {
         case .toggleHUD:
-            return .toggleHUD
+            return middle
         case .nextPage:
-            return context.mode == .compare ? .delayedTurnPage(forward: true) : .turnPage(forward: true)
+            return .turnPage(forward: true)
         case .previousPage:
-            return context.mode == .compare ? .delayedTurnPage(forward: false) : .turnPage(forward: false)
+            return .turnPage(forward: false)
         }
     }
 }
@@ -282,6 +218,37 @@ public enum TaiyakuBookTapRouter: Sendable {
 #if canImport(UIKit)
 import UIKit
 import WebKit
+
+/// The reader's tap, which knows how long its finger was down by the touch's own times. The moment the reader gets
+/// to act on the tap can come much later, when the main thread is busy.
+class TaiyakuBookTapRecognizer: UITapGestureRecognizer {
+    private var began: TimeInterval?
+    private var ended: TimeInterval?
+
+    /// How long the finger that made the tap was down. Nil when no finger did: assistive technologies can tap
+    /// without a touch.
+    var touchDuration: TimeInterval? {
+        guard let began, let ended else { return nil }
+        return ended - began
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        began = touches.map(\.timestamp).min()
+        super.touchesBegan(touches, with: event)
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        ended = touches.map(\.timestamp).max()
+        super.touchesEnded(touches, with: event)
+    }
+
+    /// UIKit calls this once the tap has been acted on, and once a touch has turned out to be none.
+    override func reset() {
+        super.reset()
+        began = nil
+        ended = nil
+    }
+}
 
 /// UIKit-backed sandboxed `WKWebView` controller rendering `/book` JSON across single-edition,
 /// Compare, and Interlinear modes with canonical `(blockIndex, charOffsetInBlock)` anchoring.
@@ -333,7 +300,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     private let schemeHandler: TaiyakuBookURLSchemeHandler
 
     private var webView: WKWebView!
-    private var tapGesture: UITapGestureRecognizer!
+    private var tapGesture: TaiyakuBookTapRecognizer!
     private var hasNetworkBlock = false
     private var networkBlockTask: Task<Void, Never>?
     private var isSystemChromeVisible = false
@@ -357,8 +324,6 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     private var scrubCoordinator = BookScrubCoordinator()
     private var sameChapterScrubThrottleWorkItem: DispatchWorkItem?
     private var scrollAnchorWorkItem: DispatchWorkItem?
-    private var pendingDelayedTurnWorkItem: DispatchWorkItem?
-    private var priorTap: TaiyakuBookPriorTap?
 
     private var currentDocumentURL: URL?
     private var pendingNavigationAnchor: TaiyakuBookAnchor?
@@ -436,6 +401,11 @@ public final class TaiyakuBookReaderViewController: UIViewController {
 
     internal var isOffsetUnsettledForTesting: Bool {
         isOffsetUnsettled
+    }
+
+    /// What the menu's Highlight match sets off.
+    internal func highlightSelectedMatchForTesting() {
+        highlightSelectedMatch()
     }
 
     /// What a finger coming down sets off.
@@ -701,7 +671,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         let nextEffective = effectiveViewMode()
 
         if nextEffective != .compare {
-            currentSentenceHighlight = nil
+            putOutSentenceHighlight()
         }
         emitSnapshot()
         guard previousEffective != nextEffective || !isDocumentReady else { return }
@@ -765,7 +735,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         }
         preferredCompanionEditionKey = editionKey
         companionEditionKey = editionKey
-        currentSentenceHighlight = nil
+        putOutSentenceHighlight()
         onCompanionEditionChange?(editionKey)
         emitSnapshot()
         guard effectiveViewMode() != .oneEdition else { return }
@@ -842,7 +812,6 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         highlight: Bool = false
     ) {
         markUserNavigationBegan()
-        cancelDelayedTurn()
         cancelScrollAnchorSync()
         clearSearchHighlightIfNeeded()
         if recordBackStack {
@@ -855,7 +824,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             blockIndex: clampedBlock,
             charOffsetInBlock: clampedOffset
         )
-        currentSentenceHighlight = nil
+        putOutSentenceHighlight()
         progressReportGate.reset()
         emitSnapshot()
 
@@ -920,7 +889,6 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     }
 
     public func navigateToSearchHit(_ hit: TaiyakuBookSearchHit, recordBackStack: Bool = true) {
-        cancelDelayedTurn()
         cancelScrollAnchorSync()
         if hit.editionKey != activeEditionKey {
             guard book.editions[hit.editionKey] != nil,
@@ -1110,7 +1078,6 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         sameChapterScrubThrottleWorkItem = nil
         scrollAnchorWorkItem?.cancel()
         scrollAnchorWorkItem = nil
-        cancelDelayedTurn()
         schemeHandler.cancelAllTasks()
         if let webView {
             settlePageTransition(liftingCover: true)
@@ -1150,7 +1117,10 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         configuration.setURLSchemeHandler(schemeHandler, forURLScheme: TaiyakuBookHTMLGenerator.scheme)
         configuration.allowsInlineMediaPlayback = true
 
-        webView = WKWebView(frame: view.bounds, configuration: configuration)
+        let bookWebView = TaiyakuBookWebView(frame: view.bounds, configuration: configuration)
+        bookWebView.offersHighlightMatch = { [weak self] in self?.effectiveViewMode() == .compare }
+        bookWebView.onHighlightMatch = { [weak self] in self?.highlightSelectedMatch() }
+        webView = bookWebView
         webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         webView.navigationDelegate = self
         webView.scrollView.delegate = self
@@ -1163,7 +1133,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         webView.scrollView.backgroundColor = .clear
         view.addSubview(webView)
 
-        let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+        let tap = TaiyakuBookTapRecognizer(target: self, action: #selector(handleTap(_:)))
         tap.delegate = self
         tap.cancelsTouchesInView = false
         view.addGestureRecognizer(tap)
@@ -1227,6 +1197,8 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         documentGeneration &+= 1
         lastHandledReadyGeneration = nil
         isDocumentReady = false
+        // Nothing is lit in the new document.
+        currentSentenceHighlight = nil
         currentScrollProgress = 0.0
         needsResizePlaceCapture = false
         isRelayingOut = false
@@ -1909,6 +1881,15 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     /// switches them off.
     private func prepareForTouch() {
         didTouchStopAPage = false
+        if isDocumentReady {
+            // WebKit can drop a selection before the web page is asked about the tap.
+            webView.evaluateJavaScript(
+                "window.__taiyakuBookBridge && window.__taiyakuBookBridge.noteSelection()",
+                in: nil,
+                in: Self.bridgeWorld,
+                completionHandler: nil
+            )
+        }
         guard preferences.layoutMode == .paged else { return }
         let scrollView = webView.scrollView
         // While the offset is unsettled it is no page's place, though no page is in flight.
@@ -1926,17 +1907,24 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         }
     }
 
-    @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
+    @objc private func handleTap(_ gesture: TaiyakuBookTapRecognizer) {
         guard gesture.state == .ended, !isCleanedUp, isDocumentReady else { return }
-        // Stopping the page is all that such a touch is for.
-        guard !didTouchStopAPage else { return }
+        let touchDuration = gesture.touchDuration
+        if touchDuration != nil {
+            // Stopping the page is all that such a touch is for.
+            guard !didTouchStopAPage else { return }
+        }
+        // The web page knows whether the finger was on something that takes a slow press as well.
+        let isHold = touchDuration.map { $0 >= TaiyakuBookTapRouter.longestTap } ?? false
+        let tapUptime = ProcessInfo.processInfo.systemUptime
         let viewPoint = gesture.location(in: view)
         let webPoint = gesture.location(in: webView)
-        let timestampMs = Int((ProcessInfo.processInfo.systemUptime * 1_000.0).rounded())
+        let timestampMs = Int((tapUptime * 1_000.0).rounded())
         let expectedGeneration = documentGeneration
-        let js = "window.__taiyakuBookBridge && window.__taiyakuBookBridge.handleTapAt(\(webPoint.x), \(webPoint.y))"
+        // The note is the last touch's. A tap without a touch takes its own.
+        let note = touchDuration == nil ? "window.__taiyakuBookBridge.noteSelection(), " : ""
+        let js = "window.__taiyakuBookBridge && (\(note)window.__taiyakuBookBridge.handleTapAt(\(webPoint.x), \(webPoint.y), \(isHold)))"
 
-        let tapUptime = ProcessInfo.processInfo.systemUptime
         webView.evaluateJavaScript(js, in: nil, in: Self.bridgeWorld) { [weak self] result in
             guard let self, self.documentGeneration == expectedGeneration, !self.isCleanedUp else { return }
             // One touch can end as a swipe and as a tap: a tap may move 45 points, and a flick need not go
@@ -1946,39 +1934,27 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             if case let .success(value) = result, let dict = value as? [String: Any] {
                 payload = dict
             } else {
-                payload = ["kind": "page"]
+                payload = ["kind": "page", "hasSelection": isHold]
             }
             self.routeTapPayload(payload, at: viewPoint, timestampMs: timestampMs)
         }
     }
 
     private func routeTapPayload(_ payload: [String: Any], at viewPoint: CGPoint, timestampMs: Int) {
-        cancelDelayedTurn()
         let tapPoint = TaiyakuBookTapPoint(x: Double(viewPoint.x), y: Double(viewPoint.y))
         let hit = parseTapHit(payload)
-        let sentenceRef: TaiyakuBookSentenceRef?
-        if case let .sentence(editionKey, _, sentenceIndex) = hit {
-            sentenceRef = TaiyakuBookSentenceRef(editionKey: editionKey, sentenceIndex: sentenceIndex)
-        } else {
-            sentenceRef = nil
-        }
-
         let effectiveMode = effectiveViewMode()
         let context = TaiyakuBookTapContext(
             location: tapPoint,
             viewportWidth: Double(view.bounds.width),
-            timestampMs: timestampMs,
             mode: effectiveMode,
             layoutMode: preferences.layoutMode,
             isRTL: isVerticalMode(effectiveMode: effectiveMode),
             hasHighlightedSentencePair: currentSentenceHighlight != nil,
-            highlightedSentence: currentSentenceHighlight,
             hideInterlinearTranslation: preferences.hideInterlinearTranslation,
-            hit: hit,
-            priorTap: priorTap
+            hit: hit
         )
         let decision = TaiyakuBookTapRouter.decide(context)
-        priorTap = TaiyakuBookPriorTap(location: tapPoint, timestampMs: timestampMs, sentence: sentenceRef)
 
         let anchor = VolumeBoundaryAnchor(
             normalizedX: Double(viewPoint.x / max(1, view.bounds.width)),
@@ -1988,19 +1964,11 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         let tapUptime = Double(timestampMs) / 1_000.0
         switch decision {
         case let .turnPage(forward):
-            performPageTurn(forward: forward, anchor: anchor, interaction: .tap, beganUptime: tapUptime)
-
-        case let .delayedTurnPage(forward):
-            // By the time the turn is made, the relayout or jump that the tap came in can be over.
-            guard !isOffsetUnsettled else { return }
-            let work = DispatchWorkItem { [weak self] in
-                guard let self, !self.isCleanedUp else { return }
-                self.pendingDelayedTurnWorkItem = nil
-                self.performPageTurn(forward: forward, anchor: anchor, interaction: .tap, beganUptime: tapUptime)
+            // No page is turned until a relayout or a jump is over, and the pair then stays with its page.
+            if currentSentenceHighlight != nil, !isOffsetUnsettled {
+                clearSentenceHighlight()
             }
-            pendingDelayedTurnWorkItem = work
-            let delay = Double(TaiyakuBookTapRouter.tapDisambiguationDelayMs) / 1_000.0
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+            performPageTurn(forward: forward, anchor: anchor, interaction: .tap, beganUptime: tapUptime)
 
         case .toggleHUD:
             onToggleHUD?()
@@ -2064,9 +2032,6 @@ public final class TaiyakuBookReaderViewController: UIViewController {
                 completionHandler: nil
             )
 
-        case let .highlightSentencePair(editionKey, sentenceIndex):
-            highlightSentencePair(editionKey: editionKey, sentenceIndex: sentenceIndex)
-
         case .clearSentenceHighlight:
             clearSentenceHighlight()
 
@@ -2124,6 +2089,23 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         }
     }
 
+    private func highlightSelectedMatch() {
+        guard !isCleanedUp, isDocumentReady else { return }
+        let expectedGeneration = documentGeneration
+        let js = "window.__taiyakuBookBridge && window.__taiyakuBookBridge.takeSelectedSentence()"
+        webView.evaluateJavaScript(js, in: nil, in: Self.bridgeWorld) { [weak self] result in
+            guard let self, self.documentGeneration == expectedGeneration, !self.isCleanedUp,
+                  case let .success(value) = result,
+                  let sentence = value as? [String: Any],
+                  let editionKey = sentence["edition"] as? String,
+                  let sentenceIndex = (sentence["sentenceIndex"] as? NSNumber)?.intValue
+            else {
+                return
+            }
+            self.highlightSentencePair(editionKey: editionKey, sentenceIndex: sentenceIndex)
+        }
+    }
+
     private func highlightSentencePair(editionKey: String, sentenceIndex: Int) {
         let targetEdition = (editionKey == activeEditionKey) ? companionEditionKey : activeEditionKey
         let targetRange: Range<Int>
@@ -2146,6 +2128,13 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     }
 
     private func clearSentenceHighlight() {
+        putOutSentenceHighlight()
+        emitSnapshot()
+    }
+
+    /// Puts out what is lit, on the page as well: no tap would do it once the reader takes nothing to be lit.
+    private func putOutSentenceHighlight() {
+        guard currentSentenceHighlight != nil else { return }
         webView.evaluateJavaScript(
             "window.__taiyakuBookBridge && window.__taiyakuBookBridge.clearSentenceHighlight()",
             in: nil,
@@ -2153,7 +2142,6 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             completionHandler: nil
         )
         currentSentenceHighlight = nil
-        emitSnapshot()
     }
 
     /// The end of a finger's drag on a paged book, with the scroll view about to run to `targetOffsetX`.
@@ -2415,11 +2403,6 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         }
     }
 
-    private func cancelDelayedTurn() {
-        pendingDelayedTurnWorkItem?.cancel()
-        pendingDelayedTurnWorkItem = nil
-    }
-
     private func cancelScrollAnchorSync() {
         scrollAnchorWorkItem?.cancel()
         scrollAnchorWorkItem = nil
@@ -2577,7 +2560,6 @@ extension TaiyakuBookReaderViewController: UIScrollViewDelegate {
         if preferences.layoutMode == .paged {
             // The finger moves the page itself, which a cover would hide.
             settlePageTransition(liftingCover: true)
-            cancelDelayedTurn()
             markUserNavigationBegan()
             return
         }

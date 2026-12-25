@@ -82,7 +82,8 @@ import UIKit
 /// A drag is recognised only once the finger has moved, and a tap once it has lifted, by which time
 /// something new can be on screen.
 final class TouchDownRecorder: UIGestureRecognizer {
-    /// Longer than any touch that still counts as a tap.
+    /// Longer than any touch that still counts as a tap. `TaiyakuBookTapRouter.longestTap` is another limit: where
+    /// the `/book` reader takes a touch for a hold.
     private static let longestTap: TimeInterval = 2
 
     private var touchDown: TimeInterval = 0

@@ -38,6 +38,7 @@ final class TouchTests: XCTestCase {
 
         probe.step("8 taps on the right", expect: 8) { for _ in 0..<8 { right.tap() } }
         probe.step("3 taps on the left", expect: -3) { for _ in 0..<3 { left.tap() } }
+        probe.holdsAtTheEdge()
         probe.step("3 swipes forward", expect: 3) {
             for _ in 0..<3 { probe.swipe(from: probe.at(0.8, 0.5), to: probe.at(0.35, 0.5)) }
         }
@@ -104,6 +105,20 @@ final class TouchTests: XCTestCase {
         try probe.finish()
     }
 
+    /// Two editions side by side, where the menu over selected text has an item of the reader's own. The English one is
+    /// the companion, because its lines then begin between the two tap zones.
+    func testComparedBook() throws {
+        let probe = try ProbeRun(edition: "ja", comparedWith: "en", blocks: 300)
+        let right = probe.at(0.9, 0.5)
+        probe.highlightMatch()
+        probe.step("8 taps on the right", expect: 8) { for _ in 0..<8 { right.tap() } }
+        probe.paced("6 still taps 250 ms apart", count: 6, gap: 0.25, from: right)
+        probe.tapWhileAPairIsLit()
+        probe.tapsWithAWordSelected()
+        probe.holdsAtTheEdge()
+        try probe.finish()
+    }
+
     /// A book of one page has both its ends on it, and content no wider than the view.
     func testBookOfOnePage() throws {
         let probe = try ProbeRun(edition: "en", blocks: 1)
@@ -145,11 +160,13 @@ private final class ProbeRun {
     /// How far a gap between two taps may be from the one a step is named for, as a share of it.
     private static let paceMargin = 0.15
 
-    /// `blocks` makes a short book; without it the book has a few hundred pages.
-    init(edition: String, blocks: Int? = nil) throws {
+    /// `companion` is the edition to compare the book with. `blocks` makes a short book; without it the book has a
+    /// few hundred pages.
+    init(edition: String, comparedWith companion: String? = nil, blocks: Int? = nil) throws {
         let environment = ProcessInfo.processInfo.environment
-        record = blocks.map { "\(edition)-\($0)" } ?? edition
-        isVertical = edition == "ja"
+        record = [edition, companion, blocks.map(String.init)].compactMap { $0 }.joined(separator: "-")
+        // Two editions side by side are both set horizontally.
+        isVertical = edition == "ja" && companion == nil
         let asked = environment["PROBE_TRANSITION"] ?? "slide"
         // The app stops at one it does not know, too: sliding instead would leave a step out unseen.
         transition = try XCTUnwrap(["slide", "fade", "instant"].first { $0 == asked }, "PROBE_TRANSITION is \(asked), not slide, fade or instant")
@@ -159,6 +176,7 @@ private final class ProbeRun {
         // Synthesized touches are sent as points of an upright screen.
         XCUIDevice.shared.orientation = .portrait
         app.launchEnvironment = ["PROBE_EDITION": edition, "PROBE_TRANSITION": transition, "PROBE_RECORD": record]
+        if let companion { app.launchEnvironment["PROBE_COMPARE"] = companion }
         if let blocks { app.launchEnvironment["PROBE_BLOCKS"] = String(blocks) }
         app.launch()
         _ = try XCTUnwrap(state.waitForExistence(timeout: 120) ? state : nil, "the probe app did not open its book")
@@ -517,6 +535,109 @@ private final class ProbeRun {
         }
         // A selection would take the next step's first tap.
         at(0.5, 0.95).tap()
+    }
+
+    /// Holds a word and chooses the reader's own item in the menu that opens: a word between the two tap zones, and
+    /// one that begins both a sentence and a line, where WebKit starts the selection in the sentence before. On a
+    /// screen of 1032 by 1376 points the second point is on such a word, "nothing"; on one of another size it can be
+    /// on another word or on none.
+    func highlightMatch() {
+        let steps = [("hold a word, then Highlight match", at(0.6, 0.5)),
+                     ("hold a word that begins a sentence and a line, then Highlight match", at(0.545, 0.886))]
+        guard steps.contains(where: { isPicked($0.0, required: true) }) else { return }
+        // The first hold after the simulator starts can select its word and open no menu, so it is not a step's.
+        at(0.6, 0.5).press(forDuration: 0.8)
+        print("HOLD the first hold opens \(app.menuItems["Copy"].waitForExistence(timeout: 2) ? "a" : "no") menu")
+        for (name, word) in steps {
+            // Between the tap zones and below the text, a tap drops the selection and puts a highlight out.
+            at(0.5, 0.95).tap()
+            highlightMatch(name, holding: word)
+        }
+    }
+
+    /// The item has to stand beside Copy: one behind the menu's arrow would not be found.
+    private func highlightMatch(_ name: String, holding word: XCUICoordinate) {
+        guard isPicked(name, required: true) else { return }
+        let wasLit = wait({ $0["lit"] == [0] }) == nil
+        var hasCopy = false, hasHighlight = false
+        let after = step(name, expect: 0) {
+            word.press(forDuration: 0.8)
+            let highlight = app.menuItems["Highlight match"]
+            hasCopy = app.menuItems["Copy"].waitForExistence(timeout: 2)
+            hasHighlight = highlight.waitForExistence(timeout: 2)
+            let items = app.menuItems.allElementsBoundByIndex.map { "\($0.label)\($0.isHittable ? "" : " (out of reach)")" }
+            print("STEP \(name): the menu shows \(items.joined(separator: ", "))")
+            hasHighlight = hasHighlight && highlight.isHittable
+            if hasHighlight { highlight.tap() }
+        }
+        guard let after else { return }
+        let isLit = after["lit"] == [1]
+        guard !(hasCopy && hasHighlight && isLit && !wasLit) else { return }
+        let found = "Copy \(hasCopy ? "appears" : "does not appear"), Highlight match \(hasHighlight ? "appears" : "does not appear"), a sentence \(wasLit ? "was lit before the step" : isLit ? "is lit" : "is not lit")"
+        print("STEP \(name): \(found)  <-- FAILS")
+        failures.append("\(name): \(found)")
+    }
+
+    /// A tap for the next page on the page that the book opens at, with a pair lit there.
+    func tapWhileAPairIsLit() {
+        let name = "a tap on the right while a pair is lit"
+        guard isPicked(name, required: true) else { return }
+        holdAWordOnTheOpeningPage()
+        let highlight = app.menuItems["Highlight match"]
+        if highlight.waitForExistence(timeout: 2) { highlight.tap() }
+        guard wait({ $0["lit"] == [1] }) != nil else {
+            print("STEP \(name): NOT SENT, no pair was lit")
+            failures.append("\(name): not sent, no pair was lit")
+            return
+        }
+        guard let after = step(name, expect: 1, { at(0.9, 0.5).tap() }), after["lit"] != [0] else { return }
+        print("STEP \(name): a sentence is still lit  <-- FAILS")
+        failures.append("\(name): a sentence is still lit")
+    }
+
+    /// Two taps for the next page on the page that the book opens at, the first with a word selected there.
+    func tapsWithAWordSelected() {
+        let name = "a tap on the right while a word is selected", next = "a tap on the right after that"
+        // The second step begins where the first one leaves the reader, so it is not run alone.
+        guard isPicked(name, required: true) else { return }
+        holdAWordOnTheOpeningPage()
+        guard app.menuItems["Copy"].waitForExistence(timeout: 2) else {
+            print("STEP \(name): NOT SENT, no word was selected")
+            failures.append("\(name): not sent, no word was selected")
+            return
+        }
+        // On a sentence, on a screen of 1032 by 1376 points.
+        let right = at(0.9, 0.546)
+        for (name, pages) in [(name, 0), (next, 1)] {
+            step(name, expect: pages, sent: { ("", $0.count == 1 ? nil : "\($0.count) taps came down") }) { right.tap() }
+        }
+    }
+
+    /// Between the two tap zones, and far enough above the next tap for the menu not to be in its way. On a screen of
+    /// 1032 by 1376 points the point is on a word, "crowded"; on one of another size it can be between two lines.
+    private func holdAWordOnTheOpeningPage() {
+        tell("opening-page")
+        _ = wait(isSettled)
+        // Drops a selection and puts a highlight out.
+        at(0.5, 0.95).tap()
+        at(0.63, 0.259).press(forDuration: 0.8)
+    }
+
+    /// Holds words in the part of the page where a tap turns back. On the page that both books open at, on a screen of
+    /// 1032 by 1376 points, every point is on a line of text. Between two lines the holds would pass with a reader that
+    /// asks about a selection in the margin alone.
+    func holdsAtTheEdge() {
+        let name = "4 holds of 0.8 s at the page's edge"
+        guard isPicked(name, required: true) else { return }
+        tell("opening-page")
+        _ = wait(isSettled)
+        step(name, expect: 0) {
+            for height in [0.322, 0.361, 0.62, 0.802] {
+                at(0.055, height).press(forDuration: 0.8)
+                // Drops the selection where a tap turns no page.
+                at(0.5, 0.95).tap()
+            }
+        }
     }
 
     /// On the page that both books open at, and between the two tap zones, where a tap turns no page. On a screen of

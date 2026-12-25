@@ -949,6 +949,40 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
             return count;
           }
 
+          // The first text in `range` that has something to read in it. WebKit can start the selection of a
+          // sentence's first word at the end of the sentence before, with a hidden reading or the space between
+          // the two still to come. A reading that the range starts in was itself selected, so it counts.
+          function firstReadableText(range) {
+            var start = range.startContainer;
+            var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+            walker.currentNode = start;
+            var node = start.nodeType === 3 ? start : walker.nextNode();
+            for (; node && range.comparePoint(node, 0) <= 0; node = walker.nextNode()) {
+              if (range.comparePoint(node, node.length) < 0) { continue; }
+              if (node !== start && shouldSkipNode(node, document.body)) { continue; }
+              var from = node === start ? range.startOffset : 0;
+              var to = node === range.endContainer ? range.endOffset : node.length;
+              if (/\\S/.test(node.nodeValue.slice(from, to))) { return node; }
+            }
+            return null;
+          }
+
+          // Names the sentence that holds the selection's first readable text and drops the selection. One whose
+          // first readable text is outside any sentence is left as it is.
+          function takeSelectedSentence() {
+            var sel = window.getSelection ? window.getSelection() : null;
+            if (!sel || sel.isCollapsed || sel.rangeCount === 0) { return null; }
+            var text = firstReadableText(sel.getRangeAt(0));
+            var sentence = text ? text.parentElement.closest('[data-sentence]') : null;
+            var block = sentence ? sentence.closest('[data-edition]') : null;
+            if (!block) { return null; }
+            sel.removeAllRanges();
+            return {
+              edition: block.getAttribute('data-edition'),
+              sentenceIndex: parseInt(sentence.getAttribute('data-sentence'), 10)
+            };
+          }
+
           function toggleInterlinearReveal(sentenceIndex) {
             var key = String(sentenceIndex);
             var els = document.querySelectorAll('[data-interlinear="' + key + '"]');
@@ -1043,12 +1077,43 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
             return !!firstMark;
           }
 
-          function handleTapAt(clientX, clientY) {
+          // A selection on a page that was left since is dropped: nobody sees it, and a tap must not be spent on it.
+          function hasSelectionOnPage() {
             var sel = window.getSelection ? window.getSelection() : null;
-            var hasSelection = !!(sel && !sel.isCollapsed && String(sel).length > 0);
+            if (!sel || sel.isCollapsed || sel.rangeCount === 0 || String(sel).length === 0) { return false; }
+            var rects = sel.getRangeAt(0).getClientRects();
+            for (var i = 0; i < rects.length; i++) {
+              var rect = rects[i];
+              if (rect.right > 0 && rect.left < window.innerWidth && rect.bottom > 0 && rect.top < window.innerHeight) {
+                return true;
+              }
+            }
+            sel.removeAllRanges();
+            return false;
+          }
+
+          // Whether text was selected when the last finger came down, until a tap uses it up.
+          var selectionNoted = false;
+
+          function noteSelection() {
+            selectionNoted = hasSelectionOnPage();
+          }
+
+          function handleTapAt(clientX, clientY, isHold) {
+            var wasSelected = selectionNoted;
+            selectionNoted = false;
+            // A tap on text or margin while text is selected only drops the selection. One that this touch
+            // made itself stays, for the menu that opens over it. A hold does nothing there: were it to end as a
+            // tap with a word selected before it, it would drop the word that it has just chosen.
+            function unlessSelected(hit) {
+              if (isHold) { return { kind: 'page', hasSelection: true }; }
+              if (!wasSelected && !hasSelectionOnPage()) { return hit; }
+              if (wasSelected) { window.getSelection().removeAllRanges(); }
+              return { kind: 'page', hasSelection: true };
+            }
             var target = document.elementFromPoint ? document.elementFromPoint(clientX, clientY) : null;
             if (!target) {
-              return { kind: 'page', hasSelection: hasSelection };
+              return unlessSelected({ kind: 'page', hasSelection: false });
             }
             var interlinear = target.closest ? target.closest('.taiyaku-interlinear') : null;
             if (interlinear && interlinear.getAttribute('data-hidden') === '1') {
@@ -1062,21 +1127,25 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
             var link = target.closest ? target.closest('a[data-link]') : null;
             if (link) {
               var blockNum = parseInt(link.getAttribute('data-link-block'), 10);
-              return {
+              var linkHit = {
                 kind: 'link',
                 url: link.getAttribute('data-link-url') || null,
                 block: isNaN(blockNum) ? null : blockNum,
                 edition: link.getAttribute('data-link-edition') || null,
                 isNote: link.getAttribute('data-link-note') === '1'
               };
+              // A link is text to a hold: a slow press chooses a word in it, and to follow the link at the lift
+              // would take the reader away from that word.
+              if (isHold) { return unlessSelected(linkHit); }
+              return linkHit;
             }
             if (interlinear) {
               var revealedIdx = parseInt(interlinear.getAttribute('data-interlinear'), 10);
-              return {
+              return unlessSelected({
                 kind: 'interlinear',
                 sentenceIndex: isNaN(revealedIdx) ? null : revealedIdx,
                 hidden: false
-              };
+              });
             }
             var figure = target.closest ? target.closest('[data-figure]') : null;
             var img = (target.tagName || '').toLowerCase() === 'img' ? target : (figure && figure.querySelector ? figure.querySelector('img') : null);
@@ -1094,14 +1163,14 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
               var blockEl = sentence.closest ? sentence.closest('[data-block]') : null;
               var bIdx = blockEl ? parseInt(blockEl.getAttribute('data-block'), 10) : NaN;
               var ed = blockEl ? (blockEl.getAttribute('data-edition') || null) : null;
-              return {
+              return unlessSelected({
                 kind: 'sentence',
                 sentenceIndex: isNaN(sentIdx) ? null : sentIdx,
                 blockIndex: isNaN(bIdx) ? null : bIdx,
                 edition: ed
-              };
+              });
             }
-            return { kind: 'page', hasSelection: hasSelection };
+            return unlessSelected({ kind: 'page', hasSelection: false });
           }
 
           window.__taiyakuBookBridge = {
@@ -1112,11 +1181,13 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
             scrollToBlock: goToBlock,
             applyStyle: applyStyle,
             highlightSentencePair: highlightSentencePair,
+            takeSelectedSentence: takeSelectedSentence,
             clearSentenceHighlight: clearSentenceHighlight,
             toggleInterlinearReveal: toggleInterlinearReveal,
             setHideTranslation: setHideTranslation,
             highlightSearchMatch: highlightSearchMatch,
             clearSearchHighlight: clearSearchHighlight,
+            noteSelection: noteSelection,
             handleTapAt: handleTapAt
           };
 

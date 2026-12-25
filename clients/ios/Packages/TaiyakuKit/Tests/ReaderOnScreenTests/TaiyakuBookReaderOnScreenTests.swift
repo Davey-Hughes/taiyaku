@@ -13,14 +13,16 @@ extension ReaderOnScreenTests {
     struct TaiyakuBookReaderOnScreenTests {
         private func makeSampleBook(
             blockCount: Int = 14,
-            sentencesInABlock: Int = 16
+            sentencesInABlock: Int = 16,
+            englishMarks: [Int: [TaiyakuBookMark]] = [:]
         ) -> (TaiyakuBookDocument, [Edition]) {
             let enBlocks = (0..<blockCount).map { index in
                 let text = "English block \(index). " + String(repeating: "Readable prose sentence for scrolling checks. ", count: sentencesInABlock)
                 return TaiyakuBookBlock(
                     text: text,
                     heading: index == 0,
-                    sentences: [[0, text.utf16.count]]
+                    sentences: [[0, text.utf16.count]],
+                    marks: englishMarks[index] ?? []
                 )
             }
             let jaBlocks = (0..<blockCount).map { index in
@@ -666,43 +668,17 @@ extension ReaderOnScreenTests {
         @Test("Leaving compare mode via applyPreferences or updateBookDocument clears sentence highlight")
         func testLeavingCompareClearsSentenceHighlight() async throws {
             let (book, editions) = makeSampleBook()
-            let comparePrefs = BookReaderPreferences(
-                layoutMode: .scroll,
-                editionViewMode: .compare
-            )
-            let controller = TaiyakuBookReaderViewController(
-                volumeID: "v1",
-                book: book,
-                editions: editions,
-                activeEditionKey: "en",
-                companionEditionKey: "ja",
-                isOffline: false,
-                initialLocator: nil,
-                preferences: comparePrefs,
-                imageLoader: { _, _, _ in nil }
-            )
-            var firstReadyCount = 0
-            controller.onFirstContentReady = { firstReadyCount += 1 }
+            let reader = PagedBook(book, editions, .instant, comparedWith: "ja", layout: .scroll)
+            let controller = reader.controller
             let window = show(controller)
             defer {
                 controller.cleanup()
                 window.isHidden = true
             }
-            try await wait { firstReadyCount == 1 && controller.isDocumentReadyForTesting }
+            try await wait { reader.isReady && controller.isDocumentReadyForTesting }
+            try await light(sentence: 0, in: reader)
 
-            // Double-tap sentence 0 in Compare mode to light the pair.
-            controller.routeTapPayloadForTesting(
-                ["kind": "sentence", "edition": "en", "blockIndex": 0, "sentenceIndex": 0],
-                at: CGPoint(x: 120, y: 120),
-                timestampMs: 1_000
-            )
-            controller.routeTapPayloadForTesting(
-                ["kind": "sentence", "edition": "en", "blockIndex": 0, "sentenceIndex": 0],
-                at: CGPoint(x: 120, y: 120),
-                timestampMs: 1_120
-            )
-            try await wait { controller.currentSnapshot.hasHighlightedSentencePair }
-
+            let comparePrefs = controller.preferences
             var singlePrefs = comparePrefs
             singlePrefs.editionViewMode = .oneEdition
             controller.applyPreferences(singlePrefs)
@@ -711,17 +687,7 @@ extension ReaderOnScreenTests {
 
             controller.applyPreferences(comparePrefs)
             try await wait { controller.isDocumentReadyForTesting && controller.currentSnapshot.effectiveViewMode == .compare }
-            controller.routeTapPayloadForTesting(
-                ["kind": "sentence", "edition": "en", "blockIndex": 0, "sentenceIndex": 0],
-                at: CGPoint(x: 120, y: 120),
-                timestampMs: 2_000
-            )
-            controller.routeTapPayloadForTesting(
-                ["kind": "sentence", "edition": "en", "blockIndex": 0, "sentenceIndex": 0],
-                at: CGPoint(x: 120, y: 120),
-                timestampMs: 2_120
-            )
-            try await wait { controller.currentSnapshot.hasHighlightedSentencePair }
+            try await light(sentence: 0, in: reader)
 
             let oneDownloaded = [
                 Edition(
@@ -885,8 +851,23 @@ extension ReaderOnScreenTests {
         }
 
         /// A tap that says where it was, since a test cannot move a finger.
-        private final class StagedTap: UITapGestureRecognizer {
+        private final class StagedTap: TaiyakuBookTapRecognizer {
+            private final class StagedTouch: UITouch {
+                var stagedTimestamp: TimeInterval = 0
+                override var timestamp: TimeInterval { stagedTimestamp }
+            }
+
             var stagedLocation: CGPoint = .zero
+
+            /// Has a finger down for `duration` seconds, which lifted `sinceLift` seconds ago.
+            func touch(for duration: TimeInterval, sinceLift: TimeInterval) {
+                let lift = ProcessInfo.processInfo.systemUptime - sinceLift
+                let touch = StagedTouch()
+                touch.stagedTimestamp = lift - duration
+                touchesBegan([touch], with: UIEvent())
+                touch.stagedTimestamp = lift
+                touchesEnded([touch], with: UIEvent())
+            }
 
             override var state: UIGestureRecognizer.State {
                 get { .ended }
@@ -978,6 +959,7 @@ extension ReaderOnScreenTests {
                 edition: String = "en",
                 openingAt locator: BookLocator? = nil,
                 twoColumns: Bool = false,
+                furigana: Bool = true,
                 comparedWith companion: String? = nil,
                 layout: BookLayoutMode = .paged
             ) {
@@ -994,6 +976,7 @@ extension ReaderOnScreenTests {
                         pageTransition: transition,
                         layoutMode: layout,
                         twoColumnOnWideScreens: twoColumns,
+                        showFurigana: furigana,
                         editionViewMode: companion == nil ? .oneEdition : .compare
                     ),
                     imageLoader: { _, _, _ in nil }
@@ -1116,12 +1099,16 @@ extension ReaderOnScreenTests {
                 tap(at: forward != controller.currentSnapshot.isVertical ? 0.9 : 0.1)
             }
 
-            /// A tap at `share` of the width from the left, halfway down.
-            func tap(at share: CGFloat) {
+            /// A tap at `share` of the width from the left and `height` of the height from the top, by a finger that
+            /// was down for `heldFor` seconds and lifted `sinceLift` seconds ago. Without `heldFor` no touch made it.
+            func tap(at share: CGFloat, height: CGFloat = 0.5, heldFor: TimeInterval? = 0.1, sinceLift: TimeInterval = 0) {
                 let tap = StagedTap()
+                if let heldFor {
+                    tap.touch(for: heldFor, sinceLift: sinceLift)
+                }
                 tap.stagedLocation = CGPoint(
                     x: controller.view.bounds.width * share,
-                    y: controller.view.bounds.height / 2
+                    y: controller.view.bounds.height * height
                 )
                 _ = controller.perform(NSSelectorFromString("handleTap:"), with: tap)
             }
@@ -2707,7 +2694,7 @@ extension ReaderOnScreenTests {
             #expect(reader.standsAtItsPage)
         }
 
-        @Test("A compare-mode tap before the book has the window's new width turns nothing later either")
+        @Test("A compare-mode tap before the book has the window's new width turns nothing later either, and leaves a pair lit")
         func compareTapBeforeTheRelayout() async throws {
             let (book, editions) = makeSampleBook()
             let reader = PagedBook(book, editions, .instant, comparedWith: "ja")
@@ -2716,10 +2703,11 @@ extension ReaderOnScreenTests {
                 reader.controller.cleanup()
                 window.isHidden = true
             }
-            _ = try await open(reader, atPage: 3)
+            let sentence = try await open(reader, atPage: 3)
             try #require(reader.controller.currentSnapshot.effectiveViewMode == .compare)
             // Long enough for a tap not to be taken for a part of that swipe.
             try await Task.sleep(for: .milliseconds(300))
+            try await light(sentence: sentence, in: reader)
             let reported = reader.reports.count
             var pages: [Int] = []
             reader.controller.onStateChange = { pages.append($0.pageIndex) }
@@ -2730,12 +2718,699 @@ extension ReaderOnScreenTests {
 
             try await expectTheRelayoutEndsAtAPage(reader)
             try await wait { !reader.controller.isOffsetUnsettledForTesting }
-            // A tap's turn is held back here for as long as a second tap could make it a double tap, and the
-            // relayout can be over before that is.
-            try await Task.sleep(for: .milliseconds(TaiyakuBookTapRouter.tapDisambiguationDelayMs + 300))
+            // Time for a turn that waits for the relayout to be made after it.
+            try await Task.sleep(for: .milliseconds(500))
             // The relayout tells of the page it ends at, and a turn would tell of another.
             #expect(Set(pages).count == 1, "\(pages)")
             #expect(reader.reports.count == reported)
+            #expect(reader.controller.currentSnapshot.hasHighlightedSentencePair)
+            #expect(await litSentences(in: reader)?.isEmpty == false)
+        }
+
+        private static let sentencesInAShiftedBlock = 12
+
+        /// A book cut into sentences as the server cuts them: the space between two English ones is in neither. Every
+        /// Japanese sentence ends in a word with a reading. Each English sentence is matched to the Japanese one after
+        /// it, so that a pair lit from the wrong edition is another pair.
+        private func makeShiftedBook() -> (TaiyakuBookDocument, [Edition]) {
+            let (book, editions) = makeSampleBook()
+            let blockCount = book.editions["en"]?.blocks.count ?? 0
+            let sentencesInABlock = Self.sentencesInAShiftedBlock
+            func edition(_ key: String, between space: String, sentence: (Int) -> String) -> TaiyakuBookEdition {
+                let blocks = (0..<blockCount).map { block in
+                    var text = ""
+                    var sentences: [[Int]] = []
+                    var readings: [TaiyakuBookMark] = []
+                    for index in 0..<sentencesInABlock {
+                        text += index == 0 ? "" : space
+                        let start = text.utf16.count
+                        text += sentence(block * sentencesInABlock + index)
+                        let end = text.utf16.count
+                        sentences.append([start, end])
+                        if key == "ja" { readings.append(.ruby(start: end - 2, end: end, reading: "まほう")) }
+                    }
+                    return TaiyakuBookBlock(text: text, heading: block == 0, sentences: sentences, marks: readings)
+                }
+                return TaiyakuBookEdition(
+                    label: book.editions[key]?.label ?? key,
+                    language: key,
+                    pageProgressionDirection: book.editions[key]?.pageProgressionDirection,
+                    blocks: blocks,
+                    documentStarts: [0]
+                )
+            }
+            // Of several lengths, so that some sentences begin a line.
+            let english = edition("en", between: " ") { "Sentence \($0)" + String(repeating: " of readable prose", count: 1 + $0 % 5) + "." }
+            let japanese = edition("ja", between: "") { "これは\($0)番の" + String(repeating: "対応する文章と", count: 1 + $0 % 5) + "魔法" }
+            let count = blockCount * sentencesInABlock
+            let alignment = TaiyakuBookAlignment(
+                to: "ja",
+                links: (0..<blockCount).map { [$0, $0 + 1, $0, $0 + 1] },
+                sentences: (0..<count - 1).map { [$0, $0 + 1, $0 + 1, $0 + 2] }
+            )
+            return (
+                TaiyakuBookDocument(title: book.title, hub: book.hub, editions: ["en": english, "ja": japanese], alignments: [alignment]),
+                editions
+            )
+        }
+
+        /// Selects a few characters inside `sentence` of `edition`, `skipped` characters past the first that are on
+        /// the page, and tells whether there is a selection then. A sentence that is not on the page is selected near
+        /// its start.
+        private func select(sentence: Int, of edition: String, past skipped: Int = 0, in reader: PagedBook) async -> Bool {
+            await reader.controller.evaluateBridgeJSForTesting("""
+            (function() {
+              var element = document.querySelector('[data-edition="\(edition)"] [data-sentence="\(sentence)"]');
+              var walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+              function isOnPage(text, start) {
+                var range = new Range();
+                range.setStart(text, start);
+                range.setEnd(text, start + 1);
+                var rect = range.getBoundingClientRect();
+                return rect.left >= 0 && rect.right <= window.innerWidth && rect.top >= 0 && rect.bottom <= window.innerHeight;
+              }
+              function choose(text, start) {
+                window.getSelection().setBaseAndExtent(text, start + \(skipped), text, start + \(skipped) + 4);
+                return !window.getSelection().isCollapsed;
+              }
+              var first = walker.nextNode();
+              for (var text = first; text; text = walker.nextNode()) {
+                for (var start = 2; start + 6 < text.length; start++) {
+                  if (isOnPage(text, start)) { return choose(text, start); }
+                }
+              }
+              return choose(first, 2);
+            })()
+            """) as? Bool ?? false
+        }
+
+        /// The middle of the first element on the page that `selector` finds, in shares of the page's size.
+        private func place(of selector: String, in reader: PagedBook) async -> CGPoint? {
+            let place = await reader.controller.evaluateBridgeJSForTesting("""
+            (function() {
+              var found = document.querySelectorAll('\(selector)');
+              for (var i = 0; i < found.length; i++) {
+                var rect = found[i].getClientRects()[0];
+                var x = (rect.left + rect.width / 2) / window.innerWidth;
+                var y = (rect.top + rect.height / 2) / window.innerHeight;
+                if (x > 0 && x < 1 && y > 0 && y < 1) { return [x, y]; }
+              }
+              return null;
+            })()
+            """) as? [Double]
+            return place.map { CGPoint(x: $0[0], y: $0[1]) }
+        }
+
+        /// Has WebKit select the first word of one of `sentences`: of the first whose selection it starts in the
+        /// sentence before, which it does where a sentence begins a line or follows a hidden reading. The answer is
+        /// that sentence, nil when there is none.
+        private func selectAFirstWord(of sentences: Range<Int>, of edition: String, in reader: PagedBook) async -> Int? {
+            let sentence = await reader.controller.evaluateBridgeJSForTesting("""
+            (function() {
+              var selection = window.getSelection();
+              for (var index = \(sentences.lowerBound); index < \(sentences.upperBound); index++) {
+                var element = document.querySelector('[data-edition="\(edition)"] [data-sentence="' + index + '"]');
+                selection.collapse(document.createTreeWalker(element, NodeFilter.SHOW_TEXT).nextNode(), 0);
+                selection.modify('extend', 'forward', 'word');
+                var before = selection.getRangeAt(0).startContainer.parentElement.closest('[data-sentence]');
+                var isBefore = before && Number(before.getAttribute('data-sentence')) === index - 1;
+                if (isBefore && element.textContent.startsWith(String(selection))) { return index; }
+              }
+              return null;
+            })()
+            """) as? NSNumber
+            return sentence?.intValue
+        }
+
+        /// Every lit sentence in the web page, as `edition:sentence`.
+        private func litSentences(in reader: PagedBook) async -> Set<String>? {
+            (await reader.controller.evaluateBridgeJSForTesting("""
+            Array.from(document.querySelectorAll('[data-lit]')).map(function(lit) {
+              return lit.closest('[data-edition]').getAttribute('data-edition') + ':' + lit.getAttribute('data-sentence');
+            })
+            """) as? [String]).map(Set.init)
+        }
+
+        @Test(
+            "Highlight match lights the selected sentence and its match, and drops the selection",
+            arguments: [
+                ("en", 1024.0, false), ("en", 1024.0, true), ("ja", 1024.0, false), ("ja", 1024.0, true),
+                ("en", 700.0, false), ("ja", 700.0, false),
+            ]
+        )
+        func highlightMatchLightsTheSelectedPair(
+            _ edition: String,
+            _ width: Double,
+            _ byItsFirstWord: Bool
+        ) async throws {
+            let (book, editions) = makeShiftedBook()
+            let reader = PagedBook(book, editions, .instant, furigana: !byItsFirstWord, comparedWith: "ja")
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady && reader.hasItsWidth }
+            if width != 1024 {
+                window.frame.size.width = width
+                window.layoutIfNeeded()
+                _ = try await standing(of: reader)
+            }
+            // In the block that the page begins in, past its first sentence, which has none before it there.
+            let first = try await open(reader, atPage: 8) * Self.sentencesInAShiftedBlock + 1
+            let sentence: Int
+            if byItsFirstWord {
+                let others = first..<(first + Self.sentencesInAShiftedBlock - 1)
+                sentence = try #require(await selectAFirstWord(of: others, of: edition, in: reader))
+            } else {
+                sentence = first
+                try #require(await select(sentence: sentence, of: edition, in: reader))
+            }
+
+            reader.controller.highlightSelectedMatchForTesting()
+
+            try await wait { reader.controller.currentSnapshot.hasHighlightedSentencePair }
+            let pair: Set = edition == "en" ? ["en:\(sentence)", "ja:\(sentence + 1)"] : ["ja:\(sentence)", "en:\(sentence - 1)"]
+            #expect(await litSentences(in: reader) == pair)
+            #expect(await reader.number("window.getSelection().rangeCount") == 0)
+            #expect(reader.page == 8)
+            #expect(reader.standsAtItsPage)
+        }
+
+        /// Lights `sentence` of `edition`, with its match when the book is compared, through the menu's item.
+        private func light(sentence: Int, of edition: String = "en", in reader: PagedBook) async throws {
+            try #require(await select(sentence: sentence, of: edition, in: reader))
+            reader.controller.highlightSelectedMatchForTesting()
+            try await wait { reader.controller.currentSnapshot.hasHighlightedSentencePair }
+        }
+
+        /// Returns once the web page has answered what a tap before this call asked it, and the reader has acted on it.
+        private func tapIsAnswered(in reader: PagedBook) async {
+            _ = await reader.number("0")
+        }
+
+        /// Opens `reader` at page 3, far enough from the swipe there for a tap not to be taken for a part of it. The
+        /// answer is the block that the page begins in.
+        private func openForTaps(_ reader: PagedBook) async throws -> Int {
+            let block = try await open(reader, atPage: 3)
+            try await Task.sleep(for: .milliseconds(300))
+            return block
+        }
+
+        @Test("A tap at the page's edge in Compare editions turns the page at once, and a second one turns another")
+        func compareTapTurnsAtOnce() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant, comparedWith: "ja")
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            _ = try await openForTaps(reader)
+
+            reader.tap(at: 0.9)
+            await tapIsAnswered(in: reader)
+            #expect(reader.page == 4)
+
+            // Long enough for the next two taps to be a pair of their own.
+            try await Task.sleep(for: .milliseconds(400))
+            // On a sentence, and not between two of its lines.
+            let height = try #require(await reader.number(
+                """
+                (function() {
+                  for (var share = 0.4; share < 0.6; share += 0.005) {
+                    var hit = document.elementFromPoint(innerWidth * 0.9, innerHeight * share);
+                    if (hit && hit.closest('[data-sentence]')) { return share; }
+                  }
+                  return null;
+                })()
+                """
+            ))
+            for _ in 0..<2 {
+                try await Task.sleep(for: .milliseconds(100))
+                reader.tap(at: 0.9, height: height)
+            }
+            await tapIsAnswered(in: reader)
+            #expect(reader.page == 6)
+            #expect(!reader.controller.currentSnapshot.hasHighlightedSentencePair)
+            #expect(await litSentences(in: reader) == [])
+        }
+
+        @Test("A tap at the page's edge while a pair is lit turns the page and puts the pair out")
+        func edgeTapWhileLitTurnsAndClears() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant, comparedWith: "ja")
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await light(sentence: try await openForTaps(reader), in: reader)
+
+            reader.tap(at: 0.9)
+            await tapIsAnswered(in: reader)
+
+            #expect(reader.page == 4)
+            #expect(!reader.controller.currentSnapshot.hasHighlightedSentencePair)
+            #expect(await litSentences(in: reader) == [])
+        }
+
+        /// An edition, with the one it is compared with. Japanese on its own is set vertically and read from the right.
+        struct Opening {
+            let edition: String
+            var companion: String?
+
+            var isVertical: Bool { edition == "ja" && companion == nil }
+        }
+
+        private nonisolated static let openings = [Opening(edition: "en"), Opening(edition: "en", companion: "ja"), Opening(edition: "ja")]
+
+        @Test("A tap in the middle while a pair is lit only puts the pair out")
+        func middleTapWhileLitOnlyClears() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant, comparedWith: "ja")
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await light(sentence: try await openForTaps(reader), in: reader)
+            var toggles = 0
+            reader.controller.onToggleHUD = { toggles += 1 }
+
+            reader.tap(at: 0.5)
+            await tapIsAnswered(in: reader)
+
+            #expect(reader.page == 3)
+            #expect(toggles == 0)
+            #expect(!reader.controller.currentSnapshot.hasHighlightedSentencePair)
+            #expect(await litSentences(in: reader) == [])
+        }
+
+        @Test(
+            "A tap that came down with text selected turns nothing, though WebKit has dropped the selection by then",
+            arguments: openings, [BookLayoutMode.paged, .scroll]
+        )
+        func tapWithTextSelectedTurnsNothing(_ opening: Opening, _ layout: BookLayoutMode) async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant, edition: opening.edition, comparedWith: opening.companion, layout: layout)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            let isPaged = layout == .paged
+            var sentence = 0
+            if isPaged {
+                sentence = try await openForTaps(reader)
+            } else {
+                try await wait { reader.isReady && reader.controller.isDocumentReadyForTesting }
+            }
+            try #require(reader.controller.currentSnapshot.isVertical == opening.isVertical)
+            var toggles = 0
+            reader.controller.onToggleHUD = { toggles += 1 }
+            let page = reader.page
+            try #require(await select(sentence: sentence, of: opening.edition, in: reader))
+
+            reader.controller.prepareForTouchForTesting()
+            _ = await reader.controller.evaluateBridgeJSForTesting("window.getSelection().removeAllRanges()")
+            reader.tap(forward: true)
+            await tapIsAnswered(in: reader)
+            #expect(reader.page == page)
+            #expect(toggles == 0)
+
+            reader.controller.prepareForTouchForTesting()
+            reader.tap(forward: true)
+            await tapIsAnswered(in: reader)
+            #expect(reader.page == (isPaged ? page + 1 : page))
+            #expect(toggles == (isPaged ? 0 : 1))
+        }
+
+        @Test("A touch held for half a second is no tap", arguments: openings)
+        func aHoldIsNoTap(_ opening: Opening) async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant, edition: opening.edition, comparedWith: opening.companion)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await light(sentence: try await openForTaps(reader), of: opening.edition, in: reader)
+            try #require(reader.controller.currentSnapshot.isVertical == opening.isVertical)
+            var toggles = 0
+            reader.controller.onToggleHUD = { toggles += 1 }
+
+            for share in [0.055, 0.5] {
+                reader.controller.prepareForTouchForTesting()
+                reader.tap(at: share, heldFor: 0.5)
+                await tapIsAnswered(in: reader)
+                #expect(reader.page == 3, "at \(share)")
+                #expect(toggles == 0, "at \(share)")
+                #expect(reader.controller.currentSnapshot.hasHighlightedSentencePair, "at \(share)")
+            }
+
+            reader.controller.prepareForTouchForTesting()
+            reader.tap(at: 0.055, heldFor: 0.3)
+            await tapIsAnswered(in: reader)
+            #expect(reader.page == (opening.isVertical ? 4 : 2))
+        }
+
+        @Test("A hold with text selected keeps the word that it chose")
+        func aHoldKeepsWhatItSelected() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            let sentence = try await openForTaps(reader)
+            try #require(await select(sentence: sentence, of: "en", in: reader))
+            let old = await reader.number("window.getSelection().anchorOffset")
+
+            reader.controller.prepareForTouchForTesting()
+            try #require(await select(sentence: sentence, of: "en", past: 20, in: reader))
+            let new = await reader.number("window.getSelection().anchorOffset")
+            try #require(new != old)
+            reader.tap(at: 0.9, heldFor: 0.5)
+            await tapIsAnswered(in: reader)
+
+            #expect(await reader.number("window.getSelection().rangeCount") == 1)
+            #expect(await reader.number("window.getSelection().anchorOffset") == new)
+            #expect(reader.page == 3)
+        }
+
+        @Test("A held link moves nothing and keeps the word chosen in it, and a tap follows it")
+        func aHeldLinkMovesNothing() async throws {
+            let link = TaiyakuBookMark.link(start: 0, end: 7, target: TaiyakuBookLinkTarget(note: false, block: 9, url: nil))
+            let (book, editions) = makeSampleBook(sentencesInABlock: 2, englishMarks: [1: [link]])
+            let reader = PagedBook(book, editions, .instant)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady && reader.hasItsWidth }
+            let place = try #require(await place(of: "a[data-link]", in: reader))
+
+            let block = reader.controller.currentSnapshot.blockIndex
+            let page = reader.page
+            var toggles = 0
+            reader.controller.onToggleHUD = { toggles += 1 }
+
+            reader.controller.prepareForTouchForTesting()
+            _ = await reader.controller.evaluateBridgeJSForTesting("""
+            (function() {
+              var text = document.createTreeWalker(document.querySelector('a[data-link]'), NodeFilter.SHOW_TEXT).nextNode();
+              window.getSelection().setBaseAndExtent(text, 0, text, 4);
+            })()
+            """)
+            reader.tap(at: place.x, height: place.y, heldFor: 0.6)
+            await tapIsAnswered(in: reader)
+
+            #expect(reader.controller.currentSnapshot.blockIndex == block)
+            #expect(!reader.controller.currentSnapshot.canGoBack)
+            #expect(reader.page == page)
+            #expect(toggles == 0)
+            #expect(await reader.number("window.getSelection().toString().length") == 4)
+
+            reader.controller.prepareForTouchForTesting()
+            reader.tap(at: place.x, height: place.y)
+            await tapIsAnswered(in: reader)
+
+            #expect(reader.controller.currentSnapshot.blockIndex == 9)
+            #expect(reader.controller.currentSnapshot.canGoBack)
+        }
+
+        @Test("A held hidden translation is shown")
+        func aHeldHiddenLineIsShown() async throws {
+            let (book, editions) = makeSampleBook(sentencesInABlock: 2)
+            let reader = PagedBook(book, editions, .instant, comparedWith: "ja")
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady && reader.hasItsWidth }
+            reader.controller.setHideInterlinearTranslation(true)
+            reader.controller.setEditionViewMode(.interlinear)
+            try await wait { reader.controller.isDocumentReadyForTesting }
+            let hidden = "document.querySelectorAll('.taiyaku-interlinear[data-hidden=\"1\"]').length"
+            let before = try #require(await reader.number(hidden))
+            let place = try #require(await place(of: ".taiyaku-interlinear[data-hidden=\"1\"]", in: reader))
+
+            reader.controller.prepareForTouchForTesting()
+            reader.tap(at: place.x, height: place.y, heldFor: 0.6)
+            await tapIsAnswered(in: reader)
+
+            #expect(await reader.number(hidden) == before - 1)
+            #expect(reader.page == 0)
+        }
+
+        @Test("A selection on a page that was left takes no tap", arguments: ["en", "ja"])
+        func aSelectionLeftBehindTakesNoTap(_ edition: String) async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant, edition: edition)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            let sentence = try await openForTaps(reader)
+            try #require(await select(sentence: sentence, of: edition, in: reader))
+            reader.controller.turnToNextPage()
+            try await wait { reader.cover == nil && reader.standsAtItsPage }
+            try #require(reader.page == 4)
+            try #require(await reader.number("window.getSelection().rangeCount") == 1)
+
+            reader.controller.prepareForTouchForTesting()
+            reader.tap(forward: true)
+            await tapIsAnswered(in: reader)
+
+            #expect(reader.page == 5)
+        }
+
+        @Test("A document loaded anew in Compare editions has no pair lit, and lights the landing it was asked for")
+        func aReloadInCompareClearsTheHighlight() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant, comparedWith: "ja")
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await light(sentence: try await openForTaps(reader), in: reader)
+            var toggles = 0
+            reader.controller.onToggleHUD = { toggles += 1 }
+
+            var scrolling = reader.controller.preferences
+            scrolling.layoutMode = .scroll
+            reader.controller.applyPreferences(scrolling)
+            try await wait { reader.controller.isDocumentReadyForTesting }
+            #expect(reader.controller.currentSnapshot.effectiveViewMode == .compare)
+            #expect(!reader.controller.currentSnapshot.hasHighlightedSentencePair)
+            #expect(await litSentences(in: reader) == [])
+            reader.tap(at: 0.5)
+            await tapIsAnswered(in: reader)
+            #expect(toggles == 1)
+
+            reader.controller.selectActiveEdition("ja", highlightLanding: true)
+            try await wait { reader.controller.isDocumentReadyForTesting }
+            let landing = reader.controller.currentSnapshot.blockIndex
+            #expect(reader.controller.currentSnapshot.hasHighlightedSentencePair)
+            #expect(await litSentences(in: reader) == ["ja:\(landing)", "en:\(landing)"])
+        }
+
+        @Test("A jump puts a lit pair out, and lights only the landing it was asked for")
+        func aJumpPutsALitPairOut() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant, comparedWith: "ja")
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await light(sentence: try await openForTaps(reader), in: reader)
+
+            reader.controller.navigateToBlock(9)
+            #expect(await litSentences(in: reader) == [])
+            #expect(!reader.controller.currentSnapshot.hasHighlightedSentencePair)
+
+            reader.controller.navigateToBlock(2, highlight: true)
+            try await wait { reader.controller.currentSnapshot.hasHighlightedSentencePair }
+            #expect(await litSentences(in: reader) == ["en:2", "ja:2"])
+            reader.controller.navigateToBlock(9)
+            #expect(await litSentences(in: reader) == [])
+        }
+
+        @Test("A choice of view or companion that loads nothing puts a lit landing out")
+        func aChoiceThatLoadsNothingPutsALandingOut() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            _ = try await openForTaps(reader)
+            for choose in [{ reader.controller.setEditionViewMode(.oneEdition) }, { reader.controller.selectCompanionEdition("ja") }] {
+                reader.controller.navigateToBlock(2, highlight: true)
+                try await wait { reader.controller.currentSnapshot.hasHighlightedSentencePair }
+                try #require(await litSentences(in: reader) == ["en:2"])
+
+                choose()
+
+                try #require(reader.controller.isDocumentReadyForTesting)
+                #expect(!reader.controller.currentSnapshot.hasHighlightedSentencePair)
+                #expect(await litSentences(in: reader) == [])
+            }
+        }
+
+        @Test("A quick tap that the reader gets to late is still a tap")
+        func aQuickTapHandledLateIsATap() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            _ = try await openForTaps(reader)
+
+            reader.controller.prepareForTouchForTesting()
+            try await Task.sleep(for: .milliseconds(700))
+            reader.tap(at: 0.9, heldFor: 0.1, sinceLift: 0.6)
+            await tapIsAnswered(in: reader)
+            #expect(reader.page == 4)
+        }
+
+        @Test("A tap without a touch is not judged by the last touch")
+        func aTapWithoutATouch() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            let sentence = try await openForTaps(reader)
+
+            // A touch that came down with text selected and ended as something else than a tap.
+            try #require(await select(sentence: sentence, of: "en", in: reader))
+            reader.controller.prepareForTouchForTesting()
+            _ = await reader.controller.evaluateBridgeJSForTesting("window.getSelection().removeAllRanges()")
+            try await Task.sleep(for: .milliseconds(600))
+            for page in [4, 5] {
+                reader.tap(at: 0.9, heldFor: nil)
+                await tapIsAnswered(in: reader)
+                #expect(reader.page == page)
+                try await wait { reader.cover == nil && reader.standsAtItsPage }
+            }
+
+            // One that stopped a page in flight.
+            reader.leaveInFlight(by: 0.2)
+            reader.controller.prepareForTouchForTesting()
+            reader.leaveInFlight(by: -0.2)
+            reader.tap(at: 0.9, heldFor: nil)
+            await tapIsAnswered(in: reader)
+            #expect(reader.page == 6)
+        }
+
+        @Test("A tap without a touch while text is selected only drops the selection")
+        func aTapWithoutATouchDropsTheSelection() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant)
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            let sentence = try await openForTaps(reader)
+            try #require(await select(sentence: sentence, of: "en", in: reader))
+
+            reader.tap(at: 0.9, heldFor: nil)
+            await tapIsAnswered(in: reader)
+            #expect(reader.page == 3)
+            #expect(await reader.number("window.getSelection().rangeCount") == 0)
+
+            reader.tap(at: 0.9, heldFor: nil)
+            await tapIsAnswered(in: reader)
+            #expect(reader.page == 4)
+        }
+
+        @Test("A touch that is over leaves the reader's tap no length")
+        func aTouchThatIsOverHasNoLength() throws {
+            let tap = StagedTap()
+            #expect(tap.touchDuration == nil)
+            tap.touch(for: 0.25, sinceLift: 1)
+            #expect(abs(try #require(tap.touchDuration) - 0.25) < 0.001)
+            tap.reset()
+            #expect(tap.touchDuration == nil)
+        }
+
+        @Test("A tap past the book's first page while a pair is lit puts the pair out")
+        func edgeTapPastTheFirstPageClears() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant, comparedWith: "ja")
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady && reader.hasItsWidth }
+            try await light(sentence: 0, in: reader)
+
+            reader.tap(at: 0.1)
+            await tapIsAnswered(in: reader)
+
+            #expect(reader.boundaryReports == 1)
+            #expect(!reader.controller.currentSnapshot.hasHighlightedSentencePair)
+            #expect(await litSentences(in: reader) == [])
+        }
+
+        @Test("Highlight match lights nothing in a document that takes the place of the one it was chosen in")
+        func highlightMatchInAReplacedDocument() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant, comparedWith: "ja")
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            let sentence = try await open(reader, atPage: 3)
+            try #require(await select(sentence: sentence, of: "en", in: reader))
+
+            reader.controller.highlightSelectedMatchForTesting()
+            reader.controller.swapEditions()
+
+            try await wait { reader.controller.isDocumentReadyForTesting }
+            #expect(!reader.controller.currentSnapshot.hasHighlightedSentencePair)
+            #expect(await litSentences(in: reader) == [])
+        }
+
+        @Test("Highlight match is offered in Compare editions alone, side by side or stacked")
+        func highlightMatchIsOfferedOnlyInCompare() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant, comparedWith: "ja")
+            let window = show(reader.controller)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady && reader.hasItsWidth }
+            let web = try #require(reader.web as? TaiyakuBookWebView)
+            #expect(web.offersHighlightMatch())
+
+            window.frame.size.width = 700
+            window.layoutIfNeeded()
+            _ = try await standing(of: reader)
+            #expect(web.offersHighlightMatch())
+
+            for mode in [BookEditionViewMode.oneEdition, .interlinear] {
+                reader.controller.setEditionViewMode(mode)
+                try await wait { reader.controller.isDocumentReadyForTesting }
+                #expect(!web.offersHighlightMatch(), "\(mode)")
+            }
         }
 
         @Test("A turn asked for during a jump leaves the book where the jump lands", arguments: ["en", "ja"])

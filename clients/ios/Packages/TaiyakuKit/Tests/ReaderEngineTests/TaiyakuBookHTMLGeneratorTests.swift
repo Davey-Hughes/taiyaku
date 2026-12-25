@@ -390,11 +390,13 @@ struct TaiyakuBookHTMLGeneratorTests {
             "scrollToBlock",
             "applyStyle",
             "highlightSentencePair",
+            "takeSelectedSentence",
             "clearSentenceHighlight",
             "toggleInterlinearReveal",
             "setHideTranslation",
             "highlightSearchMatch",
             "clearSearchHighlight",
+            "noteSelection",
             "handleTapAt",
         ]
         for method in expectedMethods {
@@ -608,6 +610,262 @@ struct TaiyakuBookHTMLGeneratorTests {
         // clearSentenceHighlight removes all lit markers.
         context.evaluateScript("window.__taiyakuBookBridge.clearSentenceHighlight();")
         #expect(context.evaluateScript("document.querySelectorAll('[data-lit]').length")?.toInt32() == 0)
+        #expect(jsError == nil, "JS exception: \(jsError ?? "")")
+    }
+
+    @Test func testBridgeTakeSelectedSentenceNamesWhereTheSelectionBegins() {
+        let script = TaiyakuBookHTMLGenerator.makeBridgeScript()
+        let context = JSContext()!
+        var jsError: String?
+        context.exceptionHandler = { _, exc in
+            jsError = exc?.toString()
+        }
+        context.evaluateScript("""
+        var window = this;
+        function sentence(edition, index) {
+          var block = { getAttribute: function(k) { return k === 'data-edition' ? edition : null; } };
+          return {
+            nodeType: 1,
+            tagName: 'SPAN',
+            getAttribute: function(k) { return k === 'data-sentence' ? String(index) : null; },
+            closest: function(sel) {
+              if (sel === '[data-sentence]') { return this; }
+              return sel === '[data-block]' || sel === '[data-edition]' ? block : null;
+            }
+          };
+        }
+        // The page's texts in their order. `at` is a node's place among them.
+        var texts = [];
+        function text(parent, value) {
+          var node = { nodeType: 3, nodeValue: value, length: value.length, parentNode: parent, parentElement: parent, at: texts.length };
+          texts.push(node);
+          return node;
+        }
+        var margin = { nodeType: 1, tagName: 'P', getAttribute: function() { return null; }, closest: function() { return null; } };
+        var one = sentence('ja', 1);
+        var two = sentence('ja', 2);
+        var reading = { nodeType: 1, tagName: 'RT', parentNode: one, getAttribute: function() { return null; }, closest: function(sel) { return one.closest(sel); } };
+        var aside = text(margin, 'aside');
+        var oneText = text(one, 'one ends');
+        var readingText = text(reading, 'reading');
+        var spaceText = text(margin, ' ');
+        var twoText = text(two, 'two');
+        var selection = null;
+        var dropped = 0;
+        function select(start, startOffset, end, endOffset) {
+          var range = {
+            startContainer: start, startOffset: startOffset, endContainer: end, endOffset: endOffset,
+            comparePoint: function(node, offset) {
+              if (node.at < start.at || (node === start && offset < startOffset)) { return -1; }
+              return node.at > end.at || (node === end && offset > endOffset) ? 1 : 0;
+            }
+          };
+          selection = {
+            isCollapsed: false,
+            rangeCount: 1,
+            getRangeAt: function() { return range; },
+            removeAllRanges: function() { dropped += 1; },
+            toString: function() { return 'selected'; }
+          };
+        }
+        var document = {
+          readyState: 'loading',
+          documentElement: { scrollWidth: 760, scrollHeight: 844, appendChild: function() {} },
+          body: { scrollWidth: 760, scrollHeight: 844, getAttribute: function() { return null; }, setAttribute: function() {}, removeAttribute: function() {}, querySelectorAll: function() { return []; } },
+          head: { appendChild: function() {} },
+          getElementById: function() { return null; },
+          querySelectorAll: function() { return []; },
+          elementFromPoint: function() { return null; },
+          createElement: function() { return { setAttribute: function() {}, style: {} }; },
+          createTreeWalker: function() {
+            return {
+              currentNode: null,
+              nextNode: function() {
+                var next = texts[this.currentNode.nodeType === 3 ? this.currentNode.at + 1 : 0] || null;
+                this.currentNode = next || this.currentNode;
+                return next;
+              }
+            };
+          }
+        };
+        var NodeFilter = { SHOW_TEXT: 4 };
+        window.innerWidth = 760;
+        window.innerHeight = 844;
+        window.scrollX = 0;
+        window.scrollY = 0;
+        window.scrollTo = function() {};
+        window.addEventListener = function() {};
+        window.getSelection = function() { return selection; };
+        window.getComputedStyle = function() { return { direction: 'ltr' }; };
+        window.webkit = { messageHandlers: { taiyakuBookEngine: { postMessage: function() {} } } };
+        """)
+        context.evaluateScript(script)
+
+        /// The sentence taken from a selection, as `edition:sentence`, and how often the selection was dropped.
+        func take(_ selecting: String) -> [String] {
+            context.evaluateScript("dropped = 0; \(selecting)")
+            let taken = context.evaluateScript("window.__taiyakuBookBridge.takeSelectedSentence()")
+            let dropped = context.evaluateScript("dropped")?.toString() ?? ""
+            guard let sentence = taken?.toDictionary() else { return [taken?.isNull == true ? "null" : "other", dropped] }
+            return ["\(sentence["edition"] ?? "-"):\(sentence["sentenceIndex"] ?? "-")", dropped]
+        }
+
+        #expect(take("select(oneText, 2, twoText, 2);") == ["ja:1", "1"])
+        // From the end of a sentence, past its reading and the space after it, to the next one's first word.
+        #expect(take("select(oneText, 8, twoText, 3);") == ["ja:2", "1"])
+        // No further than the selection goes.
+        #expect(take("select(oneText, 8, spaceText, 1);") == ["null", "0"])
+        #expect(take("select(oneText, 8, twoText, 0);") == ["null", "0"])
+        // A reading that is itself selected belongs to its sentence.
+        #expect(take("select(readingText, 0, readingText, 7);") == ["ja:1", "1"])
+        // From an element, such as the block that an image stands in, past the texts before the place in it.
+        #expect(take("select({ nodeType: 1, at: 3.5 }, 2, twoText, 3);") == ["ja:2", "1"])
+        #expect(take("select(aside, 0, twoText, 2);") == ["null", "0"])
+        // A caret has a range as well.
+        #expect(take("select(oneText, 2, oneText, 2); selection.isCollapsed = true;") == ["null", "0"])
+
+        context.evaluateScript("""
+        selection = {
+          isCollapsed: true,
+          rangeCount: 0,
+          getRangeAt: function() { throw new Error('IndexSizeError'); },
+          removeAllRanges: function() { dropped += 1; },
+          toString: function() { return ''; }
+        };
+        """)
+        #expect(take("") == ["null", "0"])
+        #expect(jsError == nil, "JS exception: \(jsError ?? "")")
+    }
+
+    @Test func testBridgeTapWithTextSelectedOnlyDropsTheSelection() {
+        let script = TaiyakuBookHTMLGenerator.makeBridgeScript()
+        let context = JSContext()!
+        var jsError: String?
+        context.exceptionHandler = { _, exc in
+            jsError = exc?.toString()
+        }
+        context.evaluateScript("""
+        var window = this;
+        function element(tagName, selector, attributes) {
+          return {
+            tagName: tagName,
+            getAttribute: function(k) { return attributes[k] || null; },
+            closest: function(sel) { return sel === selector ? this : null; }
+          };
+        }
+        var targets = {
+          sentence: element('SPAN', '[data-sentence]', { 'data-sentence': '4' }),
+          shownLine: element('SPAN', '.taiyaku-interlinear', { 'data-interlinear': '3' }),
+          margin: element('MAIN', '', {}),
+          nothing: null,
+          link: element('A', 'a[data-link]', { 'data-link-url': 'https://example.org' }),
+          linkToBlock: element('A', 'a[data-link]', { 'data-link': '1', 'data-link-block': '9' }),
+          linkToNowhere: element('A', 'a[data-link]', { 'data-link': '1' }),
+          figure: element('IMG', '', { 'src': 'map.png' }),
+          hiddenLine: element('SPAN', '.taiyaku-interlinear', { 'data-interlinear': '3', 'data-hidden': '1' })
+        };
+        var target = null;
+        var isSelected = false;
+        // Where the selected text is drawn, on a page 400 points wide and 800 high.
+        var selectionRects = [];
+        var selection = {
+          get isCollapsed() { return !isSelected; },
+          get rangeCount() { return isSelected ? 1 : 0; },
+          getRangeAt: function() { return { getClientRects: function() { return selectionRects; } }; },
+          removeAllRanges: function() { isSelected = false; dropped += 1; },
+          toString: function() { return isSelected ? 'word' : ''; }
+        };
+        var dropped = 0;
+        var document = {
+          readyState: 'loading',
+          documentElement: { scrollWidth: 400, scrollHeight: 800, appendChild: function() {} },
+          body: { scrollWidth: 400, scrollHeight: 800, getAttribute: function() { return null; }, setAttribute: function() {}, removeAttribute: function() {}, querySelectorAll: function() { return []; } },
+          head: { appendChild: function() {} },
+          getElementById: function() { return null; },
+          querySelectorAll: function() { return []; },
+          elementFromPoint: function() { return target; },
+          createElement: function() { return { setAttribute: function() {}, style: {} }; }
+        };
+        window.innerWidth = 400;
+        window.innerHeight = 800;
+        window.scrollX = 0;
+        window.scrollY = 0;
+        window.scrollTo = function() {};
+        window.addEventListener = function() {};
+        window.getSelection = function() { return selection; };
+        window.getComputedStyle = function() { return { direction: 'ltr' }; };
+        window.webkit = { messageHandlers: { taiyakuBookEngine: { postMessage: function() {} } } };
+        """)
+        context.evaluateScript(script)
+
+        let onPage = "[{ left: 40, right: 90, top: 60, bottom: 90 }]"
+
+        /// The answer to a tap on `target`, and how often the selection was dropped since the touch.
+        func tap(_ target: String, selectedAtTouch: Bool, selectedAtTap: Bool, isHold: Bool = false, at rects: String? = nil) -> [String] {
+            context.evaluateScript("""
+            target = targets.\(target);
+            dropped = 0;
+            selectionRects = \(rects ?? onPage);
+            isSelected = \(selectedAtTouch);
+            window.__taiyakuBookBridge.noteSelection();
+            isSelected = \(selectedAtTap);
+            """)
+            return tapAgain(isHold: isHold)
+        }
+        func tapAgain(isHold: Bool = false) -> [String] {
+            let answer = context.evaluateScript("JSON.stringify(window.__taiyakuBookBridge.handleTapAt(10, 10, \(isHold)))")
+            return [answer?.toString() ?? "", context.evaluateScript("dropped")?.toString() ?? ""]
+        }
+
+        let onlyDrops = #"{"kind":"page","hasSelection":true}"#
+        for target in ["sentence", "shownLine", "margin", "nothing"] {
+            let plain = tap(target, selectedAtTouch: false, selectedAtTap: false)
+            #expect(plain[0] != onlyDrops, "\(target)")
+            #expect(plain[1] == "0", "\(target)")
+            #expect(tap(target, selectedAtTouch: true, selectedAtTap: false) == [onlyDrops, "1"], "\(target)")
+            // One touch's note is not the next one's.
+            #expect(tapAgain() == [plain[0], "1"], "\(target)")
+            #expect(tap(target, selectedAtTouch: true, selectedAtTap: true) == [onlyDrops, "1"], "\(target)")
+            // A selection that this touch made stays, with its menu.
+            #expect(tap(target, selectedAtTouch: false, selectedAtTap: true) == [onlyDrops, "0"], "\(target)")
+            // A hold does nothing and leaves what it selected, whatever was selected before.
+            for (atTouch, atTap) in [(false, false), (false, true), (true, false), (true, true)] {
+                #expect(tap(target, selectedAtTouch: atTouch, selectedAtTap: atTap, isHold: true) == [onlyDrops, "0"], "\(target)")
+            }
+            // A selection on another page takes no tap, and goes.
+            for beside in [
+                "[{ left: -360, right: -310, top: 60, bottom: 90 }]", "[{ left: 440, right: 490, top: 60, bottom: 90 }]",
+                "[{ left: 40, right: 90, top: -90, bottom: -60 }]", "[{ left: 40, right: 90, top: 860, bottom: 890 }]", "[]",
+            ] {
+                #expect(tap(target, selectedAtTouch: true, selectedAtTap: false, at: beside) == [plain[0], "1"], "\(target), \(beside)")
+                #expect(tap(target, selectedAtTouch: false, selectedAtTap: true, at: beside) == [plain[0], "1"], "\(target), \(beside)")
+            }
+            // One that begins on the page before and ends on this one is seen.
+            let across = "[{ left: -360, right: -10, top: 760, bottom: 790 }, { left: 40, right: 90, top: 60, bottom: 90 }]"
+            #expect(tap(target, selectedAtTouch: true, selectedAtTap: true, at: across) == [onlyDrops, "1"], "\(target)")
+        }
+        for (target, kind) in [("figure", "image"), ("hiddenLine", "interlinear")] {
+            let plain = tap(target, selectedAtTouch: false, selectedAtTap: false)
+            #expect(plain[0].hasPrefix(#"{"kind":"\#(kind)""#), "\(target)")
+            for (atTouch, atTap) in [(true, false), (true, true), (false, true)] {
+                for isHold in [false, true] {
+                    #expect(tap(target, selectedAtTouch: atTouch, selectedAtTap: atTap, isHold: isHold) == [plain[0], "0"], "\(target)")
+                }
+            }
+            #expect(tap(target, selectedAtTouch: false, selectedAtTap: false, isHold: true) == plain, "\(target)")
+        }
+        // A link is text for a hold, wherever it leads. A mailto: link is drawn with neither an address nor a block.
+        for (target, start) in [
+            ("link", #"{"kind":"link","url":"https://example.org""#), ("linkToBlock", #"{"kind":"link","url":null,"block":9"#),
+            ("linkToNowhere", #"{"kind":"link","url":null,"block":null"#),
+        ] {
+            let plain = tap(target, selectedAtTouch: false, selectedAtTap: false)
+            #expect(plain[0].hasPrefix(start), "\(target)")
+            for (atTouch, atTap) in [(false, false), (false, true), (true, false), (true, true)] {
+                #expect(tap(target, selectedAtTouch: atTouch, selectedAtTap: atTap) == [plain[0], "0"], "\(target)")
+                #expect(tap(target, selectedAtTouch: atTouch, selectedAtTap: atTap, isHold: true) == [onlyDrops, "0"], "\(target)")
+            }
+        }
         #expect(jsError == nil, "JS exception: \(jsError ?? "")")
     }
 

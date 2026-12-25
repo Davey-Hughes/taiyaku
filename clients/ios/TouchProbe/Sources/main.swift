@@ -18,6 +18,8 @@ final class Probe: NSObject {
     private static let openingBlock = blockCount * 19 / 100
     let window: UIWindow
     let edition: String
+    /// The edition shown beside it in Compare editions; without one the book opens in a single edition.
+    private static let companion = ProcessInfo.processInfo.environment["PROBE_COMPARE"]
     /// One file a book, so that a run of all the tests keeps the lines of each.
     let out: FileHandle?
     /// Lines written to `out`. The test quotes the ones a failing step wrote.
@@ -79,12 +81,12 @@ final class Probe: NSObject {
     /// The same made-up book in two editions: English, whose pages go left to right, and Japanese, which
     /// the reader sets vertically because its pages go right to left.
     static func book() -> (TaiyakuBookDocument, [Edition]) {
-        let english = blocks(of: ["the", "wizard", "looked", "across", "a", "crowded", "hall", "and", "said", "nothing", "for", "some", "time", "while", "candles", "burned", "low"], between: " ", end: ". ")
-        let japanese = blocks(of: ["魔法使いは", "静かに", "広間を", "見渡し", "長い", "机の", "上で", "ろうそくが", "燃える", "あいだ", "何も", "言わずに", "窓の", "外の", "雪を", "見て", "いた"], between: "", end: "。")
+        let english = blocks(of: ["the", "wizard", "looked", "across", "a", "crowded", "hall", "and", "said", "nothing", "for", "some", "time", "while", "candles", "burned", "low"], between: " ", end: ".", gap: " ")
+        let japanese = blocks(of: ["魔法使いは", "静かに", "広間を", "見渡し", "長い", "机の", "上で", "ろうそくが", "燃える", "あいだ", "何も", "言わずに", "窓の", "外の", "雪を", "見て", "いた"], between: "", end: "。", gap: "")
         let document = TaiyakuBookDocument(title: "Probe", hub: "en", editions: [
             "en": TaiyakuBookEdition(label: "en", language: "en", blocks: english, documentStarts: [0]),
             "ja": TaiyakuBookEdition(label: "ja", language: "ja", pageProgressionDirection: "rtl", blocks: japanese, documentStarts: [0]),
-        ], alignments: [])
+        ], alignments: [alignment(of: english)])
         let editions = ["en", "ja"].map { key in
             Edition(id: "v1:\(key)", key: key, label: key, pageCount: blockCount, isDefault: key == "en", mediaKind: .epub,
                     downloadState: .completed(localPath: "/tmp/\(key).epub", byteSize: 10), volumeID: "v1")
@@ -92,11 +94,19 @@ final class Probe: NSObject {
         return (document, editions)
     }
 
-    private static func blocks(of words: [String], between: String, end: String) -> [TaiyakuBookBlock] {
+    /// Block to block and sentence to sentence: both editions are cut alike.
+    private static func alignment(of blocks: [TaiyakuBookBlock]) -> TaiyakuBookAlignment {
+        func oneToOne(_ count: Int) -> [[Int]] { (0..<count).map { [$0, $0 + 1, $0, $0 + 1] } }
+        return TaiyakuBookAlignment(to: "ja", links: oneToOne(blocks.count), sentences: oneToOne(blocks.map(\.sentences.count).reduce(0, +)))
+    }
+
+    /// `gap` is what stands between two sentences and, as in the server's books, belongs to neither.
+    private static func blocks(of words: [String], between: String, end: String, gap: String) -> [TaiyakuBookBlock] {
         (0..<blockCount).map { i in
             var text = ""
             var sentences: [[Int]] = []
             for s in 0..<(1 + (i * 7) % 6) {
+                text += s == 0 ? "" : gap
                 let start = text.utf16.count
                 text += (0..<(8 + (i + s * 3) % 14)).map { words[(i + s + $0 * 5) % words.count] }.joined(separator: between) + end
                 sentences.append([start, text.utf16.count])
@@ -170,7 +180,7 @@ final class Probe: NSObject {
         func list(_ part: (Down) -> Int) -> String { latest.map { String(part($0)) }.joined(separator: ",") }
         return [
             "page=\(snapshot.pageIndex) onScreen=\(pageOnScreen) off=\(String(format: "%.2f", offPage)) slid=\(String(format: "%.2f", slid)) covers=\(covers)",
-            "pages=\(snapshot.pageCount) block=\(snapshot.blockIndex) resizing=\(resizedAt == nil ? 0 : 1) layouts=\(laidOut.count) layoutTime=\(laidOut.time) laidOutAt=\(laidOut.page)",
+            "pages=\(snapshot.pageCount) block=\(snapshot.blockIndex) lit=\(snapshot.hasHighlightedSentencePair ? 1 : 0) resizing=\(resizedAt == nil ? 0 : 1) layouts=\(laidOut.count) layoutTime=\(laidOut.time) laidOutAt=\(laidOut.page)",
             "firstBlock=\(looked.map { String($0.block) } ?? "") lookedAt=\(looked.map { String($0.page) } ?? "")",
             "next=\(asks.next) previous=\(asks.previous) otherAsks=\(asks.otherwise) pastEnd=\(String(format: "%.1f", watcher.pastEnd)) letGoAt=\(String(format: "%.3f", watcher.letGoAt))",
             "reduceMotion=\(UIAccessibility.isReduceMotionEnabled ? 1 : 0) strays=\(watcher.strays) keys=\(keys) downs=\(downs.count) touches=\(touchesBegan) doubleTaps=\(doubleTaps) lines=\(lines)",
@@ -281,10 +291,10 @@ final class Probe: NSObject {
         let (doc, editions) = Self.book()
         let c = TaiyakuBookReaderViewController(
             volumeID: "v1", book: doc, editions: editions, activeEditionKey: edition,
-            companionEditionKey: nil, isOffline: false, initialLocator: nil,
+            companionEditionKey: Self.companion, isOffline: false, initialLocator: nil,
             preferences: BookReaderPreferences(theme: .warmPaper, fontFamily: .baskerville, fontSize: 18,
                                                pageTransition: transition, layoutMode: .paged,
-                                               twoColumnOnWideScreens: true, editionViewMode: .oneEdition),
+                                               twoColumnOnWideScreens: true, editionViewMode: Self.companion == nil ? .oneEdition : .compare),
             imageLoader: { _, _, _ in nil })
         controller = c
         c.onFirstContentReady = { [weak self] in self?.contentReady = true }
