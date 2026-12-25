@@ -95,9 +95,13 @@ API keys alone; resetting your own is refused here and belongs to your account
 screen at `/account`, which the refusal links to. A password change, whoever
 makes it, also refuses a sign-in or another change that was still checking the
 old password, as a wrong password is refused, and an API key still being
-created by a session it ends or with the old password. Removing an account states
-five counts and the name first, takes no work, edition or member with it, and
-goes back to the table, which says the account was removed.
+created by a session it ends or with the old password. It refuses in the same
+way a change on this screen that such a session or the old password had asked
+for and that is not yet made: making or removing an account, changing one, or
+revoking a session or a key. An administrator demoted meanwhile is refused those
+changes too. Removing an account states five counts and the name first, takes no
+work, edition or member with it, and goes back to the table, which says the
+account was removed.
 
 ## Split editions
 

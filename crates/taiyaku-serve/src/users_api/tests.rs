@@ -2016,3 +2016,201 @@ async fn no_account_is_made_or_renamed_to_a_name_another_holds() {
     }
     assert_eq!(user_id(&state, "reader"), id, "the reader kept its name");
 }
+
+/// Every account, session and key in the store, for a test that a refused
+/// write left them as they were.
+fn accounts_held(state: &crate::ServeState) -> Vec<String> {
+    let conn = state.library.conn();
+    let mut statement = conn
+        .prepare(
+            "SELECT 'account ' || id || ' ' || name || ' ' || role || ' ' || password_hash
+               FROM user
+             UNION ALL SELECT 'session ' || user_id || ' ' || token_sha256 FROM session
+             UNION ALL SELECT 'key ' || user_id || ' ' || id FROM api_key
+             ORDER BY 1",
+        )
+        .expect("prepares");
+    let rows = statement
+        .query_map([], |row| row.get(0))
+        .expect("reads the accounts");
+    rows.collect::<rusqlite::Result<Vec<String>>>()
+        .expect("reads the accounts")
+}
+
+/// The writes [`the_five_writes`] asks for, in its order: the removal last, since
+/// it takes what the others write to.
+const WRITES: [&str; 5] = [
+    "create an account",
+    "end a session",
+    "revoke a key",
+    "reset a password",
+    "remove an account",
+];
+
+/// One write's name, its answer's status and body, and whether the store
+/// changed.
+type Written = (&'static str, StatusCode, String, bool);
+
+/// What [`the_five_writes`] answers where each is refused with `status` and
+/// `body`.
+fn each_refused(status: StatusCode, body: &str) -> Vec<Written> {
+    WRITES
+        .map(|write| (write, status, body.to_string(), false))
+        .to_vec()
+}
+
+/// Each write of this module in turn, asked for by the fixture's administrator
+/// signed in by password or by session, with `meanwhile` run on the store after
+/// the guard let the requests in.
+///
+/// The handlers are called with what the guard leaves on such a request, since
+/// through the router the guard would answer for the account as `meanwhile`
+/// left it.
+async fn the_five_writes(
+    by_password: bool,
+    meanwhile: impl FnOnce(&rusqlite::Connection),
+) -> Vec<Written> {
+    use axum::{
+        Extension, Json,
+        extract::{Path, Query, State},
+    };
+    use std::sync::Arc;
+    use taiyaku_library::{account, credential};
+
+    let tmp = test_support::Fixture::new("users-writes");
+    let state = Arc::new(test_support::state(&tmp));
+    let principal = crate::auth::Principal {
+        user_id: 1,
+        role: crate::auth::Role::Admin,
+        can_download: true,
+        can_stream: true,
+        can_stamp: false,
+        access: account::Access::Every,
+    };
+    let mut extensions = axum::http::Extensions::new();
+    let mut headers = axum::http::HeaderMap::new();
+    if by_password {
+        extensions.insert(crate::auth::By::Password);
+        extensions.insert(crate::auth::VerifiedHash(
+            test_support::FIXTURE_PHC.to_string(),
+        ));
+    } else {
+        extensions.insert(crate::auth::By::Cookie);
+        let cookie = test_support::fixture_session_cookie(&state.library);
+        headers.insert("cookie", cookie.parse().expect("a header value"));
+    }
+
+    let token = "the reader's token";
+    let (reader, key) = {
+        let conn = state.library.conn();
+        conn.execute(
+            "INSERT INTO user (name, password_hash, role) VALUES ('reader', ?1, 'user')",
+            [test_support::FIXTURE_PHC],
+        )
+        .expect("adds the reader");
+        let reader = conn.last_insert_rowid();
+        account::open_session(&conn, reader, token, None, None).expect("opens");
+        account::create_key(&conn, reader, "tablet").expect("mints a key");
+        let key = account::keys_of(&conn, reader).expect("lists")[0].id;
+        meanwhile(&conn);
+        (reader, key)
+    };
+
+    let mut written = Vec::new();
+    for write in WRITES {
+        let before = accounts_held(&state);
+        let (at, who) = (State(Arc::clone(&state)), Extension(principal.clone()));
+        let (extensions, headers) = (extensions.clone(), headers.clone());
+        let response = match write {
+            "create an account" => {
+                let body = serde_json::json!({ "name": "sam", "password": "hunter2" });
+                super::create_user(at, who, extensions, headers, Json(body)).await
+            }
+            "end a session" => {
+                let path = Path((reader, credential::token_sha256(token)));
+                super::revoke_session(at, who, extensions, headers, path).await
+            }
+            "revoke a key" => {
+                super::revoke_key(at, who, extensions, headers, Path((reader, key))).await
+            }
+            "reset a password" => {
+                let body = serde_json::json!({ "password": "rotated" });
+                super::patch_user(at, who, extensions, Path(reader), headers, Json(body)).await
+            }
+            _ => {
+                let query = Query(super::DeleteUserQuery::default());
+                super::delete_user(at, who, extensions, headers, Path(reader), query).await
+            }
+        };
+        let status = response.status();
+        let body = test_support::body_string(response).await;
+        written.push((write, status, body, accounts_held(&state) != before));
+    }
+    written
+}
+
+/// A write asked for before its administrator's own password is reset is
+/// answered as the guard answers a request whose sign-in has ended, and changes
+/// nothing.
+#[tokio::test]
+async fn a_reset_administrators_writes_under_way_change_nothing() {
+    let refusal = crate::auth::refuse("/api/library/users");
+    assert_eq!(refusal.status(), StatusCode::UNAUTHORIZED);
+    let expected = each_refused(
+        StatusCode::UNAUTHORIZED,
+        &test_support::body_string(refusal).await,
+    );
+
+    for by_password in [false, true] {
+        let written = the_five_writes(by_password, |conn| {
+            taiyaku_library::account::set_password(conn, 1, "the reset", None)
+                .expect("resets the password");
+        })
+        .await;
+        assert_eq!(
+            written, expected,
+            "by_password {by_password}: (the write, its status, its body, whether the store changed)"
+        );
+    }
+}
+
+/// A write asked for before its administrator is demoted is refused as any
+/// account's that administers nothing, and changes nothing.
+#[tokio::test]
+async fn a_demoted_administrators_writes_under_way_change_nothing() {
+    for by_password in [false, true] {
+        let written = the_five_writes(by_password, |conn| {
+            conn.execute("UPDATE user SET role = 'user' WHERE id = 1", [])
+                .expect("demotes the administrator");
+        })
+        .await;
+        assert_eq!(
+            written,
+            each_refused(StatusCode::FORBIDDEN, "this route is an administrator's"),
+            "by_password {by_password}: (the write, its status, its body, whether the store changed)"
+        );
+    }
+}
+
+/// The same writes go through for an administrator nothing has happened to.
+#[tokio::test]
+async fn an_administrators_writes_go_through_while_the_sign_in_stands() {
+    for by_password in [false, true] {
+        let written = the_five_writes(by_password, |_| {}).await;
+        let answers: Vec<_> = written
+            .iter()
+            .map(|(write, status, _, changed)| (*write, *status, *changed))
+            .collect();
+        assert_eq!(
+            answers,
+            [
+                ("create an account", StatusCode::OK, true),
+                ("end a session", StatusCode::NO_CONTENT, true),
+                ("revoke a key", StatusCode::NO_CONTENT, true),
+                ("reset a password", StatusCode::OK, true),
+                ("remove an account", StatusCode::OK, true),
+            ],
+            "by_password {by_password}: (the write, its status, whether the store changed)"
+        );
+    }
+}

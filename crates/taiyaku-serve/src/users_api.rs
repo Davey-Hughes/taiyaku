@@ -54,12 +54,19 @@ enum UserAnswer {
     /// A store failure — 500. The store's text goes to the log alone, and the
     /// client is sent [`crate::routes::COULD_NOT_ANSWER`] (O387).
     Failed(String),
+    /// What let the request in ended before it wrote — the guard's own 401.
+    SignedOut,
+    /// The caller stopped being an administrator before it wrote — the 403
+    /// [`crate::session::administering_or_forbidden`] answers.
+    NotAdministrator,
 }
 
 impl IntoResponse for UserAnswer {
     fn into_response(self) -> Response {
         let (status, message) = match self {
             Self::Failed(why) => return crate::routes::store_failed_as_json(&why),
+            Self::SignedOut => return crate::auth::refuse("/api/library/users"),
+            Self::NotAdministrator => return crate::session::not_an_administrator(),
             Self::Missing(id) => (StatusCode::NOT_FOUND, format!("there is no account {id}")),
             Self::NoSuch(what) => (
                 StatusCode::NOT_FOUND,
@@ -73,15 +80,31 @@ impl IntoResponse for UserAnswer {
 }
 /// The one place a store refusal becomes a status.
 ///
-/// **Shared by all three writers.** `update`, `remove` and `removal_cost`
-/// return the same [`account::WriteError`], and mapping it at each call site
-/// would let them disagree about the status of the same refusal.
+/// **Shared by every write here and by `removal_cost`**, which return the same
+/// [`account::WriteError`]: mapping it at each call site would let them disagree
+/// about the status of the same refusal.
 fn answered(why: account::WriteError) -> UserAnswer {
     match why {
         account::WriteError::Unusable(why) => UserAnswer::Unusable(why),
         account::WriteError::Refused(why) => UserAnswer::Refused(why),
         account::WriteError::Failed(why) => UserAnswer::Failed(why),
+        account::WriteError::SignedOut => UserAnswer::SignedOut,
+        account::WriteError::NotAdministrator => UserAnswer::NotAdministrator,
     }
+}
+
+/// The caller as [`account::as_administrator`] asks about it where a route here
+/// writes: the gate each opens with answers for the moment the guard let the
+/// request in. `None` where the guard left nothing to ask about.
+fn caller(
+    principal: &Principal,
+    extensions: &axum::http::Extensions,
+    headers: &axum::http::HeaderMap,
+) -> Option<account::Caller> {
+    Some(account::Caller {
+        id: principal.user_id,
+        shown: crate::session::shown_by(extensions, headers)?,
+    })
 }
 
 /// `config_api::admin_panicked`'s twin for this module: the one failure
@@ -256,11 +279,15 @@ pub(crate) async fn create_user(
     State(state): State<Arc<ServeState>>,
     Extension(principal): Extension<Principal>,
     extensions: axum::http::Extensions,
+    headers: axum::http::HeaderMap,
     Json(body): Json<serde_json::Value>,
 ) -> Response {
     if let Some(refusal) = crate::session::administering_or_forbidden(&principal, &extensions) {
         return refusal;
     }
+    let Some(caller) = caller(&principal, &extensions, &headers) else {
+        return UserAnswer::SignedOut.into_response();
+    };
 
     let (Some(name), Some(password)) = (
         body.get("name").and_then(serde_json::Value::as_str),
@@ -291,7 +318,7 @@ pub(crate) async fn create_user(
         // the caller's own mistake**, not a fault — `user.name` is `UNIQUE`
         // and `role` carries `CHECK (role IN ('admin', 'user'))`, so a 500
         // here would report a typo as a server failure.
-        let id = account::add(&conn, &name, &password, &role).map_err(UserAnswer::Unusable)?;
+        let id = account::add_as(&conn, &caller, &name, &password, &role).map_err(answered)?;
         let account = account::by_id(&conn, id)
             .map_err(UserAnswer::Failed)?
             .ok_or(UserAnswer::Missing(id))?;
@@ -443,6 +470,9 @@ pub(crate) async fn patch_user(
     if let Some(refusal) = crate::session::administering_or_forbidden(&principal, &extensions) {
         return refusal;
     }
+    let Some(caller) = caller(&principal, &extensions, &headers) else {
+        return UserAnswer::SignedOut.into_response();
+    };
     // An administrator patching their *own* capabilities gets their own row
     // back, and a row disagreeing with the list about which session is current
     // would be a screen contradicting itself one render later.
@@ -451,8 +481,7 @@ pub(crate) async fn patch_user(
         Ok(read) => read,
         Err(why) => return UserAnswer::Unusable(why).into_response(),
     };
-    let acting_as = principal.user_id;
-    if patch.password.is_some() && acting_as == id {
+    if patch.password.is_some() && principal.user_id == id {
         return UserAnswer::Refused(
             "an administrator resets other accounts' passwords here and their own at \
              `/api/password`, which keeps the session making the change"
@@ -469,15 +498,15 @@ pub(crate) async fn patch_user(
         {
             return Err(UserAnswer::Missing(id));
         }
-        // **The store says which of the three this is; this route only maps
-        // it to a status.** The three are `account::WriteError`'s cases, and
-        // `answered` maps them.
+        // **The store says which refusal this is; this route only maps it to a
+        // status.** They are `account::WriteError`'s cases, and `answered`
+        // maps them.
         //
         // **The password goes through the same call**, inside the same
         // transaction as the columns: a store fault on a password set
         // separately would leave the role and capability changes committed
         // beside a failed request.
-        let account = account::update(&conn, id, &patch, Some(acting_as)).map_err(answered)?;
+        let account = account::update_as(&conn, &caller, id, &patch).map_err(answered)?;
         let can = can_log_in(&conn, id).map_err(UserAnswer::Failed)?;
         assembled(&conn, &account, can, token.as_deref()).map_err(UserAnswer::Failed)
     })
@@ -527,12 +556,16 @@ pub(crate) async fn delete_user(
     State(state): State<Arc<ServeState>>,
     Extension(principal): Extension<Principal>,
     extensions: axum::http::Extensions,
+    headers: axum::http::HeaderMap,
     AxPath(id): AxPath<i64>,
     Query(query): Query<DeleteUserQuery>,
 ) -> Response {
     if let Some(refusal) = crate::session::administering_or_forbidden(&principal, &extensions) {
         return refusal;
     }
+    let Some(caller) = caller(&principal, &extensions, &headers) else {
+        return UserAnswer::SignedOut.into_response();
+    };
     let dry_run = query.dry_run;
 
     let removed = tokio::task::spawn_blocking(move || {
@@ -543,7 +576,7 @@ pub(crate) async fn delete_user(
         {
             return Err(UserAnswer::Missing(id));
         }
-        // **Both calls map all three cases, and the quote most of all.**
+        // **Both calls map every case, and the quote most of all.**
         // Folding `removal_cost`'s errors into `Failed` would answer a dry run
         // of removing the last administrator with **500** where the real
         // removal answers 409 — a routine refusal reported as a server fault,
@@ -552,7 +585,8 @@ pub(crate) async fn delete_user(
         if dry_run {
             account::removal_cost(&conn, id).map_err(answered)
         } else {
-            account::remove(&conn, id).map_err(answered)
+            account::as_administrator(&conn, &caller, || account::remove(&conn, id))
+                .map_err(answered)
         }
     })
     .await;
@@ -586,20 +620,27 @@ pub(crate) async fn revoke_session(
     State(state): State<Arc<ServeState>>,
     Extension(principal): Extension<Principal>,
     extensions: axum::http::Extensions,
+    headers: axum::http::HeaderMap,
     AxPath((id, sid)): AxPath<(i64, String)>,
 ) -> Response {
     if let Some(refusal) = crate::session::administering_or_forbidden(&principal, &extensions) {
         return refusal;
     }
+    let Some(caller) = caller(&principal, &extensions, &headers) else {
+        return UserAnswer::SignedOut.into_response();
+    };
 
     let revoked = tokio::task::spawn_blocking(move || {
         let conn = state.library.conn();
-        let Some(sid) = crate::session::resolve_revocation_session_id(&conn, id, sid)
-            .map_err(UserAnswer::Failed)?
-        else {
-            return Ok(false);
-        };
-        account::revoke_session(&conn, id, &sid).map_err(UserAnswer::Failed)
+        account::as_administrator(&conn, &caller, || {
+            let Some(sid) = crate::session::resolve_revocation_session_id(&conn, id, sid)
+                .map_err(account::WriteError::Failed)?
+            else {
+                return Ok(false);
+            };
+            account::revoke_session(&conn, id, &sid).map_err(account::WriteError::Failed)
+        })
+        .map_err(answered)
     })
     .await;
 
@@ -621,15 +662,22 @@ pub(crate) async fn revoke_key(
     State(state): State<Arc<ServeState>>,
     Extension(principal): Extension<Principal>,
     extensions: axum::http::Extensions,
+    headers: axum::http::HeaderMap,
     AxPath((id, kid)): AxPath<(i64, i64)>,
 ) -> Response {
     if let Some(refusal) = crate::session::administering_or_forbidden(&principal, &extensions) {
         return refusal;
     }
+    let Some(caller) = caller(&principal, &extensions, &headers) else {
+        return UserAnswer::SignedOut.into_response();
+    };
 
     let revoked = tokio::task::spawn_blocking(move || {
         let conn = state.library.conn();
-        account::revoke_key(&conn, id, kid).map_err(UserAnswer::Failed)
+        account::as_administrator(&conn, &caller, || {
+            account::revoke_key(&conn, id, kid).map_err(account::WriteError::Failed)
+        })
+        .map_err(answered)
     })
     .await;
 

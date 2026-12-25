@@ -1356,6 +1356,187 @@ fn a_key_is_created_only_over_the_hash_that_was_verified() {
     assert!(keys_of(&conn, 1).expect("lists").is_empty());
 }
 
+/// [`as_administrator`] runs its write only for an administrator whose session is
+/// open or whose hash is the one verified, and says a lapsed sign-in before a
+/// lost role.
+#[test]
+fn a_caller_writes_only_while_its_sign_in_stands_and_it_administers() {
+    let library = claimed_library();
+    let conn = library.conn();
+    let alex = add(&conn, "alex", "theirs", "admin").expect("adds");
+    let hash = || by_name(&conn, "alex").expect("reads").expect("exists").1;
+    let sign_in = || {
+        let token = credential::mint_token();
+        open_session(&conn, alex, &token, None, None).expect("opens");
+        token
+    };
+    let session = |token: &str| Shown::Session(token.to_string());
+    let answer = |id: i64, shown: Shown, what: &str| {
+        let mut ran = false;
+        let answer = as_administrator(&conn, &Caller { id, shown }, || {
+            ran = true;
+            Ok(())
+        });
+        assert_eq!(ran, answer.is_ok(), "{what}: whether the write ran");
+        assert!(conn.is_autocommit(), "{what}: a scope left open");
+        answer
+    };
+    let (open, verified) = (sign_in(), hash());
+
+    for (what, id, shown, expected) in [
+        ("an open session", alex, session(&open), Ok(())),
+        (
+            "the verified hash",
+            alex,
+            Shown::Password(verified.clone()),
+            Ok(()),
+        ),
+        (
+            "another account's session",
+            1,
+            session(&open),
+            Err(WriteError::SignedOut),
+        ),
+        (
+            "another account's hash",
+            1,
+            Shown::Password(verified.clone()),
+            Err(WriteError::SignedOut),
+        ),
+        (
+            "a session nobody opened",
+            alex,
+            session("never opened"),
+            Err(WriteError::SignedOut),
+        ),
+    ] {
+        assert_eq!(answer(id, shown, what), expected, "{what}");
+    }
+
+    let lapsed = sign_in();
+    conn.execute(
+        "UPDATE session SET expires = datetime('now', '-1 minutes') WHERE token_sha256 = ?1",
+        [credential::token_sha256(&lapsed)],
+    )
+    .expect("ages it");
+    let what = "an expired session";
+    assert_eq!(
+        answer(alex, session(&lapsed), what),
+        Err(WriteError::SignedOut),
+        "{what}"
+    );
+
+    let reader = Patch {
+        role: Some("user".to_string()),
+        ..Patch::default()
+    };
+    update(&conn, alex, &reader, None).expect("demotes");
+    for (what, shown, expected) in [
+        (
+            "a demoted account's session",
+            session(&open),
+            WriteError::NotAdministrator,
+        ),
+        (
+            "a demoted account's hash",
+            Shown::Password(verified.clone()),
+            WriteError::NotAdministrator,
+        ),
+        (
+            "a demoted account's expired session",
+            session(&lapsed),
+            WriteError::SignedOut,
+        ),
+    ] {
+        assert_eq!(answer(alex, shown, what), Err(expected), "{what}");
+    }
+
+    remove(&conn, alex).expect("removes");
+    let what = "an account that is gone";
+    assert_eq!(
+        answer(alex, Shown::Password(verified), what),
+        Err(WriteError::SignedOut),
+        "{what}"
+    );
+}
+
+/// A password that cannot be hashed is refused before the caller is asked
+/// about, so no argon2 runs under the store's write lock.
+#[test]
+fn a_callers_password_is_hashed_before_the_caller_is_asked_about() {
+    let library = claimed_library();
+    let conn = library.conn();
+    let reader = add(&conn, "sam", "theirs", "user").expect("adds");
+    let lapsed = Caller {
+        id: 1,
+        shown: Shown::Password("another hash".to_string()),
+    };
+    let added = add_as(&conn, &lapsed, "alex", "", "user");
+    assert!(matches!(added, Err(WriteError::Unusable(_))), "{added:?}");
+    let patch = Patch {
+        password: Some(String::new()),
+        ..Patch::default()
+    };
+    let updated = update_as(&conn, &lapsed, reader, &patch);
+    assert!(
+        matches!(updated, Err(WriteError::Unusable(_))),
+        "{updated:?}"
+    );
+}
+
+/// [`as_administrator`] holds the store's write lock from before it asks about
+/// the caller until its write is committed, and a write that refuses leaves
+/// nothing behind.
+#[test]
+fn a_caller_is_asked_about_under_the_lock_its_write_holds() {
+    let dir = crate::tests::tempdir("account-as-administrator");
+    let path = dir.join("library.db");
+    let library = Library::open(&path).expect("creates the store");
+    let conn = library.conn();
+    conn.execute(
+        "UPDATE user SET password_hash = 'verified' WHERE id = 1",
+        [],
+    )
+    .expect("sets the hash");
+    let caller = |verified: &str| Caller {
+        id: 1,
+        shown: Shown::Password(verified.to_string()),
+    };
+    let other = rusqlite::Connection::open(&path).expect("another connection");
+    for each in [&*conn, &other] {
+        each.busy_timeout(std::time::Duration::ZERO)
+            .expect("sets the timeout");
+    }
+
+    let refused = as_administrator(&conn, &caller("verified"), || {
+        assert!(
+            other
+                .execute("UPDATE user SET password_hash = 'reset' WHERE id = 1", [])
+                .is_err(),
+            "a reset went through between the check and the write"
+        );
+        conn.execute("UPDATE user SET name = 'renamed' WHERE id = 1", [])
+            .expect("writes");
+        Err::<(), _>(WriteError::Refused("on second thoughts".to_string()))
+    });
+    assert_eq!(
+        refused,
+        Err(WriteError::Refused("on second thoughts".to_string()))
+    );
+    let name = by_id(&conn, 1).expect("reads").expect("exists").name;
+    assert_eq!(name, "local", "a refused write left its rename");
+
+    other
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("takes the write lock");
+    let locked = as_administrator(&conn, &caller("replaced"), || Ok(()));
+    other.execute_batch("ROLLBACK").expect("releases the lock");
+    assert!(
+        matches!(locked, Err(WriteError::Failed(_))),
+        "asked about the caller without the lock: {locked:?}"
+    );
+}
+
 /// [`change_password`] writes only over the hash that was verified: over any
 /// other, the password and the sessions are left as they were.
 #[test]
