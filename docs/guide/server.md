@@ -165,7 +165,8 @@ The server writes in your library's directories only for these:
   files](#hand-corrections-beside-the-files), and for a work you imported from a
   `taiyaku.json`, whose corrections go into that file.
 - **ComicInfo.xml in archives**, for an account allowed to write it, once it
-  confirms the work's files.
+  confirms the work's files. A rewritten archive keeps its mode, and its owner
+  and group where the server's own account is allowed to set them.
 
 So a library mapped read-only, as `/path/to/your/library:/media:ro`, scans and
 reads like any other. It loses the last two: a hand correction stays in the

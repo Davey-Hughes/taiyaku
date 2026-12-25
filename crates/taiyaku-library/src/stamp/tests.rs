@@ -520,7 +520,9 @@ fn a_rewrite_returns_the_new_digest_and_leaves_no_temp_behind() {
     let fixture = one_work();
     let path = fixture.archive("Series - v01.cbz");
 
-    let digest = super::rewrite_one(&path, b"<ComicInfo/>").expect("rewrites");
+    let digest = super::rewrite_one(&path, b"<ComicInfo/>")
+        .expect("rewrites")
+        .digest;
 
     assert_eq!(digest.len(), 64, "lowercase hex sha256");
     assert_eq!(
@@ -1698,7 +1700,9 @@ fn a_stamp_whose_new_address_is_taken_rekeys_the_document_where_it_stands_and_le
             let elsewhere = crate::tests::tempdir("stamp-copy");
             let copy = elsewhere.path().join("copy.cbz");
             std::fs::copy(&archive, &copy).expect("copies the archive");
-            let digest = super::rewrite_one(&copy, xml.as_bytes()).expect("stamps the copy");
+            let digest = super::rewrite_one(&copy, xml.as_bytes())
+                .expect("stamps the copy")
+                .digest;
             let key = sha256_hex(format!("{digest}\n").as_bytes());
             let taken = document.with_file_name(crate::hand::file_name(&key));
             // A document left at that address by an earlier rekey, still
@@ -2559,7 +2563,7 @@ fn record_digests(conn: &Connection, work_id: i64, written: &[(i64, String)]) {
             |row| row.get(0),
         )
         .expect("the work's key");
-    record_rows(conn, work_id, &key, written).expect("records the stamp");
+    record_rows(conn, work_id, &key, written, &BTreeMap::new()).expect("records the stamp");
 }
 
 /// part1 out of the edition, as a removal would take it: part2's pages become
@@ -3381,4 +3385,201 @@ fn an_alias_is_its_own_works_and_editions_alone() {
         (to(("B", 0)), Ok(None), Ok(None)),
         "work 1's raw keeps its alias, and lends it to neither"
     );
+}
+
+/// A stamp replaces the archive with a new file. Made with the process's
+/// default mode, an archive its owner had closed to others would open to
+/// them, and one a group could write would stop being writable.
+#[test]
+fn a_rewrite_keeps_the_archives_mode() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fixture = one_work();
+    let path = fixture.archive("Series - v01.cbz");
+    let mode = |path: &std::path::Path| {
+        std::fs::metadata(path)
+            .expect("stats the archive")
+            .permissions()
+            .mode()
+            & 0o7777
+    };
+    for kept in [0o600, 0o664] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(kept)).expect("chmod");
+        let document = format!("<ComicInfo>{kept}</ComicInfo>");
+
+        super::rewrite_one(&path, document.as_bytes()).expect("rewrites");
+
+        assert_eq!(mode(&path), kept, "octal {kept:o}");
+    }
+
+    // Nor is it open to more while it is staged: the mode is asked for as the
+    // file is made, since the archive's bytes are in it from the first write.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    let closed = std::fs::metadata(&path).expect("stats the archive");
+    let staged = super::staging_path(&path);
+    drop(super::open_staged(&staged, &closed).expect("opens the staging file"));
+    assert_eq!(mode(&staged), 0o600, "the staging file as it is made");
+}
+
+/// The new file would otherwise be the server's: on a share, the archive's
+/// owner could lose the right to change or remove their own file. Only a
+/// process allowed to give a file away can keep the owner, which CI's
+/// container, running as root, is.
+#[test]
+fn a_rewrite_keeps_the_archives_owner_where_it_may() {
+    use std::os::unix::fs::MetadataExt as _;
+    let fixture = one_work();
+    let path = fixture.archive("Series - v01.cbz");
+    if std::os::unix::fs::chown(&path, Some(65_533), Some(65_532)).is_err() {
+        eprintln!(
+            "NOT MEASURED: a_rewrite_keeps_the_archives_owner_where_it_may (this process may not give a file away)"
+        );
+        return;
+    }
+
+    super::rewrite_one(&path, b"<ComicInfo/>").expect("rewrites");
+
+    let meta = std::fs::metadata(&path).expect("stats the archive");
+    assert_eq!((meta.uid(), meta.gid()), (65_533, 65_532));
+}
+
+/// In a rootless container an owner outside its map reads as 65534, which the
+/// map holds as well, for an id no one on the host has.
+#[test]
+fn an_owner_the_container_cannot_name_is_given_nothing() {
+    let rootless = "         0       1000          1\n         1     100000      65536\n";
+    let host = "         0          0 4294967295\n";
+
+    assert!(super::stands_in(65_534, rootless, "65534\n"));
+    assert!(
+        !super::stands_in(1_000, rootless, "65534\n"),
+        "a mapped owner"
+    );
+    assert!(
+        !super::stands_in(65_534, host, "65534\n"),
+        "nobody, on the host"
+    );
+    assert!(
+        !super::stands_in(65_534, "", ""),
+        "a system with no such map"
+    );
+}
+
+/// A stamp whose mode the file system refuses stands only where no one gains.
+#[test]
+fn a_mode_opens_more_by_any_bit_the_original_lacks() {
+    assert!(!super::opens_more(0o100_640, 0o100_664));
+    assert!(!super::opens_more(0o100_600, 0o100_600));
+    assert!(super::opens_more(0o100_644, 0o100_600));
+    assert!(
+        super::opens_more(0o100_620, 0o100_644),
+        "one bit wider, two narrower"
+    );
+}
+
+/// The staging name is predictable, so on a share another account can put a
+/// link there. Opened as an existing file, the link would be followed, the
+/// file it names written over, and the link itself renamed onto the archive.
+#[test]
+fn a_rewrite_does_not_write_through_a_link_left_at_the_staging_name() {
+    let fixture = one_work();
+    let path = fixture.archive("Series - v01.cbz");
+    let elsewhere = fixture.dir.path().join("elsewhere.txt");
+    std::fs::write(&elsewhere, b"another file").expect("writes");
+    std::os::unix::fs::symlink(&elsewhere, super::staging_path(&path)).expect("links");
+
+    let digest = super::rewrite_one(&path, b"<ComicInfo/>")
+        .expect("rewrites")
+        .digest;
+
+    assert_eq!(
+        std::fs::read(&elsewhere).expect("reads"),
+        b"another file",
+        "the link's target is as it was"
+    );
+    assert!(
+        std::fs::symlink_metadata(&path)
+            .expect("stats the archive")
+            .is_file(),
+        "the archive is a file, not the link"
+    );
+    assert_eq!(digest, digest_of(&path));
+}
+
+/// The row a walk holds for [`one_work`]'s archive: its size, mtime, pages,
+/// digest and held digest.
+type WalkedRow = (i64, i64, Option<i64>, Option<String>, Option<String>);
+
+fn walked_row(conn: &Connection) -> WalkedRow {
+    conn.query_row(
+        "SELECT size, mtime, pages, sha256, held_sha256 FROM scan_entry
+          WHERE rel_path = 'Series/Series - v01.cbz'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )
+    .expect("the archive's row")
+}
+
+/// Walk [`one_work`]'s directory again.
+fn walk_again(conn: &Connection) {
+    let roots = crate::scan::roots(conn).expect("reads the directories");
+    crate::scan::scan_root(conn, &roots[0]).expect("the scan");
+}
+
+/// A stamp moves the archive's size and mtime. With the digest alone written
+/// to the archive's row, the next walk reads a changed file, clears the digest
+/// the stamp wrote, and has the derive hash every stamped archive again.
+#[test]
+fn the_walk_after_a_stamp_reads_the_archive_as_unchanged() {
+    let fixture = one_work();
+    let conn = fixture.conn();
+    let archive = fixture.archive("Series - v01.cbz");
+    apply(
+        &conn,
+        fixture.work_id,
+        1,
+        &plan(&conn, fixture.work_id).expect("plans"),
+    )
+    .expect("stamps");
+    let meta = std::fs::metadata(&archive).expect("stats the archive");
+
+    walk_again(&conn);
+
+    assert_eq!(
+        walked_row(&conn),
+        (
+            i64::try_from(meta.len()).expect("a fixture's size"),
+            crate::scan::mtime_secs(&meta),
+            Some(2),
+            Some(digest_of(&archive)),
+            None
+        ),
+        "the stamp's digest stands, with nothing held"
+    );
+}
+
+/// The row is given the stamped file's size and mtime only where it held the
+/// size and mtime of the file the stamp read. An archive replaced since its
+/// walk has a row that describes other bytes, which the next walk must read.
+#[test]
+fn a_stamp_of_an_archive_changed_since_its_walk_leaves_the_walk_to_read_it() {
+    let fixture = one_work();
+    let conn = fixture.conn();
+    crate::scan::tests::write_archive(&fixture.archive("Series - v01.cbz"), 3);
+    apply(
+        &conn,
+        fixture.work_id,
+        1,
+        &plan(&conn, fixture.work_id).expect("plans"),
+    )
+    .expect("stamps");
+    assert_eq!(
+        walked_row(&conn).2,
+        Some(2),
+        "the fixture: the row is stale"
+    );
+
+    walk_again(&conn);
+
+    let (_, _, pages, digest, _) = walked_row(&conn);
+    assert_eq!((pages, digest), (Some(3), None), "read again, and to hash");
 }

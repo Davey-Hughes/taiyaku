@@ -14577,7 +14577,7 @@ fn seen_at(root: &Root, rel_path: &str) -> Seen {
 /// The count [`resolve`] takes of the file at `rel_path` under `root`, as a
 /// scan takes it: its pages and title, or the line the scan logs instead.
 fn pages_counted(root: &Root, rel_path: &str) -> Result<(Option<u32>, Option<String>), String> {
-    match resolve(root, &seen_at(root, rel_path)) {
+    match resolve(root, &seen_at(root, rel_path)).map_err(|why| later_line(&why))? {
         (_, Some(line)) => Err(line),
         (facts, None) => Ok((facts.pages, facts.title)),
     }
@@ -16624,4 +16624,657 @@ fn a_recount_keeps_positions_and_finished_states() {
 
     assert_eq!(member_block_starts(&conn), Some(vec![0, 2, 4, 6]));
     assert_eq!(kept(&conn), before);
+}
+
+/// Move what is at `path` to `aside` and leave in its place a link `stat`
+/// refuses for a reason other than absence, whoever asks: its target is a name
+/// longer than a file system takes (`ENAMETOOLONG`). A 0000 directory would
+/// not do, since root, which CI's container runs as, lists one all the same.
+fn set_aside_unreadable(path: &Path, aside: &Path) {
+    std::fs::rename(path, aside).expect("sets it aside");
+    std::os::unix::fs::symlink("x".repeat(300), path).expect("links");
+    let refusal = std::fs::metadata(path).expect_err("the fixture: stat refuses the link");
+    assert!(
+        !is_absent(&refusal),
+        "the fixture: refused, and not as absent: {refusal}"
+    );
+}
+
+/// Undo [`set_aside_unreadable`].
+fn put_back(path: &Path, aside: &Path) {
+    std::fs::remove_file(path).expect("removes the link");
+    std::fs::rename(aside, path).expect("puts it back");
+}
+
+/// A walk that cannot list a directory it recorded before cannot say what
+/// beneath it is gone: forgotten, the works would be hidden, and every archive
+/// hashed again once the directory read.
+#[test]
+fn a_directory_that_stops_listing_keeps_the_rows_beneath_it() {
+    let (_top, library, manga) = manga_holding("scan-unlistable-held", NEST_FILES);
+    let conn = library.conn();
+    let bleach = manga.path.join("kids/Bleach");
+    let digest = digest_at(&conn, &manga, "kids/Bleach/v01.cbz").expect("the fixture: derived");
+
+    let Some(report) = while_unlistable(
+        &bleach,
+        "a_directory_that_stops_listing_keeps_the_rows_beneath_it",
+        || scan_root(&conn, &manga).expect("walks what it can"),
+    ) else {
+        return;
+    };
+
+    assert_eq!(report.unreadable_dirs.len(), 1, "Bleach is not listed");
+    assert_eq!(report.gone, 0, "nothing is known to be gone");
+    assert_eq!(
+        rows_under(&conn, &manga, "kids/Bleach"),
+        3,
+        "Bleach and its two volumes"
+    );
+    let again = scan_root(&conn, &manga).expect("walks it whole");
+    assert_eq!((again.added, again.updated, again.gone), (0, 0, 0));
+    assert_eq!(
+        digest_at(&conn, &manga, "kids/Bleach/v01.cbz"),
+        Some(digest),
+        "the digest stands, so nothing is hashed again"
+    );
+}
+
+/// `stat` failing for the machine's sake says nothing of the entry, a file or
+/// a directory with rows beneath it; failing because nothing is there says it
+/// is gone.
+#[test]
+fn an_entry_stat_refuses_keeps_its_row_and_the_rows_beneath_it() {
+    let (top, library, manga) = manga_holding(
+        "scan-stat-refused",
+        &[
+            ("kids/Bleach/v01.cbz", 3),
+            ("kids/Bleach/v02.cbz", 4),
+            ("Naruto/Naruto v01.cbz", 5),
+            ("Naruto/Naruto v02.cbz", 6),
+        ],
+    );
+    let conn = library.conn();
+    set_aside_unreadable(&manga.path.join("kids"), &top.path().join("kids-aside"));
+    set_aside_unreadable(
+        &manga.path.join("Naruto/Naruto v01.cbz"),
+        &top.path().join("v01-aside"),
+    );
+    let dangling = manga.path.join("Naruto/Naruto v02.cbz");
+    std::fs::remove_file(&dangling).expect("removes v02");
+    std::os::unix::fs::symlink("nowhere", &dangling).expect("links to nothing");
+
+    let report = scan_root(&conn, &manga).expect("walks what it can");
+
+    assert_eq!(report.gone, 1, "the dangling link alone: {report:?}");
+    assert_eq!(
+        report.unreadable_dirs.len(),
+        2,
+        "kids and Naruto v01 are named: {:?}",
+        report.unreadable_dirs
+    );
+    assert_eq!(
+        rows_under(&conn, &manga, "kids"),
+        4,
+        "kids, Bleach and its two volumes"
+    );
+    assert_eq!(
+        paths_under(&conn, &manga, "Naruto"),
+        ["Naruto/Naruto v01.cbz"]
+    );
+}
+
+/// A directory with nothing beneath it but what would not read is not one
+/// that scanned empty: the scan applies, drops nothing, and names what it
+/// could not read.
+#[test]
+fn a_directory_holding_only_what_would_not_read_is_not_refused_as_empty() {
+    let (top, library, manga) = manga_holding(
+        "scan-unread-not-empty",
+        &[("kids/Bleach/v01.cbz", 3), ("kids/Bleach/v02.cbz", 4)],
+    );
+    let conn = library.conn();
+    set_aside_unreadable(&manga.path.join("kids"), &top.path().join("aside"));
+
+    let report = scan_root(&conn, &manga).expect("walks what it can");
+
+    assert_eq!(report.refused, None);
+    assert_eq!(report.unreadable_dirs.len(), 1);
+    assert_eq!(report.gone, 0);
+    assert_eq!(rows_under(&conn, &manga, "kids"), 4);
+}
+
+/// A nested directory's walk takes from the directory around it only what it
+/// can speak for. The rows under a path it could not read stay where they
+/// are, counted neither gone nor toward the empty refusal, and are taken with
+/// their digests by the walk that reads the path.
+#[test]
+fn a_nested_walk_leaves_the_outer_rows_under_what_it_could_not_read() {
+    let (top, library, manga) = manga_holding(
+        "scan-nested-unread",
+        &[
+            ("kids/Bleach/v01.cbz", 3),
+            ("kids/Bleach/v02.cbz", 4),
+            ("kids/One/v01.cbz", 5),
+        ],
+    );
+    let conn = library.conn();
+    let digest = digest_at(&conn, &manga, "kids/Bleach/v01.cbz").expect("the fixture: derived");
+    let kids = add_root_checked_in(&conn, &manga.path.join("kids"), InLibrary::Named("Kids"))
+        .expect("adds Kids")
+        .root;
+    let (bleach, aside) = (kids.path.join("Bleach"), top.path().join("aside"));
+    set_aside_unreadable(&bleach, &aside);
+
+    let report = scan_root(&conn, &kids).expect("walks what it can");
+
+    assert_eq!(report.gone, 0, "nothing is known to be gone: {report:?}");
+    assert_eq!(report.taken_over, 3, "kids, One and its volume");
+    assert_eq!(
+        rows_under(&conn, &manga, "kids"),
+        3,
+        "Manga still holds Bleach and its two volumes"
+    );
+
+    // One, which the walk took, set aside too: all Kids holds is unread.
+    set_aside_unreadable(&kids.path.join("One"), &top.path().join("one-aside"));
+    let report = scan_root(&conn, &kids).expect("walks what it can");
+    assert_eq!(report.refused, None, "{report:?}");
+    assert_eq!(report.gone, 0);
+    assert_eq!(rows_under(&conn, &manga, "kids"), 3);
+    assert_eq!(rows_under(&conn, &kids, "One"), 2);
+    put_back(&kids.path.join("One"), &top.path().join("one-aside"));
+
+    put_back(&bleach, &aside);
+    let report = scan_root(&conn, &kids).expect("walks it whole");
+    assert_eq!(report.taken_over, 3, "Bleach and its two volumes");
+    assert_eq!(rows_under(&conn, &manga, "kids"), 0);
+    assert_eq!(digest_at(&conn, &kids, "Bleach/v01.cbz"), Some(digest));
+}
+
+/// A nested directory's first walk that reads nothing beneath it is not
+/// refused as empty for the rows it would leave with the directory around it.
+#[test]
+fn a_nested_first_walk_of_only_what_would_not_read_takes_nothing() {
+    let (top, library, manga) = manga_holding(
+        "scan-nested-first-unread",
+        &[("kids/Bleach/v01.cbz", 3), ("kids/Bleach/v02.cbz", 4)],
+    );
+    let conn = library.conn();
+    let kids = add_root_checked_in(&conn, &manga.path.join("kids"), InLibrary::Named("Kids"))
+        .expect("adds Kids")
+        .root;
+    set_aside_unreadable(&kids.path.join("Bleach"), &top.path().join("aside"));
+
+    let report = scan_root(&conn, &kids).expect("walks what it can");
+
+    assert_eq!(report.refused, None, "{report:?}");
+    assert_eq!((report.gone, report.taken_over), (0, 1), "kids' own row");
+    assert_eq!(rows_under(&conn, &manga, "kids"), 3);
+}
+
+/// The root-proof twin of `a_folder_the_walk_could_not_list_whole_keeps_its_digest`:
+/// a total short of an entry `stat` refused says nothing of the pages either.
+#[test]
+fn a_directory_volume_short_of_an_entry_stat_refused_keeps_its_digest() {
+    let tree = crate::tests::tempdir("scan-unstatted-beneath");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = walked_volume_with_a_part(&conn, &tree.path().join("top"));
+    crate::derive::derive(&conn).expect("derives");
+    let digest = digest_at(&conn, &root, SHORT_FOLDER).expect("the volume's digest");
+    set_aside_unreadable(
+        &root.path.join(SHORT_FOLDER).join("c001").join("part"),
+        &tree.path().join("aside"),
+    );
+
+    let report = scan_root(&conn, &root).expect("walks what it can");
+
+    assert_eq!(report.unreadable_dirs.len(), 1, "part is not read");
+    assert_eq!(
+        count_at(&conn, root.id, SHORT_FOLDER),
+        (Some(3), Some(digest), None)
+    );
+}
+
+/// `flatten` over the listing would pass the entries either side of the error
+/// for the whole of the directory.
+#[test]
+fn a_listing_that_fails_part_of_the_way_is_no_listing() {
+    let entries = vec![
+        Ok("v01.cbz"),
+        Err(std::io::Error::other("stale file handle")),
+        Ok("v02.cbz"),
+    ];
+
+    let listing = whole_listing(entries.into_iter());
+
+    assert_eq!(
+        listing.map_err(|e| e.to_string()),
+        Err("stale file handle".to_string())
+    );
+}
+
+/// `dir` joined with a name that is not UTF-8, the bytes `name`; `None`, said
+/// on stderr, where the file system refuses to hold such a name, as APFS does.
+fn not_utf8(dir: &Path, name: &[u8], test: &str) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let path = dir.join(std::ffi::OsStr::from_bytes(name));
+    if std::fs::write(&path, b"").is_err() {
+        eprintln!("NOT MEASURED: {test} (this file system holds no name that is not UTF-8)");
+        return None;
+    }
+    std::fs::remove_file(&path).expect("removes the probe");
+    Some(path)
+}
+
+/// Two names that are not UTF-8 can share one lossy spelling, which the store
+/// holds once for a directory: recorded under it, the second fails the scan,
+/// at every scan. Neither is recorded, and each is named.
+#[test]
+fn names_that_are_not_utf8_are_named_and_not_recorded() {
+    const TEST: &str = "names_that_are_not_utf8_are_named_and_not_recorded";
+    let tree = crate::tests::tempdir("scan-not-utf8");
+    let series = tree.path().join("Series");
+    write_archive(&series.join("v01.cbz"), 2);
+    let (Some(first), Some(second)) = (
+        not_utf8(&series, b"\xff.cbz", TEST),
+        not_utf8(&series, b"\xfe.cbz", TEST),
+    ) else {
+        return;
+    };
+    assert_eq!(
+        first.to_string_lossy(),
+        second.to_string_lossy(),
+        "the fixture: one lossy spelling"
+    );
+    std::fs::copy(series.join("v01.cbz"), &first).expect("copies");
+    std::fs::copy(series.join("v01.cbz"), &second).expect("copies");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = add_root(&conn, tree.path()).expect("adds the directory");
+
+    let report = scan_root(&conn, &root).expect("two such names do not fail the scan");
+
+    assert_eq!(
+        report.unreadable_dirs.len(),
+        2,
+        "each is named: {:?}",
+        report.unreadable_dirs
+    );
+    assert_eq!(paths_under(&conn, &root, "Series"), ["Series/v01.cbz"]);
+
+    // A row an earlier walk left under the lossy spelling names no file.
+    conn.execute(
+        "INSERT INTO scan_entry (root_id, rel_path, kind, size, mtime)
+         VALUES (?1, ?2, 'file', 1, 1)",
+        rusqlite::params![root.id, format!("Series/{}", '\u{fffd}') + ".cbz"],
+    )
+    .expect("plants the row");
+    let again = scan_root(&conn, &root).expect("scans again");
+    assert_eq!((again.added, again.gone), (0, 1));
+    assert_eq!(paths_under(&conn, &root, "Series"), ["Series/v01.cbz"]);
+}
+
+/// Nothing beneath a directory whose name is not UTF-8 has a row; its page
+/// images still count in the directory around it, as the reader, which lists
+/// them, counts them.
+#[test]
+fn a_directory_whose_name_is_not_utf8_is_counted_and_nothing_beneath_it_recorded() {
+    let tree = crate::tests::tempdir("scan-dir-not-utf8");
+    let volume = tree.path().join(SHORT_FOLDER);
+    write_pages(&volume, 1);
+    let Some(chapter) = not_utf8(
+        &volume,
+        b"c\xff",
+        "a_directory_whose_name_is_not_utf8_is_counted_and_nothing_beneath_it_recorded",
+    ) else {
+        return;
+    };
+    write_pages(&chapter, 2);
+    write_archive(&chapter.join("extra.cbz"), 2);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = add_root(&conn, tree.path()).expect("adds the directory");
+
+    let report = scan_root(&conn, &root).expect("scans");
+
+    assert_eq!(
+        report.unreadable_dirs.len(),
+        1,
+        "the chapter is named: {:?}",
+        report.unreadable_dirs
+    );
+    assert_eq!(count_at(&conn, root.id, SHORT_FOLDER).0, Some(3));
+    assert_eq!(
+        paths_under(&conn, &root, SHORT_FOLDER),
+        [format!("{SHORT_FOLDER}/c\u{fffd}")],
+        "the chapter's own row, and none for the archive in it"
+    );
+    assert_eq!(
+        u32::try_from(
+            taiyaku_read::member_page_sizes(&volume)
+                .expect("the reader lists the volume")
+                .len()
+        ),
+        Ok(3),
+        "the fixture: the reader counts the chapter's pages"
+    );
+}
+
+/// A derive reads a directory with pages, and nothing beneath it that has any,
+/// as one book. With no trace of its volumes, a series whose volume
+/// directories have names that are not UTF-8 would be one book of all their
+/// pages, and so would a library of nothing else.
+#[test]
+fn a_series_of_directories_whose_names_are_not_utf8_is_not_one_book() {
+    const TEST: &str = "a_series_of_directories_whose_names_are_not_utf8_is_not_one_book";
+    let tree = crate::tests::tempdir("scan-series-not-utf8");
+    let series = tree.path().join("Series");
+    std::fs::create_dir_all(&series).expect("mkdir");
+    let (Some(first), Some(second)) = (
+        not_utf8(&series, b"\xff", TEST),
+        not_utf8(&series, b"\xfe", TEST),
+    ) else {
+        return;
+    };
+    write_pages(&first, 2);
+    write_pages(&second, 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = add_root(&conn, tree.path()).expect("adds the directory");
+    let works = |conn: &Connection| -> i64 {
+        crate::derive::derive(conn).expect("derives");
+        conn.query_row("SELECT count(*) FROM work", [], |r| r.get(0))
+            .expect("counts the works")
+    };
+
+    let report = scan_root(&conn, &root).expect("one lossy spelling does not fail the scan");
+    assert_eq!(report.unreadable_dirs.len(), 2, "each is named: {report:?}");
+    assert_eq!(works(&conn), 0);
+    let again = scan_root(&conn, &root).expect("scans again");
+    assert_eq!((again.added, again.updated, again.gone), (0, 0, 0));
+
+    std::fs::rename(&first, series.join("Series v01")).expect("renames");
+    std::fs::rename(&second, series.join("Series v02")).expect("renames");
+    scan_root(&conn, &root).expect("scans what now has a name");
+    assert_eq!(works(&conn), 2, "a work for each volume");
+}
+
+/// The walk met what a row under a lossy spelling stood for, so a directory
+/// holding nothing else has not scanned empty: the row goes, and the report
+/// names the file, where a refusal would stand until someone renamed it.
+#[test]
+fn a_directory_holding_only_names_that_are_not_utf8_is_not_refused_as_empty() {
+    let tree = crate::tests::tempdir("scan-only-not-utf8");
+    let Some(archive) = not_utf8(
+        tree.path(),
+        b"\xff.cbz",
+        "a_directory_holding_only_names_that_are_not_utf8_is_not_refused_as_empty",
+    ) else {
+        return;
+    };
+    write_archive(&archive, 2);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = add_root(&conn, tree.path()).expect("adds the directory");
+    scan_root(&conn, &root).expect("records the directory itself");
+    conn.execute(
+        "INSERT INTO scan_entry (root_id, rel_path, kind, size, mtime)
+         VALUES (?1, ?2, 'file', 1, 1)",
+        rusqlite::params![root.id, "\u{fffd}.cbz"],
+    )
+    .expect("plants the row");
+
+    let report = scan_root(&conn, &root).expect("scans");
+
+    assert_eq!(report.refused, None);
+    assert_eq!((report.gone, report.unreadable_dirs.len()), (1, 1));
+}
+
+/// A library directory's path is stored as text, so one that is not UTF-8
+/// would be held under a spelling that opens nothing.
+#[test]
+fn a_path_that_is_not_utf8_is_refused_as_a_library_directory() {
+    let tree = crate::tests::tempdir("scan-root-not-utf8");
+    let Some(dir) = not_utf8(
+        tree.path(),
+        b"lib\xff",
+        "a_path_that_is_not_utf8_is_refused_as_a_library_directory",
+    ) else {
+        return;
+    };
+    std::fs::create_dir(&dir).expect("mkdir");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+
+    let unchecked = add_root(&conn, &dir).expect_err("refused");
+    let checked = add_root_checked(&conn, &dir).expect_err("refused");
+
+    assert!(unchecked.contains("not UTF-8"), "{unchecked}");
+    assert!(
+        matches!(&checked, AddRootError::Unusable(why) if why.contains("not UTF-8")),
+        "the caller's path, not a store fault: {checked:?}"
+    );
+    assert_eq!(roots(&conn).expect("reads"), []);
+}
+
+/// Put at `path` a regular file the system will not read, whoever asks: a
+/// link to this process's `/proc/self/mem`, which `stat` calls a file and
+/// whose first byte reads as `EIO`. `false`, said on stderr, where there is
+/// none, as off Linux.
+fn put_a_file_that_will_not_read(path: &Path, test: &str) -> bool {
+    let _ = std::fs::remove_file(path);
+    let linked = std::os::unix::fs::symlink("/proc/self/mem", path).is_ok();
+    if linked
+        && std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
+        && taiyaku_read::sniff(path).is_err()
+    {
+        return true;
+    }
+    eprintln!("NOT MEASURED: {test} (no /proc/self/mem that stats as a file and will not read)");
+    false
+}
+
+/// Recorded as a file of no format at its size and mtime, a file the system
+/// would not read is unchanged to every later scan, and never opened again.
+#[test]
+fn a_file_the_system_will_not_read_is_left_for_the_next_scan() {
+    let tree = crate::tests::tempdir("scan-unread-file");
+    let series = tree.path().join("Series");
+    write_archive(&series.join("v01.cbz"), 2);
+    if !put_a_file_that_will_not_read(
+        &series.join("v02.cbz"),
+        "a_file_the_system_will_not_read_is_left_for_the_next_scan",
+    ) {
+        return;
+    }
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = add_root(&conn, tree.path()).expect("adds the directory");
+
+    let report = scan_root(&conn, &root).expect("one unread file does not fail the scan");
+
+    assert_eq!(paths_under(&conn, &root, "Series"), ["Series/v01.cbz"]);
+    assert_eq!(
+        (report.files, report.added),
+        (1, 3),
+        "v01 and two directories"
+    );
+    assert_eq!(
+        report.unreadable_dirs.len(),
+        1,
+        "v02 is named: {:?}",
+        report.unreadable_dirs
+    );
+
+    std::fs::remove_file(series.join("v02.cbz")).expect("removes the link");
+    write_archive(&series.join("v02.cbz"), 4);
+    let report = scan_root(&conn, &root).expect("scans again");
+    assert_eq!(report.unreadable_dirs, [] as [&str; 0]);
+    assert_eq!(count_at(&conn, root.id, "Series/v02.cbz").0, Some(4));
+}
+
+/// A file that changed and will not read keeps the row it had, digest and
+/// all, so the scan that reads it is the one that says what it became.
+#[test]
+fn a_changed_file_the_system_will_not_read_keeps_its_row() {
+    let tree = crate::tests::tempdir("scan-unread-changed");
+    let archive = tree.path().join("Series").join("v01.cbz");
+    write_archive(&archive, 2);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = add_root(&conn, tree.path()).expect("adds the directory");
+    scan_root(&conn, &root).expect("scans");
+    crate::derive::derive(&conn).expect("derives");
+    let held = count_at(&conn, root.id, "Series/v01.cbz");
+    assert!(held.1.is_some(), "the fixture: digested");
+    if !put_a_file_that_will_not_read(
+        &archive,
+        "a_changed_file_the_system_will_not_read_keeps_its_row",
+    ) {
+        return;
+    }
+
+    let report = scan_root(&conn, &root).expect("scans what it can");
+
+    assert_eq!(count_at(&conn, root.id, "Series/v01.cbz"), held);
+    assert_eq!(report.gone, 0);
+    assert_eq!(report.unreadable_dirs.len(), 1);
+
+    std::fs::remove_file(&archive).expect("removes the link");
+    write_archive(&archive, 5);
+    scan_root(&conn, &root).expect("scans again");
+    assert_eq!(
+        count_at(&conn, root.id, "Series/v01.cbz"),
+        (Some(5), None, zip_signature())
+    );
+}
+
+/// Giving a file its permissions moves no mtime, so only a scan that left it
+/// unrecorded reads it once it can.
+#[test]
+fn a_file_made_readable_without_its_mtime_moving_is_read_at_the_next_scan() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let tree = crate::tests::tempdir("scan-unread-chmod");
+    let archive = tree.path().join("Series").join("v01.cbz");
+    write_archive(&archive, 3);
+    std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    // chmod does not stop root, which CI's container runs as.
+    if std::fs::File::open(&archive).is_ok() {
+        eprintln!(
+            "NOT MEASURED: a_file_made_readable_without_its_mtime_moving_is_read_at_the_next_scan (this process opens a 0000 file)"
+        );
+        return;
+    }
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = add_root(&conn, tree.path()).expect("adds the directory");
+    let report = scan_root(&conn, &root).expect("scans what it can");
+
+    std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    scan_root(&conn, &root).expect("scans again");
+
+    assert_eq!(count_at(&conn, root.id, "Series/v01.cbz").0, Some(3));
+    assert_eq!(report.unreadable_dirs.len(), 1, "named while unread");
+}
+
+/// The listing says what each entry is, so the walk asks the file system
+/// about a file once, for the size and mtime it records, and about a page
+/// image, which it only counts, not at all. A link has to be followed to
+/// learn what it names, and is the one entry asked about twice. Counted on
+/// the real syscalls, in a child under strace: on a library of loose pages
+/// on a network share, each one is a round trip.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_walk_stats_a_file_once_and_a_page_image_never() {
+    const CHILD: &str = "TAIYAKU_TEST_SCAN_WALK_STATS_CHILD";
+    let walk = |path: &Path| {
+        measure(path, 0, &Excluder::build(None), &HashSet::new(), &Unwatched)
+            .expect("measures the tree")
+            .0
+    };
+    if let Some(path) = std::env::var_os(CHILD) {
+        let _ = walk(Path::new(&path));
+        return;
+    }
+
+    let temp = crate::tests::tempdir("scan-walk-stats");
+    let dir = std::fs::canonicalize(temp.path())
+        .expect("the test directory resolves")
+        .join("library");
+    write_archive(&dir.join("Series").join("v01.cbz"), 1);
+    write_pages(&dir.join("Series").join("v02"), 2);
+    std::os::unix::fs::symlink("v01.cbz", dir.join("Series").join("v03.cbz")).expect("links");
+    std::os::unix::fs::symlink("v02", dir.join("Series").join("v04")).expect("links");
+
+    let measured = flatten(&walk(&dir));
+    let found: Vec<(&str, Option<u32>)> = measured
+        .iter()
+        .map(|entry| (entry.rel_path.as_str(), entry.pages))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("", Some(4)),
+            ("Series", Some(4)),
+            ("Series/v02", Some(2)),
+            ("Series/v04", Some(2)),
+            ("Series/v01.cbz", None),
+            ("Series/v03.cbz", None),
+        ],
+        "a link is walked as what it names"
+    );
+
+    let log = taiyaku_read::test_support::strace(
+        "scan::tests::a_walk_stats_a_file_once_and_a_page_image_never",
+        (CHILD, dir.as_os_str()),
+        "stat,lstat,newfstatat,statx",
+        &temp.path().join("strace.log"),
+    );
+    let asked: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains(&*dir.to_string_lossy()))
+        .collect();
+    let stats = |rel: &str| {
+        let named = format!("\"{}\"", dir.join(rel).display());
+        asked.iter().filter(|line| line.contains(&named)).count()
+    };
+    assert_eq!(
+        (
+            stats("Series/v01.cbz"),
+            stats("Series/v02/000.jpg"),
+            stats("Series/v02/001.jpg"),
+            stats("Series/v03.cbz"),
+        ),
+        (1, 0, 0, 2),
+        "the archive, each page, and the link to the archive: {asked:#?}"
+    );
+    assert_eq!(
+        (stats("Series"), stats("Series/v02"), stats("Series/v04")),
+        (1, 1, 2),
+        "each directory once, and the link to one twice: {asked:#?}"
+    );
+}
+
+/// The connection's cache hands back the one statement, which counts its own
+/// runs. The scan of three entries shows that the walk's own go that way.
+#[test]
+fn a_statement_run_for_each_entry_is_compiled_once() {
+    use rusqlite::StatementStatus::Run;
+    let dir = crate::tests::tempdir("scan-each-entry");
+    write_archive(&dir.path().join("a.cbz"), 1);
+    write_archive(&dir.path().join("b.cbz"), 1);
+    let library = Library::open_in_memory().expect("an in-memory library opens");
+    let conn = library.conn();
+    let root = add_root(&conn, dir.path()).expect("adding the root");
+    scan_root(&conn, &root).expect("the first scan");
+
+    scan_root(&conn, &root).expect("a scan that finds nothing changed");
+
+    let runs = conn
+        .prepare_cached(TOUCH)
+        .expect("the touch, from the cache")
+        .get_status(Run);
+    assert_eq!(runs, 3, "the directory and its two files, on one statement");
 }

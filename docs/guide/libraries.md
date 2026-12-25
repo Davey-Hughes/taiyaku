@@ -36,6 +36,22 @@ such a directory is refused, since no library is named to link it into.
 The first scan reads every archive once to hash it, so on a large library it
 takes as long as reading the whole share.
 
+A directory the scan cannot list, or an entry it cannot `stat`, is named in
+the scan report under **Paths it could not read**, and the scan goes on
+with the rest. What the library already held at or under that path is kept as
+it was, and is not counted as gone, until a scan reads the path again. A file
+the system will not let the scan open or read is named there as well: the scan
+records nothing new for it and reads it again each time until it can. A file
+that an earlier version could not read and recorded all the same is read again
+only once it changes; `touch` it to have the next scan read it.
+
+A file or directory whose name is not valid UTF-8 is named there too and is
+left out of the library, with everything under such a directory; rename it to
+have it scanned. Page images are still counted in the directory volume that
+holds them, and the scan report may also list such a directory of page images
+as gone before it could be hashed. A directory whose own path is not valid UTF-8
+cannot be added.
+
 A rescan picks up a corrected EPUB title from the first file in natural order
 of the work's hub edition. The work keeps its link and reading progress. If
 you set a title by hand, it stays visible; clearing it reveals the updated

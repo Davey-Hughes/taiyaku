@@ -275,11 +275,13 @@ pub fn apply(
     }
 
     let mut written: Vec<(i64, String)> = Vec::new();
+    // Each rewritten member's archive as a walk reads it, before and after.
+    let mut walked: BTreeMap<i64, (Walked, Walked)> = BTreeMap::new();
     // Each rewritten member's digest before and after, for the hand document.
     let mut moved: BTreeMap<String, String> = BTreeMap::new();
     for (item, old, document) in prepared {
-        let digest = match rewrite_one(&item.path, &document) {
-            Ok(digest) => digest,
+        let Rewritten { digest, was, now } = match rewrite_one(&item.path, &document) {
+            Ok(rewritten) => rewritten,
             Err(e) => {
                 // The archives renamed so far are stamped whatever the rows
                 // say, and a rescan records their digests, so the document
@@ -292,20 +294,27 @@ pub fn apply(
         };
         moved.insert(old, digest.clone());
         written.push((item.member_id, digest));
+        walked.insert(item.member_id, (was, now));
     }
 
     // Every error from here on comes after the renames, so the document
     // follows the files as on a cut. `record` has not moved it then.
-    let (moved_key, document_moved, document_at) =
-        match record(conn, work_id, &old_key, &written, document_was.as_deref()) {
-            Ok(recorded) => recorded,
-            Err(e) => {
-                if let Some(at) = &document_was {
-                    crate::hand::rekey(at, &moved);
-                }
-                return Err(e);
+    let (moved_key, document_moved, document_at) = match record(
+        conn,
+        work_id,
+        &old_key,
+        &written,
+        &walked,
+        document_was.as_deref(),
+    ) {
+        Ok(recorded) => recorded,
+        Err(e) => {
+            if let Some(at) = &document_was {
+                crate::hand::rekey(at, &moved);
             }
-        };
+            return Err(e);
+        }
+    };
     let rekeyed = document_at.is_some_and(|at| crate::hand::rekey(&at, &moved));
     // Only the document at the work's address counts: when the rename was
     // refused (O81), the copy re-keyed is the one left at the old key, which
@@ -334,10 +343,11 @@ fn record(
     work_id: i64,
     old_key: &str,
     written: &[(i64, String)],
+    walked: &BTreeMap<i64, (Walked, Walked)>,
     document_was: Option<&std::path::Path>,
 ) -> Result<(Option<String>, bool, Option<PathBuf>), String> {
-    let moved_key =
-        record_rows(conn, work_id, old_key, written).map_err(|e| rows_behind(&e, written.len()))?;
+    let moved_key = record_rows(conn, work_id, old_key, written, walked)
+        .map_err(|e| rows_behind(&e, written.len()))?;
 
     // These project the rows just committed, so they run after the commit.
     let (Some(_), Some(old)) = (&moved_key, document_was) else {
@@ -387,6 +397,7 @@ fn record_rows(
     work_id: i64,
     old_key: &str,
     written: &[(i64, String)],
+    walked: &BTreeMap<i64, (Walked, Walked)>,
 ) -> Result<Option<String>, String> {
     let tx = conn
         .unchecked_transaction()
@@ -397,6 +408,14 @@ fn record_rows(
         rekey_anchors(&tx, work_id, &key, &members, written)?;
     }
     for (member_id, digest) in written {
+        // The row takes the new file's size and mtime with its digest, or the
+        // next walk would read a changed file, clear the digest and have the
+        // derive hash the archive again. Only where it held those of the file
+        // the stamp read: a row behind that file describes other bytes, which
+        // the walk must still read. Each `CASE` below reads the row as it was,
+        // and with no stamps to compare, as NULL, leaves it so.
+        let (was, now): (Option<Walked>, Option<Walked>) = walked.get(member_id).copied().unzip();
+
         // The archive's directory row too, or the next derive would put the
         // old digest back on the member (O270). Found by path, never by
         // digest: two copies under one directory share one. A held reading of
@@ -409,13 +428,22 @@ fn record_rows(
             "UPDATE scan_entry SET sha256 = ?1,
                     held_sha256 = CASE WHEN held_sha256 =
                                            (SELECT sha256 FROM member WHERE id = ?2)
-                                       THEN ?1 ELSE held_sha256 END
+                                       THEN ?1 ELSE held_sha256 END,
+                    size = CASE WHEN size = ?3 AND mtime = ?4 THEN ?5 ELSE size END,
+                    mtime = CASE WHEN size = ?3 AND mtime = ?4 THEN ?6 ELSE mtime END
               WHERE (root_id, rel_path) = (
                     SELECT r.id, substr(m.path, length(r.path) + 2)
                       FROM member m JOIN root r ON r.id = m.root_id
                      WHERE m.id = ?2
                        AND substr(m.path, 1, length(r.path) + 1) = r.path || '/')",
-            rusqlite::params![digest, member_id],
+            rusqlite::params![
+                digest,
+                member_id,
+                was.map(|file| file.size),
+                was.map(|file| file.mtime),
+                now.map(|file| file.size),
+                now.map(|file| file.mtime),
+            ],
         )
         .map_err(|e| format!("recording the new digest of member {member_id}'s file: {e}"))?;
         // A pick names bytes, and the stamp changed them without changing the
@@ -707,7 +735,7 @@ fn rewrite_sidecar(
 }
 
 /// Rewrite one archive with `document` in place of any `ComicInfo.xml` it
-/// holds, and answer the new file's sha256.
+/// holds, and answer the new file's sha256 and stamps.
 ///
 /// **Every other entry is `raw_copy_file`d**, so its stored bytes and its
 /// compression method survive untouched. Two reasons, and neither is
@@ -738,25 +766,29 @@ fn rewrite_sidecar(
 ///
 /// # Errors
 ///
-/// Returns an error if the archive cannot be read, written or synced, if the
-/// rename fails, or if syncing the directory after the rename fails. On any
-/// error before the rename the staging file is removed and the original is
-/// left exactly as it was; the last error arrives with the new archive already
-/// in place, and says so.
-fn rewrite_one(path: &std::path::Path, document: &[u8]) -> Result<String, String> {
+/// Returns an error if the archive cannot be read, written, given the
+/// original's mode or synced, if what is at the staging name cannot be
+/// removed, if the rename fails, or if syncing the directory after the rename
+/// fails. On any error before the rename the staging file is removed and the
+/// original is left exactly as it was; the last error arrives with the new
+/// archive already in place, and says so.
+fn rewrite_one(path: &std::path::Path, document: &[u8]) -> Result<Rewritten, String> {
     use std::io::Read as _;
 
     let staged = staging_path(path);
 
-    let result = (|| -> Result<String, String> {
-        {
+    let result = (|| -> Result<Rewritten, String> {
+        let (was, now) = {
             let source =
                 std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let original = source
+                .metadata()
+                .map_err(|e| format!("{}: {e}", path.display()))?;
             let mut archive =
                 zip::ZipArchive::new(source).map_err(|e| format!("{}: {e}", path.display()))?;
 
-            let out =
-                std::fs::File::create(&staged).map_err(|e| format!("{}: {e}", staged.display()))?;
+            let out = open_staged(&staged, &original)
+                .map_err(|e| format!("{}: {e}", staged.display()))?;
             let mut writer = zip::ZipWriter::new(out);
 
             for i in 0..archive.len() {
@@ -779,11 +811,20 @@ fn rewrite_one(path: &std::path::Path, document: &[u8]) -> Result<String, String
                 .map_err(|e| format!("{}: {e}", staged.display()))?;
             std::io::Write::write_all(&mut writer, document)
                 .map_err(|e| format!("{}: {e}", staged.display()))?;
-            writer
+            let out = writer
                 .finish()
-                .and_then(|out| out.sync_all().map_err(zip::result::ZipError::Io))
                 .map_err(|e| format!("{}: {e}", staged.display()))?;
-        }
+            keep_mode_and_owner(&out, &original)
+                .and_then(|()| out.sync_all())
+                .map_err(|e| format!("{}: {e}", staged.display()))?;
+            // From the handle written through, so it is this file's, which
+            // the rename moves whole: a `stat` of the path after it could
+            // read a later change, and pass it off under this digest.
+            let rewritten = out
+                .metadata()
+                .map_err(|e| format!("{}: {e}", staged.display()))?;
+            (Walked::of(&original), Walked::of(&rewritten))
+        };
 
         let digest = {
             let mut file =
@@ -816,13 +857,122 @@ fn rewrite_one(path: &std::path::Path, document: &[u8]) -> Result<String, String
                 path.display()
             )
         })?;
-        Ok(digest)
+        Ok(Rewritten { digest, was, now })
     })();
 
     if result.is_err() {
         let _ = std::fs::remove_file(&staged);
     }
     result
+}
+
+/// What [`rewrite_one`] made of an archive.
+struct Rewritten {
+    /// The new file's sha256.
+    digest: String,
+    /// The archive the rewrite read, as a walk would have recorded it.
+    was: Walked,
+    /// The new file, as the next walk finds it.
+    now: Walked,
+}
+
+/// A file's size and mtime as `scan_entry` holds them, which is all a walk
+/// compares to tell whether to read the file again (`scan::due`).
+#[derive(Clone, Copy)]
+struct Walked {
+    size: i64,
+    mtime: i64,
+}
+
+impl Walked {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        Self {
+            size: i64::try_from(meta.len()).unwrap_or(i64::MAX),
+            mtime: crate::scan::mtime_secs(meta),
+        }
+    }
+}
+
+/// A new, empty file at the staging name, which is never an existing one, at a
+/// mode no wider than the `original`'s while it is written.
+///
+/// **`create_new`, as `watch.rs` opens its probe**: the name is predictable,
+/// and on a share another account can leave a link at it. `File::create`
+/// would follow the link, write the archive over the file it names, and the
+/// rename would then put the link where the archive was. What is at the name
+/// is removed first, the link itself and not its target: a cut stamp's
+/// leftover is the only thing this module leaves there (O185).
+fn open_staged(
+    staged: &std::path::Path,
+    original: &std::fs::Metadata,
+) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+    match std::fs::remove_file(staged) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(original.permissions().mode() & 0o777)
+        .open(staged)
+}
+
+/// Give the staged archive the mode and owner of the `original` it replaces.
+///
+/// The rename puts a new file where the user's was. Left as made, it is the
+/// server's, at a mode the server's umask cut down: a group that could write
+/// the archive no longer can, and on a share its owner can lose the right to
+/// change it. The owner is best-effort, as `lease::take_the_stores_owner` is:
+/// only a privileged process may give a file away, and any other can set the
+/// group alone, to one it belongs to. A refused mode fails the stamp only
+/// where the file would be left open to more than the original was.
+fn keep_mode_and_owner(
+    staged: &std::fs::File,
+    original: &std::fs::Metadata,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let made = staged.metadata()?;
+    if made.permissions() != original.permissions()
+        && let Err(refused) = staged.set_permissions(original.permissions())
+        && opens_more(made.mode(), original.mode())
+    {
+        return Err(refused);
+    }
+    let uid = nameable(original.uid(), "uid").unwrap_or(made.uid());
+    let gid = nameable(original.gid(), "gid").unwrap_or(made.gid());
+    if (made.uid(), made.gid()) != (uid, gid)
+        && std::os::unix::fs::fchown(staged, Some(uid), Some(gid)).is_err()
+    {
+        let _ = std::os::unix::fs::fchown(staged, None, Some(gid));
+    }
+    Ok(())
+}
+
+/// Whether `mode` allows anything `original` does not.
+fn opens_more(mode: u32, original: u32) -> bool {
+    mode & !original & 0o7777 != 0
+}
+
+/// `id`, a file's `kind` ("uid" or "gid"), unless it is only the kernel's
+/// stand-in for an owner this process's user namespace does not map.
+fn nameable(id: u32, kind: &str) -> Option<u32> {
+    let read = |path: String| std::fs::read_to_string(path).unwrap_or_default();
+    let map = read(format!("/proc/self/{kind}_map"));
+    let stand_in = read(format!("/proc/sys/kernel/overflow{kind}"));
+    (!stands_in(id, &map, &stand_in)).then_some(id)
+}
+
+/// Whether `id` is the `stand_in` under a namespace's `map`. A rootless
+/// container maps 65,536 ids, the stand-in's number among them, so giving a
+/// file to it succeeds, and hands the file to an id no one on the host has.
+/// The host's own map, or none, stands in for no one.
+fn stands_in(id: u32, map: &str, stand_in: &str) -> bool {
+    !map.is_empty()
+        && map.split_whitespace().ne(["0", "0", "4294967295"])
+        && stand_in.trim().parse() == Ok(id)
 }
 
 /// Where one archive is staged while it is being rewritten: `v01.cbz` stages
