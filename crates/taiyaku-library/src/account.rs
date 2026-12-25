@@ -1190,10 +1190,40 @@ fn unclaimed_row(conn: &Connection) -> Result<Option<i64>, String> {
 /// Returns an error if [`refused_name`] refuses the name, if the name is
 /// taken, or if the insert fails.
 pub fn add(conn: &Connection, name: &str, password: &str, role: &str) -> Result<i64, String> {
+    let phc = new_account_hash(name, password)?;
+    insert_account(conn, name, &phc, role)
+}
+
+/// [`add`] for a request, as [`as_administrator`] lets it write.
+///
+/// # Errors
+///
+/// [`WriteError::Unusable`] for what [`add`] refuses, and what
+/// [`as_administrator`] answers.
+pub fn add_as(
+    conn: &Connection,
+    caller: &Caller,
+    name: &str,
+    password: &str,
+    role: &str,
+) -> Result<i64, WriteError> {
+    let phc = new_account_hash(name, password).map_err(WriteError::Unusable)?;
+    as_administrator(conn, caller, || {
+        insert_account(conn, name, &phc, role).map_err(WriteError::Unusable)
+    })
+}
+
+/// The hash a new account called `name` stores, or why it cannot be made.
+/// Apart from [`insert_account`], so that no argon2 runs inside a transaction.
+fn new_account_hash(name: &str, password: &str) -> Result<String, String> {
     if let Some(why) = refused_name(name) {
         return Err(why.to_string());
     }
-    let phc = credential::hash_password(password)?;
+    credential::hash_password(password)
+}
+
+/// The insert behind [`add`] and [`add_as`], over [`new_account_hash`]'s hash.
+fn insert_account(conn: &Connection, name: &str, phc: &str, role: &str) -> Result<i64, String> {
     conn.execute(
         "INSERT INTO user (name, password_hash, role) VALUES (?1, ?2, ?3)",
         params![name, phc, role],
@@ -1268,11 +1298,12 @@ pub struct Patch {
 
 /// Why one of this module's writers would not do what it was asked.
 ///
-/// **Three cases rather than one `String`**, because the caller has to tell
-/// them apart.
+/// **Cases rather than one `String`**, because the caller has to tell them
+/// apart.
 ///
-/// **Shared by [`update`], [`remove`], [`removal_cost`] and [`promote`] rather
-/// than one type per function**, so that [`removal_cost`]'s quote, the safety
+/// **Shared by [`update`], [`remove`], [`removal_cost`], [`promote`] and the
+/// writes [`as_administrator`] lets through, rather than one type per
+/// function**, so that [`removal_cost`]'s quote, the safety
 /// feature on the destructive route, refuses as [`remove`] does and does not
 /// report a routine refusal as a server fault.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1286,12 +1317,21 @@ pub enum WriteError {
     Refused(String),
     /// A store fault. Nothing about the request caused it.
     Failed(String),
+    /// What the request was let in by no longer stands. Answered by
+    /// [`as_administrator`] alone, as is the next.
+    SignedOut,
+    /// The account asking is no longer an administrator.
+    NotAdministrator,
 }
 
 impl std::fmt::Display for WriteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unusable(why) | Self::Refused(why) | Self::Failed(why) => f.write_str(why),
+            Self::SignedOut => f.write_str("the sign-in this was asked with has ended"),
+            Self::NotAdministrator => {
+                f.write_str("the account asking is no longer an administrator")
+            }
         }
     }
 }
@@ -1344,17 +1384,54 @@ pub fn update(
     patch: &Patch,
     acting_as: Option<i64>,
 ) -> Result<Account, WriteError> {
+    let phc = patched_hash(patch)?;
+    write_update(conn, id, patch, phc.as_deref(), acting_as)
+}
+
+/// [`update`] for a request, as [`as_administrator`] lets it write, with the
+/// caller as the account acting.
+///
+/// # Errors
+///
+/// As [`update`], and what [`as_administrator`] answers.
+pub fn update_as(
+    conn: &Connection,
+    caller: &Caller,
+    id: i64,
+    patch: &Patch,
+) -> Result<Account, WriteError> {
+    let phc = patched_hash(patch)?;
+    as_administrator(conn, caller, || {
+        write_update(conn, id, patch, phc.as_deref(), Some(caller.id))
+    })
+}
+
+/// The hash of the password `patch` sets, if it sets one, once its name is one
+/// an account can have.
+///
+/// **Taken before any scope opens**, so an empty password is refused before
+/// anything is written and no argon2 runs inside a transaction. [`Patch`]'s own
+/// doc carries the argument.
+fn patched_hash(patch: &Patch) -> Result<Option<String>, WriteError> {
     if let Some(why) = patch.name.as_deref().and_then(refused_name) {
         return Err(WriteError::Unusable(why.to_string()));
     }
-    // **The hash is taken before the scope opens**, so an empty password is
-    // refused before anything is written and no argon2 runs inside a
-    // transaction. [`Patch`]'s own doc carries the argument.
-    let phc = match patch.password.as_deref() {
-        Some(password) => Some(credential::hash_password(password).map_err(WriteError::Unusable)?),
-        None => None,
-    };
+    patch
+        .password
+        .as_deref()
+        .map(credential::hash_password)
+        .transpose()
+        .map_err(WriteError::Unusable)
+}
 
+/// The writes behind [`update`] and [`update_as`]; `phc` is [`patched_hash`]'s.
+fn write_update(
+    conn: &Connection,
+    id: i64,
+    patch: &Patch,
+    phc: Option<&str>,
+    acting_as: Option<i64>,
+) -> Result<Account, WriteError> {
     // **The scope opens before the invariant is read, not after.** This
     // connection is configured `TransactionBehavior::Immediate` (`lib.rs`), so
     // `Nested::open` takes the write lock at `BEGIN` — which means the
@@ -1656,6 +1733,74 @@ impl std::fmt::Debug for Shown {
     }
 }
 
+impl Shown {
+    /// What [`STANDS`] compares: the hash, and the session's stored form.
+    fn stored(&self) -> (Option<&str>, Option<String>) {
+        match self {
+            Self::Session(token) => (None, Some(credential::token_sha256(token))),
+            Self::Password(hash) => (Some(hash.as_str()), None),
+        }
+    }
+}
+
+/// SQL for whether what a request was let in by still stands, over the `user`
+/// row `?1`: `?2` and `?3` are [`Shown::stored`]'s two. `IS`, so that no hash
+/// answers false and not `NULL`.
+const STANDS: &str = "(password_hash IS ?2
+     OR EXISTS (SELECT 1 FROM session
+                 WHERE token_sha256 = ?3 AND user_id = ?1
+                   AND expires > datetime('now')))";
+
+/// The account a request acts as, and what it was let in by.
+#[derive(Debug)]
+pub struct Caller {
+    pub id: i64,
+    pub shown: Shown,
+}
+
+/// Runs `write` only while `caller` is an administrator whose sign-in stands,
+/// and leaves nothing of it where `write` refuses.
+///
+/// **Asked inside the transaction that writes**, which holds the store's write
+/// lock from its `BEGIN`: a reset, a demotion or a removal is either seen here
+/// or waits for this to commit. A lapsed sign-in is said before a lost role.
+///
+/// **`write` runs no argon2**, which would hold that lock for as long:
+/// [`add_as`] and [`update_as`] hash before they come here.
+///
+/// # Errors
+///
+/// [`WriteError::SignedOut`] or [`WriteError::NotAdministrator`] with `write`
+/// not run, whatever `write` answers, and [`WriteError::Failed`] for a store
+/// fault.
+pub fn as_administrator<T>(
+    conn: &Connection,
+    caller: &Caller,
+    write: impl FnOnce() -> Result<T, WriteError>,
+) -> Result<T, WriteError> {
+    let failed = |e: rusqlite::Error| {
+        WriteError::Failed(format!("writing for administrator {}: {e}", caller.id))
+    };
+    let scope = crate::Nested::open(conn, "as_administrator").map_err(failed)?;
+    let (verified, token) = caller.shown.stored();
+    let asked = conn
+        .query_row(
+            &format!("SELECT {STANDS}, role = 'admin' FROM user WHERE id = ?1"),
+            params![caller.id, verified, token],
+            |row| Ok((row.get::<_, bool>(0)?, row.get::<_, bool>(1)?)),
+        )
+        .optional()
+        .map_err(failed)?;
+    match asked {
+        Some((true, true)) => {}
+        Some((true, false)) => return Err(WriteError::NotAdministrator),
+        Some((false, _)) | None => return Err(WriteError::SignedOut),
+    }
+    let written = write()?;
+    scope.commit().map_err(failed)?;
+    Ok(written)
+}
+
 /// [`create_key`] for a request, answering `None` where what it was let in by
 /// no longer stands: its session has ended, or its account holds another hash.
 ///
@@ -1672,26 +1817,19 @@ pub fn create_key_while(
     name: &str,
     shown: &Shown,
 ) -> Result<Option<String>, String> {
-    let (token, verified) = match shown {
-        Shown::Session(token) => (Some(credential::token_sha256(token)), None),
-        Shown::Password(hash) => (None, Some(hash)),
-    };
+    let (verified, token) = shown.stored();
     let secret = credential::mint_api_key();
     conn.execute(
-        "INSERT INTO api_key (user_id, name, secret_sha256)
-         SELECT id, ?2, ?3
-           FROM user
-          WHERE id = ?1
-            AND (password_hash = ?4
-                 OR EXISTS (SELECT 1 FROM session
-                             WHERE token_sha256 = ?5 AND user_id = ?1
-                               AND expires > datetime('now')))",
+        &format!(
+            "INSERT INTO api_key (user_id, name, secret_sha256)
+             SELECT id, ?4, ?5 FROM user WHERE id = ?1 AND {STANDS}"
+        ),
         params![
             user_id,
-            name,
-            credential::token_sha256(&secret),
             verified,
-            token
+            token,
+            name,
+            credential::token_sha256(&secret)
         ],
     )
     .map(|rows| (rows > 0).then_some(secret))

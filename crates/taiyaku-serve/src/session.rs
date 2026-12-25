@@ -1136,9 +1136,32 @@ pub(crate) fn administering_or_forbidden(
     extensions: &axum::http::Extensions,
 ) -> Option<Response> {
     if principal.role != crate::auth::Role::Admin {
-        return Some((StatusCode::FORBIDDEN, "this route is an administrator's").into_response());
+        return Some(not_an_administrator());
     }
     refuse_a_device_credential(extensions)
+}
+
+/// What an account that is no administrator is answered, by
+/// [`administering_or_forbidden`] and by a write that asks again
+/// (`account::as_administrator`).
+pub(crate) fn not_an_administrator() -> Response {
+    (StatusCode::FORBIDDEN, "this route is an administrator's").into_response()
+}
+
+/// What the guard let this request in by, for a write that must not outlive it.
+///
+/// The verified hash first: the guard leaves one only where the header let the
+/// request in, and a cookie beside it is then one that did not resolve.
+pub(crate) fn shown_by(
+    extensions: &axum::http::Extensions,
+    headers: &axum::http::HeaderMap,
+) -> Option<taiyaku_library::account::Shown> {
+    use taiyaku_library::account::Shown;
+
+    extensions
+        .get::<crate::auth::VerifiedHash>()
+        .map(|verified| Shown::Password(verified.0.clone()))
+        .or_else(|| token_of(headers).map(Shown::Session))
 }
 
 /// Whether [`administering_or_forbidden`] admits the request's caller, for a
@@ -1228,13 +1251,7 @@ pub(crate) async fn create_key(
         )
             .into_response();
     }
-    // The verified hash first: the guard leaves one only where the header let
-    // the request in, and a cookie beside it is then one that did not resolve.
-    let shown = extensions
-        .get::<crate::auth::VerifiedHash>()
-        .map(|verified| account::Shown::Password(verified.0.clone()))
-        .or_else(|| token_of(&headers).map(account::Shown::Session));
-    let Some(shown) = shown else {
+    let Some(shown) = shown_by(&extensions, &headers) else {
         return crate::auth::refuse("/api/keys");
     };
     let created = tokio::task::spawn_blocking(move || {
