@@ -628,6 +628,45 @@ public struct CatalogStore: Sendable {
         }
     }
 
+    /// The servers in the IDs of a source's stored volumes. Empty when no ID holds an address. Unlike `volumeServers`, it
+    /// leaves out servers that only hold the files.
+    ///
+    /// Nil when a stored volume was last listed on another server than its ID names. If the catalog lists the book on the
+    /// first server again, a batch would not find it by that listing and would store it a second time, so the caller
+    /// makes no batches then. A volume whose ID or listing holds no address does not count for this.
+    public func volumeIDServers(sourceID: String) async throws -> Set<WebOrigin>? {
+        let volumes = try await database.dbQueue.read { db in
+            try Row.fetchAll(
+                db,
+                sql: """
+                SELECT v.id, e.id AS editionID
+                FROM volumes v
+                LEFT JOIN editions e ON e.volumeID = v.id AND e.editionKey = 'default'
+                WHERE v.sourceID = ?
+                """,
+                arguments: [sourceID]
+            ).map { (id: $0["id"] as String, editionID: $0["editionID"] as String?) }
+        }
+        var servers: Set<WebOrigin> = []
+        for (id, editionID) in volumes {
+            guard let server = Self.volumeServer(ofVolumeID: id, sourceID: sourceID) else { continue }
+            servers.insert(server)
+            if let editionID,
+               let lastServer = Self.listingOrigin(String(editionID.dropLast(":default".count)), sourceID: sourceID),
+               lastServer != server
+            {
+                return nil
+            }
+        }
+        return servers
+    }
+
+    /// The server in one volume's ID, or nil when that holds no address.
+    public static func volumeServer(ofVolumeID id: String, sourceID: String) -> WebOrigin? {
+        // A volume gets the ID of its listing, and keeps it when the listing changes.
+        listingOrigin(id, sourceID: sourceID)
+    }
+
     /// Adds and updates what a crawl of a source found.
     ///
     /// Runs off the caller's thread, in steps that let the rest of the app use the database in between.
@@ -684,20 +723,7 @@ public struct CatalogStore: Sendable {
                         }
                     }
                 }
-                for library in libraries {
-                    try db.execute(
-                        sql: """
-                        INSERT INTO opds_libraries (id, sourceID, remoteKey, name, sortOrder)
-                        VALUES (?, ?, ?, ?, ?)
-                        ON CONFLICT(id) DO UPDATE SET
-                            sourceID = excluded.sourceID,
-                            remoteKey = excluded.remoteKey,
-                            name = excluded.name,
-                            sortOrder = excluded.sortOrder
-                        """,
-                        arguments: [library.id, sourceID, library.remoteKey, library.name, library.sortOrder]
-                    )
-                }
+                try Self.upsertOPDSLibraries(libraries, sourceID: sourceID, db: db)
                 try Task.checkCancellation()
             }
             if didMoveOrDropDirections {
@@ -708,6 +734,69 @@ public struct CatalogStore: Sendable {
             duplicates: moved.duplicates,
             recognisedExistingBook: moved.recognisedExistingBook
         )
+        stored.volumeIDs = try await addInSteps(
+            series: series, volumes: volumes, sourceID: sourceID, isComplete: isComplete, moved: moved,
+            libraries: libraries, seriesLibraryIDs: seriesLibraryIDs
+        )
+        return stored
+    }
+
+    /// Adds and updates series of a first read that is still under way. Moves and joins nothing, and removes no series,
+    /// volume or membership. Once the task is cancelled it writes nothing more and throws `CancellationError`.
+    ///
+    /// Like `addCrawled`, it drops the direction chosen for a single book that turns out to be in a series.
+    ///
+    /// A book that the library has stays in its series. Only the whole crawl can tell that it belongs in another, and
+    /// which libraries a series is no longer in.
+    public func addFirstReadBatch(
+        series: [Series],
+        volumes: [Volume],
+        sourceID: String,
+        libraries: [OPDSLibrary],
+        seriesLibraryIDs: [String: Set<String>]
+    ) async throws {
+        if !libraries.isEmpty {
+            try await database.dbQueue.write { db in
+                try Task.checkCancellation()
+                try Self.upsertOPDSLibraries(libraries, sourceID: sourceID, db: db)
+                try Task.checkCancellation()
+            }
+        }
+        _ = try await addInSteps(
+            series: series, volumes: volumes, sourceID: sourceID, isComplete: false, moved: MovedVolumes(),
+            libraries: libraries, seriesLibraryIDs: seriesLibraryIDs
+        )
+    }
+
+    private static func upsertOPDSLibraries(_ libraries: [OPDSLibrary], sourceID: String, db: Database) throws {
+        for library in libraries {
+            try db.execute(
+                sql: """
+                INSERT INTO opds_libraries (id, sourceID, remoteKey, name, sortOrder)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    sourceID = excluded.sourceID,
+                    remoteKey = excluded.remoteKey,
+                    name = excluded.name,
+                    sortOrder = excluded.sortOrder
+                """,
+                arguments: [library.id, sourceID, library.remoteKey, library.name, library.sortOrder]
+            )
+        }
+    }
+
+    /// Stores series with their volumes and their places in libraries, in steps of about 200 volumes, and returns the
+    /// IDs that the volumes have in the library. The rows of `libraries` have to be there already.
+    private func addInSteps(
+        series: [Series],
+        volumes: [Volume],
+        sourceID: String,
+        isComplete: Bool,
+        moved: MovedVolumes,
+        libraries: [OPDSLibrary],
+        seriesLibraryIDs: [String: Set<String>]
+    ) async throws -> Set<String> {
+        var storedVolumeIDs: Set<String> = []
         let hasLibrarySnapshot = !libraries.isEmpty || !seriesLibraryIDs.isEmpty
         var prunedSeriesIDs: Set<String> = []
         let volumesBySeriesID = Dictionary(grouping: volumes, by: \.seriesID)
@@ -782,9 +871,9 @@ public struct CatalogStore: Sendable {
                 return (ids, newlyPrunedSeriesIDs)
             }
             prunedSeriesIDs.formUnion(newlyPrunedSeriesIDs)
-            stored.volumeIDs.formUnion(ids)
+            storedVolumeIDs.formUnion(ids)
         }
-        return stored
+        return storedVolumeIDs
     }
 
     private struct StoredVolumeRow: Sendable {

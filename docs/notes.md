@@ -46887,3 +46887,25 @@ the size it ends at, to the point`).
   to within a point of the size laid out, by a last step of a point or less, is
   no longer flushed, and the place noted at its start is not put back. By
   reading, not run.
+
+## iOS: the first read of an OPDS source on an iPad, with batches (2026-12-24)
+
+The owner added an OPDS source with 1,127 series and 7,237 books in a Release
+build of the branch that closes O967, on the iPad, and watched Library. The
+times come from the app's database and refresh records, read afterwards.
+
+- The first series were in Library before the owner had changed to it from
+  **Sources**. How long that took from saving the source was not measured.
+- 754 series were read in the first two minutes after the first one, with the
+  app in front.
+- The app then left the screen for about 17 minutes, in which no series was
+  read. When it was back, the read went on where it had stopped, and the last
+  series was read a minute and a half later. In front, the read took about
+  three and a half minutes from its first series to its last.
+- It read 1,324 lists. At the end the stored book count of every series matched
+  the books stored for it, and no book's address was stored twice.
+- The owner saw nothing wrong. The time to save a batch and to reload Library
+  was not measured on the iPad. On the simulators, with up to 312 series, a
+  batch of 6 to 24 series was saved in 0.01 to 0.05 s, now and then in 0.06 to
+  0.16 s on the iPad and once in 0.53 s on the iPhone under load, and a reload
+  took 1 to 9 ms.

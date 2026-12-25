@@ -742,6 +742,42 @@ struct LibrarySearchTests {
         #expect(search.presentation(for: refreshed).items.isEmpty)
     }
 
+    @Test(.timeLimit(.minutes(1)))
+    func aBatchOfAFirstReadLeavesTheResultsInPlace() async throws {
+        let library = try await OPDSLibrary()
+        let (environment, server) = (library.environment, library.server)
+        environment.firstReadBatchSleep = { _ in try Task.checkCancellation() }
+        server.listOPDSSeries(["River", "Riverside", "last"])
+        server["/opds"] = .feed(CatalogServer.navigation([], links: [("Series", "/series")]))
+        server["/series"] = .feed(CatalogServer.navigation(["River", "Riverside", "last"]))
+        let (second, last) = (server.hold("/series/Riverside"), server.hold("/series/last"))
+        let refresh = RefreshUnderWay { try await library.refresh() }
+        try await eventually("The series is not shown") { library.seriesTitles == ["River"] }
+
+        func search() async {
+            let request = environment.librarySearchRequest
+            await environment.librarySearch.run(request, load: {
+                [sources = environment.sources, catalog = environment.catalogStore] in
+                try LibrarySearchLookup(scope: request.scope, sources: sources, libraries: [], catalog: catalog)
+            }) { _, _ in nil }
+        }
+        func results() -> [String] {
+            environment.librarySearch.presentation(for: environment.librarySearchRequest).items.map(\.title)
+        }
+        environment.librarySearchText = "river"
+        await search()
+        #expect(results() == ["River"])
+
+        second.open()
+        try await eventually("The batch is not shown") { library.seriesTitles == ["River", "Riverside"] }
+        #expect(results() == ["River"])
+        await search()
+        #expect(results() == ["River", "Riverside"])
+        #expect(refresh.result == nil)
+        last.open()
+        try await refresh.end().get()
+    }
+
     @Test(arguments: [false, true])
     func displayedRemoteHitsSurviveRevalidationUnlessRemoved(noMatch: Bool) async throws {
         let fixture = try Fixture()

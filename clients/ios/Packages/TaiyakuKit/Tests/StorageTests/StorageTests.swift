@@ -3138,6 +3138,374 @@ struct StorageTests {
         #expect(try catalog.fetchOPDSLibraries(sourceID: sourceID) == [keptLib])
     }
 
+    // MARK: - Batches of a first read
+
+    /// A library with one OPDS source, and what a read of that source finds.
+    private struct FirstReadLibrary {
+        let sourceID = "opds-first"
+        let database: DatabaseManager
+        let catalog: CatalogStore
+        let directions: DirectionStore
+        let manga: OPDSLibrary
+        let comics: OPDSLibrary
+
+        init() throws {
+            database = try DatabaseManager.inMemory()
+            catalog = CatalogStore(database: database)
+            directions = DirectionStore(database: database)
+            manga = OPDSLibrary(sourceID: sourceID, remoteKey: "manga", name: "Manga", sortOrder: 0)
+            comics = OPDSLibrary(sourceID: sourceID, remoteKey: "comics", name: "Comics", sortOrder: 1)
+            try catalog.upsertSources([
+                Source(id: sourceID, kind: .opds, name: "Catalog", baseURL: URL(string: "https://books.example/opds")),
+            ])
+        }
+
+        func series(_ key: String, title: String? = nil, readAt: TimeInterval = 1_000) -> Series {
+            Series(
+                id: "\(sourceID):series:\(key)", sourceID: sourceID, title: title ?? key,
+                coverURL: URL(string: "https://books.example/covers/\(key).jpg"),
+                updatedAt: Date(timeIntervalSince1970: readAt)
+            )
+        }
+
+        func volumeID(_ key: String) -> String {
+            "\(sourceID):vol:https://books.example/opds/books/\(key)"
+        }
+
+        func volume(_ key: String, in series: Series, title: String? = nil) -> Volume {
+            let id = volumeID(key)
+            return Volume(
+                id: id, sourceID: sourceID, seriesID: series.id, title: title ?? key, volumeNumber: 1,
+                editions: [Edition(
+                    id: "\(id):default", key: "default", label: "CBZ", pageCount: 20, isDefault: true,
+                    volumeID: id, remoteURL: URL(string: "https://books.example/files/\(key).cbz")
+                )],
+                author: "Aoki"
+            )
+        }
+
+        func seriesID(ofVolume key: String) throws -> String? {
+            try database.dbQueue.read { try $0.seriesID(ofVolume: volumeID(key)) }
+        }
+
+        /// Every column of every row that a save of a crawl writes, by table.
+        func rows() throws -> [String: [String]] {
+            try database.dbQueue.read { db in
+                var rows: [String: [String]] = [:]
+                for (table, key) in [
+                    ("series", "id"), ("volumes", "id"), ("editions", "id"), ("opds_libraries", "id"),
+                    ("opds_library_series", "libraryID, seriesID"),
+                ] {
+                    rows[table] = try Row.fetchAll(db, sql: "SELECT * FROM \(table) ORDER BY \(key)").map { row in
+                        row.map { "\($0.0)=\($0.1)" }.joined(separator: " ")
+                    }
+                }
+                return rows
+            }
+        }
+    }
+
+    @Test func testBatchesThenTheWholeCrawlGiveTheRowsOfTheCrawlAlone() async throws {
+        let alone = try FirstReadLibrary()
+        let batched = try FirstReadLibrary()
+        let (manga, comics) = (batched.manga, batched.comics)
+
+        // A book opened from the catalog browser can have a place and a direction before the library has it.
+        for library in [alone, batched] {
+            try ProgressStore(database: library.database).saveProgress(ReadingProgress(
+                volumeID: library.volumeID("shrunk-1"), editionKey: "default", pageIndex: 19, totalPages: 20,
+                isCompleted: true, updatedAt: Date(timeIntervalSince1970: 500)
+            ))
+            for key in ["grown-1", "single"] {
+                let title = try #require(DirectionTarget(
+                    opdsSeriesID: "\(library.sourceID):standalone:https://books.example/opds/books/\(key)",
+                    sourceID: library.sourceID
+                ))
+                try library.directions.edit(title, direction: .ltr, scope: .local(sourceID: library.sourceID))
+            }
+        }
+
+        func early(_ key: String) -> Series { batched.series(key, readAt: 900) }
+        let earlyBatches: [(series: [Series], volumes: [Volume], libraries: [OPDSLibrary])] = [
+            ([early("shared")], [batched.volume("shared-1", in: early("shared"))], [manga]),
+            (
+                [early("gone"), early("shrunk")],
+                [
+                    batched.volume("named-1", in: early("gone")),
+                    batched.volume("shrunk-1", in: early("shrunk")), batched.volume("shrunk-2", in: early("shrunk")),
+                ],
+                [manga]
+            ),
+            ([early("grown")], [batched.volume("grown-1", in: early("grown"))], [comics]),
+        ]
+        for batch in earlyBatches {
+            try await batched.catalog.addFirstReadBatch(
+                series: batch.series, volumes: batch.volumes, sourceID: batched.sourceID, libraries: batch.libraries,
+                seriesLibraryIDs: Dictionary(uniqueKeysWithValues: batch.series.map { ($0.id, Set(batch.libraries.map(\.id))) })
+            )
+        }
+        #expect(Set(try batched.catalog.fetchSeries().map(\.title)) == ["shared", "gone", "shrunk", "grown"])
+        #expect(try batched.catalog.fetchSeries().first { $0.title == "shrunk" }?.volumeCount == 2)
+        #expect(try batched.catalog.fetchSeries().first { $0.title == "shrunk" }?.unreadCount == 1)
+        #expect(try batched.catalog.fetchOPDSLibraryRemoteKeys(
+            forSeriesID: batched.series("shared").id, sourceID: batched.sourceID
+        ) == ["manga"])
+
+        for library in [alone, batched] {
+            let (shared, shrunk, grown, named) = (
+                library.series("shared"), library.series("shrunk"), library.series("grown"), library.series("named")
+            )
+            var single = library.series("single")
+            single.itemKind = .book
+            let series = [shared, shrunk, grown, named, single]
+            try await library.catalog.addCrawled(
+                series: series,
+                volumes: [
+                    library.volume("shared-1", in: shared),
+                    library.volume("shrunk-1", in: shrunk),
+                    library.volume("grown-1", in: grown), library.volume("grown-2", in: grown),
+                    library.volume("named-1", in: named), library.volume("shrunk-2", in: named),
+                    library.volume("single", in: single),
+                ],
+                sourceID: library.sourceID,
+                isComplete: true,
+                libraries: [manga, comics],
+                seriesLibraryIDs: [
+                    shared.id: [manga.id, comics.id], shrunk.id: [manga.id], grown.id: [comics.id], named.id: [manga.id],
+                ]
+            )
+            try library.catalog.finishCompleteCrawl(
+                sourceID: library.sourceID, goneVolumeIDs: [], openVolumeIDs: [],
+                crawledLibraryIDs: [manga.id, comics.id], crawledSeriesIDs: Set(series.map(\.id))
+            )
+        }
+
+        let (rows, expected) = (try batched.rows(), try alone.rows())
+        for (table, rowsAlone) in expected {
+            #expect(!rowsAlone.isEmpty, "\(table)")
+            #expect(rows[table] == rowsAlone, "\(table)")
+        }
+        #expect(try batched.seriesID(ofVolume: "named-1") == batched.series("named").id)
+        #expect(try !batched.catalog.fetchSeries().contains { $0.title == "gone" })
+        let scope = DirectionScope.local(sourceID: batched.sourceID)
+        let choices = try batched.directions.choices(in: scope)
+        #expect(choices == [.localTitle("https://books.example/opds/books/single"): .ltr])
+        #expect(try alone.directions.choices(in: scope) == choices)
+    }
+
+    @Test func testBookOfABatchStaysInItsSeriesWhenAnIncompleteCrawlNamesAnother() async throws {
+        let library = try FirstReadLibrary()
+        let (early, late) = (library.series("early"), library.series("late"))
+        try await library.catalog.addFirstReadBatch(
+            series: [early], volumes: [library.volume("1", in: early)], sourceID: library.sourceID,
+            libraries: [library.manga], seriesLibraryIDs: [early.id: [library.manga.id]]
+        )
+
+        try await library.catalog.addCrawled(
+            series: [late], volumes: [library.volume("1", in: late), library.volume("2", in: late)],
+            sourceID: library.sourceID, isComplete: false,
+            libraries: [library.manga, library.comics], seriesLibraryIDs: [late.id: [library.comics.id]]
+        )
+
+        #expect(try library.seriesID(ofVolume: "1") == early.id)
+        #expect(try library.seriesID(ofVolume: "2") == late.id)
+        let counts = try library.catalog.fetchSeries().map { [$0.title: $0.volumeCount] }
+        #expect(Set(counts) == [["early": 1], ["late": 1]])
+        #expect(Set(try library.catalog.fetchOPDSLibraryRemoteKeys(
+            forSeriesID: early.id, sourceID: library.sourceID
+        )) == ["manga", "comics"])
+    }
+
+    @Test func testBatchRemovesNothing() async throws {
+        let library = try FirstReadLibrary()
+        let (known, other) = (library.series("known"), library.series("other"))
+        try await library.catalog.addCrawled(
+            series: [known, other],
+            volumes: [
+                library.volume("1", in: known), library.volume("2", in: known),
+                library.volume("3", in: other), library.volume("4", in: other),
+            ],
+            sourceID: library.sourceID, isComplete: false,
+            libraries: [library.manga, library.comics],
+            seriesLibraryIDs: [known.id: [library.manga.id, library.comics.id], other.id: [library.comics.id]]
+        )
+        let before = try library.rows()
+
+        // The batch has one of the two books of a series and one of its two libraries, and names a book of another.
+        let renamed = library.series("known", title: "Known")
+        try await library.catalog.addFirstReadBatch(
+            series: [renamed],
+            volumes: [
+                library.volume("1", in: renamed, title: "One"), library.volume("3", in: renamed),
+                library.volume("5", in: renamed),
+            ],
+            sourceID: library.sourceID, libraries: [library.manga], seriesLibraryIDs: [renamed.id: [library.manga.id]]
+        )
+
+        let after = try library.rows()
+        #expect(after["opds_libraries"] == before["opds_libraries"])
+        #expect(Set(try library.catalog.fetchOPDSLibraryRemoteKeys(
+            forSeriesID: known.id, sourceID: library.sourceID
+        )) == ["manga", "comics"])
+        #expect(Set(try library.catalog.fetchOPDSLibraryRemoteKeys(
+            forSeriesID: other.id, sourceID: library.sourceID
+        )).contains("comics"))
+        #expect(after["volumes"]?.count == 5)
+        for (key, series) in [("1", known), ("2", known), ("3", other), ("4", other), ("5", known)] {
+            #expect(try library.seriesID(ofVolume: key) == series.id, "\(key)")
+        }
+        let stored = try library.catalog.fetchSeries()
+        #expect(Set(stored.map { [$0.title: $0.volumeCount] }) == [["Known": 3], ["other": 2]])
+        #expect(after["volumes"]?.contains { $0.contains("title=\"One\"") } == true)
+    }
+
+    @Test func testBatchUpdatesABookThatTheLibraryHasUnderAnotherID() async throws {
+        let library = try FirstReadLibrary()
+        let series = library.series("series")
+        let listed = library.volume("1", in: series)
+        try await library.catalog.addCrawled(
+            series: [series], volumes: [listed], sourceID: library.sourceID, isComplete: false
+        )
+        // The book keeps its ID when its address changes, and its edition has the new one.
+        let formerID = "\(library.sourceID):vol:https://former.example/opds/books/1"
+        try await library.database.dbQueue.write { db in
+            try db.execute(sql: "PRAGMA defer_foreign_keys = ON")
+            try db.execute(sql: "UPDATE volumes SET id = ? WHERE id = ?", arguments: [formerID, listed.id])
+            try db.execute(sql: "UPDATE editions SET volumeID = ?", arguments: [formerID])
+        }
+
+        try await library.catalog.addFirstReadBatch(
+            series: [series], volumes: [library.volume("1", in: series, title: "One")], sourceID: library.sourceID,
+            libraries: [], seriesLibraryIDs: [:]
+        )
+
+        let stored = try await library.database.dbQueue.read { db in
+            try Row.fetchAll(db, sql: "SELECT id, title FROM volumes").map { [$0["id"] as String, $0["title"] as String] }
+        }
+        #expect(stored == [[formerID, "One"]])
+    }
+
+    @Test func testCancelledBatchWritesNothing() async throws {
+        let library = try FirstReadLibrary()
+        let series = library.series("series")
+        let before = try library.rows()
+        let save = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            try await library.catalog.addFirstReadBatch(
+                series: [series], volumes: [library.volume("1", in: series)], sourceID: library.sourceID,
+                libraries: [library.manga], seriesLibraryIDs: [series.id: [library.manga.id]]
+            )
+        }
+        await #expect(throws: CancellationError.self) { try await save.value }
+        #expect(try library.rows() == before)
+    }
+
+    @Test func testBatchCancelledHalfwayWritesNothingMore() async throws {
+        final class Save: @unchecked Sendable { var task: Task<Void, any Error>? }
+        let library = try FirstReadLibrary()
+        // The first series fills a step of the save, so that the second is in the next one.
+        let (first, second) = (library.series("first"), library.series("second"))
+        let volumes = (1...200).map { library.volume("first-\($0)", in: first) } + [library.volume("second-1", in: second)]
+        let save = Save()
+        try await library.database.dbQueue.write { db in
+            db.trace { event in
+                if case .statement(let statement) = event, statement.sql.contains("INSERT INTO series"),
+                   statement.expandedSQL.contains(second.id)
+                {
+                    save.task?.cancel()
+                }
+            }
+        }
+        let (start, begin) = AsyncStream.makeStream(of: Void.self)
+        save.task = Task {
+            for await _ in start { break }
+            try await library.catalog.addFirstReadBatch(
+                series: [first, second], volumes: volumes, sourceID: library.sourceID,
+                libraries: [], seriesLibraryIDs: [:]
+            )
+        }
+        begin.yield()
+        let task = try #require(save.task)
+        await #expect(throws: CancellationError.self) { try await task.value }
+        #expect(try library.catalog.fetchSeries().map(\.title) == ["first"])
+        #expect(try library.rows()["volumes"]?.count == 200)
+    }
+
+    @Test func testVolumeIDServers() async throws {
+        let library = try FirstReadLibrary()
+        #expect(try await library.catalog.volumeIDServers(sourceID: library.sourceID) == [])
+
+        let series = library.series("series")
+        func volume(_ listing: String, file: String = "https://books.example/files/1.cbz") -> Volume {
+            let id = "\(library.sourceID):vol:\(listing)"
+            return Volume(
+                id: id, sourceID: library.sourceID, seriesID: series.id, title: listing,
+                editions: [Edition(
+                    id: "\(id):default", key: "default", label: "CBZ", pageCount: 1, isDefault: true, volumeID: id,
+                    remoteURL: URL(string: file)
+                )]
+            )
+        }
+        // A book keeps its ID when the catalog lists it elsewhere, and its edition has the new listing.
+        func list(_ listing: String, at newListing: String) async throws {
+            let prefix = "\(library.sourceID):vol:"
+            try await library.database.dbQueue.write { db in
+                try db.execute(
+                    sql: "UPDATE editions SET id = ? WHERE id = ?",
+                    arguments: ["\(prefix)\(newListing):default", "\(prefix)\(listing):default"]
+                )
+                #expect(db.changesCount == 1)
+            }
+        }
+        try await library.catalog.addCrawled(
+            series: [series], volumes: [volume("urn:uuid:1")], sourceID: library.sourceID, isComplete: false
+        )
+        #expect(try await library.catalog.volumeIDServers(sourceID: library.sourceID) == [])
+
+        try await library.catalog.addCrawled(
+            series: [series],
+            volumes: [
+                volume("https://books.example/1"),
+                volume("https://books.example/2", file: "https://files.example/2.cbz"),
+                volume("https://books.example/3"),
+                volume("http://linked.example:8080/4"),
+            ],
+            sourceID: library.sourceID, isComplete: false
+        )
+        let otherID = "opds-other"
+        try library.catalog.upsertSources([
+            Source(id: library.sourceID, kind: .opds, name: "Catalog"), Source(id: otherID, kind: .opds, name: "Other"),
+        ])
+        let otherSeries = Series(id: "\(otherID):series:1", sourceID: otherID, title: "Other")
+        let otherVolumeID = "\(otherID):vol:https://other.example/1"
+        try await library.catalog.addCrawled(
+            series: [otherSeries],
+            volumes: [Volume(id: otherVolumeID, sourceID: otherID, seriesID: otherSeries.id, title: "Other 1")],
+            sourceID: otherID, isComplete: false
+        )
+
+        let books = try #require(URL(string: "https://books.example").flatMap(WebOrigin.init))
+        let linked = try #require(URL(string: "http://linked.example:8080").flatMap(WebOrigin.init))
+        let other = try #require(URL(string: "https://other.example").flatMap(WebOrigin.init))
+        #expect(try await library.catalog.volumeIDServers(sourceID: library.sourceID) == [books, linked])
+
+        // Neither says that a book went from one server to another: an ID without an address, and a listing without one.
+        try await list("urn:uuid:1", at: "https://later.example/1")
+        try await list("https://books.example/3", at: "urn:uuid:3")
+        #expect(try await library.catalog.volumeIDServers(sourceID: library.sourceID) == [books, linked])
+
+        try await list("https://books.example/1", at: "https://books.example/moved/1")
+        #expect(try await library.catalog.volumeIDServers(sourceID: library.sourceID) == [books, linked])
+
+        try await list("http://linked.example:8080/4", at: "https://books.example/4")
+        #expect(try await library.catalog.volumeIDServers(sourceID: library.sourceID) == nil)
+        #expect(try await library.catalog.volumeIDServers(sourceID: otherID) == [other])
+
+        #expect(CatalogStore.volumeServer(ofVolumeID: volume("https://books.example/1").id, sourceID: library.sourceID) == books)
+        #expect(CatalogStore.volumeServer(ofVolumeID: volume("urn:uuid:1").id, sourceID: library.sourceID) == nil)
+        #expect(CatalogStore.volumeServer(ofVolumeID: otherVolumeID, sourceID: library.sourceID) == nil)
+    }
+
     @Test func testFetchSeriesThrowsOnInvalidSourceKindInTaiyakuLibraryBranch() throws {
         let db = try DatabaseManager.inMemory()
         let catalog = CatalogStore(database: db)

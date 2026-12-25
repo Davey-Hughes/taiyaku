@@ -1,4 +1,5 @@
 import Foundation
+import GRDB
 import Testing
 @testable import AppUI
 import CoreModels
@@ -2459,6 +2460,829 @@ struct FirstReadTests {
         return changes
     }
 
+    // MARK: - Batches
+
+    /// Has the batches of first reads go as soon as a series is there.
+    private func dropWaits(of environment: AppEnvironment) {
+        environment.firstReadBatchSleep = { _ in try Task.checkCancellation() }
+    }
+
+    /// The addresses noted for each source, as they are saved.
+    private func notedAddresses(in defaults: UserDefaults) -> [String: [String]] {
+        defaults.dictionary(forKey: "dev.taiyaku.opdsFormerAddresses.v1") as? [String: [String]] ?? [:]
+    }
+
+    @Test("Each series is in the library while the last list of a first read is held back")
+    func seriesOfABatch() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        dropWaits(of: environment)
+        library.server.countOPDSSeries(["a", "b", "last"])
+        let gate = library.server.hold("/series/last")
+        let refresh = RefreshUnderWay { try await library.refresh() }
+        try await eventually("The series are not shown") { library.seriesTitles == ["a", "b"] }
+        #expect(refresh.result == nil)
+        #expect(environment.unfinishedFirstReads == [library.source.id])
+        #expect(environment.opdsRefreshRecords[library.source.id] == nil)
+        #expect(try library.volumeIDs(inSeries: "a") == ["a-1"])
+
+        gate.open()
+        try await refresh.end().get()
+        #expect(library.seriesTitles == ["a", "b", "last"])
+        #expect(environment.firstReadBatches.isEmpty)
+        #expect(environment.unfinishedFirstReads == [])
+    }
+
+    @Test("The first batch of a source waits for one second")
+    func waitOfTheFirstBatch() async throws {
+        let library = try await OPDSLibrary()
+        let waits = HeldWaits()
+        library.environment.firstReadBatchSleep = waits.sleep
+        library.server.countOPDSSeries(["a", "last"])
+        let gate = library.server.hold("/series/last")
+        let refresh = RefreshUnderWay { try await library.refresh() }
+        try await eventually("No batch waits") { !waits.asked.isEmpty }
+        #expect(waits.asked == [.seconds(1)])
+        #expect(library.seriesTitles == [])
+        waits.end()
+        try await eventually("The series is not shown") { library.seriesTitles == ["a"] }
+        gate.open()
+        try await refresh.end().get()
+    }
+
+    @Test("A later refresh shows a new series only at its end, also when the first read got only a part", arguments: [
+        false, true,
+    ])
+    func laterRefresh(firstWasPartial: Bool) async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        dropWaits(of: environment)
+        library.server.countOPDSSeries(["a", "last"])
+        if firstWasPartial { library.server["/series/last"] = .status(500) }
+        try await library.refresh()
+        #expect(environment.opdsRefreshRecords[library.source.id]?.isOnFirstRead == firstWasPartial)
+        let titles = library.seriesTitles
+
+        library.server.countOPDSSeries(["a", "b", "last"])
+        let gate = library.server.hold("/series/last")
+        let refresh = RefreshUnderWay { try await library.refresh() }
+        await gate.reached()
+        #expect(environment.firstReadBatches.isEmpty)
+        #expect(library.seriesTitles == titles)
+        gate.open()
+        try await refresh.end().get()
+        #expect(library.seriesTitles == ["a", "b", "last"])
+    }
+
+    @Test("A first read with batches whose last list fails is still the first read")
+    func partialReadWithBatches() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        dropWaits(of: environment)
+        library.server.countOPDSSeries(["a", "last"])
+        library.server["/series/last"] = .status(500)
+        let gate = library.server.hold("/series/last")
+        let refresh = RefreshUnderWay { try await library.refresh() }
+        try await eventually("The series is not shown") { library.seriesTitles == ["a"] }
+        gate.open()
+        try await refresh.end().get()
+        #expect(environment.opdsRefreshRecords[library.source.id]?.isOnFirstRead == true)
+        #expect(environment.refreshNotices(for: .all).map(\.title) == ["“Komga” is not complete yet"])
+    }
+
+    /// Where a source goes after its first read was cut off.
+    enum EditOfTheAddress: CaseIterable {
+        /// Only the address noted before tells.
+        case anotherPath
+        /// Only the pending server move tells.
+        case anotherServerAndBack
+        case anotherServer
+    }
+
+    @Test("A source that moved during its first read gets no batches", arguments: EditOfTheAddress.allCases)
+    func noBatchesAfterAMove(edit: EditOfTheAddress) async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        dropWaits(of: environment)
+        library.server.countOPDSSeries(["a", "last"])
+        let cutOff = library.server.hold("/series/last")
+        let first = RefreshUnderWay { try await library.refresh() }
+        try await eventually("The series is not shown") { library.seriesTitles == ["a"] }
+
+        let other = CatalogServer()
+        func move(to address: URL) async throws {
+            _ = try await environment.saveSource(
+                existingID: library.source.id, kind: .opds, name: "Komga", baseURL: address, sourceCredentials: nil
+            )
+        }
+        let server = edit == .anotherServer ? other : library.server
+        let root = edit == .anotherPath ? "/komga/opds" : "/opds"
+        if edit != .anotherPath { try await move(to: other.url("/opds")) }
+        if edit != .anotherServer { try await move(to: library.server.url(root)) }
+        cutOff.open()
+        _ = try await first.end()
+        #expect(environment.unfinishedFirstReads == [library.source.id])
+
+        server.countOPDSSeries(["a", "b", "last"])
+        server[root] = .feed(CatalogServer.navigation([], links: [("Series", "/series")]))
+        let gate = server.hold("/series/last")
+        let refresh = RefreshUnderWay { try await library.refresh() }
+        await gate.reached()
+        #expect(environment.firstReadBatches.isEmpty)
+        #expect(library.seriesTitles == ["a"])
+        gate.open()
+        try await refresh.end().get()
+        #expect(library.seriesTitles == ["a", "b", "last"])
+    }
+
+    /// What a person has done at the mistyped server of a new source when they correct it. No book is stored by then.
+    enum MistypedServer: CaseIterable {
+        case notReadYet, readFailed, readFoundNothing, correctedTwice, beingRead, batchBeingSaved
+    }
+
+    @Test("A new source whose server is corrected before it has a book gets batches", arguments: MistypedServer.allCases)
+    func batchesAfterACorrection(mistyped: MistypedServer) async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        dropWaits(of: environment)
+        func correct(to server: CatalogServer) async throws {
+            _ = try await environment.saveSource(
+                existingID: library.source.id, kind: .opds, name: "Komga", baseURL: server.url("/opds"),
+                sourceCredentials: nil
+            )
+        }
+        func storedVolumes() async throws -> Int? {
+            try await environment.database.dbQueue.read { try Int.fetchOne($0, sql: "SELECT COUNT(*) FROM volumes") }
+        }
+        let server = CatalogServer()
+        switch mistyped {
+        case .notReadYet:
+            try await correct(to: server)
+        case .readFailed, .correctedTwice:
+            library.server["/opds"] = .failure(.cannotFindHost)
+            await #expect(throws: (any Error).self) { try await library.refresh() }
+            if mistyped == .correctedTwice { try await correct(to: CatalogServer()) }
+            try await correct(to: server)
+        case .readFoundNothing:
+            library.server["/opds"] = .feed(CatalogServer.navigation([]))
+            try await library.refresh()
+            try await correct(to: server)
+        case .beingRead:
+            let gate = library.server.hold("/opds")
+            let first = RefreshUnderWay { try await library.refresh() }
+            await gate.reached()
+            try await correct(to: server)
+            gate.open()
+            _ = try await first.end()
+        case .batchBeingSaved:
+            library.server.countOPDSSeries(["a", "last"])
+            let last = library.server.hold("/series/last")
+            let save = try await environment.holdSaves(ofSeries: "a")
+            let first = RefreshUnderWay { try await library.refresh() }
+            await save.reached()
+            try await correct(to: server)
+            save.open()
+            last.open()
+            _ = try await first.end()
+        }
+        #expect(try await storedVolumes() == 0)
+
+        server.countOPDSSeries(["a", "b", "last"])
+        let cutOff = server.hold("/series/last")
+        let first = RefreshUnderWay { try await library.refresh() }
+        try await eventually("The series are not shown") { library.seriesTitles == ["a", "b"] }
+        // An edit that leaves the address as it is cuts the read off, and the next one finds the books of its batches.
+        try await correct(to: server)
+        cutOff.open()
+        _ = try await first.end()
+
+        server.countOPDSSeries(["a", "b", "c", "last"])
+        let gate = server.hold("/series/last")
+        let second = RefreshUnderWay { try await library.refresh() }
+        try await eventually("The new series is not shown") { library.seriesTitles == ["a", "b", "c"] }
+        #expect(second.result == nil)
+        gate.open()
+        try await second.end().get()
+        for _ in 1...2 {
+            #expect(library.seriesTitles == ["a", "b", "c", "last"])
+            #expect(try await storedVolumes() == 4)
+            try await library.refresh()
+        }
+    }
+
+    @Test("An edit after a part of a batch was stored keeps the old address, and no book stays twice", arguments: [
+        false, true,
+    ])
+    func editAfterAPartOfABatch(serverMoves: Bool) async throws {
+        // The path becomes "/komga" either way.
+        let library = try await MovingLibrary(.toALowerPath)
+        let environment = library.environment
+        environment.opdsCrawlPatience = .withoutPauses
+        let waits = HeldWaits()
+        environment.firstReadBatchSleep = waits.sleep
+        // A save goes in steps of about 200 volumes, so the first series is stored before the second is written.
+        let books = (1...201).map { Book($0, "Volume \($0)", series: "Alpha") }
+            + [Book(202, "Volume 1", series: "Beta"), Book(203, "Volume 1", series: "Last")]
+        library.server.listSeries(of: books)
+        let server = serverMoves ? library.newServer : library.server
+        server.listSeries(of: books, below: "/komga")
+        // The crawl comes to this list only after it has handed over the first two series.
+        library.server["/series/Last"] = .feed(CatalogServer.navigation([], links: [("More", "/more")]))
+        let more = library.server.hold("/more")
+        let save = try await environment.holdSaves(ofSeries: "Beta")
+        let first = RefreshUnderWay { try await library.refresh() }
+        await more.reached()
+        try await eventually("No batch waits") { !waits.asked.isEmpty }
+        waits.end()
+        await save.reached()
+        // Both are in one batch, because another one would have waited first.
+        #expect(waits.asked == [.seconds(1)])
+
+        let address = try #require(library.source.baseURL?.absoluteString)
+        if serverMoves {
+            try await library.moveServer()
+        } else {
+            try await library.edit(baseURL: URL(string: "http://\(server.host):25600/komga/opds"))
+        }
+        save.open()
+        more.open()
+        let result = try await first.end()
+        #expect(throws: CancellationError.self) { try result.get() }
+        #expect(library.environment.series.map(\.title) == ["Alpha"])
+        #expect(try library.allVolumes().count == 201)
+        #expect(notedAddresses(in: library.defaults) == [library.source.id: [address]])
+        if serverMoves { try library.read("Alpha/Volume 7", page: 5) }
+
+        dropWaits(of: environment)
+        let gate = server.hold("/komga/series/Last")
+        let second = RefreshUnderWay { try await library.refresh() }
+        await gate.reached()
+        #expect(environment.firstReadBatches.isEmpty)
+        gate.open()
+        try await second.end().get()
+        // When the path alone changes, the books under the old one stay until two complete refreshes have missed them.
+        if !serverMoves { try await library.refresh() }
+        var expected = Dictionary(uniqueKeysWithValues: books.map { ($0.name, Content()) })
+        if serverMoves { expected["Alpha/Volume 7"] = Content(page: 5) }
+        #expect(try library.contents() == expected)
+    }
+
+    @Test("The batches end when a second try finds a book on a new server, and the book is there once")
+    func bookOnANewServer() async throws {
+        let library = try await MovingLibrary()
+        library.environment.opdsCrawlPatience = .withoutPauses
+        dropWaits(of: library.environment)
+        let (alpha, last) = (Book(1, "Volume 1", series: "Alpha"), Book(2, "Volume 1", series: "Last"))
+        let (linked, newLinked) = (CatalogServer(), CatalogServer())
+        func serve(alphaOn server: CatalogServer) {
+            server.listSeries(of: [alpha])
+            library.server.listSeries(of: [last])
+            library.server["/series"] = .feed(CatalogServer.navigation([], links: [
+                ("Alpha", "http://\(server.host):25600/series/Alpha"), ("Last", "/series/Last"),
+            ]))
+        }
+        serve(alphaOn: linked)
+        let cutOff = library.server.hold("/series/Last")
+        let first = RefreshUnderWay { try await library.refresh() }
+        try await eventually("The series is not shown") { library.environment.series.map(\.title) == ["Alpha"] }
+        try library.read("Alpha/Volume 1", page: 5)
+        // An edit that leaves the address as it is cuts the read off.
+        try await library.edit(baseURL: library.source.baseURL)
+        cutOff.open()
+        _ = try await first.end()
+
+        serve(alphaOn: newLinked)
+        let gate = library.server.hold("/series/Last")
+        let second = RefreshUnderWay { try await library.refresh() }
+        try await eventually("The batches do not end") {
+            library.environment.firstReadBatches[library.source.id]?.hasEnded == true
+        }
+        #expect(second.result == nil)
+        #expect(try library.allVolumes().count == 1)
+        gate.open()
+        try await second.end().get()
+        #expect(try library.contents() == ["Alpha/Volume 1": Content(page: 5), "Last/Volume 1": Content()])
+    }
+
+    @Test("A second try has no batches when a stored book was last listed on another server than its ID names")
+    func storedBookOnTwoServers() async throws {
+        let library = try await MovingLibrary()
+        library.environment.opdsCrawlPatience = .withoutPauses
+        dropWaits(of: library.environment)
+        let books = ["Alpha", "Beta", "Last"].enumerated().map { Book($0.offset + 1, "Volume 1", series: $0.element) }
+        library.server.listSeries(of: [books[0], books[2]])
+        let cutOff = library.server.hold("/series/Last")
+        let first = RefreshUnderWay { try await library.refresh() }
+        try await eventually("The series is not shown") { library.environment.series.map(\.title) == ["Alpha"] }
+        try await library.edit(baseURL: library.source.baseURL)
+        cutOff.open()
+        _ = try await first.end()
+        try await library.environment.database.dbQueue.write { [host = library.server.host] db in
+            try db.execute(sql: "UPDATE editions SET id = replace(id, ?, 'elsewhere.local')", arguments: [host])
+        }
+
+        library.server.listSeries(of: books)
+        let gate = library.server.hold("/series/Last")
+        let second = RefreshUnderWay { try await library.refresh() }
+        try await eventually("The batches do not end") {
+            library.environment.firstReadBatches[library.source.id]?.hasEnded == true
+        }
+        #expect(second.result == nil)
+        #expect(library.environment.series.map(\.title) == ["Alpha"])
+        gate.open()
+        try await second.end().get()
+        #expect(library.environment.series.map(\.title).sorted() == ["Alpha", "Beta", "Last"])
+    }
+
+    @Test("An edit during the save of a batch cuts it off, and the read after it has batches of its own")
+    func editDuringABatch() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        dropWaits(of: environment)
+        library.server.countOPDSSeries(["a", "last"])
+        let cutOff = library.server.hold("/series/last")
+        let save = try await environment.holdSaves(ofSeries: "a")
+        let first = RefreshUnderWay { try await library.refresh() }
+        await save.reached()
+        let batches = try #require(environment.firstReadBatches[library.source.id])
+        let source = try await environment.saveSource(
+            existingID: library.source.id, kind: .opds, name: "Renamed", baseURL: library.server.url("/opds"),
+            sourceCredentials: nil
+        )
+        #expect(batches.hasEnded)
+        cutOff.open()
+        let result = try await first.end()
+        #expect(throws: CancellationError.self) { try result.get() }
+        #expect(try environment.catalogStore.fetchSeries(sourceID: source.id).isEmpty)
+        #expect(library.seriesTitles == [])
+        #expect(environment.sources.map(\.name) == ["Renamed"])
+        #expect(environment.unfinishedFirstReads == [source.id])
+
+        library.server.countOPDSSeries(["b", "last"])
+        let gate = library.server.hold("/series/last")
+        let second = RefreshUnderWay { try await environment.refreshSource(source) }
+        try await eventually("The series is not shown") { library.seriesTitles.contains("b") }
+        #expect(environment.firstReadBatches[source.id] !== batches)
+        #expect(!library.seriesTitles.contains("last"))
+        gate.open()
+        try await second.end().get()
+        #expect(environment.unfinishedFirstReads == [])
+    }
+
+    /// What a batch does when its source is deleted.
+    enum StepOfABatch: CaseIterable {
+        case looksUpServers, hasLookedUpServers, writes
+    }
+
+    @Test("A source that is deleted during the save of a batch leaves nothing behind", arguments: StepOfABatch.allCases)
+    func deletionDuringABatch(step: StepOfABatch) async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        dropWaits(of: environment)
+        library.server.countOPDSSeries(["a", "last"])
+        let cutOff = library.server.hold("/series/last")
+        let save = switch step {
+        case .looksUpServers, .hasLookedUpServers: try await library.holdLookupOfServers()
+        case .writes: try await environment.holdSaves(ofSeries: "a")
+        }
+        let refresh = RefreshUnderWay { try await library.refresh() }
+        await save.reached()
+        let batches = try #require(environment.firstReadBatches[library.source.id])
+        if step == .hasLookedUpServers {
+            save.open()
+            // The lookup ends in the background, and what comes after it has to wait for the main actor.
+            Self.keepMainActorBusy(for: 0.1)
+        }
+        try environment.deleteSource(library.source)
+        #expect(batches.hasEnded)
+        await batches.end()
+        cutOff.open()
+        let result = try await refresh.end()
+        #expect(throws: CancellationError.self) { try result.get() }
+        #expect(environment.series.isEmpty)
+        for table in ["sources", "series", "volumes", "editions", "opds_libraries", "opds_library_series"] {
+            let count = try await environment.database.dbQueue.read { db in
+                try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM \(table)")
+            }
+            #expect(count == 0, "\(table)")
+        }
+        #expect(notedAddresses(in: library.defaults).isEmpty)
+        #expect(environment.unfinishedFirstReads == [])
+        #expect(relaunch(library).unfinishedFirstReads == [])
+        #expect(environment.lastErrorMessage == nil)
+    }
+
+    private static func keepMainActorBusy(for seconds: TimeInterval) {
+        Thread.sleep(forTimeInterval: seconds)
+    }
+
+    @Test("After the address changes the next refresh finds the books of the batches again")
+    func moveAfterTwoBatches() async throws {
+        let library = try await MovingLibrary()
+        library.environment.opdsCrawlPatience = .withoutPauses
+        dropWaits(of: library.environment)
+        let books = ["Alpha", "Beta", "Last"].enumerated().map { Book($0.offset + 1, "Volume 1", series: $0.element) }
+        library.server.listSeries(of: books)
+        let (second, cutOff) = (library.server.hold("/series/Beta"), library.server.hold("/series/Last"))
+        let refresh = RefreshUnderWay { try await library.refresh() }
+        try await eventually("The first batch is not shown") { library.environment.series.map(\.title) == ["Alpha"] }
+        let address = try #require(library.source.baseURL?.absoluteString)
+        #expect(notedAddresses(in: library.defaults) == [library.source.id: [address]])
+        second.open()
+        try await eventually("The second batch is not shown") { library.environment.series.count == 2 }
+        try library.read("Alpha/Volume 1", page: 5)
+        try library.read("Beta/Volume 1", page: 3)
+
+        let server = try await library.moveServer()
+        cutOff.open()
+        _ = try await refresh.end()
+        server.listSeries(of: books)
+        for _ in 1...2 {
+            try await library.refresh()
+            #expect(try library.contents() == [
+                "Alpha/Volume 1": Content(page: 5), "Beta/Volume 1": Content(page: 3), "Last/Volume 1": Content(),
+            ])
+        }
+    }
+
+    @Test("What a person has in a book of a batch is there after the final save")
+    func bookOfABatchInUse() async throws {
+        let library = try await MovingLibrary()
+        library.environment.opdsCrawlPatience = .withoutPauses
+        dropWaits(of: library.environment)
+        let books = [
+            Book(1, "Volume 1", series: "Alpha"), Book(2, "Volume 2", series: "Alpha"), Book(3, "Volume 1", series: "Last"),
+        ]
+        library.server.listSeries(of: books)
+        let gate = library.server.hold("/series/Last")
+        let refresh = RefreshUnderWay { try await library.refresh() }
+        try await eventually("The series is not shown") { library.environment.series.map(\.title) == ["Alpha"] }
+        try library.read("Alpha/Volume 1", page: 5)
+        try await library.download("Alpha/Volume 2")
+        #expect(refresh.result == nil)
+        gate.open()
+        try await refresh.end().get()
+        #expect(try library.contents() == [
+            "Alpha/Volume 1": Content(page: 5), "Alpha/Volume 2": Content(hasFile: true), "Last/Volume 1": Content(),
+        ])
+    }
+
+    @Test("After a complete first read the library has the same rows with batches and without")
+    func rowsWithAndWithoutBatches() async throws {
+        let (batched, plain) = (try await MovingLibrary(), try await MovingLibrary())
+        let server = batched.server
+        server.listTwoLibraries()
+        for library in [batched, plain] {
+            library.environment.opdsCrawlPatience = .withoutPauses
+            #expect(library.environment.unfinishedFirstReads == [library.source.id])
+        }
+        func use(_ library: MovingLibrary) async throws {
+            try library.read("Alpha/Volume 1", page: 5)
+            try library.read("Shared/Volume 1", page: 9, isCompleted: true)
+            try await library.download("Alpha/Volume 2")
+        }
+
+        // The first batch of this one waits until the end, which leaves it to the final save.
+        let waits = HeldWaits()
+        plain.environment.firstReadBatchSleep = waits.sleep
+        try await plain.edit(baseURL: batched.source.baseURL)
+        try await plain.refresh()
+        #expect(waits.asked == [.seconds(1)])
+        try await use(plain)
+
+        dropWaits(of: batched.environment)
+        let (second, last) = (server.hold("/series/Beta"), server.hold("/series/Last"))
+        let refresh = RefreshUnderWay { try await batched.refresh() }
+        func titles() -> [String] { batched.environment.series.map(\.title).sorted() }
+        try await eventually("The first batch is not shown") { titles() == ["Alpha", "Shared"] }
+        try await use(batched)
+        second.open()
+        try await eventually("The second batch is not shown") { titles() == ["Alpha", "Beta", "Shared"] }
+        #expect(refresh.result == nil)
+        last.open()
+        try await refresh.end().get()
+
+        #expect(titles() == ["Alpha", "Beta", "Last", "Shared", "Single"])
+        #expect(try batched.contents() == plain.contents())
+        #expect(try batched.contents()["Alpha/Volume 2"]?.hasFile == true)
+        let (rows, expected) = (try await rowsOfTheCrawl(in: batched), try await rowsOfTheCrawl(in: plain))
+        for (table, rowsAlone) in expected {
+            #expect(!rowsAlone.isEmpty, "\(table)")
+            #expect(rows[table] == rowsAlone, "\(table)")
+        }
+    }
+
+    /// Every column of every row that a save of a crawl writes, by table, without the times and the ID of the source.
+    private func rowsOfTheCrawl(in library: MovingLibrary) async throws -> [String: [String]] {
+        try await library.environment.database.dbQueue.read { [sourceID = library.source.id] db in
+            var rows: [String: [String]] = [:]
+            for table in ["series", "volumes", "editions", "opds_libraries", "opds_library_series"] {
+                rows[table] = try Row.fetchAll(db, sql: "SELECT * FROM \(table)").map { row in
+                    row.filter { !$0.0.hasSuffix("At") }.map { "\($0.0)=\($0.1)" }.joined(separator: " ")
+                        .replacingOccurrences(of: sourceID, with: "source")
+                }.sorted()
+            }
+            return rows
+        }
+    }
+
+    @Test("After a launch a read that was cut off has batches again, and removes nothing at its first end")
+    func launchAfterABatch() async throws {
+        let library = try await MovingLibrary()
+        library.environment.opdsCrawlPatience = .withoutPauses
+        dropWaits(of: library.environment)
+        let books = ["Alpha", "Beta", "Last"].enumerated().map { Book($0.offset + 1, "Volume 1", series: $0.element) }
+        library.server.listSeries(of: books)
+        // Held to the end of the test, because an app that has ended reads no answer.
+        let cutOff = library.server.hold("/series/Last")
+        defer { cutOff.open() }
+        let first = RefreshUnderWay { try await library.refresh() }
+        try await eventually("The series are not shown") { library.environment.series.count == 2 }
+        #expect(first.result == nil)
+
+        try library.relaunch()
+        library.environment.opdsCrawlPatience = .withoutPauses
+        dropWaits(of: library.environment)
+        #expect(library.environment.unfinishedFirstReads == [library.source.id])
+        // The server has dropped "Beta", and has a new series whose book names no server in its ID.
+        let gamma = Book(4, "Volume 1", series: "Gamma", identifier: "urn:gamma")
+        library.server.listSeries(of: [books[0], gamma, books[2]])
+        let gate = library.server.hold("/series/Last")
+        let second = RefreshUnderWay { try await library.refresh() }
+        try await eventually("The new series is not shown") {
+            library.environment.series.map(\.title).sorted() == ["Alpha", "Beta", "Gamma"]
+        }
+        #expect(second.result == nil)
+        gate.open()
+        try await second.end().get()
+        #expect(try library.contents().keys.sorted() == [
+            "Alpha/Volume 1", "Beta/Volume 1", "Gamma/Volume 1", "Last/Volume 1",
+        ])
+        try await library.refresh()
+        #expect(try library.contents().keys.sorted() == ["Alpha/Volume 1", "Gamma/Volume 1", "Last/Volume 1"])
+    }
+
+    @Test("While a book is open a batch is saved, and shown when the reader closes", arguments: [false, true])
+    func batchBehindTheReader(readFails: Bool) async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        dropWaits(of: environment)
+        library.server.countOPDSSeries(["a", "b", "last"])
+        let (second, last) = (library.server.hold("/series/b"), library.server.hold("/series/last"))
+        let refresh = RefreshUnderWay { try await library.refresh() }
+        try await eventually("The series is not shown") { library.seriesTitles == ["a"] }
+        let series = try #require(library.series("a"))
+        let volume = try #require(try environment.catalogStore.fetchVolumes(seriesID: series.id).first)
+        environment.openReader(volume: volume)
+        second.open()
+        let batches = try #require(environment.firstReadBatches[library.source.id])
+        try await eventually("The batch is not saved") { batches.hasUnshownSeries && !batches.isRunning }
+        #expect(library.seriesTitles == ["a"])
+        #expect(try environment.catalogStore.fetchSeries(sourceID: library.source.id).count == 2)
+
+        if readFails {
+            try await library.failSaves(true, ofSeries: "last")
+        } else {
+            environment.activeReaderSession = nil
+            try await eventually("The batch is not shown") { library.seriesTitles == ["a", "b"] }
+        }
+        last.open()
+        let result = try await refresh.end()
+        if readFails {
+            #expect(throws: (any Error).self) { try result.get() }
+            #expect(library.seriesTitles == ["a", "b"])
+        } else {
+            try result.get()
+        }
+    }
+
+    /// How the reader goes away.
+    enum EndOfTheReader: CaseIterable {
+        /// Its button is tapped.
+        case closed
+        /// Something else takes the book away, and no cover was shown.
+        case sessionTakenAway
+        /// Something else takes the book away, and the cover reloads Library as it goes.
+        case coverTakenAway
+        /// Something else takes the book away, and the cover goes without a reload.
+        case coverGoneWithoutAReload
+    }
+
+    @Test("Closing the reader shows the batches of two sources with one reload", arguments: EndOfTheReader.allCases)
+    func oneReloadForTwoSources(end: EndOfTheReader) async throws {
+        let library = try await OPDSLibrary()
+        let (environment, server) = (library.environment, CatalogServer())
+        dropWaits(of: environment)
+        let other = try await environment.saveSource(
+            kind: .opds, name: "Stump", baseURL: server.url("/opds"), sourceCredentials: nil
+        )
+        library.server.countOPDSSeries(["a", "b", "last"])
+        server.countOPDSSeries(["c", "end"])
+        let (second, last) = (library.server.hold("/series/b"), library.server.hold("/series/last"))
+        let (first, otherLast) = (server.hold("/series/c"), server.hold("/series/end"))
+        let refreshes = [
+            RefreshUnderWay { try await library.refresh() },
+            RefreshUnderWay { try await environment.refreshSource(other) },
+        ]
+        try await eventually("The series is not shown") { library.seriesTitles == ["a"] }
+        let series = try #require(library.series("a"))
+        environment.openReader(
+            volume: try #require(try environment.catalogStore.fetchVolumes(seriesID: series.id).first)
+        )
+        let hasCover = end == .coverTakenAway || end == .coverGoneWithoutAReload
+        if hasCover { environment.didPresentReaderSession() }
+        second.open()
+        first.open()
+        let batches = try [library.source.id, other.id].map { try #require(environment.firstReadBatches[$0]) }
+        try await eventually("The batches are not saved") {
+            batches.allSatisfy { $0.hasUnshownSeries && !$0.isRunning }
+        }
+        #expect(library.seriesTitles == ["a"])
+        let version = environment.dataVersion
+
+        if end != .closed { environment.activeReaderSession = nil }
+        if hasCover {
+            for _ in 0..<100 { await Task.yield() }
+            #expect(environment.dataVersion == version)
+        }
+        if end == .closed || end == .coverTakenAway { environment.finishReaderSession(seriesID: series.id) }
+        if hasCover { environment.didDismissReaderSession() }
+        try await eventually("The batches are not shown") { library.seriesTitles == ["a", "b", "c"] }
+        for _ in 0..<100 { await Task.yield() }
+        #expect(environment.dataVersion == version + 1)
+        #expect(batches.allSatisfy { !$0.hasUnshownSeries })
+
+        last.open()
+        otherLast.open()
+        for refresh in refreshes { try await refresh.end().get() }
+        #expect(library.seriesTitles == ["a", "b", "c", "end", "last"])
+    }
+
+    /// What keeps a batch from being shown, in the order in which it ends.
+    enum HoldOnABatch: CaseIterable {
+        case scrolledDown, scrolledDownThenBookOpen
+        /// Something else than its button takes the book away, which does not reload Library.
+        case bookOpenThenScrolledDown
+        /// The book is closed by its button, over a Library that stays scrolled down.
+        case bookOpen
+    }
+
+    @Test(
+        "While Library is scrolled down a batch is saved, and shown at the top or when a book is closed",
+        arguments: HoldOnABatch.allCases
+    )
+    func batchWhileScrolledDown(hold: HoldOnABatch) async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        dropWaits(of: environment)
+        library.server.countOPDSSeries(["a", "b", "last"])
+        let (second, last) = (library.server.hold("/series/b"), library.server.hold("/series/last"))
+        let refresh = RefreshUnderWay { try await library.refresh() }
+        try await eventually("The series is not shown") { library.seriesTitles == ["a"] }
+        let series = try #require(library.series("a"))
+        environment.isLibraryScrolledDown = true
+        if hold != .scrolledDown {
+            environment.openReader(
+                volume: try #require(try environment.catalogStore.fetchVolumes(seriesID: series.id).first)
+            )
+        }
+        second.open()
+        let batches = try #require(environment.firstReadBatches[library.source.id])
+        try await eventually("The batch is not saved") { batches.hasUnshownSeries && !batches.isRunning }
+        #expect(try environment.catalogStore.fetchSeries(sourceID: library.source.id).count == 2)
+
+        func returnToTheTop() {
+            environment.isLibraryScrolledDown = false
+            environment.showSavedBatches()
+        }
+        /// Batches that nothing else holds are shown a little later.
+        func takeTheBookAway() async {
+            environment.activeReaderSession = nil
+            for _ in 0..<100 { await Task.yield() }
+        }
+        #expect(environment.showSavedBatches() == nil)
+        #expect(library.seriesTitles == ["a"])
+        switch hold {
+        case .scrolledDown:
+            returnToTheTop()
+        case .scrolledDownThenBookOpen:
+            returnToTheTop()
+            #expect(library.seriesTitles == ["a"])
+            await takeTheBookAway()
+        case .bookOpenThenScrolledDown:
+            await takeTheBookAway()
+            #expect(library.seriesTitles == ["a"])
+            returnToTheTop()
+        case .bookOpen:
+            // It reloads all of Library, for the place in the book.
+            environment.finishReaderSession(seriesID: series.id)
+            #expect(environment.isLibraryScrolledDown)
+        }
+        #expect(!batches.hasUnshownSeries)
+        #expect(library.seriesTitles == ["a", "b"])
+        #expect(refresh.result == nil)
+        last.open()
+        try await refresh.end().get()
+    }
+
+    @Test("A batch that Library could not be reloaded for still counts as not shown")
+    func failedReloadOfABatch() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        dropWaits(of: environment)
+        library.server.countOPDSSeries(["a", "b", "last"])
+        let (second, last) = (library.server.hold("/series/b"), library.server.hold("/series/last"))
+        let refresh = RefreshUnderWay { try await library.refresh() }
+        try await eventually("The series is not shown") { library.seriesTitles == ["a"] }
+        // Library reads these, and the save of a batch does not need them.
+        try await environment.database.dbQueue.write {
+            try $0.execute(sql: "ALTER TABLE taiyaku_library_groups RENAME TO away")
+        }
+        second.open()
+        let batches = try #require(environment.firstReadBatches[library.source.id])
+        try await eventually("The batch is not saved, or counts as shown") {
+            batches.hasUnshownSeries && !batches.isRunning
+        }
+        #expect(library.seriesTitles == ["a"])
+        #expect(environment.lastErrorMessage != nil)
+        #expect(environment.showSavedBatches() == nil)
+
+        try await environment.database.dbQueue.write {
+            try $0.execute(sql: "ALTER TABLE away RENAME TO taiyaku_library_groups")
+        }
+        #expect(environment.showSavedBatches() != nil)
+        #expect(library.seriesTitles == ["a", "b"])
+        #expect(!batches.hasUnshownSeries)
+        #expect(refresh.result == nil)
+        last.open()
+        try await refresh.end().get()
+    }
+
+    @Test("A first read that ends while Library is scrolled down shows everything", arguments: [false, true])
+    func endWhileScrolledDown(readFails: Bool) async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        dropWaits(of: environment)
+        library.server.countOPDSSeries(["a", "b", "last"])
+        let last = library.server.hold("/series/last")
+        environment.isLibraryScrolledDown = true
+        let refresh = RefreshUnderWay { try await library.refresh() }
+        try await eventually("No batch is made") { environment.firstReadBatches[library.source.id] != nil }
+        let batches = try #require(environment.firstReadBatches[library.source.id])
+        try await eventually("The series are not saved") {
+            try environment.catalogStore.fetchSeries(sourceID: library.source.id).count == 2
+                && batches.hasUnshownSeries && !batches.isRunning
+        }
+        #expect(library.seriesTitles == [])
+
+        if readFails { try await library.failSaves(true, ofSeries: "last") }
+        last.open()
+        let result = try await refresh.end()
+        if readFails {
+            #expect(throws: (any Error).self) { try result.get() }
+        } else {
+            try result.get()
+        }
+        #expect(library.seriesTitles == (readFails ? ["a", "b"] : ["a", "b", "last"]))
+    }
+
+    @Test("With one library of the source chosen, a batch adds its new series to those shown")
+    func batchOfTheChosenLibrary() async throws {
+        let library = try await OPDSLibrary()
+        let (environment, server) = (library.environment, library.server)
+        dropWaits(of: environment)
+        server["/opds"] = .feed(CatalogServer.navigation([], links: [("Libraries", "/libraries")]))
+        server["/libraries"] = .feed(CatalogServer.navigation(
+            [], links: [("Manga", "/libraries/manga"), ("Comics", "/libraries/comics")]
+        ))
+        for (name, titles) in [("manga", ["m", "n"]), ("comics", ["a", "b", "last"])] {
+            server["/libraries/\(name)"] = .feed(CatalogServer.navigation([], links: [("Series", "/libraries/\(name)/series")]))
+            server["/libraries/\(name)/series"] = .feed(CatalogServer.navigation(titles))
+            for title in titles { server["/series/\(title)"] = .feed(CatalogServer.volumes(["\(title)-1"])) }
+        }
+        let (second, last) = (server.hold("/series/n"), server.hold("/series/last"))
+        let refresh = RefreshUnderWay { try await library.refresh() }
+        try await eventually("The series is not shown") { library.seriesTitles == ["m"] }
+        let manga = try #require(environment.opdsLibraries.first { $0.name == "Manga" })
+        environment.selectedLibraryScope = .opdsLibrary(sourceID: library.source.id, libraryID: manga.id)
+        func shownTitles() -> [String] {
+            LibraryBrowseSnapshot.build(
+                environment: environment, scope: environment.displayedLibraryScope, statusFilter: .all, mediaFilter: .all,
+                canRefreshScope: true
+            ).filteredSeries.map(\.title).sorted()
+        }
+        // Library has asked for its list by the time the batch comes.
+        #expect(shownTitles() == ["m"])
+
+        second.open()
+        try await eventually("The batch is not shown") { library.seriesTitles == ["a", "b", "m", "n"] }
+        #expect(shownTitles() == ["m", "n"])
+        #expect(refresh.result == nil)
+        last.open()
+        try await refresh.end().get()
+        #expect(shownTitles() == ["m", "n"])
+    }
+
     // MARK: - The marker
 
     @Test("A source has the marker until a read of it is saved, a partial one too", arguments: [false, true])
@@ -2611,6 +3435,54 @@ private extension CatalogServer {
         listOPDSSeries(names)
         self["/opds"] = .feed(Self.navigation([], links: [("Series", "/series")]))
         self["/series"] = .feed(Self.navigation(names))
+    }
+}
+
+private extension CatalogServer {
+    /// Answers with a catalog of the series of these books, each in a list of its own.
+    func listSeries(of books: [Book], below path: String = "") {
+        var names: [String] = []
+        for name in books.compactMap(\.series) where !names.contains(name) { names.append(name) }
+        self["\(path)/opds"] = .feed(Self.navigation([], links: [("Series", "\(path)/series")]))
+        self["\(path)/series"] = .feed(Self.navigation([], links: names.map { ($0, "\(path)/series/\($0)") }))
+        for name in names {
+            let entries = books.filter { $0.series == name }.map { $0.entry(below: path) }
+            self["\(path)/series/\(name)"] = .feed(Self.feed(volumes: entries))
+        }
+    }
+
+    /// Answers with a catalog of two libraries that share a series, and of a book in no series. The first series has two
+    /// pages, and a book that only the list of the last one has.
+    func listTwoLibraries() {
+        self["/opds"] = .feed(Self.feed(volumes: [Book(1, "Single").entry(below: "")], links: [("Libraries", "/libraries")]))
+        self["/libraries"] = .feed(Self.navigation([], links: [("Manga", "/libraries/manga"), ("Comics", "/libraries/comics")]))
+        for (name, series) in [("manga", ["Alpha", "Shared"]), ("comics", ["Shared", "Beta", "Last"])] {
+            self["/libraries/\(name)"] = .feed(Self.navigation([], links: [("Series", "/libraries/\(name)/series")]))
+            self["/libraries/\(name)/series"] = .feed(Self.navigation(series))
+        }
+        func list(_ books: [Book], next: String? = nil) -> Answer {
+            .feed(Self.feed(volumes: books.map { $0.entry(below: "") }, next: next))
+        }
+        self["/series/Alpha"] = list([Book(2, "Volume 1", series: "Alpha")], next: "/series/Alpha?page=2")
+        self["/series/Alpha?page=2"] = list([Book(3, "Volume 2", series: "Alpha")])
+        self["/series/Shared"] = list([Book(4, "Volume 1", series: "Shared"), Book(5, "Volume 2", series: "Shared")])
+        self["/series/Beta"] = list([Book(6, "Volume 1", series: "Beta")])
+        self["/series/Last"] = list([Book(7, "Volume 1", series: "Last"), Book(8, "Volume 3", series: "Alpha")])
+    }
+}
+
+private extension OPDSLibrary {
+    /// Holds a batch back while it asks which servers the stored books are on, before it writes anything, until the gate
+    /// opens or the batch is cancelled.
+    func holdLookupOfServers() async throws -> CatalogServer.Gate {
+        let gate = CatalogServer.Gate()
+        try await environment.database.dbQueue.write { db in
+            db.trace { event in
+                let sql = "\(event)".split(whereSeparator: \.isWhitespace).joined(separator: " ")
+                if sql.hasPrefix("SELECT v.id, e.id AS editionID FROM") { gate.passUnlessCancelled() }
+            }
+        }
+        return gate
     }
 }
 

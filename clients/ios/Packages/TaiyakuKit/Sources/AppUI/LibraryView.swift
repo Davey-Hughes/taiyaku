@@ -1291,6 +1291,10 @@ public struct LibraryView: View {
             .padding(.top, 8)
             .padding(.bottom, 28)
             .returnsToTopAfterPull()
+            .onScrolledDownChange { isScrolledDown in
+                environment.isLibraryScrolledDown = isScrolledDown
+                environment.showSavedBatches()
+            }
         }
         .background(TaiyakuTheme.surfaceGrouped.ignoresSafeArea())
         .refreshable {
