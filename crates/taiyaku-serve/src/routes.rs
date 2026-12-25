@@ -973,6 +973,13 @@ fn fit_long_edge(width: Option<u32>) -> Option<u32> {
         .map(|edge| edge.min(crate::cover::MAX_FIT_LONG_EDGE))
 }
 
+/// [`fit_long_edge`], then up to the next of `cover::PAGE_LONG_EDGES`: the
+/// width a reading page is resized to, tagged with and cached under, so a
+/// `?w=` that counts up by one does not leave a cache file at each value.
+fn page_long_edge(width: Option<u32>) -> Option<u32> {
+    fit_long_edge(width).map(crate::cover::page_rung)
+}
+
 async fn get_page(
     State(state): State<Arc<ServeState>>,
     // `String` rather than `u32`, so a malformed index is refused by
@@ -1004,14 +1011,16 @@ async fn get_page(
     // within the edge, so without this filter `?w=1` hands a reader a one-pixel
     // JPEG rather than the page.
     // `a_width_of_one_is_absent_rather_than_a_one_pixel_page` is the witness.
-    let long_edge = fit_long_edge(query.w);
-    // A `w` past the ceiling is sent the page at the ceiling, so its address
-    // does not name the size sent: kept for good, it would go on holding that
-    // size after the ceiling moved. It is answered as an address with no `v`.
-    let version = query
-        .v
-        .as_deref()
-        .filter(|_| query.w.is_none_or(|w| w <= crate::cover::MAX_FIT_LONG_EDGE));
+    let long_edge = page_long_edge(query.w);
+    // A `w` that is no rung is sent the page at the next one, or at the
+    // ceiling, so its address does not name the size sent: kept for good, it
+    // would go on holding that size after the rungs moved. It is answered as
+    // an address with no `v`.
+    let version = query.v.as_deref().filter(|_| {
+        query
+            .w
+            .is_none_or(|w| long_edge.is_none_or(|edge| edge == w))
+    });
 
     let variant = page_variant(&headers);
     let priority = crate::limit::request_priority(&headers, crate::limit::Priority::Active);

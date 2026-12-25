@@ -1274,6 +1274,473 @@ fn a_suffix_range_answers_with_the_last_n_bytes() {
     );
 }
 
+// --- The validator: the tag a download carries, and `If-Range`. ---
+
+/// `uri`, asked for with `headers`.
+async fn asked(
+    router: &axum::Router,
+    uri: &str,
+    headers: &[(axum::http::HeaderName, &str)],
+) -> axum::http::Response<axum::body::Body> {
+    use tower::ServiceExt as _;
+    let mut request = axum::http::Request::get(uri);
+    for (name, value) in headers {
+        request = request.header(name, *value);
+    }
+    router
+        .clone()
+        .oneshot(request.body(axum::body::Body::empty()).unwrap())
+        .await
+        .unwrap()
+}
+
+/// A response's `ETag`.
+fn tag_of(response: &axum::http::Response<axum::body::Body>) -> String {
+    response
+        .headers()
+        .get(axum::http::header::ETAG)
+        .expect("a download names its bytes")
+        .to_str()
+        .unwrap()
+        .to_string()
+}
+
+/// One byte of `file` changed, somewhere past its signature.
+fn flip_a_byte(file: &std::path::Path) {
+    let mut bytes = std::fs::read(file).unwrap();
+    let middle = bytes.len() / 2;
+    bytes[middle] ^= 0xff;
+    std::fs::write(file, bytes).unwrap();
+}
+
+/// The fixture's second archive again, each page other bytes of its length.
+fn rewrite_its_pages(file: &std::path::Path) {
+    use std::io::Write as _;
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(file).unwrap());
+    for (entry, bytes) in [("b1.jpg", b"B1.JPG"), ("b2.jpg", b"B2.JPG")] {
+        zip.start_file(entry, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap();
+}
+
+/// A download, the file a test may replace under it, and a way to replace it
+/// that keeps the download's length.
+type Download = (
+    axum::Router,
+    &'static str,
+    std::path::PathBuf,
+    fn(&std::path::Path),
+);
+
+/// A generated edition and its first member under one router, and an edition
+/// passed through under another: every shape a download takes.
+fn each_download() -> (Vec<Download>, [crate::test_support::Fixture; 2]) {
+    let tmp = crate::test_support::Fixture::new("download-validator");
+    let state = std::sync::Arc::new(crate::test_support::state(&tmp));
+    let generated =
+        crate::test_support::authenticating(crate::build_router(state.clone()), &state.library);
+    let (state, fixture) = crate::test_support::state_with_real_pages();
+    let passed =
+        crate::test_support::authenticating(crate::build_router(state.clone()), &state.library);
+    let downloads: Vec<Download> = vec![
+        (
+            generated.clone(),
+            "/api/works/t/raw/download",
+            tmp.path().join("c2.cbz"),
+            rewrite_its_pages,
+        ),
+        (
+            generated,
+            "/api/works/t/raw/members/0/download",
+            tmp.path().join("c1.cbz"),
+            flip_a_byte,
+        ),
+        (
+            passed,
+            "/api/works/w/a/download",
+            fixture.path().join("a1.cbz"),
+            flip_a_byte,
+        ),
+    ];
+    (downloads, [tmp, fixture])
+}
+
+/// `If-Range` is only of use with a strong tag (RFC 9110 §13.1.5), and only
+/// if the same bytes are given the same one each time they are asked for.
+#[tokio::test]
+async fn every_download_carries_a_strong_etag_that_a_second_request_repeats() {
+    let (downloads, _fixtures) = each_download();
+    for (router, uri, _, _) in &downloads {
+        let tag = tag_of(&asked(router, uri, &[]).await);
+        assert!(
+            tag.len() > 2 && tag.starts_with('"') && tag.ends_with('"'),
+            "{uri}: a strong tag is a quoted string, and this is {tag}"
+        );
+        assert_eq!(tag_of(&asked(router, uri, &[]).await), tag, "{uri}");
+        let ranged = asked(router, uri, &[(axum::http::header::RANGE, "bytes=2-5")]).await;
+        assert_eq!(ranged.status(), 206, "{uri}");
+        assert_eq!(tag_of(&ranged), tag, "{uri}: a part names the whole's tag");
+    }
+}
+
+/// A resume that names the bytes it holds part of is sent the range it asks
+/// for.
+#[tokio::test]
+async fn a_range_whose_if_range_names_these_bytes_is_answered_with_the_range() {
+    let (downloads, _fixtures) = each_download();
+    for (router, uri, _, _) in &downloads {
+        let first = asked(router, uri, &[]).await;
+        let tag = tag_of(&first);
+        let whole = all_of(first).await;
+
+        let response = asked(
+            router,
+            uri,
+            &[
+                (axum::http::header::RANGE, "bytes=3-9"),
+                (axum::http::header::IF_RANGE, tag.as_str()),
+            ],
+        )
+        .await;
+        assert_eq!(response.status(), 206, "{uri}");
+        assert_eq!(all_of(response).await, whole[3..10], "{uri}");
+    }
+}
+
+/// A resume that names other bytes is sent the whole file, never a range of
+/// this one to join to its part of another. A weak tag and a date name no
+/// download, and an `If-Range` that fails takes the `Range` away before the
+/// range is judged, so one past the end is not a 416.
+#[tokio::test]
+async fn a_range_whose_if_range_names_other_bytes_is_answered_with_the_whole() {
+    let (downloads, _fixtures) = each_download();
+    for (router, uri, _, _) in &downloads {
+        let first = asked(router, uri, &[]).await;
+        let tag = tag_of(&first);
+        let whole = all_of(first).await;
+
+        for (held, range) in [
+            ("\"the-tag-of-other-bytes\"".to_string(), "bytes=3-9"),
+            (format!("W/{tag}"), "bytes=3-9"),
+            ("Sat, 29 Oct 1994 19:43:31 GMT".to_string(), "bytes=3-9"),
+            ("\"the-tag-of-other-bytes\"".to_string(), "bytes=99999999-"),
+        ] {
+            let response = asked(
+                router,
+                uri,
+                &[
+                    (axum::http::header::RANGE, range),
+                    (axum::http::header::IF_RANGE, held.as_str()),
+                ],
+            )
+            .await;
+            assert_eq!(response.status(), 200, "{uri} with If-Range: {held}");
+            assert!(
+                response
+                    .headers()
+                    .get(axum::http::header::CONTENT_RANGE)
+                    .is_none(),
+                "{uri} with If-Range: {held}"
+            );
+            assert_eq!(tag_of(&response), tag, "{uri} with If-Range: {held}");
+            assert_eq!(all_of(response).await, whole, "{uri} with If-Range: {held}");
+        }
+    }
+}
+
+/// The splice the tag is there to stop: a file replaced by one of the same
+/// length between a download's start and its resume. The tag changes, so the
+/// resume that names the old one is sent the new file whole.
+#[tokio::test]
+async fn a_file_replaced_under_a_download_changes_its_tag_and_a_resume_starts_over() {
+    let (downloads, _fixtures) = each_download();
+    for (router, uri, file, replace) in &downloads {
+        let first = asked(router, uri, &[]).await;
+        let old_tag = tag_of(&first);
+        let old = all_of(first).await;
+
+        // A second later, whatever the filesystem's clock keeps of the time
+        // between two writes.
+        let modified = std::fs::metadata(file).unwrap().modified().unwrap();
+        replace(file);
+        std::fs::File::options()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .set_modified(modified + std::time::Duration::from_secs(1))
+            .unwrap();
+
+        let resumed = asked(
+            router,
+            uri,
+            &[
+                (axum::http::header::RANGE, "bytes=3-"),
+                (axum::http::header::IF_RANGE, old_tag.as_str()),
+            ],
+        )
+        .await;
+        assert_eq!(resumed.status(), 200, "{uri}");
+        assert_ne!(tag_of(&resumed), old_tag, "{uri}");
+        let new = all_of(resumed).await;
+        assert_eq!(new.len(), old.len(), "{uri}: the replacement is as long");
+        assert_ne!(new, old, "{uri}");
+    }
+}
+
+/// A client that names the download it holds in `If-None-Match` is told so
+/// without the bytes, whatever `Range` it sends beside it (RFC 9110 §13.2.2).
+/// One that holds other bytes is sent the whole file.
+#[tokio::test]
+async fn a_download_a_client_already_holds_is_answered_304_without_a_body() {
+    use axum::http::header;
+    let (downloads, _fixtures) = each_download();
+    for (router, uri, file, replace) in &downloads {
+        let first = asked(router, uri, &[]).await;
+        let tag = tag_of(&first);
+        let freshness = first.headers()[header::CACHE_CONTROL].clone();
+        let whole = all_of(first).await;
+
+        for range in [None, Some("bytes=3-9"), Some("bytes=99999999-")] {
+            let mut sent = vec![(header::IF_NONE_MATCH, tag.as_str())];
+            sent.extend(range.map(|range| (header::RANGE, range)));
+            let held = asked(router, uri, &sent).await;
+            assert_eq!(held.status(), 304, "{uri} with {range:?}");
+            assert_eq!(tag_of(&held), tag, "{uri} with {range:?}");
+            assert_eq!(
+                held.headers()[header::CACHE_CONTROL],
+                freshness,
+                "{uri} with {range:?}"
+            );
+            assert!(all_of(held).await.is_empty(), "{uri} with {range:?}");
+        }
+
+        let other = asked(router, uri, &[(header::IF_NONE_MATCH, "\"other\"")]).await;
+        assert_eq!(other.status(), 200, "{uri}");
+        assert_eq!(all_of(other).await, whole, "{uri}");
+
+        let modified = std::fs::metadata(file).unwrap().modified().unwrap();
+        replace(file);
+        std::fs::File::options()
+            .write(true)
+            .open(file)
+            .unwrap()
+            .set_modified(modified + std::time::Duration::from_secs(1))
+            .unwrap();
+        let replaced = asked(router, uri, &[(header::IF_NONE_MATCH, tag.as_str())]).await;
+        assert_eq!(replaced.status(), 200, "{uri} once its file is replaced");
+        assert_ne!(all_of(replaced).await, whole, "{uri}");
+    }
+}
+
+/// Every download permit, held until the returned vector drops, and the lock
+/// that keeps two tests in one process, as under `cargo test`, from each taking
+/// some of them and waiting for ever for the rest: the reason
+/// `test_support::hold_every_permit` gives for the generation permits. Keep the
+/// lock for as long as any permit is held.
+async fn hold_every_permit() -> (
+    tokio::sync::MutexGuard<'static, ()>,
+    Vec<tokio::sync::SemaphorePermit<'static>>,
+) {
+    static ONE_HOLDER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let one_holder = ONE_HOLDER.lock().await;
+    let mut held = Vec::new();
+    for _ in 0..super::MAX_CONCURRENT_DOWNLOADS {
+        held.push(
+            super::DOWNLOAD_LIMIT
+                .acquire()
+                .await
+                .expect("DOWNLOAD_LIMIT is never closed"),
+        );
+    }
+    (one_holder, held)
+}
+
+/// Polls `request` until it has come to the wait for a permit, however long
+/// its preparation takes. The test's runtime polls it on the test's thread,
+/// which is the one `WAITS` counts for.
+async fn until_it_waits<F: Future>(mut request: std::pin::Pin<&mut F>) {
+    let before = super::WAITS.get();
+    while super::WAITS.get() == before {
+        tokio::select! {
+            _ = request.as_mut() => panic!("answered with every permit held"),
+            () = tokio::time::sleep(std::time::Duration::from_millis(5)) => {}
+        }
+    }
+}
+
+/// A file replaced while its download waits for a permit, by one written into
+/// it or one renamed over it, is sent whole and under its own tag. A `206`
+/// under the tag asked with would have the client join the two.
+#[tokio::test]
+async fn a_file_replaced_while_its_download_waits_is_sent_whole_under_its_own_tag() {
+    use axum::http::header;
+    for in_place in [true, false] {
+        let (downloads, _fixtures) = each_download();
+        // The two passed through: a generated zip is held to its plan instead.
+        for (router, uri, file, _) in &downloads[1..] {
+            let first = asked(router, uri, &[]).await;
+            let old_tag = tag_of(&first);
+            let old = all_of(first).await;
+
+            let (_one_holder, held) = hold_every_permit().await;
+            let resume = [
+                (header::RANGE, "bytes=3-"),
+                (header::IF_RANGE, old_tag.as_str()),
+            ];
+            let mut waiting = std::pin::pin!(asked(router, uri, &resume));
+            until_it_waits(waiting.as_mut()).await;
+
+            // Longer than the first file, and at no offset the byte it held.
+            let new: Vec<u8> = old.iter().map(|byte| !byte).chain(*b"longer").collect();
+            let modified = std::fs::metadata(file).unwrap().modified().unwrap();
+            let written = if in_place {
+                file.clone()
+            } else {
+                file.with_extension("new")
+            };
+            std::fs::write(&written, &new).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&written)
+                .unwrap()
+                .set_modified(modified + std::time::Duration::from_secs(1))
+                .unwrap();
+            if !in_place {
+                std::fs::rename(&written, file).unwrap();
+            }
+            drop(held);
+
+            let resumed = waiting.await;
+            let what = format!("{uri}, written in place: {in_place}");
+            assert_ne!(tag_of(&resumed), old_tag, "{what}");
+            assert_eq!(resumed.status(), 200, "{what}");
+            assert!(all_of(resumed).await == new, "{what}: the new file whole");
+        }
+    }
+}
+
+/// The digest is in a passed-through file's tag for a file replaced by one of
+/// its length and time, which only the scan that hashed it again can tell.
+#[test]
+fn a_passthrough_tag_changes_with_the_digest_alone() {
+    let tmp = crate::test_support::Fixture::new("download-tag-digest");
+    let file = tmp.join("volume.cbz");
+    std::fs::write(&file, b"bytes").unwrap();
+    let meta = std::fs::metadata(&file).unwrap();
+    let tag = |sha256: &str| {
+        super::passthrough_tag(super::CBZ_TYPE, sha256, &meta).expect("a comic is tagged")
+    };
+    assert_eq!(tag("one"), tag("one"), "the same file, the same tag");
+    assert_ne!(tag("one"), tag("other"));
+}
+
+/// A generated zip's tag moves with everything its bytes are made from: a
+/// page's name, length and CRC-32, the metadata document, and each member's
+/// digest and stamp.
+#[test]
+fn a_generated_tag_changes_with_each_thing_the_zip_is_made_from() {
+    let tag = |name: &str, size: u64, crc32: u32, info: &[u8], sha256: &str, stamp: &[u8]| {
+        let plan = crate::cbz::Plan::of(vec![
+            crate::cbz::PlannedEntry {
+                name: "ComicInfo.xml".to_string(),
+                size: 4,
+                crc32: 1,
+            },
+            crate::cbz::PlannedEntry {
+                name: name.to_string(),
+                size,
+                crc32,
+            },
+        ]);
+        super::generated_tag(&plan, info, &[(sha256, stamp.to_vec())])
+    };
+    let base = tag("0001.jpg", 9, 7, b"info", "digest", b"stamp");
+    assert_eq!(
+        base,
+        tag("0001.jpg", 9, 7, b"info", "digest", b"stamp"),
+        "the same zip, the same tag"
+    );
+    for (what, other) in [
+        (
+            "a page's name",
+            tag("0001.png", 9, 7, b"info", "digest", b"stamp"),
+        ),
+        (
+            "a page's length",
+            tag("0001.jpg", 8, 7, b"info", "digest", b"stamp"),
+        ),
+        (
+            "a page's CRC-32",
+            tag("0001.jpg", 9, 6, b"info", "digest", b"stamp"),
+        ),
+        (
+            "the metadata document",
+            tag("0001.jpg", 9, 7, b"inf0", "digest", b"stamp"),
+        ),
+        (
+            "a member's digest",
+            tag("0001.jpg", 9, 7, b"info", "another", b"stamp"),
+        ),
+        (
+            "a member's stamp",
+            tag("0001.jpg", 9, 7, b"info", "digest", b"stamq"),
+        ),
+        (
+            "a member that is a directory",
+            tag("0001.jpg", 9, 7, b"info", "digest", b""),
+        ),
+    ] {
+        assert_ne!(other, base, "{what}");
+    }
+}
+
+/// O42: a download's reads of the library (the rows its name comes from, a
+/// member's stored format and the metadata document) are on a connection of
+/// the read pool, so preparing one neither waits behind whatever holds the
+/// shared connection nor holds it. Held here for as long as `prepare` is
+/// given to answer; the edition's one member is a directory, so it is planned
+/// as a zip and makes all three reads.
+#[tokio::test]
+async fn a_download_is_prepared_while_the_shared_connection_is_held() {
+    let (_router, state, _fixture) = crate::test_support::router_over_a_file_backed_library();
+    let slug = state.works.snapshot()[0].id.clone();
+    let mut extensions = axum::http::Extensions::new();
+    extensions.insert(crate::auth::Principal {
+        user_id: 1,
+        role: crate::auth::Role::Admin,
+        can_download: true,
+        can_stream: true,
+        can_stamp: false,
+        access: taiyaku_library::account::Access::Every,
+    });
+    let view = crate::view::of_edition(&state, &extensions, &slug, "raw")
+        .await
+        .expect("the scanned edition");
+
+    let prepared = {
+        let preparing = std::sync::Arc::clone(&state);
+        let (answer, answered) = std::sync::mpsc::channel();
+        let shared = state.library.conn();
+        std::thread::spawn(move || {
+            let _ = answer.send(super::prepare(&preparing, &slug, &view).map(|(shape, _)| shape));
+        });
+        let prepared = answered.recv_timeout(std::time::Duration::from_secs(10));
+        drop(shared);
+        prepared
+    };
+
+    let shape = prepared
+        .expect("preparing the download waited for the shared connection")
+        .expect("the download is prepared");
+    assert!(
+        matches!(shape, super::Shape::Generated { ref comic_info, .. }
+            if String::from_utf8_lossy(comic_info).contains("<ComicInfo")),
+        "a zip, its metadata document read from the library's rows"
+    );
+}
+
 /// Proves the route actually waits on `DOWNLOAD_LIMIT` rather than merely
 /// declaring it — exhausting every permit by hand, rather than racing real
 /// concurrent requests into overlapping, because "N requests happen to overlap
@@ -1301,12 +1768,9 @@ fn a_suffix_range_answers_with_the_last_n_bytes() {
 /// whichever permit frees next — plausibly that same download completing and
 /// releasing it back. The 5 s timeout has to be generous enough to absorb that
 /// wait, not to honour a queueing guarantee; `.config/nextest.toml`'s own SLOW
-/// margin suggests it is. Left as a comment rather than fixed: a dependency
-/// (`serial_test`, not in `Cargo.lock`) or a hand-rolled test-only mutex every
-/// future download test would have to remember to take are both real costs paid
-/// against a hazard that has not manifested, the same
-/// "a guessed number is dangerous" standard `MAX_CONCURRENT_DOWNLOADS`'s own
-/// doc comment already applies to the send timeout beside it.
+/// margin suggests it is. Only a test that holds every permit takes a lock, in
+/// [`hold_every_permit`]: two of those would deadlock, where a download needs
+/// one permit and gives it back.
 #[tokio::test]
 async fn a_download_waits_for_a_permit_once_every_slot_is_held() {
     let tmp = crate::test_support::Fixture::new("download-concurrency-cap");
@@ -1314,15 +1778,7 @@ async fn a_download_waits_for_a_permit_once_every_slot_is_held() {
     let router =
         crate::test_support::authenticating(crate::build_router(state.clone()), &state.library);
 
-    let mut held = Vec::new();
-    for _ in 0..super::MAX_CONCURRENT_DOWNLOADS {
-        held.push(
-            super::DOWNLOAD_LIMIT
-                .acquire()
-                .await
-                .expect("DOWNLOAD_LIMIT is never closed"),
-        );
-    }
+    let (_one_holder, mut held) = hold_every_permit().await;
 
     let blocked = tokio::time::timeout(
         std::time::Duration::from_millis(200),
@@ -2288,6 +2744,115 @@ mod member_formats {
                 ("feed", content_type.to_string(), String::new()),
             ];
             assert_eq!(typed, want, "the outer row seen {outer}, the inner {inner}");
+        }
+    }
+
+    /// A file sent as an EPUB carries no `ETag`, whole or in part, on either
+    /// route: the iOS app asks the server before it opens a cached EPUB it holds
+    /// a tag for. A `Range` alone is answered as for any file, no `If-Range`
+    /// matches, and an `If-None-Match` is answered whole, all of them asked here
+    /// with the tag the same bytes would have as another type. The comic archive
+    /// named `.epub` beside it is tagged: the type sent decides, not the name.
+    #[tokio::test]
+    async fn an_epub_is_sent_without_an_etag_and_matches_no_condition() {
+        let fixture = Fixture::new("download-epub-untagged");
+        let (state, _, _) = test_support::misnamed(&fixture);
+        let router =
+            test_support::authenticating(crate::build_router(state.clone()), &state.library);
+        let routes = |file: &str| {
+            let (slug, key) = edition_holding(&state, file).expect("a member");
+            [
+                format!("/api/works/{slug}/{key}/download"),
+                format!("/api/works/{slug}/{key}/members/0/download"),
+            ]
+        };
+
+        let path = fixture.join("tree").join("Story").join("Story v01.zip");
+        let on_disk = std::fs::read(&path).expect("reads the book");
+        let sha256: String = state
+            .library
+            .conn()
+            .query_row(
+                "SELECT sha256 FROM member WHERE path LIKE '%/Story v01.zip'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("the book's member");
+        let meta = std::fs::metadata(&path).expect("the book's metadata");
+        let as_a_comic =
+            crate::download::passthrough_tag(CBZ_TYPE, &sha256, &meta).expect("a comic is tagged");
+
+        for uri in routes("Story v01.zip") {
+            for (asked_with, status) in [
+                (vec![], StatusCode::OK),
+                (
+                    vec![(header::RANGE, "bytes=3-9")],
+                    StatusCode::PARTIAL_CONTENT,
+                ),
+                (
+                    vec![
+                        (header::RANGE, "bytes=3-9"),
+                        (header::IF_RANGE, as_a_comic.as_str()),
+                    ],
+                    StatusCode::OK,
+                ),
+                (
+                    vec![(header::IF_NONE_MATCH, as_a_comic.as_str())],
+                    StatusCode::OK,
+                ),
+            ] {
+                let response = super::asked(&router, &uri, &asked_with).await;
+                let what = format!("{uri} with {asked_with:?}");
+                assert_eq!(response.status(), status, "{what}");
+                assert_eq!(
+                    response.headers()[header::CONTENT_TYPE],
+                    "application/epub+zip",
+                    "{what}"
+                );
+                assert_eq!(response.headers().get(header::ETAG), None, "{what}");
+                let body = super::all_of(response).await;
+                if status == StatusCode::OK {
+                    assert!(body == on_disk, "{what}: the whole file");
+                } else {
+                    assert_eq!(body, on_disk[3..10], "{what}");
+                }
+            }
+        }
+        for uri in routes("Comic v01.epub") {
+            let _ = super::tag_of(&super::asked(&router, &uri, &[]).await);
+        }
+    }
+
+    /// Every passed-through type but an EPUB is tagged on both routes, one that
+    /// only its name types among them.
+    #[tokio::test]
+    async fn every_other_passthrough_type_is_sent_with_an_etag() {
+        for (file, bytes, content_type) in [
+            ("volume.cbz", &b"PK\x03\x04"[..], CBZ_TYPE),
+            ("volume.cbr", b"Rar!\x1a\x07\x01\x00", RAR_TYPE),
+            ("volume.pdf", b"%PDF-1.4\n", "application/pdf"),
+            ("volume.bin", b"no signature", "application/octet-stream"),
+        ] {
+            let tmp = Fixture::new("download-types-tagged");
+            std::fs::write(tmp.join(file), bytes).expect("writes the member");
+            let mut state = test_support::state(&tmp);
+            state.works = crate::Works::fixed(vec![super::one_member_work(&tmp, file, false)]);
+            let state = std::sync::Arc::new(state);
+            let router =
+                test_support::authenticating(crate::build_router(state.clone()), &state.library);
+            for uri in [
+                "/api/works/t/raw/download",
+                "/api/works/t/raw/members/0/download",
+            ] {
+                let response = super::asked(&router, uri, &[]).await;
+                assert_eq!(response.status(), StatusCode::OK, "{file} at {uri}");
+                assert_eq!(
+                    response.headers()[header::CONTENT_TYPE],
+                    content_type,
+                    "{file} at {uri}"
+                );
+                let _ = super::tag_of(&response);
+            }
         }
     }
 

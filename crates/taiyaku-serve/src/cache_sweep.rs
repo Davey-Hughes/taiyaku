@@ -466,7 +466,7 @@ fn list(dirs: &[PathBuf]) -> Result<Vec<Listed>, String> {
 /// for this one statement.
 fn held(library: &taiyaku_library::Library) -> Result<HashSet<String>, String> {
     let failed = |error: rusqlite::Error| format!("could not read the held digests: {error}");
-    let conn = library.conn();
+    let conn = library.read();
     let mut statement = conn
         .prepare(
             "SELECT sha256 FROM member

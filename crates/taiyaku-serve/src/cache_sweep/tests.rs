@@ -1220,3 +1220,25 @@ fn custom_cover_digests_on_series_work_and_edition_stay_held() {
     assert!(!work_cover.exists(), "cleared work cover becomes orphan");
     assert!(edition_cover.exists(), "edition cover still stays");
 }
+
+/// O42: the digests are read on a connection of the read pool, so a sweep
+/// does not wait behind whatever holds the shared one, and holds it from
+/// nothing. Held here for as long as the read is given to answer.
+#[test]
+fn the_held_digests_are_read_while_the_shared_connection_is_held() {
+    let store = store("held-read-beside-the-shared-connection");
+    let library = Arc::clone(&store.library);
+    let (answer, answered) = std::sync::mpsc::channel();
+
+    let shared = store.library.conn();
+    std::thread::spawn(move || {
+        let _ = answer.send(held(&library));
+    });
+    let read = answered.recv_timeout(Duration::from_secs(10));
+    drop(shared);
+
+    let digests = read
+        .expect("the read waited for the shared connection")
+        .expect("reads the held digests");
+    assert!(digests.contains(&store.held), "{digests:?}");
+}

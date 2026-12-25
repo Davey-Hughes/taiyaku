@@ -55,7 +55,11 @@ const SIDECAR_REL: &str = "https://taiyaku.app/rel/sidecar";
 /// as `catalog`'s already does.
 const AUTHOR: &str = "<author><name>taiyaku</name></author>";
 
-/// The five characters XML cannot carry literally.
+/// The five characters XML cannot carry literally, and U+FFFD for each one it
+/// cannot carry at all: a C0 control other than tab, LF and CR, U+FFFE and
+/// U+FFFF (XML 1.0 §2.2). Those have no escaped form, and a parser that meets
+/// one refuses the whole feed. Replaced and not dropped, as `download::safe`
+/// replaces them in a file name, so the title shows something stood there.
 ///
 /// Everything else passes through unchanged: the document is UTF-8 and this
 /// library's titles are full of characters that are perfectly legal and would
@@ -69,6 +73,12 @@ pub fn escape(text: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
+            '\u{0}'..='\u{8}'
+            | '\u{B}'
+            | '\u{C}'
+            | '\u{E}'..='\u{1F}'
+            | '\u{FFFE}'
+            | '\u{FFFF}' => out.push('\u{FFFD}'),
             other => out.push(other),
         }
     }

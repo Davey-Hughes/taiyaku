@@ -156,6 +156,9 @@ pub(crate) const CBZ_TYPE: &str = "application/vnd.comicbook+zip";
 /// The registered type for a comic archive that is a RAR.
 const CBR_TYPE: &str = "application/vnd.comicbook-rar";
 
+/// The registered type for an EPUB.
+const EPUB_TYPE: &str = "application/epub+zip";
+
 /// What a file is sent as when nothing more is known of it.
 const OCTET_STREAM: &str = "application/octet-stream";
 
@@ -207,7 +210,7 @@ fn format_of(
     // The connection is held for neither the stat nor a sniff, which may each
     // wait on a network share.
     let stamp = taiyaku_library::fingerprints::stamp_of(path);
-    let stored = stamp.and_then(|stamp| stored_format(&library.conn(), path, stamp));
+    let stored = stamp.and_then(|stamp| stored_format(&library.read(), path, stamp));
     stored.or_else(|| taiyaku_read::sniff(path).ok())
 }
 
@@ -230,7 +233,7 @@ fn sent_as(library: &taiyaku_library::Library, path: &std::path::Path) -> (Strin
         Some(Format::Zip) => (&["cbz", "zip"], CBZ_TYPE),
         Some(Format::Rar) => (&["cbr", "rar"], CBR_TYPE),
         Some(Format::Pdf) => (&["pdf"], "application/pdf"),
-        Some(Format::EpubFixed | Format::EpubReflow) => (&["epub"], "application/epub+zip"),
+        Some(Format::EpubFixed | Format::EpubReflow) => (&["epub"], EPUB_TYPE),
         Some(Format::SevenZip | Format::Tar | Format::Dir) => (&[], OCTET_STREAM),
         Some(Format::Unknown) | None => (&[], type_for(&own)),
     };
@@ -318,7 +321,7 @@ fn type_for(extension: &str) -> &'static str {
     match extension {
         "cbz" | "zip" => CBZ_TYPE,
         "pdf" => "application/pdf",
-        "epub" => "application/epub+zip",
+        "epub" => EPUB_TYPE,
         "cbr" | "rar" => CBR_TYPE,
         _ => OCTET_STREAM,
     }
@@ -441,6 +444,17 @@ const MAX_CONCURRENT_DOWNLOADS: usize = 4;
 static DOWNLOAD_LIMIT: tokio::sync::Semaphore =
     tokio::sync::Semaphore::const_new(MAX_CONCURRENT_DOWNLOADS);
 
+/// One of [`DOWNLOAD_LIMIT`]'s permits.
+type Permit = tokio::sync::SemaphorePermit<'static>;
+
+#[cfg(test)]
+thread_local! {
+    /// How often a request polled on this thread has come to the wait for a
+    /// permit, for a test that acts while one waits. Of this thread alone, as
+    /// other tests' downloads wait for the same permits.
+    static WAITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// An `mpsc` receiver as the `Stream` `Body::from_stream` wants.
 ///
 /// Hand-written rather than pulling in `tokio-stream`: the workspace's
@@ -471,11 +485,15 @@ impl futures_core::Stream for ChannelStream {
 
 /// What the route decided to send, before it sends any of it.
 enum Shape {
-    /// One member's own bytes, from this absolute path.
+    /// One member's own bytes, from this file, whose length and `tag` are read
+    /// off the same handle; `path` names it in a message.
     Passthrough {
+        file: std::fs::File,
         path: std::path::PathBuf,
         length: u64,
         content_type: &'static str,
+        /// [`passthrough_tag`]'s `ETag` for the file, if it is sent with one.
+        tag: Option<String>,
     },
     /// A `STORE` zip built from these members, in this order.
     Generated {
@@ -484,8 +502,96 @@ enum Shape {
         /// entry 0 and is not a member.
         members: Vec<std::path::PathBuf>,
         comic_info: Vec<u8>,
+        /// [`generated_tag`]'s `ETag` for the zip.
+        tag: String,
     },
 }
+
+/// A strong `ETag` in the making: a SHA-256 over its parts, each behind its
+/// length, so no two lists of parts hash as one.
+struct Tag(sha2::Sha256);
+
+impl Tag {
+    /// A tag of `kind`, which keeps a file's tag apart from a zip's.
+    fn of(kind: &str) -> Self {
+        Self(<sha2::Sha256 as sha2::Digest>::new()).with(kind.as_bytes())
+    }
+
+    fn with(mut self, part: &[u8]) -> Self {
+        use sha2::Digest as _;
+        self.0.update((part.len() as u64).to_le_bytes());
+        self.0.update(part);
+        self
+    }
+
+    fn quoted(self) -> String {
+        use sha2::Digest as _;
+        use std::fmt::Write as _;
+        let hex = self.0.finalize().iter().fold(String::new(), |mut hex, b| {
+            let _ = write!(hex, "{b:02x}");
+            hex
+        });
+        format!("\"{hex}\"")
+    }
+}
+
+/// A file's length and modification time, as a tag hashes them: the pair a
+/// scan trusts, to the second, to say a file it hashed holds the same bytes.
+fn stamp(meta: &std::fs::Metadata) -> Vec<u8> {
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |since| since.as_nanos());
+    [&meta.len().to_le_bytes()[..], &modified.to_le_bytes()[..]].concat()
+}
+
+/// The file at `path`, opened, and the metadata of what was opened.
+fn opened(path: &std::path::Path) -> Result<(std::fs::File, std::fs::Metadata), String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok((file, meta))
+}
+
+/// The `ETag` of one member sent as it is: the library's digest of it and the
+/// file's [`stamp`], so it changes when a scan hashes other bytes there and
+/// when the file is replaced before one has. `None` for an EPUB.
+fn passthrough_tag(content_type: &str, sha256: &str, meta: &std::fs::Metadata) -> Option<String> {
+    // The iOS app opens a cached EPUB it holds no tag for at once, on its
+    // SHA-256 alone. One it holds a tag for it asks the server about before
+    // each opening, and a server that does not answer keeps the reader waiting
+    // until the request times out.
+    if content_type == EPUB_TYPE {
+        return None;
+    }
+    let tag = Tag::of("file").with(sha256.as_bytes()).with(&stamp(meta));
+    Some(tag.quoted())
+}
+
+/// The `ETag` of a generated zip: every byte [`generated`] writes that is not
+/// a page (each local header, the metadata document and the trailer, which
+/// state each page's name, length and CRC-32), then each member's digest and
+/// `stamp`, empty for a directory. Two zips of one tag differ only in a page
+/// that kept its length and CRC-32, in a member that kept its stamp.
+fn generated_tag(plan: &cbz::Plan, comic_info: &[u8], members: &[(&str, Vec<u8>)]) -> String {
+    let mut tag = Tag::of("zip");
+    for index in 0..plan.entries().len() {
+        tag = tag.with(&plan.local_header(index));
+    }
+    tag = tag.with(comic_info).with(&plan.trailer());
+    for (sha256, stamp) in members {
+        tag = tag.with(sha256.as_bytes()).with(stamp);
+    }
+    tag.quoted()
+}
+
+/// A download is one file, not a per-reader document — but it is still
+/// per-*grant*, so `private` stays and only `no-store` goes: a client may
+/// keep the volume it just fetched, and asks again before using it. Both routes
+/// answer an `If-None-Match` that names the download's tag with a `304`.
+const DOWNLOAD_CACHE_CONTROL: &str = "private, no-cache";
 
 /// `GET /api/works/{slug}/{edition}/download`.
 ///
@@ -496,13 +602,13 @@ enum Shape {
 ///
 /// `#[expect(clippy::result_large_err)]` for the reason `put_notes` and
 /// `patch_alignments` in `routes.rs` already carry it (there as `#[allow]`):
-/// the `spawn_blocking` closure below resolves `prepare`'s
+/// the closure below resolves `prepare`'s
 /// `Result<(Shape, String), Response>`, and clippy checks each closure as its
 /// own item, so the attribute has to sit on this enclosing fn rather than on
 /// `prepare` alone.
 #[expect(
     clippy::result_large_err,
-    reason = "the spawn_blocking closure below resolves prepare's \
+    reason = "the closure below resolves prepare's \
               Result<(Shape, String), Response>, and a Response is 128 \
               bytes; every refusal prepare can produce already is one, for \
               the same reason NoSuchWork and NotAPageIndex exist elsewhere \
@@ -523,46 +629,64 @@ pub(crate) async fn edition(
         return refusal;
     }
 
-    // Everything that can fail happens here, on a blocking thread, before the
-    // body exists — because once the body has begun a failure cannot become a
-    // status code. Spec §5.
-    let prepared = {
-        let state = state.clone();
-        tokio::task::spawn_blocking(move || prepare(&state, &slug, &view)).await
-    };
-    let (shape, name) = match prepared {
-        Ok(Ok(pair)) => pair,
-        Ok(Err(refusal)) => return refusal,
-        Err(e) => {
-            return crate::routes::panicked("preparing the download", &e);
+    let pass = Arc::clone(&state.fingerprints);
+    answer(pass, headers, move || prepare(&state, &slug, &view)).await
+}
+
+/// What both handlers answer once an account may have the file: `prepare`'s
+/// refusal, a `304`, a `416`, or the download.
+///
+/// A file passed through is prepared again if the request waited for a permit:
+/// one replaced in that time, which has no bound, would go out under the tag
+/// of the file before it, to be joined to a part of that. A handle held open
+/// through the wait would not show a file rewritten in place. A generated zip
+/// is prepared once: [`generated`] holds each page to the plan its tag is of.
+#[expect(
+    clippy::result_large_err,
+    reason = "the spawn_blocking closure below resolves judged's \
+              Result<_, Response>, and a Response is 128 bytes; every \
+              refusal it can produce already is one"
+)]
+async fn answer<P>(pass: Arc<Pass>, headers: HeaderMap, prepare: P) -> Response
+where
+    P: Fn() -> Result<(Shape, String), Response> + Send + Sync + 'static,
+{
+    let request = Arc::new((prepare, headers));
+    let mut waited_for: Option<Permit> = None;
+    let (permit, shape, sent) = loop {
+        // Everything that can fail happens here, on a blocking thread, before
+        // the body exists — because once the body has begun a failure cannot
+        // become a status code. Spec §5.
+        let judgement = {
+            let (request, held) = (Arc::clone(&request), waited_for.take());
+            tokio::task::spawn_blocking(move || judged(&request.0, &request.1, held)).await
+        };
+        let (free, shape, sent) = match judgement {
+            Ok(Ok(judged)) => judged,
+            Ok(Err(refusal)) => return refusal,
+            Err(e) => {
+                return crate::routes::panicked("preparing the download", &e);
+            }
+        };
+
+        // Awaited here, before the producer thread exists at all — see
+        // `DOWNLOAD_LIMIT`'s own doc comment for why this bounds the thread
+        // count itself rather than merely what an already-spawned thread holds.
+        let permit = if let Some(permit) = free {
+            permit
+        } else {
+            #[cfg(test)]
+            WAITS.set(WAITS.get() + 1);
+            DOWNLOAD_LIMIT
+                .acquire()
+                .await
+                .expect("DOWNLOAD_LIMIT is never closed")
+        };
+        if let Some(shape) = shape {
+            break (permit, shape, sent);
         }
+        waited_for = Some(permit);
     };
-
-    let total = match &shape {
-        Shape::Passthrough { length, .. } => *length,
-        Shape::Generated { plan, .. } => plan.len(),
-    };
-    let content_type = match &shape {
-        Shape::Passthrough { content_type, .. } => *content_type,
-        Shape::Generated { .. } => CBZ_TYPE,
-    };
-
-    let Ok((from, upto, partial)) = requested_range(&headers, total) else {
-        return (
-            StatusCode::RANGE_NOT_SATISFIABLE,
-            [(header::CONTENT_RANGE, format!("bytes */{total}"))],
-            "that range is not inside this file",
-        )
-            .into_response();
-    };
-
-    // Awaited here, before the producer thread exists at all — see
-    // `DOWNLOAD_LIMIT`'s own doc comment for why this bounds the thread
-    // count itself rather than merely what an already-spawned thread holds.
-    let permit = DOWNLOAD_LIMIT
-        .acquire()
-        .await
-        .expect("DOWNLOAD_LIMIT is never closed");
 
     // Captured here, inside the async handler, and moved into the producer
     // thread below — not obtained from inside that thread, which is never a
@@ -571,6 +695,7 @@ pub(crate) async fn edition(
     let handle = tokio::runtime::Handle::current();
 
     let (tx, rx) = tokio::sync::mpsc::channel(CHANNEL_DEPTH);
+    let (from, upto) = (sent.from, sent.upto);
     std::thread::Builder::new()
         .name("taiyaku-download".to_string())
         .spawn(move || {
@@ -579,18 +704,65 @@ pub(crate) async fn edition(
         })
         .expect("spawning the download producer");
 
-    streamed(
-        rx,
-        Arc::clone(&state.fingerprints),
-        &Sent {
-            from,
-            upto,
-            total,
-            partial,
+    streamed(rx, pass, &sent)
+}
+
+/// `prepare`'s download, judged against the request's `headers`, and a permit
+/// for it: `held`, or one that is free. In the `Err`, what to answer instead.
+///
+/// The shape is `None` for a file passed through that has to wait. It is closed
+/// here, as it is under a `304` or a `416`: like the `stat` of O120, a close
+/// can block on a network mount, so none is left to an async worker.
+#[expect(
+    clippy::result_large_err,
+    reason = "a Response is 128 bytes and every refusal this function can \
+              produce already is one"
+)]
+fn judged(
+    prepare: &impl Fn() -> Result<(Shape, String), Response>,
+    headers: &HeaderMap,
+    held: Option<Permit>,
+) -> Result<(Option<Permit>, Option<Shape>, Sent), Response> {
+    let (shape, name) = prepare()?;
+    let (total, content_type, tag) = match &shape {
+        Shape::Passthrough {
+            length,
             content_type,
-            name,
-        },
-    )
+            tag,
+            ..
+        } => (*length, *content_type, tag.clone()),
+        Shape::Generated { plan, tag, .. } => (plan.len(), CBZ_TYPE, Some(tag.clone())),
+    };
+
+    if let Some(tag) = &tag
+        && crate::routes::if_none_match_hits(headers, tag)
+    {
+        return Err(crate::routes::not_modified(
+            tag,
+            Some(DOWNLOAD_CACHE_CONTROL),
+        ));
+    }
+    let Ok((from, upto, partial)) = range_to_send(headers, total, tag.as_deref()) else {
+        return Err((
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            [(header::CONTENT_RANGE, format!("bytes */{total}"))],
+            "that range is not inside this file",
+        )
+            .into_response());
+    };
+
+    let permit = held.or_else(|| DOWNLOAD_LIMIT.try_acquire().ok());
+    let kept = permit.is_some() || matches!(shape, Shape::Generated { .. });
+    let sent = Sent {
+        from,
+        upto,
+        total,
+        partial,
+        content_type,
+        name,
+        tag,
+    };
+    Ok((permit, kept.then_some(shape), sent))
 }
 
 /// What a download's headers state, gathered so the two handlers say it once.
@@ -601,6 +773,7 @@ struct Sent {
     partial: bool,
     content_type: &'static str,
     name: String,
+    tag: Option<String>,
 }
 
 /// The response both handlers return: a streamed body and the headers that
@@ -634,6 +807,10 @@ fn streamed(
             .expect("a number"),
     );
     h.insert(header::ACCEPT_RANGES, "bytes".parse().expect("static"));
+    // What a client resuming sends back as `If-Range` (`range_to_send`).
+    if let Some(tag) = &sent.tag {
+        h.insert(header::ETAG, tag.parse().expect("quoted hex"));
+    }
     h.insert(
         header::CONTENT_DISPOSITION,
         content_disposition(&sent.name)
@@ -648,12 +825,9 @@ fn streamed(
                 .expect("a range"),
         );
     }
-    // A download is one file, not a per-reader document — but it is still
-    // per-*grant*, so `private` stays and only `no-store` goes: a client may
-    // keep the volume it just fetched.
     h.insert(
         header::CACHE_CONTROL,
-        "private, no-cache".parse().expect("static"),
+        DOWNLOAD_CACHE_CONTROL.parse().expect("static"),
     );
     response
 }
@@ -701,7 +875,7 @@ fn prepare(
     // this server holds only as a document has no rows, and the fallbacks are
     // what that case gets.
     let (series, volume, title) = {
-        let conn = state.library.conn();
+        let conn = state.library.read();
         conn.query_row(
             "SELECT
                (SELECT COALESCE(
@@ -728,15 +902,15 @@ fn prepare(
         |why: &str| crate::routes::unreadable(&format!("`{edition_key}` of `{slug}`"), why);
 
     if let Some((extension, content_type)) = passthrough_as(&state.library, &paths) {
-        let length = std::fs::metadata(&paths[0])
-            .map_err(|e| unreadable(&format!("{}: {e}", paths[0].display())))?
-            .len();
+        let (file, meta) = opened(&paths[0]).map_err(|why| unreadable(&why))?;
         let name = download_name(series.as_deref(), volume, &title, &found.label, &extension);
         return Ok((
             Shape::Passthrough {
+                file,
                 path: paths[0].clone(),
-                length,
+                length: meta.len(),
                 content_type,
+                tag: passthrough_tag(content_type, &found.members[0].sha256, &meta),
             },
             name,
         ));
@@ -772,8 +946,13 @@ fn prepare(
 
     let page_count = u32::try_from(described.len()).unwrap_or(u32::MAX);
     let comic_info = {
-        let conn = state.library.conn();
-        taiyaku_library::comicinfo::read(&conn, slug, edition_key, page_count).map_or_else(
+        let conn = state.library.read();
+        // Several statements read it, and an edit committed between two of
+        // them would be in half of the document.
+        let snapshot =
+            rusqlite::Transaction::new_unchecked(&conn, rusqlite::TransactionBehavior::Deferred)
+                .map_err(|e| crate::routes::store_failed(&format!("reading its metadata: {e}")))?;
+        taiyaku_library::comicinfo::read(&snapshot, slug, edition_key, page_count).map_or_else(
             |_| {
                 // No rows for this work — a document-only library. The
                 // document still states what the sidecar knows.
@@ -815,11 +994,28 @@ fn prepare(
     }
 
     let name = download_name(series.as_deref(), volume, &title, &found.label, "cbz");
+    let plan = cbz::Plan::of(planned);
+    let stamped: Vec<(&str, Vec<u8>)> = found
+        .members
+        .iter()
+        .zip(&paths)
+        .map(|(member, path)| {
+            let meta = std::fs::metadata(path)
+                .ok()
+                .filter(std::fs::Metadata::is_file);
+            (
+                member.sha256.as_str(),
+                meta.as_ref().map(stamp).unwrap_or_default(),
+            )
+        })
+        .collect();
+    let tag = generated_tag(&plan, &comic_info, &stamped);
     Ok((
         Shape::Generated {
-            plan: cbz::Plan::of(planned),
+            plan,
             members: paths,
             comic_info,
+            tag,
         },
         name,
     ))
@@ -861,6 +1057,23 @@ fn requested_range(headers: &HeaderMap, total: u64) -> Result<(u64, u64, bool), 
         return Err(());
     }
     Ok((from, upto, true))
+}
+
+/// [`requested_range`], or the whole file where the request's `If-Range` is
+/// not `tag`: the client holds part of other bytes, and a range of these joined
+/// to it would be neither file (RFC 9110 §13.1.5). Whole values are compared,
+/// which is that section's strong comparison as no tag here is weak, and a date
+/// never matches, as no download carries `Last-Modified`. Nothing matches a
+/// download sent without a tag.
+fn range_to_send(
+    headers: &HeaderMap,
+    total: u64,
+    tag: Option<&str>,
+) -> Result<(u64, u64, bool), ()> {
+    match headers.get(header::IF_RANGE) {
+        Some(held) if tag.map(str::as_bytes) != Some(held.as_bytes()) => Ok((0, total, false)),
+        _ => requested_range(headers, total),
+    }
 }
 
 /// What happened when the producer tried to hand one item to the channel.
@@ -929,11 +1142,14 @@ fn produce(
     handle: &tokio::runtime::Handle,
 ) {
     let sent = match shape {
-        Shape::Passthrough { path, .. } => passthrough(&path, from, upto, tx, handle),
+        Shape::Passthrough { mut file, path, .. } => {
+            passthrough(&mut file, &path, from, upto, tx, handle)
+        }
         Shape::Generated {
             plan,
             members,
             comic_info,
+            ..
         } => generated(&plan, &members, &comic_info, from, upto, tx, handle),
     };
     if let Err(message) = sent {
@@ -957,6 +1173,7 @@ fn produce(
 
 /// One member's own bytes, seeking to `from`.
 fn passthrough(
+    file: &mut std::fs::File,
     path: &std::path::Path,
     from: u64,
     upto: u64,
@@ -964,7 +1181,6 @@ fn passthrough(
     handle: &tokio::runtime::Handle,
 ) -> Result<(), String> {
     use std::io::{Read as _, Seek as _};
-    let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     file.seek(std::io::SeekFrom::Start(from))
         .map_err(|e| format!("{}: {e}", path.display()))?;
     let mut left = upto - from;
@@ -1175,17 +1391,17 @@ fn generated(
 /// chapter file inside one is not something a feed has an entry for.
 ///
 /// `#[expect(clippy::result_large_err)]` for the same reason `edition` above
-/// carries it: the `spawn_blocking` closure below resolves `prepare_member`'s
+/// carries it: the closure below resolves `prepare_member`'s
 /// `Result<_, Response>`, and clippy checks each closure as its own item, so
 /// the attribute has to sit on this enclosing fn rather than on
 /// `prepare_member` alone.
 #[expect(
     clippy::result_large_err,
-    reason = "the spawn_blocking closure below resolves prepare_member's \
-              Result<(PathBuf, u64, &'static str, String), Response>, and a \
-              Response is 128 bytes; every refusal prepare_member can produce \
-              already is one, for the same reason NoSuchWork and \
-              NotAPageIndex exist elsewhere in this crate"
+    reason = "the closure below resolves prepare_member's \
+              Result<(Shape, String), Response>, and a Response is 128 \
+              bytes; every refusal prepare_member can produce already is \
+              one, for the same reason NoSuchWork and NotAPageIndex exist \
+              elsewhere in this crate"
 )]
 pub(crate) async fn member(
     State(state): State<Arc<ServeState>>,
@@ -1213,69 +1429,13 @@ pub(crate) async fn member(
     // Taken before the closure below moves `state`: the body marks the pass
     // with each chunk it sends, as `ChannelStream` says.
     let pass = Arc::clone(&state.fingerprints);
-    let prepared =
-        tokio::task::spawn_blocking(move || prepare_member(&state.library, &slug, &view, ordinal))
-            .await;
-    let (path, length, content_type, name) = match prepared {
-        Ok(Ok(four)) => four,
-        Ok(Err(refusal)) => return refusal,
-        Err(e) => {
-            return crate::routes::panicked("preparing the member download", &e);
-        }
-    };
-
-    let Ok((from, upto, partial)) = requested_range(&headers, length) else {
-        return (
-            StatusCode::RANGE_NOT_SATISFIABLE,
-            [(header::CONTENT_RANGE, format!("bytes */{length}"))],
-            "that range is not inside this file",
-        )
-            .into_response();
-    };
-
-    // See the identical wait in `edition` above, and `DOWNLOAD_LIMIT`'s own
-    // doc comment for why it is one shared budget rather than one per route.
-    let permit = DOWNLOAD_LIMIT
-        .acquire()
-        .await
-        .expect("DOWNLOAD_LIMIT is never closed");
-
-    // See the identical capture in `edition` above and `send_with_timeout`'s
-    // doc comment for why it must happen here, not inside the thread below.
-    let handle = tokio::runtime::Handle::current();
-
-    let (tx, rx) = tokio::sync::mpsc::channel(CHANNEL_DEPTH);
-    std::thread::Builder::new()
-        .name("taiyaku-download-member".to_string())
-        .spawn(move || {
-            let _permit = permit;
-            if let Err(message) = passthrough(&path, from, upto, &tx, &handle) {
-                eprintln!("taiyaku: member download failed mid-stream: {message}");
-                let _ = send_with_timeout(
-                    &tx,
-                    Err(std::io::Error::other(message)),
-                    &handle,
-                    IDLE_SEND_TIMEOUT,
-                );
-            }
-        })
-        .expect("spawning the member download producer");
-
-    streamed(
-        rx,
-        pass,
-        &Sent {
-            from,
-            upto,
-            total: length,
-            partial,
-            content_type,
-            name,
-        },
-    )
+    answer(pass, headers, move || {
+        prepare_member(&state.library, &slug, &view, ordinal)
+    })
+    .await
 }
 
-/// `(path, length, content type, filename)` for one member.
+/// One member as the shape and the name it is sent with.
 ///
 /// `#[expect(clippy::result_large_err)]` for the same reason `prepare` above
 /// carries it: a `Response` is 128 bytes and every refusal this function can
@@ -1292,7 +1452,7 @@ fn prepare_member(
     slug: &str,
     view: &crate::view::EditionView,
     ordinal: usize,
-) -> Result<(std::path::PathBuf, u64, &'static str, String), Response> {
+) -> Result<(Shape, String), Response> {
     let work = view.work();
     let edition_key = view.key();
     // Numbered and counted as the account's document lists the members, so
@@ -1313,14 +1473,12 @@ fn prepare_member(
             "member {ordinal} of `{edition_key}` is a directory of pages, not a file; download the edition instead"
         )));
     }
-    let length = std::fs::metadata(&path)
-        .map_err(|e| {
-            crate::routes::unreadable(
-                &format!("member {ordinal} of `{edition_key}` of `{slug}`"),
-                &format!("{}: {e}", path.display()),
-            )
-        })?
-        .len();
+    let (file, meta) = opened(&path).map_err(|why| {
+        crate::routes::unreadable(
+            &format!("member {ordinal} of `{edition_key}` of `{slug}`"),
+            &why,
+        )
+    })?;
     let (extension, content_type) = sent_as(library, &path);
     // **A member keeps its own filename**, but for an extension that names
     // another format than its bytes. The edition download gets a name built
@@ -1331,7 +1489,16 @@ fn prepare_member(
         || format!("member-{ordinal}.{extension}"),
         |n| renamed(std::path::Path::new(n), &extension),
     );
-    Ok((path, length, content_type, name))
+    Ok((
+        Shape::Passthrough {
+            file,
+            path,
+            length: meta.len(),
+            content_type,
+            tag: passthrough_tag(content_type, &held.sha256, &meta),
+        },
+        name,
+    ))
 }
 
 /// `name` sent with `extension`: unchanged where its own is that one,

@@ -471,10 +471,51 @@ const PAGE_FORMAT_VERSION: u32 = 4;
 /// The largest long edge this server will resize to.
 ///
 /// A ceiling on what a client can ask for, so a hand-edited or hostile `?w=`
-/// cannot fill the cache directory with one entry per pixel value. `web/`'s own
-/// ladder tops out well below this; the bound exists for requests that did not
-/// come from it.
+/// cannot have a page drawn at any size it names. How many sizes are cached is
+/// bounded on the page route alone, by [`PAGE_LONG_EDGES`]: an administrator's
+/// `routes::get_copy_page` caches a page at each `?width=` it is asked for.
+/// `web/`'s own ladder tops out well below this; the bound exists for requests
+/// that did not come from it.
 pub const MAX_FIT_LONG_EDGE: u32 = 4096;
+
+/// The long edges a reading page is resized to: each power of two up to the
+/// ceiling, the size halfway to the next, and 2200. [`page_rung`] raises a
+/// `?w=` to one, so the page route caches a page at no more sizes than these.
+///
+/// **Every size a reader asks for is here**: `web/src/pageSize.ts`'s
+/// `SIZE_LADDER`, and the 512 and 2200 of the iOS app's
+/// `TaiyakuRemotePageProvider`. A size added to either alone is sent the next
+/// rung up, and asked about again on every use.
+pub const PAGE_LONG_EDGES: [u32; 24] = [
+    2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048,
+    2200, 3072, 4096,
+];
+
+/// [`page_rung`] takes the first rung that is large enough, so the rungs
+/// ascend, and a width clamped to the ceiling has to find one, so they end at
+/// it.
+const _: () = {
+    let mut i = 1;
+    while i < PAGE_LONG_EDGES.len() {
+        assert!(
+            PAGE_LONG_EDGES[i - 1] < PAGE_LONG_EDGES[i],
+            "PAGE_LONG_EDGES must ascend"
+        );
+        i += 1;
+    }
+    assert!(
+        PAGE_LONG_EDGES[PAGE_LONG_EDGES.len() - 1] == MAX_FIT_LONG_EDGE,
+        "PAGE_LONG_EDGES must end at MAX_FIT_LONG_EDGE"
+    );
+};
+
+/// The first of [`PAGE_LONG_EDGES`] no smaller than `edge`, or the ceiling.
+pub(crate) fn page_rung(edge: u32) -> u32 {
+    PAGE_LONG_EDGES
+        .into_iter()
+        .find(|rung| *rung >= edge)
+        .unwrap_or(MAX_FIT_LONG_EDGE)
+}
 
 /// The long edges a library cover is served at — O133: one per screen density,
 /// for a tile drawn about 256 CSS px on its long edge at one, two and three

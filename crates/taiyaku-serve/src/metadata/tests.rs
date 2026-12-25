@@ -626,6 +626,76 @@ async fn editing_one_work_in_a_series_saves_every_works_document() {
     );
 }
 
+/// `patch_series` answers with the last work's document and reads no other
+/// work's back for an answer. Every projection of a work's document opens
+/// with one read of its hand columns (`librarydoc::of`), which the shared
+/// connection's trace counts here by work: the last work is read once more
+/// than the first, where a loop that projected each would read them alike.
+#[tokio::test]
+async fn patch_series_reads_only_its_last_works_document_back_for_the_answer() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    let (router, state, _fixture) = test_support::router_over_two_scanned_volumes_of_one_series();
+    let series_id = the_fixture_series_id(&state);
+    let works: Vec<i64> = {
+        let conn = state.library.conn();
+        let mut stmt = conn
+            .prepare("SELECT id FROM work WHERE series_id = ?1 ORDER BY id")
+            .expect("preparing to list the series' works");
+        stmt.query_map([series_id], |row| row.get(0))
+            .expect("listing the series' works")
+            .collect::<Result<_, _>>()
+            .expect("reading the series' work ids")
+    };
+    let [first, last] = works[..] else {
+        panic!("the fixture files two works under its series: {works:?}");
+    };
+
+    let projections = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let noted = std::sync::Arc::clone(&projections);
+    state
+        .library
+        .conn()
+        .trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(move |event: TraceEvent<'_>| {
+                if let TraceEvent::Stmt(statement, sql) = event
+                    && sql.starts_with("SELECT volume_hand, series_id_hand, title_hand")
+                    && let Some(expanded) = statement.expanded_sql()
+                {
+                    noted.lock().unwrap().push(expanded);
+                }
+            }),
+        )
+        .expect("installs the trace");
+
+    let response = send_json(
+        &router,
+        Method::PATCH,
+        &format!("/api/library/series/{series_id}"),
+        &serde_json::json!({ "tags": ["shounen"] }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let projections = projections.lock().unwrap();
+    let of = |work: i64| {
+        let read = format!("WHERE id = {work}");
+        projections
+            .iter()
+            .filter(|sql| sql.ends_with(&read))
+            .count()
+    };
+    assert!(
+        of(first) > 0,
+        "the trace saw no projection: {projections:?}"
+    );
+    assert_eq!(
+        of(last),
+        of(first) + 1,
+        "only the work answered with is projected once more: {projections:?}"
+    );
+}
+
 /// The worst case, not the last one: a series whose works span two roots
 /// (`auth/tests.rs` models the same shape for a work's editions) can have the
 /// *first* work's document fail to land, and the answer must still report
