@@ -5789,6 +5789,16 @@ describe('BookReader', () => {
         act(() => entry.click())
       }
 
+      /** The reader's own scroll, which drops the bar and leaves the selection. */
+      const scrollAway = (host: HTMLElement) => {
+        const text = host.querySelector('.book-text') as HTMLElement
+        act(() => {
+          text.scrollTop = 40
+          text.dispatchEvent(new Event('scroll'))
+        })
+        expect(bar(host)).toBeNull()
+      }
+
       /** A release held in place, with nothing newly selected. */
       const release = (host: HTMLElement) => touch(host, { held: 600 })
 
@@ -5817,6 +5827,39 @@ describe('BookReader', () => {
           expect(bar(host)).toBeNull()
         },
       )
+
+      it.each([
+        ['off', () => {}],
+        ['on', on],
+      ])(
+        'goes from the page at a swap after a scroll has dropped its bar, with the mode %s',
+        async (_, set) => {
+          set()
+          const { host } = await selecting(3, 12)
+          scrollAway(host)
+          expect(window.getSelection()?.isCollapsed).toBe(false)
+          press(' ')
+          await land()
+          expect(edition(host)).toBe('One')
+          expect(window.getSelection()?.isCollapsed).toBe(true)
+          release(host)
+          expect(bar(host)).toBeNull()
+        },
+      )
+
+      it('stays at a swap after a scroll when it was made since outside the text', async () => {
+        const outside = document.createElement('p')
+        outside.textContent = 'Outside the reader.'
+        document.body.append(outside)
+        onTestFinished(() => outside.remove())
+        const { host } = await selecting(3, 12)
+        scrollAway(host)
+        window.getSelection()?.selectAllChildren(outside)
+        press(' ')
+        await land()
+        expect(edition(host)).toBe('One')
+        expect(window.getSelection()?.toString()).toBe('Outside the reader.')
+      })
 
       it('goes from the page at a swap when it was drawn up into the text from below it', async () => {
         const below = document.createElement('p')

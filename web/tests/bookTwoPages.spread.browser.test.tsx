@@ -1150,25 +1150,23 @@ describe('a tap on a word with the look-up mode on', () => {
 /**
  * Two editions of one paragraph of two sentences, on one page, so that a swap
  * scrolls nothing: with the look-up mode off, a scroll takes the bar away by
- * itself.
+ * itself. With more `paragraphs` than one, each says the same.
  */
-function twoSentences(): Book {
+function twoSentences(paragraphs = 1): Book {
   const edition = (label: string, language: string, said: string[]) => {
     const [first, second] = said
     const text = first + second
     return {
       label,
       language,
-      blocks: [
-        {
-          text,
-          heading: false,
-          sentences: [
-            [0, first.length],
-            [first.length, text.length],
-          ] as [number, number][],
-        },
-      ],
+      blocks: Array.from({ length: paragraphs }, () => ({
+        text,
+        heading: false,
+        sentences: [
+          [0, first.length],
+          [first.length, text.length],
+        ] as [number, number][],
+      })),
     }
   }
   return {
@@ -1181,11 +1179,18 @@ function twoSentences(): Book {
     alignments: [
       {
         to: 'en',
-        links: [[0, 1, 0, 1]],
-        sentences: [
-          [0, 1, 0, 1],
-          [1, 2, 1, 2],
-        ],
+        links: Array.from({ length: paragraphs }, (_, i) => [
+          i,
+          i + 1,
+          i,
+          i + 1,
+        ]),
+        sentences: Array.from({ length: 2 * paragraphs }, (_, i) => [
+          i,
+          i + 1,
+          i,
+          i + 1,
+        ]),
         pins: [],
       },
     ],
@@ -1201,15 +1206,8 @@ describe('a selection as the edition read changes', () => {
   const bar = () =>
     document.querySelector('[role="toolbar"][aria-label="Selection"]')
 
-  /** `twoSentences` read in Japanese, the bar up over a run across both sentences. */
-  async function selecting() {
-    const text = await opened(LANDSCAPE, twoSentences(), SPREAD, {})
-    const words = text.querySelector('[data-block="0"] [data-text]') as Element
-    const walker = document.createTreeWalker(words, NodeFilter.SHOW_TEXT)
-    const nodes: Text[] = []
-    while (walker.nextNode()) nodes.push(walker.currentNode as Text)
-    const last = nodes[nodes.length - 1]
-    window.getSelection()?.setBaseAndExtent(nodes[0], 3, last, 4)
+  /** A press on the text let go away from where it began, which reads the page's selection. */
+  async function released(text: HTMLElement) {
     for (const [type, at] of [
       ['pointerdown', 0],
       ['pointerup', 200],
@@ -1221,6 +1219,18 @@ describe('a selection as the edition read changes', () => {
       })
     }
     await settled()
+  }
+
+  /** `sent` read in Japanese, the bar up over a run across its first two sentences. */
+  async function selecting(sent = twoSentences(), layout: object = SPREAD) {
+    const text = await opened(LANDSCAPE, sent, layout, {})
+    const words = text.querySelector('[data-block="0"] [data-text]') as Element
+    const walker = document.createTreeWalker(words, NodeFilter.SHOW_TEXT)
+    const nodes: Text[] = []
+    while (walker.nextNode()) nodes.push(walker.currentNode as Text)
+    const last = nodes[nodes.length - 1]
+    window.getSelection()?.setBaseAndExtent(nodes[0], 3, last, 4)
+    await released(text)
     // The fixture tells: a run of more than one text node, its bar up.
     expect(nodes.length).toBeGreaterThan(1)
     expect(window.getSelection()?.toString()).toBe('猫である。名前はま')
@@ -1239,6 +1249,25 @@ describe('a selection as the edition read changes', () => {
       expect([text.scrollLeft, text.scrollTop], 'scrolled').toEqual([0, 0])
       expect(bar(), 'the bar').toBeNull()
       expect(window.getSelection()?.toString()).toBe('')
+    },
+  )
+
+  it.each([false, true])(
+    'goes from the page at a swap after a scroll has dropped its bar, the look-up mode on: %s',
+    async (on) => {
+      localStorage.setItem('taiyaku.prefs.lookup', JSON.stringify({ on }))
+      onTestFinished(() => localStorage.removeItem('taiyaku.prefs.lookup'))
+      const text = await selecting(twoSentences(60), { paged: false })
+      text.scrollBy(0, 40)
+      await settled()
+      expect(text.scrollTop, 'scrolled').toBeGreaterThan(1)
+      expect(bar(), 'the bar after the scroll').toBeNull()
+      expect(window.getSelection()?.toString()).toBe('猫である。名前はま')
+      await pressed(' ')
+      expect(text.textContent).toContain('I am a cat.')
+      expect(window.getSelection()?.toString()).toBe('')
+      await released(text)
+      expect(bar(), 'the bar after a press').toBeNull()
     },
   )
 
