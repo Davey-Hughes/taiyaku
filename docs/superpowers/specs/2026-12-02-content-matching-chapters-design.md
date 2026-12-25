@@ -658,10 +658,73 @@ What a placement does:
   beside the best copy rather than making an edition `<key>-N` of one chapter,
   which would cut the chapter edition's reading sequence. Both halves of
   `Reach::spare` are honoured in chapter entries and volume chapter editions
-  alike.
+  alike. *Revised for volumes (owner, 2026-12-20 and 2026-12-22, `O768`): in
+  a volume's chapter edition a copy that a library with the switch on reaches
+  is an edition of its own, `<key>-N`, keyed and kept across derives as a
+  volume's copy is (`copy_sets::file_apart`), and aligned with the volume by
+  its own pair where it anchors, or through its anchored copy where it follows
+  one (§4, `O910`); the shown copy stays in `<key>`, which stays whole for every
+  library reaching it. Where a volume's own file is under `<key>` too, the
+  chapters that stay are a `<key>-N` themselves, and the stored key holding the
+  most of their files, looked for first in the volume's own work, is theirs
+  before any copy set apart is keyed, or the copy would take it and a place on
+  another chapter would open the copy's pages. A copy that only a library's
+  reach keeps from being a spare stays shown beside the best copy there too, so
+  a library that does not reach the best copy still reads the chapter in its
+  place in `<key>`. In a chapter entry either kind stays shown beside the best copy
+  (`O912`).* *Where the switches of the libraries reaching a copy differ
+  (controller's call, 2026-12-22; `O912`): the copy is set apart only where
+  every library that would lose the chapter by it, as it reaches none of the
+  chapter's copies that stay in `<key>`, has the switch on. Otherwise it stays
+  in `<key>` for every library: one with the switch off reads the chapter in its
+  place, and one with it on that reaches the best copy as well reads both copies
+  there. Where no library would lose the chapter, one switch sets the copy apart
+  for every library reaching it.* *Each copy is compared with the best copy and
+  then with each copy already kept beside it, and is a spare of the first of
+  them that every library reaching it reaches (`copy_sets::chapter_copy_order`),
+  so in a set of three a library out of reach of the best copy does not read the
+  chapter twice for that alone. With the switch off again a copy set apart goes
+  back into `<key>` by the same rules, as a member or a spare; places and notes
+  made on `<key>-N` wait on that key until the switch is on again, unless
+  another file takes it first (`O971`).*
 - Two chapters with one number whose pages do not match are both shown
   (controller's call 3). Chapters with different numbers are never copies,
-  however well their pages match.
+  however well their pages match. *Departure (owner, 2026-12-20, `O768`):
+  two loose chapters placed in a volume by their pages are copies of each
+  other whatever their numbers, where the pair placement chose for each names
+  the same volume file and their runs cover exactly the same set of its
+  pages, at the in-volume bar with 8 slots or more
+  (`chapter_matches::same_pages`). They join the copy sets above: one shows
+  under the usual pick, the others are its spares, and a Split of one sets
+  apart every such chapter's pair into that volume. A volume prints each page
+  once, so two chapters on its identical stretch are one chapter uploaded
+  twice, as Titletree's Mossyharbour `Spy X Family` uploads v04's two extras
+  under 18 numbers; the owner's 2026-12-09 ruling that a chapter goes with the
+  volume printing its pages, whatever its number, supports it. Pages that
+  only overlap, or the same pages of two copies of the volume, link nothing.
+  Nor does a link by pages override what was measured or set by hand: none
+  joins two chapters, or two sets, between which a stored `same_number` pair
+  scores under the copy bar, so call 3 holds (one under `chapter_matches::FLOOR`,
+  C 0.3, is never stored, so it keeps nothing apart), none joins two sets holding
+  chapters on different pages of one volume file, as two copies of one number can
+  be, since the set shows one chapter and the other's pages would go unshown, and
+  none joins a set holding a chapter whose number the store holds as an
+  administrator's, given by hand
+  (`chapter_matches::page_links`). That number keeps a chapter shown only
+  while the store holds it so: it is lost when the chapter is first placed in
+  a volume, and when it becomes a spare, and the next derive can then fold the
+  chapter (`O952`). A Split links by pages only between
+  chapters derive put in that volume, each by the pair that places it there,
+  which is the one the panel names (`copies::placing_pairs`).
+  A link by pages joins two anchors, so each is aligned by its own pair and no
+  copy follower's route (§4, `O910`) runs over such a link; a follower takes no
+  runs beside a chapter linked to its anchor by pages, as beside the anchor
+  itself, since the two cover the same volume pages. Nor does a follower read one
+  to find its volume (§4, step 2): its copies by number alone decide.
+  Outside a volume no file vouches for the pages, so different numbers stay
+  apart there (`O935`), except where other copies of the two are linked by pages
+  in a volume: a copy set reaches past the volume, so in a chapter entry the two
+  are copies as well.*
 
 ### 6. The chapter entry
 
@@ -1126,7 +1189,13 @@ For the owner to check:
    of its own (`<key>-N`). For a chapter's copies, an edition of one chapter
    would cut the chapter edition's reading sequence, so 5e-2 leaves any such
    copy shown as a member beside the chosen copy in chapter entries and volume
-   chapter editions alike (owner, 2026-12-15; §5, `O912`).
+   chapter editions alike (owner, 2026-12-15; §5, `O912`). *Since 2026-12-20,
+   in a volume's chapter edition, a copy a library with the switch on reaches
+   is an edition of its own, as copies design §5 has it; one a library would
+   only lose as a spare stays shown beside the chosen copy there too (owner,
+   2026-12-22; §5, `O768`). One that a library with the switch on and another
+   with it off both reach stays there too where the second would lose the
+   chapter (controller's call, 2026-12-22; §5).*
 
 Checked, with no conflict: scanner spec §7
 (`2026-08-14-library-scanner-design.md:282-291`) was already reversed by the

@@ -26,7 +26,8 @@ pub const IN_VOLUME_BAR: f64 = 0.9;
 /// The C from which two chapters of one number, each of [`MIN_SLOTS`] or more,
 /// are copies of each other, a pair exactly at it included: the chapters test's
 /// frozen `copy`, held equal by the same test. Chapters of two numbers are
-/// never copies, whatever C.
+/// never copies by C; only a volume holding both on the same pages makes them
+/// so ([`same_pages`]).
 pub const COPY_BAR: f64 = 0.566_666_666_666_666_7;
 
 /// The C from which a chapter pair is stored; under it only the chapter's
@@ -540,6 +541,23 @@ pub fn readable(conn: &Connection) -> Result<Vec<ChapterPair>, String> {
     )
 }
 
+/// Every stored [`Kind::SameNumber`] pair marked split, by id, of any versions.
+///
+/// # Errors
+///
+/// As [`pairs`].
+pub(crate) fn split_copies(conn: &Connection) -> Result<Vec<ChapterPair>, String> {
+    read_pairs(
+        conn,
+        &format!(
+            "SELECT {PAIR_COLUMNS} FROM chapter_match p
+              WHERE p.state = 'split' AND p.kind = ?1
+              ORDER BY p.id"
+        ),
+        [Kind::SameNumber.as_str()],
+    )
+}
+
 /// Set each chapter pair of `ids` not already in `state` to it, answering how
 /// many changed. A Split records `by`, the timestamp, and `split_group` (the
 /// first of `ids`, which [`splits_for`] sets to the pair named); Undo clears
@@ -581,7 +599,8 @@ pub fn set_state(
 
 /// What a Split of chapter pair `id` sets apart: `id` first, then by id every
 /// unsplit readable anchoring [`Kind::Volume`] pair at `id`'s versions
-/// connecting any chapter in `id`'s copy set to any non-chapter member or
+/// connecting any chapter in `id`'s copy set, by number or by pages
+/// ([`same_pages`]), to any non-chapter member or
 /// spare of the volume work holding `other`. Returns `None` if `id` is absent
 /// or not [`Kind::Volume`].
 ///
@@ -615,13 +634,14 @@ pub fn splits_for(conn: &Connection, id: i64) -> Result<Option<Vec<i64>>, String
     if Kind::parse(&kind) != Some(Kind::Volume) {
         return Ok(None);
     }
-    let volume_files = volume_work_files(conn, &other).map_err(failed)?;
+    let works = volume_works_holding(conn, &other).map_err(failed)?;
+    let volume_files = volume_work_files(conn, &works).map_err(failed)?;
     if volume_files.is_empty() {
         return Ok(Some(vec![id]));
     }
     let pairs = readable(conn)?;
     let versions = (target_fp, target_sc);
-    let copy_set = copy_set_of(conn, &chapter, &pairs, versions)?;
+    let copy_set = copy_set_of(conn, &chapter, &pairs, versions, &works)?;
     let others = pairs
         .iter()
         .filter(|pair| {
@@ -636,50 +656,82 @@ pub fn splits_for(conn: &Connection, id: i64) -> Result<Option<Vec<i64>>, String
     Ok(Some(std::iter::once(id).chain(others).collect()))
 }
 
-fn volume_work_files(conn: &Connection, other: &str) -> rusqlite::Result<HashSet<String>> {
+/// The volume works holding the file `other`, as a member or a spare, that is
+/// no chapter there.
+fn volume_works_holding(conn: &Connection, other: &str) -> rusqlite::Result<Vec<i64>> {
     conn.prepare(
-        "WITH volume_works AS (
-           SELECT DISTINCT e.work_id
-             FROM edition e
-             JOIN work w ON w.id = e.work_id
-            WHERE w.volume IS NOT NULL AND w.chapter_entry = 0
-              AND (EXISTS (SELECT 1 FROM member m
-                            WHERE m.edition_id = e.id AND m.sha256 = ?1
-                              AND m.copy_chapter IS NOT 1)
-                   OR EXISTS (SELECT 1 FROM spare s
-                               WHERE s.edition_id = e.id AND s.sha256 = ?1
-                                 AND s.copy_chapter IS NOT 1))
-         )
-         SELECT m.sha256 FROM member m
-           JOIN edition e ON e.id = m.edition_id
-          WHERE e.work_id IN volume_works AND m.copy_chapter IS NOT 1 AND m.sha256 IS NOT NULL
-         UNION
-         SELECT s.sha256 FROM spare s
-           JOIN edition e ON e.id = s.edition_id
-          WHERE e.work_id IN volume_works AND s.copy_chapter IS NOT 1",
+        "SELECT DISTINCT e.work_id
+           FROM edition e
+           JOIN work w ON w.id = e.work_id
+          WHERE w.volume IS NOT NULL AND w.chapter_entry = 0
+            AND (EXISTS (SELECT 1 FROM member m
+                          WHERE m.edition_id = e.id AND m.sha256 = ?1
+                            AND m.copy_chapter IS NOT 1)
+                 OR EXISTS (SELECT 1 FROM spare s
+                             WHERE s.edition_id = e.id AND s.sha256 = ?1
+                               AND s.copy_chapter IS NOT 1))
+          ORDER BY e.work_id",
     )?
     .query_map([other], |r| r.get(0))?
     .collect()
 }
 
+/// Every file of the volume works `works` that is no chapter.
+fn volume_work_files(conn: &Connection, works: &[i64]) -> rusqlite::Result<HashSet<String>> {
+    let mut files = conn.prepare(
+        "SELECT m.sha256 FROM member m
+           JOIN edition e ON e.id = m.edition_id
+          WHERE e.work_id = ?1 AND m.copy_chapter IS NOT 1 AND m.sha256 IS NOT NULL
+         UNION
+         SELECT s.sha256 FROM spare s
+           JOIN edition e ON e.id = s.edition_id
+          WHERE e.work_id = ?1 AND s.copy_chapter IS NOT 1",
+    )?;
+    let mut held = HashSet::new();
+    for work in works {
+        for digest in files.query_map([work], |r| r.get(0))? {
+            held.insert(digest?);
+        }
+    }
+    Ok(held)
+}
+
+/// The chapters linked to `chapter` as copies, `chapter` among them, by readable
+/// pairs of `versions` as derive's copy sets link them: a `same_number` link
+/// between two chapters whose places are equal, or a link by pages
+/// ([`page_links`]) between the pairs that place two chapters in one of the
+/// volume works `works` ([`crate::copies::placing_pairs`]), either only between
+/// chapters one library with matching on reaches.
 fn copy_set_of(
     conn: &Connection,
     chapter: &str,
     pairs: &[ChapterPair],
     versions: (u32, u32),
+    works: &[i64],
 ) -> Result<HashSet<String>, String> {
-    let same_links: Vec<&NewChapterPair> = pairs
+    let at_versions =
+        |pair: &ChapterPair| (pair.fingerprint_version, pair.scorer_version) == versions;
+    let of_versions: Vec<&ChapterPair> = pairs.iter().filter(|pair| at_versions(pair)).collect();
+    let same_links: Vec<&NewChapterPair> = of_versions
         .iter()
-        .filter(|pair| {
-            (pair.fingerprint_version, pair.scorer_version) == versions && links_copies(&pair.new)
-        })
+        .map(|pair| &pair.new)
+        .filter(|pair| links_copies(pair))
+        .collect();
+    let mut placing = Vec::new();
+    for &work in works {
+        placing.extend(crate::copies::placing_pairs(conn, work)?);
+    }
+    let chosen: Vec<&NewChapterPair> = placing
+        .iter()
+        .filter(|pair| at_versions(pair))
         .map(|pair| &pair.new)
         .collect();
-    if same_links.is_empty() {
+    if same_links.is_empty() && chosen.len() < 2 {
         return Ok(HashSet::from([chapter.to_owned()]));
     }
     let reach = matches::reach(conn)?;
     let declared = crate::chapter_entry::declared_chapters(conn)?;
+    let by_hand = crate::chapter_entry::numbered_by_hand(conn)?;
     let mut places: HashMap<&str, Vec<crate::chapter_entry::Place>> = HashMap::new();
     let mut libraries: HashMap<&str, BTreeSet<i64>> = HashMap::new();
     places.insert(chapter, chapter_places(conn, chapter, &declared)?);
@@ -692,17 +744,35 @@ fn copy_set_of(
             }
         }
     }
-    let mut links: HashMap<&str, Vec<&str>> = HashMap::new();
-    for pair in same_links {
-        let a = pair.chapter.as_str();
-        let b = pair.other.as_str();
-        let same_place = places[a]
-            .iter()
-            .any(|pa| *pa != crate::chapter_entry::Place::Numberless && places[b].contains(pa));
-        if same_place && !libraries[a].is_disjoint(&libraries[b]) {
-            links.entry(a).or_default().push(b);
-            links.entry(b).or_default().push(a);
+    for pair in &chosen {
+        let digest = pair.chapter.as_str();
+        if !libraries.contains_key(digest) {
+            libraries.insert(digest, chapter_libraries(conn, digest, &reach)?);
         }
+    }
+    let by_number: Vec<(&str, &str)> = same_links
+        .iter()
+        .map(|pair| (pair.chapter.as_str(), pair.other.as_str()))
+        .filter(|&(a, b)| {
+            places[a]
+                .iter()
+                .any(|pa| *pa != crate::chapter_entry::Place::Numberless && places[b].contains(pa))
+                && !libraries[a].is_disjoint(&libraries[b])
+        })
+        .collect();
+    let refuting: Vec<(&str, &str)> = of_versions
+        .iter()
+        .map(|pair| &pair.new)
+        .filter(|pair| refutes_copies(pair))
+        .map(|pair| (pair.chapter.as_str(), pair.other.as_str()))
+        .collect();
+    let by_pages = page_links(&chosen, &by_number, &refuting, &by_hand, |a, b| {
+        !libraries[a].is_disjoint(&libraries[b])
+    });
+    let mut links: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (a, b) in by_number.into_iter().chain(by_pages) {
+        links.entry(a).or_default().push(b);
+        links.entry(b).or_default().push(a);
     }
     let mut set = HashSet::new();
     let mut pending = vec![chapter];
@@ -1003,6 +1073,139 @@ pub fn links_copies(pair: &NewChapterPair) -> bool {
         && pair.c >= COPY_BAR
         && pair.chapter_slots >= MIN_SLOTS
         && pair.other_slots >= MIN_SLOTS
+}
+
+/// Whether `a` and `b` make their chapters copies whatever their numbers:
+/// both anchor ([`anchors`]) in one volume file and their runs cover exactly
+/// the same set of its pages, one or more. A volume prints each page once, so
+/// two chapters on its identical stretch are one uploaded twice (O768); pages
+/// that only overlap, or the same pages of two files, prove nothing. The one
+/// definition of a link by pages; which pair anchors a chapter, and which
+/// libraries reach the two, are the caller's to check.
+#[must_use]
+pub fn same_pages(a: &NewChapterPair, b: &NewChapterPair) -> bool {
+    a.chapter != b.chapter && a.other == b.other && anchors(a) && anchors(b) && {
+        let pages = covered(a);
+        !pages.is_empty() && pages == covered(b)
+    }
+}
+
+/// The pages of `pair`'s other file that its runs cover.
+fn covered(pair: &NewChapterPair) -> BTreeSet<u32> {
+    pair.runs
+        .iter()
+        .flat_map(|(_, other)| other.start..=other.end)
+        .collect()
+}
+
+/// Whether `pair` says its two chapters are not copies: a [`Kind::SameNumber`]
+/// pair scored under [`COPY_BAR`], which no rule by pages overrides
+/// (controller's call 3).
+#[must_use]
+pub fn refutes_copies(pair: &NewChapterPair) -> bool {
+    pair.kind == Kind::SameNumber && pair.c < COPY_BAR
+}
+
+/// The links by pages among `chosen`, the pair that places each chapter, that
+/// fold nothing a measurement or a person gainsays (§5): [`same_pages`], the
+/// caller's `may_link`, and between the two sets a link would join no
+/// `refuting` pair ([`refutes_copies`]), no two stretches of one volume file,
+/// and in neither a chapter numbered by hand (`by_hand`), sets taken as
+/// `linked` and the links before it make them, in digest order. Derive's copy
+/// sets and a Split both read it.
+pub(crate) fn page_links<'p>(
+    chosen: &[&'p NewChapterPair],
+    linked: &[(&'p str, &'p str)],
+    refuting: &[(&'p str, &'p str)],
+    by_hand: &'p HashSet<String>,
+    may_link: impl Fn(&str, &str) -> bool,
+) -> Vec<(&'p str, &'p str)> {
+    let mut on_file: BTreeMap<&str, Vec<&'p NewChapterPair>> = BTreeMap::new();
+    for &pair in chosen {
+        on_file.entry(pair.other.as_str()).or_default().push(pair);
+    }
+    let mut candidates: Vec<(&'p str, &'p str)> = Vec::new();
+    for anchored in on_file.values() {
+        for (at, a) in anchored.iter().enumerate() {
+            for b in &anchored[at + 1..] {
+                let (x, y) = (a.chapter.as_str(), b.chapter.as_str());
+                if same_pages(a, b) && may_link(x, y) {
+                    candidates.push(if x < y { (x, y) } else { (y, x) });
+                }
+            }
+        }
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+    let mut parent: HashMap<&'p str, &'p str> = HashMap::new();
+    for &(a, b) in linked {
+        let (ra, rb) = (root_of(&mut parent, a), root_of(&mut parent, b));
+        parent.insert(ra, rb);
+    }
+    // No link by pages joins such a set, so its root stands throughout.
+    let numbered: HashSet<&str> = by_hand
+        .iter()
+        .map(|chapter| root_of(&mut parent, chapter))
+        .collect();
+    // The pages each set's chapters cover of their volume files, by its root.
+    // Two copies `linked` by number can cover different ones, so a link at each
+    // would put two stretches in one set, which shows the pages of one alone.
+    let mut stretches: HashMap<&str, HashSet<(&str, BTreeSet<u32>)>> = HashMap::new();
+    for &pair in chosen {
+        let pages = covered(pair);
+        if !pages.is_empty() {
+            stretches
+                .entry(root_of(&mut parent, &pair.chapter))
+                .or_default()
+                .insert((pair.other.as_str(), pages));
+        }
+    }
+    let on_two = |one: Option<&HashSet<(&str, BTreeSet<u32>)>>,
+                  two: Option<&HashSet<(&str, BTreeSet<u32>)>>| {
+        one.into_iter().flatten().any(|(file, pages)| {
+            two.into_iter()
+                .flatten()
+                .any(|(other, on)| other == file && on != pages)
+        })
+    };
+    let mut links = Vec::new();
+    for (a, b) in candidates {
+        let (ra, rb) = (root_of(&mut parent, a), root_of(&mut parent, b));
+        if ra != rb {
+            let gainsaid = numbered.contains(ra)
+                || numbered.contains(rb)
+                || on_two(stretches.get(ra), stretches.get(rb))
+                || refuting.iter().any(|&(u, v)| {
+                    let (ru, rv) = (root_of(&mut parent, u), root_of(&mut parent, v));
+                    (ru == ra && rv == rb) || (ru == rb && rv == ra)
+                });
+            if gainsaid {
+                continue;
+            }
+            parent.insert(ra, rb);
+            let joined = stretches.remove(ra).unwrap_or_default();
+            stretches.entry(rb).or_default().extend(joined);
+        }
+        links.push((a, b));
+    }
+    links
+}
+
+/// The set `at` stands in, as a union of links names it: the digest its
+/// parents end at.
+fn root_of<'p>(parent: &mut HashMap<&'p str, &'p str>, at: &'p str) -> &'p str {
+    let mut top = at;
+    while let Some(&up) = parent.get(top)
+        && up != top
+    {
+        top = up;
+    }
+    let mut step = at;
+    while step != top {
+        let up = parent.insert(step, top).unwrap_or(top);
+        step = up;
+    }
+    top
 }
 
 /// The pairs `sql`, a statement selecting [`PAIR_COLUMNS`], reads under

@@ -97,13 +97,30 @@ untouched), else taller pages (within 3% tying), then more pages, then name
 order; while a copy in the set sits under a paused directory and has not been
 measured yet, the edition keeps showing whichever single copy it already shows. The other copies are kept as spares beside the
 shown chapter, and a volume's own file always stays shown where chapters
-share its key. Unlike a volume's spare, a chapter copy that a library
-reaching it would lose as a spare, or that a library with "Show each copy as
-an edition of its own" on reaches, stays shown beside the chosen copy in that
-edition rather than becoming an edition of its own (`raw-2`, …). Where every
-anchored copy of a chapter's copy set lands in one volume, an unanchored copy
-follows them into that volume under its own edition key where a library with
-matching on reaches both it and that volume file, unless a rule or an
+share its key. Chapters of different numbers are copies of each other in the
+same way where a volume prints both on exactly the same pages: both placed in
+that volume by their pages, on the same set of pages of the same volume file,
+as when a source uploads one of a volume's extras several times under
+different numbers. They are not where an administrator numbered one by hand,
+where a copy pair stored for the two, or for copies of theirs, scores under the
+copy bar (none is stored under 0.3), or where that would make copies of two
+chapters that one volume file holds on different pages. A number given by hand
+is lost when the chapter is first placed in a volume, and when it becomes a
+spare; the chapter can then be folded like any other. Outside a volume, such
+uploads still show as extras of their own, unless a volume prints other copies
+of the two on the same pages: those here are then copies of each other too. A
+chapter copy that a library reaching it would lose as a spare, as that library
+does not reach the chosen copy, stays shown beside the chosen copy, so that library still reads the chapter in its place. In a volume's
+chapter edition, one that a library with "Show each copy as an edition of its
+own" on reaches is an edition of its own (`titletree-2`, …), as a volume's copy
+is, for every library that reaches it. Where that would take the chapter out of
+its place for a library with the switch off, the copy stays in the chapter
+edition instead, and the library with the switch on reads it there, beside the
+chosen copy if it reaches both. In a series' chapter entry a copy stays shown
+beside the chosen copy with the switch on too. Where every anchored copy of one
+chapter number whose pages match lands in one volume, an unanchored copy follows
+them into that volume under its own edition key where a library with matching on
+reaches both it and that volume file, unless a rule or an
 administrator's series holds it back. When chapters from a directory are
 placed into one series' volumes more often than any other, that directory's
 other unheld loose chapters follow into that series' chapter entry for the
@@ -119,7 +136,10 @@ administrator's series holds an entry back, while each directory keeps its own
 reaching library set. A reader's place on a
 chapter copy set aside opens the shown copy's page (clamped to that chapter's
 last page when the shown copy is shorter), and a chapter filed as a spare of
-its volume's shown copy opens the volume page its pair found.
+its volume's shown copy opens the volume page its pair found. A place saved on a
+chapter copy before "Show each copy as an edition of its own" made it an edition
+can open a page of another chapter instead, most often the first of the edition
+it left.
 
 ## How a scan finds a series
 
@@ -270,18 +290,28 @@ series that has that volume too, the older is dropped. A place or a note that na
 no page, or a page of a file replaced since, is kept under the old key too, and
 shows again if that key comes back, unless the reader has a newer place by then.
 
-Changing a key back does not bring everything back where another directory of the
-same book has that key too. Places, finished marks and notes that moved to the key
-stay on it, now beside the other directory's files, and the book can keep opening
-at those files, under their title. Give the key again, or change the other
-directory's, and the places and notes are on their own pages once more.
+Changing a key back does not bring everything back where other files of the same
+book have that key too, by their directory's key or by a rule. Places, finished
+marks and notes that moved to the key stay on it, now beside those files, and the
+book can keep opening at them, under their title. Give the key again, or change the
+other files', and the places and notes are on their own pages once more.
 
 An edition that keeps some of its files stays, and places and notes on the files
-that left stay with it. Where the new key already shows another copy of the volume
-and goes on showing it, the moved file becomes a spare: the old edition goes, and
-places and notes on it are kept under the old key in the same way. In a chapter
-entry, one chapter that becomes a spare is enough: the whole edition goes, and
-places and notes on its other chapters are kept under the old key.
+that left stay with it. Where the new key shows another copy of the volume, and the
+book had that key before the change or another directory's files are under it too,
+the moved file becomes a spare: the old edition goes, and places and notes on it are
+kept under the old key in the same way. It is the same whether a directory or a rule
+gives the key, also for two copies in one directory. So are those on every chapter
+of a chapter edition once one of its chapters becomes a spare of a copy there that
+its own pages were matched with.
+
+They follow instead where the change brings the key to the book, for one directory's
+files alone, as when a scan that moves a directory's volume to it also finds a better
+copy in that directory, and where a chapter becomes a spare only because a volume
+prints it on the same pages as the chapter shown. Each place and note on the file
+that became a spare then opens the same page number of the copy shown, where the
+note is marked as no longer on its page, and those on the edition's other files
+follow their pages.
 
 Where all its files take one key that no other edition of the book has, a reader
 with no place in the book opens the same files as before, and its book pins hold.
@@ -295,14 +325,21 @@ to several keys, or are shown under one that holds another file too. Clear it an
 scan again, and the edition goes. It also stays on
 a work that has a `taiyaku.json`, or where one of its files could not be placed
 or, for a volume, went to another work. The scan
-report counts such editions as Editions kept. A chapter entry's edition goes
-once all its chapters are shown elsewhere, though one whose entry is counted
-under Works unfolded can stay, and is not counted as kept. Where an entry's
-chapters all leave it for several other works in one scan, its edition goes even
-so, with what was set by hand on it, also on a work that has a `taiyaku.json`.
-Places and notes follow their pages, unless the chapters changed key too and the
-edition held something set by hand or its work has a `taiyaku.json`: they then
-wait under the old key.
+report counts such editions as Editions kept. Unless one of its files could not
+be placed, such an edition goes all the same once another becomes a spare, with
+what was set by hand on it. Where a later scan does that by finding a better copy
+of its volume under the new key, or of one of its chapters matched to it by its
+pages, every place and note on the edition is kept under the old key and opens
+nothing. Taking the better copy away does not bring them back; giving the old key
+back does. They follow their pages where the chapter became a spare only because a
+volume prints it on the same pages as the one shown. Those on a volume whose file
+went to another work wait too. A chapter entry's edition goes once all its
+chapters are shown elsewhere, though one whose entry is counted under Works
+unfolded can stay, and is not counted as kept. Where an entry's chapters all leave
+it for several other works in one scan, its edition goes even so, with what was set
+by hand on it, also on a work that has a `taiyaku.json`. Places and notes follow
+their pages, unless the chapters changed key too and the edition held something set
+by hand or its work has a `taiyaku.json`: they then wait under the old key.
 
 ## Matching editions by page content
 
@@ -386,7 +423,10 @@ chapter into a volume by hand.** On `/works/<slug>`:
   copy set and that volume's files, derives at once, and returns the chapter and
   its unheld copy followers to their chapter entry (unless their names put them
   elsewhere). Both the volume and the chapter entry show "kept apart from …" with
-  **Undo**.
+  **Undo**. A chapter with copies by its pages takes them all with it: each
+  upload of those pages goes back to the series page as an extra of its own.
+  Where chapters were folded that are not one chapter, **Split…** the set, then
+  **Put in a volume…** the one that belongs there.
 - **Put in a volume…** on a chapter line opens a type-to-filter combobox
   (`Search volumes…`, matching series, volume tag, number, and title with
   keyboard navigation) that places that chapter by its content digest into any

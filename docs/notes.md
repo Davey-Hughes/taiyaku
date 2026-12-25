@@ -43594,6 +43594,13 @@ release `taiyaku` binary, full `fingerprint_pass` + `match_pass` with no
     (`0.1..0.8`, `2.1`, `3.1`, `4.1`, `5.5`, `6.1`, `6.2`, `9.1`, `85.1`,
     `92.3..92.5`) to `after v5.0`; trailing `211.1` and `231.1` stayed in the
     chapter entry.
+    *Corrected 2026-12-20: Dandadan's order is no duplicate-content cascade.
+    `Chapter 0.cbz` (33 pages, v05's pages 169–201) is one genuine placement
+    with no repeat in its directory, and Spy × Family's order around v4 and v1
+    stays once O768 folds the repeats, as the spares stay in the sibling pool.
+    Both are the nearest-sibling rule reading a source's numbers that do not
+    follow print (O936; "O768: chapters of two numbers on one volume's pages
+    (2026-12-20)").*
   - `RuriDragon` (`6` works, `7` primaries): `15.5` after `v2.0`; `22.1`,
     `24.1`, `24.5` after `v3.0`; `37.1` (`2` shown members in `1` `titletree`
     edition, `0` spares, `0` `same_number` pairs: `MangaPlus` + `VIZ Media`
@@ -46274,9 +46281,11 @@ with and without the change on this store.
   file is a spare, and its edition goes by the spare rule, which is older than
   this one and asks about no pin: the first key in order is the hub, and stays
   it, and the work's pins then count another file's blocks. Readers' rows on an
-  edition that goes so stay under its key, not counted as waiting for a volume,
-  and show again if it comes back. That was so before O709 closed too; with the
-  hub's file shown, the old edition then stood.
+  edition that goes so wait under its key and show again if it comes back; the
+  derive that retires it counts them, a volume's too, since the PR that closes O768
+  ("O768: chapters of two numbers on one volume's pages (2026-12-20)", "Places on
+  an edition a new spare retires"). With the hub's file shown, the old edition
+  stood before O709 closed.
 
   Where the library shows each copy as an edition of its own, both files stand,
   one numbered (`ko-2`), and the hub goes with its file, pinned or not. Once the
@@ -46285,7 +46294,8 @@ with and without the change on this store.
 
   In a chapter entry one chapter that becomes a spare is enough for the spare
   rule: the entry's whole edition goes, and places and notes on its other chapters
-  wait under the old key, counted as waiting.
+  wait under the old key too, counted as waiting. Since the same PR they follow
+  their pages where only a volume's pages make that chapter a spare.
 - **That key taken back while the other directory keeps it (O968).** The shared
   key's edition is written again, now with the other file, so it is not retired,
   and the places, finished marks and notes that followed stay on it: a place shows
@@ -47006,3 +47016,721 @@ cover gliding.
   `resolver.browser.test.tsx` compares its answers with the compiled binding's.
 - **Not measured:** a real input method, beyond Chromium's DevTools composition;
   Safari itself; and the time a swap takes in the reader on a phone.
+
+## O768: chapters of two numbers on one volume's pages (2026-12-20)
+
+Titletree's Mossyharbour `Spy X Family` uploads v04's two extras under 18
+chapter numbers (extra A, v04's pages 162–169, as 1.4, 1.6, 1.8, 2.9, 3.4, 3.8,
+4.2, 4.6 and 17.1; extra B, 172–180, as 2.3, 2.5, 2.7, 3.1, 3.5, 3.9, 4.3, 4.7
+and 5.1) and one stretch of v01 as 4.4, 4.8 and 5.2. Since 5e-1 each is placed
+in its volume by its pages, so v04's `titletree` edition read A A A B B B A B A
+B A B A B A B B A, 153 pages of which 17 are new, and decision 6 refused 16 of
+v04's anchors and 2 of v01's. A survey of `manga-test` (each directory's chapter
+files of one page count through `taiyaku duplicates`, then each chapter
+edition's placed members by the volume pages their pairs cover) found these the
+only in-volume repeats under two or more numbers (repeats under one number,
+RuriDragon's among them, are copies already); every other true repeat set of 8 pages or
+more is outside any volume (Spy × Family's 142- and 110-page sets, Dandadan's
+0.3/0.5/0.7 and 0.4/0.6/0.8), which is O935.
+
+**The rule (owner, 2026-12-20).** Two loose chapters placed in a
+volume by their pages are copies of each other whatever their numbers where the
+pair placement chose for each names the same volume file and their runs cover
+exactly the same set of its pages (`chapter_matches::same_pages`: both pairs
+anchor, one file, equal page sets, one page or more). They join the chapter
+copy sets (`derive::placement`'s `chapter_copy_sets`), so one shows under the
+usual pick and the others are its spares; a Split of one sets apart every such
+chapter's pair into that volume (`chapter_matches::splits_for`). With "Show each
+copy as an edition of its own" on, each copy of a chapter placed in a volume
+is an edition of its own, `<key>-N`, keyed and kept as a volume's copy is
+(`copy_sets::file_apart`, shared with `pick_edition`); in a chapter entry it
+stays shown beside the chosen copy (O912, narrowed). Recorded as departures in
+the PR 5 design's §5.
+
+**A copy a library would lose (owner, 2026-12-22).** A copy that only a
+library's reach keeps from being a spare, since a library reaching it does not
+reach the copy shown, stays shown beside that copy in a volume's chapter edition as in
+an entry. An edition of one chapter would leave that library's chapter
+edition without the chapter, so only the switch makes one
+(`copy_sets::Filed::Apart`).
+`a_library_that_does_not_reach_the_shown_copy_reads_its_chapters_in_order`
+reads an edition of three chapters as each of two libraries does, and opens a
+place and a note on the copy as the copy shown changes. It and
+`a_copy_a_library_would_lose_stays_shown_beside_it` pass on `main`'s sources too.
+
+**Libraries whose switches differ (controller's call, 2026-12-22).** Libraries
+share a volume's editions, so a copy cannot be set apart for one and kept in
+place for another. It is set apart only where every library that would lose the
+chapter by it, as it reaches none of the chapter's copies that stay in `<key>`,
+has the switch on (`copy_sets::Reach::can_leave`). For a c005 whose best copy
+library A alone reaches, and whose other copy A and B reach:
+
+| switch on in | A reads in `fan` | B reads in `fan` | `fan-2`, in both |
+|---|---|---|---|
+| neither | c004, best c005, other c005, c006 | c004, other c005, c006 | none |
+| A | the same | the same | none |
+| B, or both | c004, best c005, c006 | c004, c006 | other c005 |
+
+A library with the switch off never loses a chapter from its place, and in the
+second row A still reads both copies in one edition although its switch is on.
+Where both libraries reach both copies nobody would lose the chapter, so either
+switch sets the other copy apart for both
+(`a_volumes_chapter_copy_is_set_apart_only_where_each_library_losing_it_shows_each_copy`).
+With the switch off again the copy goes back into `fan`, a member or a spare as
+before, and a place and a note made on `fan-2` wait on that key
+(`a_volumes_chapter_copy_goes_back_into_its_edition_with_the_switch_off_again`).
+
+**Sets of three (2026-12-22).** Compared with the best copy alone, every copy a
+library out of its reach does reach stayed shown. A link by pages can put a
+chapter of another number first, so a review's probe read `c001.6` twice, with
+every switch off, in a library where `main` shows it once; within one number
+`main` shows it twice too. Each copy is now compared with each copy already
+shown and is a spare of the first that every library reaching it reaches,
+starting on that copy's page
+(`a_copy_is_a_spare_of_the_first_shown_copy_its_libraries_reach`). Where no one
+shown copy is reached by them all (library A alone reaches the first, B alone
+the second, both the third) the copy stays shown and each reads two, as on
+`main`, unless a library reaching it has the switch on
+(`a_copy_no_shown_copy_stands_for_is_set_apart_only_by_a_library_reaching_it`).
+A place on such a spare, the panel's list, a Split and Undo read it as that
+copy's (`a_spare_of_a_later_shown_copy_is_read_as_that_copys`). The panel puts a spare
+under a shown copy of its own number before the one whose page it opens on, so
+where a copy is the spare of a chapter of another number and a copy of its own
+number is shown too, the panel names that one and a place opens the other's page.
+
+**Tests and hand-mutations.** Five new tests. Three existing fixtures gave unrelated
+chapters identical runs into one file, which now reads as a copy by pages, and
+were moved onto other pages: `chapters_sharing_the_same_from_run_break_ties_by_chapter_ordinal`
+(the ordinal tie-break it tests now needs first runs alike and page sets
+unequal) and two `splits_for` tests. Each new test failed on the unfixed code
+for the reason it names, the reader test under the mutation that drops links
+by pages from derive, which puts that code back. Sixteen hand-mutations, each killed: equality read as
+overlap, the same-file check dropped (by the predicate's unit test; dropped in
+both callers' buckets too, by the derive and Split tests), the anchor checks
+dropped, no links by pages in derive, copies set apart in entries too (by
+`a_library_showing_each_copy_keeps_chapter_copies_apart`), none set apart in a volume,
+stored keys ignored, copy editions keyed in reverse pick order, a run's last
+page left out, Split ignoring links by pages or their library check, the
+shown-beside test flipped, the overlap tie broken against chapter order, pairs
+with no runs linking, and a chapter linking with itself. Four more on what sets
+a copy apart, killed too: the switch test dropped, inverted, read from any
+library whether or not it reaches the copy, and left out of `Reach::spare`. Six
+more on the two changes of 2026-12-22: a copy compared with the best copy only,
+filed under the best copy whichever stands for it, or under the last that does,
+`can_leave` dropped, asked of some library that would lose the chapter rather
+than every one, and read against the best copy alone.
+
+**Real-material check.** Prediction written before the code. The investigation
+lane's small store (Spy × Family's Volumes, Chapters and Titletree
+Mossyharbour directories and Dandadan's Volumes and Mossyharbour; one library
+`Manga`, matching on, its pairs already stored by a `taiyaku serve` run), its
+archives hard-linked again from `manga-test` (362), each run on its own copy of
+the store: `taiyaku library derive` with a release build of main (`3f3d50a81`;
+from there to `4528f7a26` only `saves.rs` changes among the crates) and of the branch,
+switch off and on, and each build served to read the derive report the
+switch's PATCH answers.
+
+| | main, off | main, on | branch, off | branch, on |
+|---|---:|---:|---:|---:|
+| editions | 114 | 114 | 114 | 132 |
+| members | 362 | 362 | 344 | 362 |
+| spares | 0 | 0 | 18 | 0 |
+| copy editions | 0 | 0 | 0 | 18 |
+| `unwritten_alignments` | 18 | 18 | 0 | 0 |
+
+- **Switch off.** v04's `titletree` holds Ch. 1.4 (8 pages) then Ch. 2.3 (9), 17
+  pages, the other 16 its spares (by name, `copy_chapter` 1, `pages_before` 0 under
+  1.4 and 8 under 2.3); every v04 copy's page height is 1145 and every v01
+  copy's 1099, so name order shows the lowest number, as predicted. v01's holds 4.4 then 5.3, 50 pages, with 4.8
+  and 5.2 its spares. Its alignments are main's to the figure (v04 17 of 192
+  slots paired, v01 48 of 216): main already paired 1.4's and 2.3's pages and
+  refused the rest. Every other work, edition, member, alignment and
+  between-volume place is identical to main's, so the Spy × Family and
+  Dandadan orders between volumes stay as they were (O936). The curation view
+  lists "Ch. 1.4" and "Ch. 2.3", each with 8 spares placed by their pages at C
+  1.00 and pickable.
+- **Switch on.** Main's derive is the same as with it off. The branch's v04
+  holds `volumes`, `titletree` (1.4 and 2.3) and `titletree-2` to `titletree-17`,
+  each one upload and a copy of `titletree` (B's eight took 2–9 and A's 10–17, the
+  set with the smaller digest first); v01 holds `titletree-2` (4.8) and `-3` (5.2).
+  Each copy edition has its own alignment with `volumes`: 9 or 8 of its pages paired
+  in v04, 23 of 25 in v01, as 4.4's pair leaves two unpaired. A second derive
+  left every edition, member, spare, alignment and work as it was, and switching off
+  through the server gave the switch-off figures again. That report also counts
+  18 `retired_editions`, the copy editions it took away, and 18
+  `discarded_rows`, which the owner would see on a scan line; each retired copy
+  edition carries the Titletree source's `language = 'en'`, which
+  `fold::DISCARDED` counts on a retired edition (not traced further).
+- **Split and Undo.** On another copy, Split on Ch. 1.4's card set apart 9 pairs
+  (1.4 and its 8 copies by pages), v04's `titletree` kept 2.3, and the 9 went
+  between volumes as extras (69 to 78); Undo put 1.4 back with its 16 spares
+  across both sets.
+- **Isolation.** `manga-test`'s 66,084 manifest entries kept type, size, mtime and
+  inode; `find -newer` a stamp taken before the copy printed nothing; its
+  `library.db` kept its size and mtime. The copy is deleted. Link counts rose by one on
+  every archive afterwards from other lanes' copies made meanwhile, not this one.
+- **Not checked here.** The store holds one library, which reaches every copy, so
+  none is kept beside the shown one for a library's sake; that rule rests on the
+  tests. The whole library was not derived.
+
+**Found on the way: O946.** A one-chapter copy edition reads its start as
+none (`state::copies_aside` counts its own edition's members before it), so a
+place written on `<key>` while that copy was shown there opens `<key>`'s first
+chapter's matching page when the copy is of a later chapter. A scratch test (not
+committed) measured it: `c002.5`, set aside into `fan-2`, opened `c001.4`'s second
+page, not `c002.3`'s. A spare opens the right page and a copy kept beside the
+shown one stays a member of `<key>`, so it takes a library with the switch on
+reaching the copy, and none with it off that would lose the chapter by it. A
+library that already has the switch on when this merges held those copies as
+members of `<key>` on main, so its saved places on a later chapter's copy go
+wrong on its first derive.
+
+It recurs for as long as a switch is on, and it reaches past the library that
+turned it on. Probes on the fixture of c004, c005 in two copies and c006 (not
+committed) read three more cases, and a review a fourth:
+
+- **A library whose own switch is off.** With both libraries reaching both
+  copies, A's switch sets the second copy apart for B too. A place made on that
+  copy's second page while it was the one shown then opens c004's second page,
+  whichever library its reader has.
+- **A chapter that enters the volume while a switch is on.** A place and a note
+  made on the copy in the series' chapter entry follow it into v01's `fan` and
+  open c004's second page there, so this happens with each chapter placed.
+- **A hand-made alignment**, by the same trigger. One between `raw` and `fan`
+  pairs v01's pages 8 to 10 with `fan`'s 9 to 11, c006's while the copy is in
+  `fan`. Without it `fan` has 9 pages, 0 to 8, and c006 is its 6 to 8, but
+  `import::put_solver_alignment` leaves a person's alignment as it stands, so
+  the run points past the edition's end. The report counts nothing dropped. A
+  solver's alignment is solved afresh and is right.
+- **A hand-made alignment with every switch off.** `fan` in v01 holds c001.4,
+  c001.6 and c002.3, three pages each, and a person aligned `raw` 8 to 10 with
+  `fan` 6 to 8, c002.3's. As c001.6 becomes a spare of c001.4 by its pages,
+  `fan` keeps pages 0 to 5 and the run points past its end, counted nowhere. On
+  main c001.6 stays a member and the alignment stays right. So each hand-made
+  alignment with a run after such a chapter goes wrong on the first derive after
+  this merges, and stays so until a person corrects it.
+
+No row is rewritten by the switch, so with it off again the place is right
+again, and the alignment too where the switch was the cause. A stored offset is
+one fix for the place;
+`taiyaku_core::compose` and `counterpart` already chain two stored
+alignments, so a read-time route from the copy edition through the volume to
+`<key>` may need no column where both alignments exist (read, not built).
+
+**The fix wave (2026-12-20).** The reviews asked for these changes, each test
+red before the fix. A link by pages folds nothing a measurement or a person
+gainsays: no link joins a set holding a chapter whose number the store holds as
+given by hand (a mark it can lose, O952), and none joins two sets between which
+a `same_number` pair scores under `COPY_BAR`
+(`chapter_matches::page_links`, read by derive and by a Split alike), so
+controller's call 3 holds (`a_copy_pair_under_the_bar_keeps_two_chapters_on_one_volumes_pages_apart`,
+`a_number_given_by_hand_keeps_a_chapter_off_another_chapters_pages`,
+`a_number_given_by_hand_keeps_its_copies_off_another_chapters_pages`, and the
+`c-weak` and `c-hand` cases of the two `splits_for` tests back on `c-a`'s
+pages). A Split links by pages only between chapters derive put in the volume,
+each by the pair the curation panel names for it (`copies::placing_pairs`), so
+a better pair derive passed over hides no copy
+(`a_split_takes_each_copy_derive_folded_whatever_better_pair_it_holds`), and
+never through a chapter placed there by hand
+(`splits_for_links_by_pages_only_through_the_pair_that_places_each`). And
+`same_pages` asks for a covered page, not for a run. The sixteen
+hand-mutations above, re-pointed where the code moved, and twelve more are each
+killed: a copy pair under the bar gainsaying nothing, or only directly rather
+than across the two sets, a hand number gainsaying nothing, or only for its own
+chapter, a Split linking a chapter placed by hand, leaving out one whose hand
+placement names another volume, linking through any pair into the volume,
+leaving out a chapter with a better pair elsewhere, or breaking a tie toward a
+spare, derive reading no hand numbers or no copy pair under the bar, and a pair
+exactly at the copy bar gainsaying.
+
+**A hand number does not survive a placement, or a turn as a spare: O952.**
+Found by those tests and read on `main` too: a chapter numbered 5 by hand in its
+entry keeps the number when its pages first place it in a volume, but the member
+written there says `chapter_source = 'filename'`, as `import::held_member_meta`
+reads held numbers only from the work being written, so the next derive reads its
+name again (1.6). A number given while the chapter stands in the volume stays
+only while the chapter is shown there: a spare has no column for it. From then on
+nothing says a person numbered it, and a link by pages may fold it. A review's
+probes (not committed) read the second derive of both on `main` and on this
+change. `c001.6`, numbered 5 in its entry and placed on `c001.4`'s pages, is
+shown as 1.6 on `main` and is `c001.4`'s spare here. Numbered 5 in the volume and
+passed over for a longer `c005`, its copy, it is shown on `main` beside `c001.4`
+and `c005`; here `c005` is shown and the other two are its spares.
+
+**With O910 and O884 (2026-12-22).** Both were closed on main while this was
+built, and the rebase onto them settles three things.
+
+- **A link by pages is on no follower's route.** It joins two anchors, each with
+  its own volume pair, so a chapter linked by pages alone is aligned by its own
+  pair, and a route, which ends at the first anchor it reaches over the copy
+  links by number, never needs one (`derive::placement`'s `links_by_pages`
+  beside `copy_links`). With the switch on, a copy follower set apart in
+  `<key>-N` is aligned there through its copy pairs
+  (`each_copy_of_a_set_linked_by_pages_aligns_on_its_own_pages`).
+- **A follower is left out beside a chapter linked to its anchor by pages**, as
+  beside the anchor itself: the two cover the same volume pages, so the
+  follower's runs could only take pages the chapter has or be refused and
+  counted
+  (`a_follower_beside_a_chapter_linked_to_its_anchor_by_pages_adds_no_run`).
+- **A chapter read as its volumes' series (O884) links by pages as any other**,
+  and a Split sends it back to that series, not to the one its name spells
+  (`a_folded_chapter_is_a_copy_by_pages_of_one_named_with_the_volumes_series`).
+
+Five hand-mutations of the join, each killed: the follower rule read without the
+edition's key, a chapter linked by pages aligned by its set's first anchor's
+pair, and a follower sent through the chapter linked to its anchor by pages (all
+three by the first test), the follower rule read over the links by number alone
+(by the second), and the series fold dropped (by the third, once split).
+
+**The real-material check, made again after the rebase (2026-12-22).** Main's
+build and the branch's, each on its own copy of three stores: the small one
+above and two larger ones. Made again after the review's changes below, the last
+time on 2026-12-23, on the branch as it then stood, with the features the image is
+built with. The figures with the switch off came out the same on 2026-12-25 ("The
+real-material check, with these waits"); those with it on in every library were not
+taken again. A default build leaves the largest store's 63 PDF and RAR files unread,
+and gave 175 of 194 where "Switch on" below has 194 of 213; the rest came out
+the same.
+
+- **Switch off.** v04 of Spy × Family goes from 18 chapters and 153 pages to 2
+  chapters and 17 pages, with 16 spares, and v01 from 4 chapters to 2, with 2
+  spares, the same in all three. In the largest alone, Goblin Slayer v03 goes
+  from 19 chapters to 18: Ch. 15.3 becomes a spare of Ch. 15.2, as the volume
+  prints both on the same 17 pages. Nothing else changed. Every place and note
+  opened the page it was saved on, or the same page of the copy now shown,
+  though a note on a copy that became a spare shows as no longer on its page.
+- **Switch on in every library.** Every new edition has an alignment of its own.
+  Most are copies of one chapter number, not of two on one stretch: 51 of 69 in
+  one larger store and 194 of 213 in the other. A chapter edition can lose
+  pairing with another edition there, where the copy that stays has no pair of
+  its own, or one that covers fewer pages: the copy set apart takes its pages'
+  pairs with it.
+- A second derive changed nothing, with the switch on or off.
+
+**After a review of the whole branch (2026-12-22).** Six changes; the tests
+named beside the first five fail without them.
+
+- **A copy set apart took the key of the chapters it left.** Where a volume's
+  own file and its chapters share a key, the volume keeps `<key>` and the
+  chapters are the stored edition `<key>-2`. With the switch on, a copy was
+  keyed before them, and as its file stood in `<key>-2` it took that key: the
+  chapters moved to `<key>-3`, and a place on c001 opened c002's page. The first
+  derive on a store main had derived did so, and again each copy that arrived
+  later. `copy_sets::file_apart` now finds the stored key of the chapters that
+  stay first, and no copy can have it
+  (`a_copy_set_apart_leaves_the_chapters_their_key`, with the copy arriving late
+  and with it a member already). Two copies set apart in one derive had the same
+  fault through the first of them
+  (`copies_set_apart_together_leave_the_chapters_their_key`, four chapters of
+  one volume under its key, as main leaves them). A volume's own copies never
+  had it: their set holds no chapter, so the chapters' edition is one that
+  `stored_keys` keeps from them.
+- **Reserving the key was not enough where the shown copy changes.** A first
+  derive keys the copy `<key>-2` and the chapters `<key>-3`. When the pick then
+  passes to that copy, the chapters that stay hold files of both, and the least
+  number would call the copy's edition theirs. Each is now matched to the
+  edition that holds the most of its files, then to the one of the most members,
+  then to the least number
+  (`the_chapters_keep_their_key_as_the_copy_shown_among_them_changes`).
+- **More files can arrive from another volume than stay.** That match alone
+  counts the editions of every volume the files come from together, and each
+  work numbers its own: where more chapters come in one derive than stay, and
+  stood in the other volume under another number, all of them would take that
+  number, and a place on one that stayed would open the copy that took the old
+  key, or nothing. With every switch off too, where a library reaches the
+  chapters and not the volume's own file. So every copy's files, chapters or
+  not, are counted first, by files and then by members, in the volume's own
+  work: the one stored at the group's series, number and range end, where no
+  administrator gave it its number or its series. Only where none of the works
+  holding a file of the set is stored there do the volume's own files decide,
+  under any key: the work that held one at the path it has now, as the number is
+  read from the path, and where none did, the one that held one by its bytes.
+  Where no work did either, the count is over all the works. The tests:
+  `chapters_from_another_volume_join_those_that_stay_under_their_key`,
+  `chapters_from_another_volume_never_bring_their_lower_key` and, with every
+  switch off,
+  `chapters_from_another_volume_join_those_that_stay_with_every_switch_off`,
+  `chapters_from_another_volume_join_those_that_stay_beside_a_spare_now_shown`,
+  `chapters_from_another_volume_join_those_that_stay_as_their_volumes_file_is_replaced`,
+  `chapters_from_another_volume_join_those_that_stay_as_their_volume_is_renumbered`,
+  `chapters_from_another_volume_never_bring_its_lower_key_with_every_switch_off`,
+  `chapters_that_come_with_a_volumes_file_join_those_that_stay`,
+  `chapters_that_come_with_a_volumes_spare_chapter_join_those_that_stay`,
+  `chapters_from_an_entry_numbered_as_their_volume_join_those_that_stay` and
+  `files_named_from_another_work_join_those_that_stay_as_the_copy_shown_changes`.
+  An edition there that holds none of a copy's files counts for nothing, so
+  chapters that all come from elsewhere take no key for being the volume's
+  (`chapters_that_all_come_from_another_volume_leave_its_old_key`).
+- **A link by pages could join two stretches of a volume.** Two copies of one
+  number can sit on different pages, as their score measures containment. Linked
+  by pages at both ends, they put chapters of both stretches in one set, and the
+  edition showed one of the two. `chapter_matches::page_links` now refuses a
+  link between two sets that hold chapters on different pages of one volume file
+  (`a_link_by_pages_never_joins_two_stretches_of_a_volume`,
+  `page_links_keep_two_stretches_of_a_file_in_two_sets`). A link by number
+  stays, as on main, so two copies of one number on two stretches still show
+  one.
+- **A follower was held back by a link by pages.** c001.4 [B] followed [A] into
+  v01 on main; with [A] linked by its pages to c001.6 [A], whose own copy
+  anchors in v02, the set named two volumes and [B] stayed outside.
+  `derive::placement`'s `followers` reads the sets by number alone again
+  (`a_follower_reads_no_link_by_pages`).
+- **The stored members are read once for each set.** `stored_keys` walked every
+  member once for each file, as `member.path` has no index, and with the switch
+  on the change calls it for every chapter edition with a copy set apart. One
+  statement now takes the set's digests and paths. The two statements, run from
+  a script over copies of real stores, found the same works for every set with a
+  copy apart and up to 200 other sets in each. It finds a set by its files' bytes
+  or their paths, which no test held for a whole set renamed or replaced at once
+  (`a_set_renamed_or_replaced_whole_keeps_its_keys`).
+
+Two rules that no test held have one each: a pair under the copy bar keeps two
+sets apart whichever of them holds the chapter it names first
+(`a_pair_under_the_copy_bar_keeps_two_sets_apart_either_way_round`), and a Split
+links by pages through no pair of other versions
+(`a_split_links_by_pages_through_no_pair_of_other_versions`).
+
+Hand-mutations, each killed: the reserved key dropped (by all three tests of the
+key), the key reserved where no volume's file stands beside the chapters too,
+the edition taken by its least number alone; the first count in the volume's own
+work dropped, or without its members, or with those of an edition that holds
+none of the copy's files, or kept for chapters alone; the volume's own work
+never looked for at its address, or looked for without its series, its range
+end, the mark of a series given by hand or that of either given by hand; the
+volume's own files never asked, or asked only under the chapters' key, or not by
+path, or not by bytes; the refusal of two stretches dropped, or a joined set's
+pages forgotten; followers read over links by pages as well, a pair under the
+bar read one way round, a Split reading pairs of other versions, and the set's
+lookup by bytes or by paths dropped. One was not: the count of members over all
+the works, which decides only where the count in the volume's own work does not,
+can go and every test passes.
+
+A random probe, not committed, looked for more. It took two or three volumes,
+each with its file, further copies of it and parts, and up to ten chapters, in
+three libraries, each directory reached by one, two or all of them, with every
+switch off: 1,200 random shelves in each of four settings, each changed in five
+rounds. A round renamed files or chapters, in place or to another volume, gave
+chapters other pairs, replaced, removed or added a volume's file, paired two
+copies of a chapter or measured a page height, one to three of these at a time.
+No volume took a name another had, so none traded or shifted numbers, and no round
+changed a directory's key or split a pair, so the table says nothing of either. The
+chapters were paired on pages they share, paired on pages of their own, joined by
+name with matching by content off, or paired with some works numbered by hand.
+Main's build and this change ran the same shelves. A place counts where its
+file's name or pair gives it the same volume, or none, before the round and after
+it. It is kept where it opens its page, or the same page of a copy now shown:
+
+| | main keeps | of them lost here | kept here, lost on main |
+|---|---:|---:|---:|
+| every switch off, 24,000 rounds | 253,375 | 95 | 2,802 |
+| the same, before O973's fix and the waits on a shared key | 253,382 | 30 | 2,291 |
+| switches turned on and off, 12,000 rounds, two settings | 152,120 | 541 | 2,233 |
+
+Main's build here has O709's rule, by which places follow an edition whose files
+all took another key. The places lost with the switches turned on and off were not
+traced; O946 and O971's (3) both act there.
+
+A second probe did change keys, on 400 random shelves with every switch off: one
+volume, up to seven chapters in two directories, and four rounds of one to three
+changes each, among them the key of one directory, a pair, a Split, a pick and a
+new file. Of 8,740 readings of a place, main keeps 7,517. Four of those are lost
+here, and 106 that main loses are kept. The probe changed a directory's key only,
+never a rule's. One of the four is the price named below,
+under "Places on an edition a new spare retires". The other three are one place in
+three rounds: its chapter's match changes in one derive with the key of the directory
+whose copy was shown for it, and their entry folds into the volume, where main leaves
+it standing. That was not traced further. With a switch turned on and off, on 400 more, main
+keeps 7,721 of 8,784; 57 are lost here and 115 kept here alone.
+
+A review gave the same probe rules that key single files, 400 random shelves in
+each of two settings. Beside the directories' keys, main keeps 6,083 of 7,696, none
+of them lost here, and 36 are kept here alone. With every file in one directory main
+keeps 4,291 of 5,496; 6 are lost here and 78 kept here alone. One of the 6 is the
+same price, where a rule keeps the other copy under the shared key. The other five
+were lost as well before rows followed onto such a key at all; they were not traced.
+
+The 95 are more than the 30. Two of the four settings, the pairs on shared pages and
+on pages of their own, lose 49 and lost 10 before, and most of that rise comes with
+O973's fix. Each rule was taken out on the code of 2026-12-24, before the waits on a
+shared key were settled, and not again since; the two lost 51 there with every rule
+in. Without O973's rule, by which a copy keeps its number, they lost 27, and 1,371
+rounds of their 12,000 did not settle, where 205 do not with it. Without the waits
+they lost 48, and without the rule for a copy from another volume 56. The rest of the
+rise was not traced. What the rounds read then show of O973's rule: on main a copy
+whose number has just changed leaves its place on a key no edition has, and the place
+follows its file whatever comes next. Here the edition keeps its number, so a chapter
+that leaves it leaves its place behind (O968). A place was lost here only in 51
+rounds. In 16 of them every place began on the same edition on both builds; each of
+the 16 moves files into a volume or from one to another, and in seven of them some
+other place main loses is kept.
+
+The 30 before, compared on both builds, with what a review found as it ran some of
+the shelves:
+
+- Twelve are O968's shape. The chapters that stay keep their number here, so
+  their edition is written again and its rows stay on it, where main numbers
+  them anew and the rows follow the edition that goes.
+- Twelve stood on an edition of another volume, which their file had left
+  before, where on main the place already stood in the file's own volume.
+- Three on chapters whose number parts arriving from another volume took. From
+  the same state main loses them too. All three are kept now (O971's (2)).
+- One with works numbered by hand, as two volumes became one. The old work was
+  not folded into the new, as none of the files its edition showed is a spare
+  there now: the spare it has was one already. On main that copy became a spare
+  in the same derive, and the fold went through.
+- One on a chapter whose number changes with every derive, on main too (O973,
+  closed since).
+- One on a volume's own file. The one chapter its work showed, under a key whose
+  own file had gone, left for another volume, whose new edition then has that
+  work's content key, so `held_work` passes the work over and the volume gets a
+  new one. Main does this too where the volume had no other chapter. It takes one
+  library and no switch. This is one of O971's (6).
+
+The other of O971's (6) is a shelf the review cut down from a place this probe
+now keeps. A chapter becomes a spare of one arriving on the same pages as the
+volume's shown file is replaced and its second copy goes. `stored_keys` looks the
+works up by the files shown, so it does not find the volume's own, and the
+chapters take the number that copy had. `retire` then takes the edition that goes
+for a copy put back in one that stood, and its places wait, where main keeps them.
+
+**A whole entry placed at once (O971's (4)).** Every switch is off and there are
+two libraries: A reaches v02's file and `fan/`, B `fan/` alone. `fan/` holds
+c004, c004 [Z] and c005, all in the series' entry, and v02's own file is under
+`fan` too. Their pages place all three in v02 in one derive, both copies of c004
+on the same pages and with no stored pair between them, or two extras of
+different numbers in their place. The chapters' edition is v02's `fan-2`, and
+the second c004 is its spare. The places on all three then opened v02's own file
+at a wrong page, and the notes read as stale. Where a place stands on c005,
+after the chapter that became a spare, `fold::plan_slots` refuses to fold the
+entry into the volume, and `reading::follow_chapters` then put every row on
+`fan`, the key `fan-2` is numbered from. With no place after that chapter the
+fold goes through. Main keeps the three places, and so does this PR now: the
+rows follow to `fan-2` as the entry's edition is retired, before
+`follow_chapters` reads them
+(`readers_follow_a_whole_entry_placed_beside_the_file_of_their_key`).
+
+The review took these conditions away one at a time, on both builds:
+
+- With v02 under a key of its own, with one library, with a second library that
+  reaches both or v02's file alone, with the two copies folded in the entry
+  before, or with places on the chapters before the second c004 alone, every
+  place main keeps is kept here too.
+- With one chapter left in the entry both lose the places on all the others.
+- With a library each, and none that reaches both, no chapter was placed.
+
+**Volumes that trade or shift numbers (O971's (5)).** With the switch on, v01
+has one copy set apart, `fan-2`, and v02 two, `fan-2` and `fan-3`. With 01 and
+02 swapped in all five names, v01's copy goes from `fan-2` to `fan-3`, its place
+opens nothing, and a second derive does not mend it; main keeps it. With every
+switch off it takes two libraries, each with a directory of its own under one
+key: A holds v01 and v02, B a further copy of v01 and two of v02, and the place
+on B's copy of v01 is the one lost. With one library and every switch off the
+further copies are spares, and every place was kept, as it was with two
+libraries and as many copies set apart in both volumes. `stored_keys` looks for
+the volume's own work at its address, where the other volume's old work stands,
+and `write_work` finds a work by its content key first. Where v02 becomes v03
+and v01 becomes v02, one copy stands in both `fan-2` and `fan-3` until the next
+derive takes one away. A place saved in between on that one follows now, as its
+edition goes. No test has either.
+
+**Where a fix would start,** in `stored_keys`: ask for the volume's own work by
+its content key before its address, for (5), and look the works up by the set's
+spares as well, for the shelf of the spare. The review tried the first in a copy
+of the code: the shelves of (5) then came out as on main, and in some settings of
+a probe of its own fewer places were kept than before. It ran the second on that
+shelf, which it mends.
+
+On the probe's shelves a second derive with nothing changed still changed
+something in 921 of the 24,000 rounds, 3,327 on main. It was 3,336 here before O973
+was closed; the rest was not traced. And 460 notes read as stale here and not on
+main, though the place beside each is kept.
+
+A fold did it too, on a shelf written by hand. A reader's only place and note in
+an entry are on a chapter that becomes a spare as the entry folds into the volume.
+The place opened the same page of the copy shown. The note kept the number that
+page had in the entry, so it stood on a later chapter's page until the next derive
+moved it to the copy shown. Main does the same where the two chapters are linked as
+copies of one number. `fold::absorb` now sets the number in the fold
+(`a_note_on_a_spare_stands_on_the_copy_shown_once_its_entry_folds`). It does not
+mend the same for a directory's key and a chapter's match changed in one derive, on
+two of 720 random shelves: the slot saved opens the first chapter's page until the
+next derive, though the page the reader resumes at is right both times (O971's (9)).
+
+**Places on an edition a new spare retires (2026-12-23).** `derive::retire`
+deletes an edition the derive did not write once one of its files is a spare,
+whatever a person set on it. Two chapters on one volume's pages are such a pair
+now, so one new match could take a chapter entry's whole older edition, and its
+readers' places and notes, on every chapter, stayed under a key no edition has.
+O709's rule covers the edition whose files all moved to another key, not one with
+a new spare: a key change and a match in one derive, or an edition kept for its
+label and a match later.
+
+`retire` now carries these rows as it does after a key change
+(`follow::follow_rekeyed`), offering each the editions this derive filed the
+edition's files in, as members or as spares. A place on the file that became a
+spare opens the same page of the copy shown, and a note there shows as no longer
+on its page. Where the reader has a place under both keys, the newer shows and
+the older waits. Undoing the match brings each back to its own page.
+
+- `readers_follow_an_entry_keyed_anew_as_one_of_its_chapters_becomes_a_spare`
+- `readers_follow_an_edition_under_an_older_key_as_one_of_its_chapters_becomes_a_spare`
+- `the_newer_of_two_places_shows_as_an_edition_under_an_older_key_goes_for_a_spare`
+- `readers_follow_a_volumes_only_chapter_as_one_on_its_pages_arrives`
+
+Three kinds of row still wait on the old key. A copy set apart goes back under or
+beside the copy its set shows as "Show each copy as an edition of its own" is
+turned off, and its rows wait for the switch (copies design §5; O971's (3)):
+`a_volumes_chapter_copy_goes_back_into_its_edition_with_the_switch_off_again`,
+`readers_rows_wait_on_a_volumes_own_copy_while_the_switch_is_off`. Where the
+chapter then leaves the volume, by an Undo, a Split or a new match, its rows stay
+on the volume's `<key>-N` for good, though main keeps them. `retire` knows
+such a copy by the edition it goes into, which stood before the derive. Where the
+copy it stood beside is gone instead, they follow
+(`readers_follow_a_chapters_copy_that_takes_the_place_of_the_one_it_stood_beside`).
+And a volume's rows stay with its work where its file is now a spare on another
+(copies design §4).
+
+The third kind stands where another copy has the key to stay. A file is given a key
+under which another copy of its volume or chapter shows, by its directory's key or
+by a rule, so it is a spare there; then the key is taken back. The other copy keeps
+the key, so its edition stays, and rows that had followed would stay there with it.
+So they wait under the old key, as on main, and show again with it
+(`readers_wait_while_their_volumes_key_shows_another_copy`). `retire` makes an
+edition's rows wait where all of this holds for one of its files:
+
+- The edition showed it, or had it as a spare only by a volume's pages, which main
+  would show (`readers_wait_where_only_a_spare_of_theirs_is_behind_another_copy`,
+  `readers_wait_where_a_rule_puts_a_spare_of_theirs_behind_a_volume`).
+  A spare by a copy pair holds nothing back, as main does not ask it
+  (`readers_follow_where_only_a_spare_by_number_goes_behind_another_copy`,
+  `readers_follow_where_a_spare_goes_behind_another_spare_of_theirs`). The store does
+  not say which of the two a spare was, so `retire` asks which copy pairs link by
+  number in this derive or are marked split, which no Split does to such a pair today
+  (`placement::Placement`). A chapter whose pair links nothing any more, as after a
+  rename, is a spare by its pages
+  (`readers_wait_behind_a_copy_of_a_spare_renamed_long_before`). Where the pair stops
+  linking in the very derive that changes the key, as one of its files is renamed,
+  deleted or replaced or as the pair is scored again and dropped, the rows wait where
+  main's follow, and show again once the key is back (O968's sixth way;
+  `readers_wait_where_a_copy_is_renamed_as_their_key_changes`). A
+  volume's own spares are not asked, and the rows of their readers that its edition
+  holds wait for the chapters' key
+  (`readers_follow_a_volume_whose_spare_chapter_goes_behind_another_copy`).
+- It is a spare now that it would be with no link by pages: behind another copy of
+  its volume, or behind a chapter its copy pairs link it to that every library
+  reaching it reaches (`Spare::behind`), or it goes behind a volume's copy with the
+  chapter it is a spare of
+  (`readers_of_a_chapter_given_anothers_key_wait_only_behind_a_copy_of_its_number`,
+  `readers_wait_where_a_chapter_goes_behind_a_volume_under_another`). Where only the
+  pages make it a spare, of a chapter of its own number too, main shows it under the
+  shared key and its place follows there, and so it does here
+  (`readers_follow_a_chapter_behind_one_its_pages_alone_make_a_copy`,
+  `readers_follow_a_chapter_its_copy_shown_does_not_reach`).
+- The edition it went into stood before the derive, as where one directory holds two
+  copies and a rule keys one of them
+  (`readers_wait_as_one_directorys_copies_come_under_one_key`,
+  `readers_wait_as_one_directorys_chapters_come_under_one_key`), or it holds files of
+  another directory too, whichever came to the key first
+  (`readers_wait_behind_a_copy_another_directory_brought_to_the_same_new_key`). A copy
+  set apart that goes back into its set is the first kind above, not this one.
+  An edition the change itself made, of one directory, goes with the key, so rows
+  follow onto the copy shown and come back with the key, where main leaves them
+  waiting
+  (`readers_follow_a_volume_whose_directory_alone_takes_a_new_key`). The price is
+  O968's fourth way for these rows: where another directory or a rule gives another
+  copy the same key later and the first then has its own back, they stay with the
+  key, and main, which left them waiting, shows them again.
+
+All the edition's rows wait then, or none. Were only those on the file that went
+behind held back, the rest would stay under the shared key once it is taken back.
+Where they follow into an edition that stood, they do stay there, as on main
+(O968). The derive's report counts the rows that wait, a volume's on the derive that
+retires its edition.
+
+An edition kept under an old key for its label waits by the same rule, though no key
+changes in that derive: as a better copy of its volume arrives under the new key, or
+a copy pair makes one of its chapters a spare there, its files are in an edition that
+stood. Main loses these places too. Taking the copy away again does not bring them
+back; giving the old key back does.
+
+**What these waits cost (2026-12-25).** A review's random probe also deleted,
+replaced and renumbered files. With every file in one directory and rules that key
+them, the last change to the waits wins back 10 readings of a place and gives up 167
+that the build before it kept; main loses all 167 too. With a directory's key and a
+change of file in every round, 600 shelves, main keeps 9,735 of 11,530; 37 are lost
+here, 29 of which the build before kept, and 99 are kept here that main loses.
+
+**The real-material check, with these waits (2026-12-25).** Main's build and the
+branch's on five copies of real libraries, with 1,448 to 14,968 places saved in each
+and at least as many notes.
+
+- The first derive loses no place and no note, nor does deriving with main's build
+  again after it. Nor do ordinary changes and their undoing: a directory given
+  another's key and then its own back, a rule taken away and put back, files renamed
+  or replaced, a Split, volumes that trade numbers. On the first derive the notes on
+  the files that become spares, 38 on one copy and 72 or 76 on the others, come to
+  show as no longer on their page. Each still opens the same page of the copy shown.
+- Places main keeps are lost in cases made up for the check. With every edition
+  labelled by hand and then a directory's key changed, 38 of 7,492 on one copy and 72
+  or 76 on three others (O971's (7)). With a made-up match joining the label and the
+  key in one derive, 13 of the 7,492 as the key went back. With made-up matches alone,
+  2 to 336 of 12,092 on one copy, and notes alone on the others, until the match is
+  undone.
+- O968's sixth way was looked for on two of the copies. One series had the layout, and
+  main's readers wait there too, so nothing main keeps was lost. With the other
+  directory's copy put in by hand, one chapter a series deleted or replaced lost 150
+  of 7,492 places and 112 of 12,092, a second derive mended none, and the old key
+  brought all back.
+- As volumes trade numbers a copy set apart shows in two editions for one derive, and
+  trading back before another derive takes 26 hand-set labels that main keeps
+  (O971's (5)).
+- A derive with nothing to change takes 5.2% fewer instructions than main's on the
+  largest copy and 1.2% more on a smaller one.
+
+**What was run after the last change to `derive` (2026-12-25).** That change settled
+which rows `retire` makes wait. Run after it: the random probes above, but for what
+is marked as measured before; the review's shelves of O971's (4), (5) and (6), which
+came out as told there; the 720 random shelves of its (9), with the same places lost
+and the same two rounds that a second derive corrects; and the real-material check
+with these waits. Not run again after it:
+
+- the real-material checks of 2026-12-20 to 2026-12-23 with "Show each copy as an
+  edition of its own" on in every library, and the Split and Undo of the first;
+- the scratch tests and probes behind O946 and O952;
+- the runs with one rule taken out, the review's two tries at a fix in `stored_keys`,
+  and the tracing of the 30 places lost before O973's fix and of the four the second
+  probe lost;
+- the two counts over copies of real stores: the works `stored_keys`' two statements
+  find, and the links `page_links` refuses;
+- the hand-mutations listed above.
+
+**A spare that leaves its volume as its key changes (2026-12-24).** A directory's
+new key waits for the next derive and a Split brings one, so both can reach one
+derive. A chapter that was a spare in the volume is then an extra on a work of its
+own, which no member of the old edition is on, and its place opened nothing until
+the key was given back. `retire` now offers a chapter edition's rows the editions
+its spares were filed in as well
+(`readers_of_a_spare_follow_it_out_of_its_volume_as_its_key_changes`).
+
+What a person set on the edition itself still goes with it, as on main: its
+label, language, kind, cover, credits and chapter numbers. An alignment made by
+hand stays, under a key no edition has. It can happen more often now, as two
+chapters of different numbers on one volume's pages make a spare where main shows
+both.
+
+An edition that stays but folds loses what was measured for its pages too. A page
+flag, a credit page on a chapter that stays among them, is dropped as for any
+edition whose pages changed, and `discarded_rows` does not count it. That happens
+on the first derive after this merges, for each edition that folds; `taiyaku
+credits --write` measures the credit pages again.
+
+**What stays as it was.** A place on the copy that leaves is O946 still. Where
+the chapters are a `<key>-N` themselves it is matched to no copy, as the copy
+names `<key>`: it keeps its page number in `<key>-N` and opens whichever chapter
+has that page now, or the last page. A chapter an administrator placed by hand
+has no pages read for it, so the refusal above does not see it. The refusal also
+keeps apart sets whose pages only overlap, so where two copies of one number
+differ by a page, a chapter of another number on the pages of one still shows
+beside it, as on main; a count over the three stores found no link it refuses.
+And a Split reads the pairs of the split chapter's own volumes alone, so it can
+take a chapter derive kept apart for the pages its copy has in another volume.

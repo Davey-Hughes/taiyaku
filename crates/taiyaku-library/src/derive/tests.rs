@@ -10691,6 +10691,7 @@ fn write_roots_survives_a_root_deleted_after_its_own_group_was_built() {
             held_by_rule: false,
             volume_hint: None,
             joined_by: None,
+            beside: false,
         }],
     );
     let mut report = derive::DeriveReport::default();
@@ -10809,6 +10810,7 @@ fn write_roots_propagates_a_non_foreign_key_error_rather_than_treating_it_as_a_v
             held_by_rule: false,
             volume_hint: None,
             joined_by: None,
+            beside: false,
         }],
     );
     let mut report = derive::DeriveReport::default();
@@ -13785,6 +13787,7 @@ fn copied_group(conn: &Connection, primary: (i64, &str), copy: (i64, &str)) -> s
             held_by_rule: false,
             volume_hint: None,
             joined_by: None,
+            beside: false,
         }],
     );
     group
@@ -13879,6 +13882,7 @@ fn staged_at(root_id: i64, path: &str, sha256: &str) -> super::Staged {
             held_by_rule: false,
             volume_hint: None,
             joined_by: None,
+            beside: false,
         },
         series: Some("Foo".to_string()),
         volume: Some(1.0),

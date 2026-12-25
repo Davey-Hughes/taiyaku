@@ -34,6 +34,10 @@ pub(super) struct Spare {
     /// The copy's chapter reading. A byte alias of the holding candidate
     /// inherits the holding copy's reading until that copy becomes a spare.
     pub copy_chapter: Option<bool>,
+    /// Whether a copy of its own volume, or one its chapter pairs with, is
+    /// shown ahead of it, which need not be the file holding it: not so where
+    /// only a volume's pages make it a copy (O768), or for bytes held twice.
+    pub behind: bool,
 }
 
 /// A copy a stored pair moved from its own spelling's group into its host's
@@ -264,24 +268,57 @@ pub(super) fn pick_edition(
     let editions = show(candidates, &copies, &order, linked, |copy| {
         apart_here.contains(&copy)
     });
-    let stored = if editions.is_empty() {
-        Vec::new()
-    } else {
-        let (held, stored) = stored_keys(conn, key, candidates, &editions)?;
-        taken.extend(held);
-        stored
-    };
+    file_apart(conn, group, key, editions, taken, report)?;
+    if let Some(by) = by {
+        group.shown_by.entry(key.to_owned()).or_insert(by);
+    }
+    Ok(waiting)
+}
+
+/// File each of `editions`, copies of `group`'s edition `key` it does not
+/// show and keeps from being its spares, as an edition of its own keyed
+/// `<key>-N` (§5): each keeping a key its stored edition gives it, the rest
+/// taking the lowest free N from 2 in order, under keys `taken` does not
+/// hold, which it then holds; each a copy of `key` and counted in
+/// `report.copy_editions`. A volume's copies come here from
+/// [`pick_edition`], and chapter copies placed in a volume from placement.
+///
+/// # Errors
+///
+/// If the store refuses a read.
+pub(super) fn file_apart(
+    conn: &Connection,
+    group: &mut Group,
+    key: &str,
+    editions: Vec<Vec<Candidate>>,
+    taken: &mut BTreeSet<String>,
+    report: &mut DeriveReport,
+) -> Result<(), String> {
+    if editions.is_empty() {
+        return Ok(());
+    }
+    let kept = group.editions.get(key).map_or(&[][..], Vec::as_slice);
+    let mut apart: Vec<Vec<&Candidate>> = editions.iter().map(|own| own.iter().collect()).collect();
+    // Chapters that stay beside a volume's own file become an edition too, after
+    // these copies: no copy takes the key their stored edition gives them, or a
+    // place on one of them would open the copy's pages.
+    if !kept.iter().all(Candidate::is_chapter) {
+        apart.push(kept.iter().filter(|file| file.is_chapter()).collect());
+    }
+    let (held, mut stored) = stored_keys(conn, group, key, &apart)?;
+    let mut given: BTreeSet<String> = stored.drain(editions.len()..).flatten().collect();
     // Each copy keeps the key it was shown under while it stays apart, so one
     // gone or picked moves no other copy's readers; claimed first, so the
-    // copies new to a key of their own skip them.
-    let mut kept: Vec<Option<String>> = Vec::with_capacity(editions.len());
+    // copies new to a key of their own skip them. `taken` bars no claim: the
+    // keys filed before this one reserved its stored keys there, and a copy kept
+    // from its own would change its number on every derive (O973).
+    let mut own_keys: Vec<Option<String>> = Vec::with_capacity(editions.len());
     for own in stored {
-        kept.push(own.filter(|own| !taken.contains(own)));
-        if let Some(Some(own)) = kept.last() {
-            taken.insert(own.clone());
-        }
+        own_keys
+            .push(own.filter(|own| !group.editions.contains_key(own) && given.insert(own.clone())));
     }
-    for (edition, own) in editions.into_iter().zip(kept) {
+    taken.extend(held.into_iter().chain(given));
+    for (edition, own) in editions.into_iter().zip(own_keys) {
         let own = own.unwrap_or_else(|| {
             let own = next_key(key, taken);
             taken.insert(own.clone());
@@ -291,10 +328,7 @@ pub(super) fn pick_edition(
         report.copy_editions += 1;
         group.editions.insert(own, edition);
     }
-    if let Some(by) = by {
-        group.shown_by.entry(key.to_owned()).or_insert(by);
-    }
-    Ok(waiting)
+    Ok(())
 }
 
 /// What [`pick`] answers.
@@ -688,20 +722,53 @@ impl Reach {
             .collect()
     }
 
+    /// The libraries reaching every file of `copy`.
+    fn of_whole(&self, candidates: &[Candidate], copy: &[usize]) -> BTreeSet<i64> {
+        copy.iter()
+            .map(|&at| self.of_file(&candidates[at]))
+            .reduce(|a, b| a.intersection(&b).copied().collect())
+            .unwrap_or_default()
+    }
+
     /// Whether `copy` of `candidates` is a spare beside `shown`: every
     /// library reaching one of its files reaches every file of `shown` and
     /// has the switch off. Otherwise an account of some library would lose a
     /// volume, or pages of one, its library holds, or a library that asked to
     /// see each copy would not.
     fn spare(&self, candidates: &[Candidate], shown: &[usize], copy: &[usize]) -> bool {
-        let whole = shown
-            .iter()
-            .map(|&at| self.of_file(&candidates[at]))
-            .reduce(|a, b| a.intersection(&b).copied().collect())
-            .unwrap_or_default();
+        let whole = self.of_whole(candidates, shown);
+        !self.shows_apart(candidates, copy)
+            && copy
+                .iter()
+                .flat_map(|&at| self.of_file(&candidates[at]))
+                .all(|library| whole.contains(&library))
+    }
+
+    /// Whether a library with the switch on reaches a file of `copy`.
+    fn shows_apart(&self, candidates: &[Candidate], copy: &[usize]) -> bool {
         copy.iter()
             .flat_map(|&at| self.of_file(&candidates[at]))
-            .all(|library| whole.contains(&library) && !self.apart.contains(&library))
+            .any(|library| self.apart.contains(&library))
+    }
+
+    /// Whether `copy` can leave an edition showing the copies `shown` of
+    /// `copies`: every library reaching a file of it that reaches none of those
+    /// whole, and so would lose the chapter from its place, has the switch on.
+    fn can_leave(
+        &self,
+        candidates: &[Candidate],
+        copies: &[Vec<usize>],
+        shown: &[usize],
+        copy: usize,
+    ) -> bool {
+        let keeps: BTreeSet<i64> = shown
+            .iter()
+            .flat_map(|&kept| self.of_whole(candidates, &copies[kept]))
+            .collect();
+        copies[copy]
+            .iter()
+            .flat_map(|&at| self.of_file(&candidates[at]))
+            .all(|library| keeps.contains(&library) || self.apart.contains(&library))
     }
 }
 
@@ -717,18 +784,22 @@ fn next_key(key: &str, taken: &BTreeSet<String>) -> String {
     }
 }
 
-/// What the works holding one of a set's files store under it (`kept` the
-/// shown copy's, `apart` the copies leaving as editions): the keys of the
-/// editions holding none of the set's files, which no copy takes, as the
-/// import would write the copy over an edition this set does not account
-/// for, as one a rule or a hand document made, or one whose copy is gone and
-/// whose readers' rows wait on its key; and, for each of `apart`, the
-/// `<key>-N` of least N an edition holding one of its files stores, if any.
+/// A stored member's digest and path, and whether its work is the group's own.
+type StoredMember = ((String, String), bool);
+
+/// What the works holding one of a set's files store (the files `group` shows
+/// under `key`, and `apart` the copies leaving as editions): the keys holding
+/// none of the set's files, which no copy takes, as readers' rows may wait there
+/// or a rule or a hand document may have made the edition; and, for each of
+/// `apart`, the `<key>-N` holding the most of its files, counted first in the
+/// group's own work. A number another volume gave a copy is not its here where
+/// this volume's work holds an edition of that number for other files, or a
+/// place there would open the copy's pages.
 fn stored_keys(
     conn: &Connection,
+    group: &Group,
     key: &str,
-    kept: &[Candidate],
-    apart: &[Vec<Candidate>],
+    apart: &[Vec<&Candidate>],
 ) -> Result<(BTreeSet<String>, Vec<Option<String>>), String> {
     let failed = |e: rusqlite::Error| format!("reading the keys beside edition `{key}`: {e}");
     let held_by = |files: &[&Candidate]| -> (HashSet<String>, HashSet<String>) {
@@ -752,22 +823,60 @@ fn stored_keys(
             .collect();
         (digests, paths)
     };
-    let files: Vec<&Candidate> = kept.iter().chain(apart.iter().flatten()).collect();
-    let (digests, paths) = held_by(&files);
-    let mut works = conn
-        .prepare_cached(
-            "SELECT DISTINCT e.work_id FROM member m JOIN edition e ON e.id = m.edition_id
-              WHERE m.sha256 = ?1 OR m.path = ?2",
+    let is_of = |(digests, paths): &(HashSet<String>, HashSet<String>),
+                 (digest, path): &(String, String)| {
+        digests.contains(digest) || paths.contains(path)
+    };
+    let kept = group.editions.get(key).into_iter().flatten();
+    let files: Vec<&Candidate> = kept.chain(apart.iter().flatten().copied()).collect();
+    let set = held_by(&files);
+    let (own_digests, own_paths): (HashSet<&String>, HashSet<&String>) = {
+        let own = || {
+            group
+                .editions
+                .values()
+                .flatten()
+                .filter(|file| !file.is_chapter())
+        };
+        (
+            own().map(|file| &file.sha256).collect(),
+            own().flat_map(Candidate::paths).collect(),
         )
+    };
+    // One read of the members for the whole set, as `member.path` has no index
+    // and one for each file would read them all each time.
+    let listed = |named: Vec<&str>| {
+        serde_json::to_string(&named)
+            .map_err(|e| format!("naming the files beside edition `{key}`: {e}"))
+    };
+    let named = [
+        listed(files.iter().map(|file| file.sha256.as_str()).collect())?,
+        listed(files.iter().map(|file| file.path.as_str()).collect())?,
+    ];
+    // Whether a work stands at the group's address by its files alone: a number
+    // or a series an admin gave it is not theirs. A work whose content another
+    // group now has counts too, which `held_work` would pass over (O971).
+    let holding: Vec<(i64, bool)> = conn
+        .prepare_cached(
+            "SELECT DISTINCT w.id,
+                    w.series_id_hand IS NULL AND w.volume_hand IS NULL
+                    AND s.sort_title IS ?3 AND w.volume IS ?4 AND w.volume_end IS ?5
+               FROM member m
+               JOIN edition e ON e.id = m.edition_id
+               JOIN work w ON w.id = e.work_id
+               LEFT JOIN series s ON s.id = w.series_id
+              WHERE m.sha256 IN (SELECT value FROM json_each(?1))
+                 OR m.path IN (SELECT value FROM json_each(?2))
+              ORDER BY w.id",
+        )
+        .and_then(|mut works| {
+            let [digests, paths] = named;
+            let at = rusqlite::params![digests, paths, group.series, group.volume, group.through];
+            works
+                .query_map(at, |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+        })
         .map_err(failed)?;
-    let mut holding = BTreeSet::new();
-    for file in &files {
-        let found: Vec<i64> = works
-            .query_map(rusqlite::params![file.sha256, file.path], |r| r.get(0))
-            .and_then(Iterator::collect)
-            .map_err(failed)?;
-        holding.extend(found);
-    }
     let mut editions = conn
         .prepare_cached(
             "SELECT e.key, m.sha256, m.path FROM edition e
@@ -775,45 +884,85 @@ fn stored_keys(
               WHERE e.work_id = ?1",
         )
         .map_err(failed)?;
-    let mut stored: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
-    for work in holding {
-        let rows: Vec<(String, Option<String>, Option<String>)> = editions
-            .query_map([work], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+    // Each work numbers its `<key>-N` editions for itself, so one key can name
+    // another volume's files too: they are counted first in the group's own work
+    // (O768), the one at its address or, where none is, the one that held a file
+    // of the volume's at the path it has, as the number is read from the path;
+    // and where none did, the one that held one by its bytes, renamed since.
+    let mut works = Vec::with_capacity(holding.len());
+    for (work, addressed) in holding {
+        let rows: Vec<(String, Option<(String, String)>)> = editions
+            .query_map([work], |r| {
+                let digest: Option<String> = r.get(1)?;
+                Ok((r.get(0)?, digest.zip(r.get(2)?)))
+            })
             .and_then(Iterator::collect)
             .map_err(failed)?;
-        for (edition, digest, path) in rows {
+        let held = || rows.iter().filter_map(|(_, file)| file.as_ref());
+        let standing = (
+            addressed,
+            held().any(|(_, path)| own_paths.contains(path)),
+            held().any(|(digest, _)| own_digests.contains(digest)),
+        );
+        works.push((standing, rows));
+    }
+    let nearest = works.iter().map(|(standing, _)| *standing).max();
+    let mut stored: BTreeMap<String, Vec<StoredMember>> = BTreeMap::new();
+    for (standing, rows) in works {
+        let home = standing != (false, false, false) && Some(standing) == nearest;
+        for (edition, file) in rows {
             let members = stored.entry(edition).or_default();
-            if let (Some(digest), Some(path)) = (digest, path) {
-                members.push((digest, path));
-            }
+            members.extend(file.map(|file| (file, home)));
         }
     }
-    let holds = |members: &[(String, String)],
-                 (digests, paths): &(HashSet<String>, HashSet<String>)| {
+    let count = |members: &[StoredMember], files: &(HashSet<String>, HashSet<String>)| {
         members
             .iter()
-            .any(|(digest, path)| digests.contains(digest) || paths.contains(path))
+            .filter(|(file, _)| is_of(files, file))
+            .count()
     };
-    let set = (digests, paths);
+    // Whether this volume's own work holds the key for none of `files`, though
+    // another volume's may hold them under it.
+    let anothers = |members: &[StoredMember], files: &(HashSet<String>, HashSet<String>)| {
+        let mut home = members.iter().filter(|(_, home)| *home).peekable();
+        home.peek().is_some() && home.all(|(file, _)| !is_of(files, file))
+    };
     let held = stored
         .iter()
-        .filter(|(_, members)| !holds(members, &set))
+        .filter(|(_, members)| count(members, &set) == 0 || anothers(members, &set))
         .map(|(edition, _)| edition.clone())
         .collect();
     let own = apart
         .iter()
         .map(|copy| {
-            let files: Vec<&Candidate> = copy.iter().collect();
-            let theirs = held_by(&files);
+            let theirs = held_by(copy);
+            let at_home = |members: &[StoredMember]| {
+                let home = members.iter().filter(|(_, home)| *home);
+                let holds = home
+                    .clone()
+                    .filter(|(file, _)| is_of(&theirs, file))
+                    .count();
+                (holds, if holds > 0 { home.count() } else { 0 })
+            };
             stored
                 .iter()
                 .filter(|(edition, members)| {
-                    super::copy_set_of(edition) == Some(key) && holds(members, &theirs)
+                    super::copy_set_of(edition) == Some(key)
+                        && count(members, &theirs) > 0
+                        && !anothers(members, &theirs)
                 })
-                .min_by_key(|(edition, _)| {
-                    edition
+                // Of two holding as many, the one of more members: a chapter's
+                // copy set apart stands alone in its edition.
+                .min_by_key(|(edition, members)| {
+                    let n = edition
                         .rsplit_once('-')
-                        .and_then(|(_, n)| n.parse::<u32>().ok())
+                        .and_then(|(_, n)| n.parse::<u32>().ok());
+                    (
+                        Reverse(at_home(members)),
+                        Reverse(count(members, &theirs)),
+                        Reverse(members.len()),
+                        n,
+                    )
                 })
                 .map(|(edition, _)| edition.clone())
         })
@@ -979,11 +1128,23 @@ fn by_steps_starting(facts: &[Facts<'_>], first: Option<usize>, by_height: bool)
     order
 }
 
+/// How [`chapter_copy_order`] files one copy of a set.
+#[derive(Clone, Copy)]
+pub(super) enum Filed {
+    /// A member of the edition: the first copy, and each one that is neither
+    /// a spare nor apart (O912).
+    Shown,
+    /// A spare of the shown copy `at`, and whether it would be one with no
+    /// chapter linked to another by a volume's pages ([`Spare::behind`]).
+    Under { at: usize, behind: bool },
+    /// An edition of its own.
+    Apart,
+}
+
 /// What [`chapter_copy_order`] answers for one set in an edition.
 pub(super) struct ChapterOrder {
-    pub order: Vec<usize>,
-    /// Copies after the first that must stay members for a library.
-    pub shown_beside: Vec<usize>,
+    /// The copies, best first, each a spare only of one before it.
+    pub order: Vec<(usize, Filed)>,
     /// Whether measuring could change the order.
     pub waits: bool,
 }
@@ -991,6 +1152,12 @@ pub(super) struct ChapterOrder {
 /// Order chapter copies by hand pick first, then height, page count and name.
 /// While unpicked and a paused copy's height is unknown, keep the copy the
 /// store shows (O320).
+///
+/// Each after the first is a spare of the first shown copy [`Reach::spare`]
+/// allows: read against the first alone, a library that does not reach it would
+/// be shown every other copy it does reach (O768). In a volume's edition
+/// (`in_volume`) one that a library showing each copy as an edition of its own
+/// reaches is that where [`Reach::can_leave`] allows. Any other stays shown.
 ///
 /// # Errors
 ///
@@ -1001,6 +1168,9 @@ pub(super) fn chapter_copy_order(
     key: &str,
     candidates: &[Candidate],
     copies: &[Vec<usize>],
+    // Each chapter's set as its pairs alone make it.
+    by_number: &HashMap<&str, usize>,
+    in_volume: bool,
 ) -> Result<ChapterOrder, String> {
     let facts: Vec<_> = copies
         .iter()
@@ -1022,20 +1192,44 @@ pub(super) fn chapter_copy_order(
         }
         order
     };
-    let mut shown_beside = Vec::new();
-    if let [shown, rest @ ..] = order.as_slice() {
-        shown_beside.extend(rest.iter().copied().filter(|&copy| {
-            !reading
-                .reach
-                .spare(candidates, &copies[*shown], &copies[copy])
-        }));
-    }
+    let reach = &reading.reach;
+    let mut shown: Vec<usize> = Vec::new();
+    // The copies its pairs alone would show.
+    let mut ahead: Vec<usize> = Vec::new();
+    let set = |copy: usize| by_number.get(candidates[copies[copy][0]].sha256.as_str());
+    let order = order
+        .into_iter()
+        .map(|copy| {
+            let own = &copies[copy];
+            let behind = ahead.iter().any(|&kept| {
+                set(kept).is_some()
+                    && set(kept) == set(copy)
+                    && reach.spare(candidates, &copies[kept], own)
+            });
+            let under = shown
+                .iter()
+                .copied()
+                .find(|&kept| reach.spare(candidates, &copies[kept], own));
+            let filed = if let Some(at) = under {
+                Filed::Under { at, behind }
+            } else if in_volume
+                && !shown.is_empty()
+                && reach.shows_apart(candidates, own)
+                && reach.can_leave(candidates, copies, &shown, copy)
+            {
+                Filed::Apart
+            } else {
+                shown.push(copy);
+                Filed::Shown
+            };
+            if !behind && !matches!(filed, Filed::Apart) {
+                ahead.push(copy);
+            }
+            (copy, filed)
+        })
+        .collect();
     let waits = waits_on_height(candidates, copies, &reading.known, reading.frozen, true);
-    Ok(ChapterOrder {
-        order,
-        shown_beside,
-        waits,
-    })
+    Ok(ChapterOrder { order, waits })
 }
 
 /// The copy the store shows under this key, only when exactly one copy of
@@ -1351,6 +1545,7 @@ fn show(
                     unless_home: hosts.then_some(How::Name),
                     pages_before: before,
                     copy_chapter: Some(chapter),
+                    behind: true,
                 },
             );
             before = before.saturating_add(pages);
@@ -1367,7 +1562,8 @@ fn show(
 /// of shown files, so nesting a held spare would lose its row.
 pub(super) fn file_spare(spares: &mut Vec<Spare>, mut spare: Spare) {
     let held = std::mem::take(&mut spare.candidate.spares);
-    let (before, chapter, pair, unless_home) = (
+    let (behind, before, chapter, pair, unless_home) = (
+        spare.behind,
         spare.pages_before,
         spare.copy_chapter,
         spare.pair,
@@ -1377,6 +1573,7 @@ pub(super) fn file_spare(spares: &mut Vec<Spare>, mut spare: Spare) {
     spares.extend(held.into_iter().map(|mut spare| {
         spare.pages_before = spare.pages_before.saturating_add(before);
         spare.copy_chapter = spare.copy_chapter.or(chapter);
+        spare.behind |= behind;
         if pair.is_some() {
             if unless_home.is_some() {
                 spare.unless_home = Some(spare.how);

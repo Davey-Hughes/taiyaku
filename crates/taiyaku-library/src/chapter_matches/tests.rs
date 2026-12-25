@@ -495,6 +495,15 @@ fn a_pair(kind: Kind, chapter: &str, other: &str, c: f64) -> NewChapterPair {
     }
 }
 
+/// `pair` with one run onto pages of its volume that [`a_pair`]'s runs do not
+/// cover, so the two are no copies by pages ([`same_pages`]).
+fn on_other_pages(pair: NewChapterPair) -> NewChapterPair {
+    NewChapterPair {
+        runs: vec![(range(0, 8), range(11, 19))],
+        ..pair
+    }
+}
+
 /// A lookup's mark under these versions, reading chapter 12.
 fn a_mark(fingerprint_version: u32, scorer_version: u32) -> ChapterMark {
     ChapterMark {
@@ -1637,8 +1646,7 @@ fn splits_for_collects_copy_set_anchors_into_one_split_group() {
         Some(false),
     );
 
-    let entry = plant_work_with(&conn, "alpha-chapters", Some(series), None, None, true);
-    let fan = plant_edition(&conn, entry, "fan");
+    let fan = plant_edition(&conn, vol1, "fan");
     plant_member(&conn, fan, 0, "Alpha/Alpha c001 [A].cbz", "c-a", Some(true));
     plant_spare(
         &conn,
@@ -1705,7 +1713,12 @@ fn splits_for_collects_copy_set_anchors_into_one_split_group() {
     store(
         &conn,
         "c-other",
-        &[a_pair(Kind::Volume, "c-other", "v1-shown", 0.95)],
+        &[on_other_pages(a_pair(
+            Kind::Volume,
+            "c-other",
+            "v1-shown",
+            0.95,
+        ))],
         &["v1-shown"],
         &mark,
     )
@@ -1777,6 +1790,444 @@ fn splits_for_collects_copy_set_anchors_into_one_split_group() {
     for id in [p1, p2, p3] {
         assert!(restored_ids.contains(&id), "pair {id} is restored");
     }
+}
+
+/// A run from a chapter's first and last page to the other file's.
+type Run = ((u32, u32), (u32, u32));
+
+/// A `volume` pair at C 0.95 of a 10-slot, 3-page chapter into the 14-page
+/// file `other`, with `runs` from the chapter's pages to the file's.
+fn on_pages(chapter: &str, other: &str, runs: &[Run]) -> NewChapterPair {
+    NewChapterPair {
+        kind: Kind::Volume,
+        chapter: chapter.to_owned(),
+        other: other.to_owned(),
+        c: 0.95,
+        long_paired: 10,
+        span: 10,
+        chapter_slots: 10,
+        other_slots: 30,
+        chapter_pages: 3,
+        other_pages: 14,
+        floor: None,
+        runs: runs
+            .iter()
+            .map(|&((cs, ce), (os, oe))| (range(cs, ce), range(os, oe)))
+            .collect(),
+        volume_pages: None,
+    }
+}
+
+/// Two pairs that place their chapters in one volume file and cover exactly
+/// the same pages of it, however their runs cut them, link the chapters as
+/// copies whatever their numbers; neither link holds unless both pairs
+/// anchor, name one file and cover one set of its pages.
+#[test]
+fn same_pages_links_two_anchors_on_one_files_pages_alone() {
+    let a = on_pages("c-a", "v", &[((0, 2), (4, 6))]);
+    let cut = on_pages("c-b", "v", &[((0, 0), (4, 4)), ((1, 2), (5, 6))]);
+    assert!(same_pages(&a, &cut), "pages 4 to 6 both, cut or not");
+    assert!(same_pages(&cut, &a), "either way round");
+    let at_bar = NewChapterPair {
+        c: IN_VOLUME_BAR,
+        ..cut.clone()
+    };
+    assert!(
+        same_pages(&a, &at_bar),
+        "a pair at the in-volume bar anchors"
+    );
+
+    let under_bar = NewChapterPair {
+        c: 0.899,
+        ..cut.clone()
+    };
+    let short = NewChapterPair {
+        chapter_slots: MIN_SLOTS - 1,
+        ..cut.clone()
+    };
+    let longer = NewChapterPair {
+        chapter_slots: 31,
+        ..cut.clone()
+    };
+    let copy = NewChapterPair {
+        kind: Kind::SameNumber,
+        ..cut.clone()
+    };
+    for (refused, why) in [
+        (&under_bar, "under the in-volume bar"),
+        (&short, "under MIN_SLOTS"),
+        (&longer, "longer than its volume"),
+        (&copy, "a same-number pair"),
+        (&on_pages("c-b", "w", &[((0, 2), (4, 6))]), "another file"),
+        (
+            &on_pages("c-b", "v", &[((0, 2), (5, 7))]),
+            "overlapping pages",
+        ),
+        (&on_pages("c-b", "v", &[((0, 2), (4, 7))]), "more pages"),
+        (&on_pages("c-b", "v", &[((0, 1), (4, 5))]), "fewer pages"),
+        (&on_pages("c-b", "v", &[]), "no runs"),
+        (
+            &on_pages("c-a", "v", &[((0, 2), (4, 6))]),
+            "the same chapter",
+        ),
+    ] {
+        assert!(!same_pages(&a, refused), "{why}");
+        assert!(!same_pages(refused, &a), "{why}, either way round");
+    }
+    assert!(
+        !same_pages(&on_pages("c-a", "v", &[]), &on_pages("c-b", "v", &[])),
+        "two pairs with no runs cover no page"
+    );
+    let inverted = |chapter: &str| NewChapterPair {
+        runs: vec![(
+            PageRange { start: 2, end: 0 },
+            PageRange { start: 6, end: 4 },
+        )],
+        ..on_pages(chapter, "v", &[])
+    };
+    assert!(
+        !same_pages(&inverted("c-a"), &inverted("c-b")),
+        "runs that cover no page link nothing"
+    );
+}
+
+/// A Split of one of a set of chapters a volume prints on the same pages
+/// sets apart every such chapter's pair into that volume file, as it does a
+/// set of one number's, and no chapter's on other pages, under the bar, on
+/// the same pages of another copy of the volume, or reached by no library
+/// with matching on that reaches the chapter split.
+#[test]
+fn splits_for_collects_chapters_on_the_same_pages() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let series = plant_series(&conn, "Alpha", None);
+    let vol1 = plant_work_with(&conn, "alpha-1", Some(series), Some(1.0), None, false);
+    let raw = plant_edition(&conn, vol1, "raw");
+    plant_member(&conn, raw, 0, "Alpha/Alpha v01.cbz", "v1", Some(false));
+    plant_spare(
+        &conn,
+        raw,
+        0,
+        "Alpha/Alpha v01 [alt].cbz",
+        "v1-alt",
+        "name",
+        Some(false),
+    );
+    let fan = plant_edition(&conn, vol1, "fan");
+    for (at, digest) in ["c-14", "c-16", "c-17", "c-18", "c-23"]
+        .into_iter()
+        .enumerate()
+    {
+        let at = i64::try_from(at).expect("a small ordinal");
+        plant_member(
+            &conn,
+            fan,
+            at,
+            &format!("Alpha/Alpha c0{digest}.cbz"),
+            digest,
+            Some(true),
+        );
+    }
+    // Both libraries reach v01, so only c-14's and c-19's own keep them apart.
+    let elsewhere = plant_matching_root(&conn, "Elsewhere", "/elsewhere");
+    conn.execute(
+        "INSERT INTO member_root (member_id, root_id)
+         SELECT id, ?1 FROM member WHERE sha256 = 'v1'",
+        [elsewhere],
+    )
+    .expect("the other library reaches v01");
+    let other_fan = plant_edition(&conn, vol1, "other");
+    plant_member_in(
+        &conn,
+        other_fan,
+        0,
+        "Alpha/Alpha c019.cbz",
+        "c-19",
+        Some(true),
+        Some(elsewhere),
+    );
+    let mark = a_mark(VERSION, 3);
+    let on_4_to_6 = [((0, 2), (4, 6))];
+    for (chapter, pair) in [
+        ("c-14", on_pages("c-14", "v1", &on_4_to_6)),
+        ("c-16", on_pages("c-16", "v1", &on_4_to_6)),
+        (
+            "c-17",
+            NewChapterPair {
+                c: 0.85,
+                ..on_pages("c-17", "v1", &on_4_to_6)
+            },
+        ),
+        ("c-18", on_pages("c-18", "v1-alt", &on_4_to_6)),
+        ("c-19", on_pages("c-19", "v1", &on_4_to_6)),
+        ("c-23", on_pages("c-23", "v1", &[((0, 2), (8, 10))])),
+    ] {
+        store(&conn, chapter, &[pair], &["v1", "v1-alt"], &mark)
+            .unwrap_or_else(|e| panic!("stores {chapter}: {e}"));
+    }
+    let p14 = pair_id_of(&conn, "c-14", "v1");
+    let p16 = pair_id_of(&conn, "c-16", "v1");
+    let p23 = pair_id_of(&conn, "c-23", "v1");
+
+    assert_eq!(splits_for(&conn, p14), Ok(Some(vec![p14, p16])));
+    assert_eq!(splits_for(&conn, p16), Ok(Some(vec![p16, p14])));
+    assert_eq!(splits_for(&conn, p23), Ok(Some(vec![p23])));
+}
+
+/// A copy pair under the copy bar says its two chapters are not copies; one
+/// at the bar, or any pair of a volume, says nothing of it.
+#[test]
+fn refutes_copies_reads_a_copy_pair_under_the_bar_alone() {
+    let under = a_pair(Kind::SameNumber, "c-a", "c-b", 0.566);
+    assert!(refutes_copies(&under), "under the copy bar");
+    let at_bar = a_pair(Kind::SameNumber, "c-a", "c-b", COPY_BAR);
+    assert!(!refutes_copies(&at_bar), "at the copy bar, a copy");
+    let volume = a_pair(Kind::Volume, "c-a", "v", 0.4);
+    assert!(!refutes_copies(&volume), "a volume pair under the bar");
+}
+
+/// The links [`page_links`] makes among `chosen`, given the links by number and
+/// the pairs under the copy bar, no number given by hand and every chapter in
+/// one library.
+fn linked_by_pages(
+    chosen: &[NewChapterPair],
+    by_number: &[(&str, &str)],
+    refuting: &[(&str, &str)],
+) -> Vec<(String, String)> {
+    let chosen: Vec<&NewChapterPair> = chosen.iter().collect();
+    page_links(&chosen, by_number, refuting, &HashSet::new(), |_, _| true)
+        .into_iter()
+        .map(|(a, b)| (a.to_owned(), b.to_owned()))
+        .collect()
+}
+
+/// A copy pair under the copy bar keeps apart the two sets its chapters are
+/// in, whichever of the two holds the chapter it names first.
+#[test]
+fn a_pair_under_the_copy_bar_keeps_two_sets_apart_either_way_round() {
+    let on_4_to_6 = [((0, 2), (4, 6))];
+    let chosen = [
+        on_pages("c-b", "v", &on_4_to_6),
+        on_pages("c-c", "v", &on_4_to_6),
+    ];
+    for by_number in [
+        [("c-a", "c-b"), ("c-c", "c-d")],
+        [("c-a", "c-c"), ("c-b", "c-d")],
+    ] {
+        assert_eq!(
+            linked_by_pages(&chosen, &by_number, &[]),
+            [("c-b".to_owned(), "c-c".to_owned())],
+            "the fixture: one stretch, {by_number:?}"
+        );
+        assert!(
+            linked_by_pages(&chosen, &by_number, &[("c-a", "c-d")]).is_empty(),
+            "{by_number:?}"
+        );
+    }
+}
+
+/// A link by pages is refused where it would put in one set two chapters one
+/// volume file holds on different pages, whichever file that is and whichever
+/// links brought them there; a chapter with no pages read refuses none.
+#[test]
+fn page_links_keep_two_stretches_of_a_file_in_two_sets() {
+    let on = |chapter: &str, volume: &str, first: u32| {
+        on_pages(chapter, volume, &[((0, 2), (first, first + 2))])
+    };
+    let link = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+    let by_number = [("c-a", "c-x"), ("c-b", "c-y")];
+    for (x, y, linked, why) in [
+        (
+            on("c-x", "w", 1),
+            on("c-y", "w", 5),
+            vec![],
+            "two stretches of another file",
+        ),
+        (
+            on("c-x", "w", 1),
+            on("c-y", "w", 1),
+            vec![link("c-a", "c-b"), link("c-x", "c-y")],
+            "one stretch of each file",
+        ),
+        (
+            on("c-x", "w", 1),
+            on("c-y", "u", 5),
+            vec![link("c-a", "c-b")],
+            "a stretch each of two other files",
+        ),
+        (
+            on("c-x", "v", 8),
+            on("c-y", "w", 1),
+            vec![],
+            "another stretch of the file itself",
+        ),
+        (
+            on_pages("c-x", "v", &[]),
+            on("c-y", "w", 1),
+            vec![link("c-a", "c-b")],
+            "no pages read",
+        ),
+    ] {
+        let chosen = [on("c-a", "v", 4), on("c-b", "v", 4), x, y];
+        assert_eq!(linked_by_pages(&chosen, &by_number, &[]), linked, "{why}");
+    }
+    let three = [
+        on("c-a", "v", 4),
+        on("c-b", "v", 4),
+        on("c-c", "v", 4),
+        on("c-x", "w", 1),
+        on("c-y", "w", 5),
+    ];
+    assert_eq!(
+        linked_by_pages(&three, &[("c-a", "c-x"), ("c-c", "c-y")], &[]),
+        [link("c-a", "c-b")],
+        "c-b brings c-x's stretch with c-a's set, so c-c links with neither"
+    );
+}
+
+/// A Split links by pages only through pairs of the versions of the pair it
+/// splits: c-14 and c-16 share no library, and c-old, which shares one with
+/// each and sits on the same pages by an older scorer's pair, joins them for
+/// no Split.
+#[test]
+fn a_split_links_by_pages_through_no_pair_of_other_versions() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let series = plant_series(&conn, "Alpha", None);
+    let vol1 = plant_work_with(&conn, "alpha-1", Some(series), Some(1.0), None, false);
+    let (one, two) = (
+        plant_matching_root(&conn, "One", "/one"),
+        plant_matching_root(&conn, "Two", "/two"),
+    );
+    let reach_two = |digest: &str| {
+        conn.execute(
+            "INSERT INTO member_root (member_id, root_id)
+             SELECT id, ?2 FROM member WHERE sha256 = ?1",
+            rusqlite::params![digest, two],
+        )
+        .unwrap_or_else(|e| panic!("reaches {digest} from Two: {e}"));
+    };
+    let raw = plant_edition(&conn, vol1, "raw");
+    let v01 = "Alpha/Alpha v01.cbz";
+    plant_member_in(&conn, raw, 0, v01, "v1", Some(false), Some(one));
+    reach_two("v1");
+    let fan = plant_edition(&conn, vol1, "fan");
+    let mark = a_mark(VERSION, 3);
+    for (at, digest, root) in [(0, "c-14", one), (1, "c-16", two), (2, "c-old", one)] {
+        let path = format!("Alpha/Alpha {digest}.cbz");
+        plant_member_in(&conn, fan, at, &path, digest, Some(true), Some(root));
+        let pair = on_pages(digest, "v1", &[((0, 2), (4, 6))]);
+        store(&conn, digest, &[pair], &["v1"], &mark)
+            .unwrap_or_else(|e| panic!("stores {digest}: {e}"));
+    }
+    reach_two("c-old");
+    let [p14, p16, old] = ["c-14", "c-16", "c-old"].map(|c| pair_id_of(&conn, c, "v1"));
+    assert_eq!(
+        splits_for(&conn, p14),
+        Ok(Some(vec![p14, p16, old])),
+        "the fixture: c-old at their versions joins the two"
+    );
+    mark_at(&conn, "c-old", (VERSION, 2));
+    pair_at(&conn, "c-old", "v1", (VERSION, 2));
+
+    assert_eq!(splits_for(&conn, p14), Ok(Some(vec![p14])));
+    assert_eq!(splits_for(&conn, p16), Ok(Some(vec![p16])));
+}
+
+/// A Split links chapters by their pages as derive does: through the pair that
+/// places each, its best C, a tie going to a file the volume's edition shows,
+/// never through a chapter placed by hand, which no pair places. A chapter of
+/// another number on the same pages splits with it, whatever copy pair the two
+/// hold above the copy bar.
+#[test]
+fn splits_for_links_by_pages_only_through_the_pair_that_places_each() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let series = plant_series(&conn, "Alpha", None);
+    let vol1 = plant_work_with(&conn, "alpha-1", Some(series), Some(1.0), None, false);
+    let raw = plant_edition(&conn, vol1, "raw");
+    plant_member(&conn, raw, 0, "Alpha/Alpha v01.cbz", "v1", Some(false));
+    plant_spare(
+        &conn,
+        raw,
+        0,
+        "Alpha/Alpha v01 [alt].cbz",
+        "v1-alt",
+        "name",
+        Some(false),
+    );
+    let fan = plant_edition(&conn, vol1, "fan");
+    for (at, (digest, name)) in [
+        ("c-14", "c001.4"),
+        ("c-23", "c002.3"),
+        ("c-alt", "c001.6"),
+        ("c-tie", "c001.8"),
+        ("c-placed", "c002.9"),
+        ("c-stale", "c003.1"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let at = i64::try_from(at).expect("a small ordinal");
+        plant_member(
+            &conn,
+            fan,
+            at,
+            &format!("Alpha/Alpha {name}.cbz"),
+            digest,
+            Some(true),
+        );
+    }
+    crate::chapter_placements::put(&conn, "c-placed", "Alpha", 1.0, None)
+        .expect("places c-placed by hand");
+    crate::chapter_placements::put(&conn, "c-stale", "Alpha", 9.0, None)
+        .expect("places c-stale by hand in a volume the library lacks");
+    let mark = a_mark(VERSION, 3);
+    let on_4_to_6 = [((0, 2), (4, 6))];
+    let best = |pair: NewChapterPair| NewChapterPair { c: 0.97, ..pair };
+    for (chapter, lookup) in [
+        (
+            "c-14",
+            vec![
+                on_pages("c-14", "v1", &on_4_to_6),
+                a_pair(Kind::SameNumber, "c-14", "c-23", 0.8),
+            ],
+        ),
+        ("c-23", vec![on_pages("c-23", "v1", &on_4_to_6)]),
+        (
+            "c-alt",
+            vec![
+                on_pages("c-alt", "v1", &on_4_to_6),
+                best(on_pages("c-alt", "v1-alt", &on_4_to_6)),
+            ],
+        ),
+        (
+            "c-tie",
+            vec![
+                on_pages("c-tie", "v1", &on_4_to_6),
+                on_pages("c-tie", "v1-alt", &on_4_to_6),
+            ],
+        ),
+        ("c-placed", vec![on_pages("c-placed", "v1", &on_4_to_6)]),
+        ("c-stale", vec![on_pages("c-stale", "v1", &on_4_to_6)]),
+    ] {
+        store(&conn, chapter, &lookup, &["v1", "v1-alt"], &mark)
+            .unwrap_or_else(|e| panic!("stores {chapter}: {e}"));
+    }
+    let p14 = pair_id_of(&conn, "c-14", "v1");
+    let p23 = pair_id_of(&conn, "c-23", "v1");
+    let stale = pair_id_of(&conn, "c-stale", "v1");
+    let (tie, tie_alt) = (
+        pair_id_of(&conn, "c-tie", "v1"),
+        pair_id_of(&conn, "c-tie", "v1-alt"),
+    );
+
+    assert_eq!(
+        splits_for(&conn, p14),
+        Ok(Some(vec![p14, p23, tie, tie_alt, stale])),
+        "c002.3, the tie and c-stale split with c001.4; c-alt, placed on v01's other copy, \
+         and c-placed, placed by hand, do not"
+    );
 }
 
 #[test]
@@ -1934,8 +2385,9 @@ fn splits_for_handles_placed_followers_transitive_links_and_declared_mismatch() 
 
     let entry = plant_work_with(&conn, "alpha-chapters", Some(series), None, None, true);
     let entry_fan = plant_edition(&conn, entry, "fan");
-    // Transitive copy `c-c` in entry, plus `c-hand` whose filename says c001 but
-    // hand declaration moved to chapter 9 (different Place -> excluded).
+    // Transitive copy `c-c` in entry, and `c-hand`, whose filename says c001 but
+    // whose number by hand is 9 (different Place -> excluded), on v01's own
+    // pages in `vol1` as `c-a` is.
     plant_member(
         &conn,
         entry_fan,
@@ -1946,7 +2398,7 @@ fn splits_for_handles_placed_followers_transitive_links_and_declared_mismatch() 
     );
     plant_member(
         &conn,
-        entry_fan,
+        fan,
         1,
         "Alpha/Alpha c001 [H].cbz",
         "c-hand",

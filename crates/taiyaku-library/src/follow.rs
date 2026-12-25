@@ -140,11 +140,11 @@ pub(crate) fn follow(
     carry(conn, from, onto, how, None, None)
 }
 
-/// [`follow`] with [`How::Move`] off an edition whose files took another key.
-/// Where the reader has a place on the edition of the same work it goes to,
-/// the later saved ends there, the one `state::NEWEST_FIRST` opens, and the
-/// other is offered every edition in its turn, to wait on `from`'s key if none
-/// takes it. Saved at one time, neither moves.
+/// [`follow`] with [`How::Move`] off an edition that goes as its files took
+/// another key or one is now a spare. Where the reader has a place on the one
+/// of the same work it goes to, the later saved ends there, as
+/// `state::NEWEST_FIRST` opens it, and the other is offered every edition in
+/// its turn, to wait on `from`'s key if none takes it. Of one time, both stay.
 ///
 /// Two places that met on one key each go to their own again once that key
 /// goes, whichever edition is followed first; while another file keeps it, they

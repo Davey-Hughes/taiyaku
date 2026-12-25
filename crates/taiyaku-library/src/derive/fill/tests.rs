@@ -3686,8 +3686,8 @@ fn a_parts_own_work_from_before_copies_is_refused_and_keeps_its_readers_rows() {
                 vec![format!(
                     "work {spare} holds edition(s) `raw` with no digest-identical edition on \
                      work {foo}; nothing was moved; edition(s) `raw` were then retired, as their \
-                     files are spares, shown elsewhere or gone, and their readers' rows wait on \
-                     the work"
+                     files are spares, shown elsewhere or gone, and their readers' rows followed \
+                     their pages or wait on the work"
                 )],
                 (2, 1, 0),
                 vec![v01("Foo", "raw", &[part1, part2], &[copy], &[&a])],

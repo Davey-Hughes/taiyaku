@@ -3,7 +3,7 @@
 //! §1 for what a chapter is and §6 for the entry.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::Connection;
 use taiyaku_read::{natural_cmp, read_chapter_name_from, title_end};
@@ -144,6 +144,22 @@ pub(crate) fn address(libraries: &[i64]) -> String {
         .map(i64::to_string)
         .collect::<Vec<_>>()
         .join(",")
+}
+
+/// The digests of the members whose chapter number an administrator gave by
+/// hand: a person's number, which no rule by pages overrides (§5 of the
+/// chapters design). A number lost to a placement or a spare is not here (O952).
+///
+/// # Errors
+///
+/// If the store refuses a read.
+pub(crate) fn numbered_by_hand(conn: &Connection) -> Result<HashSet<String>, String> {
+    conn.prepare(
+        "SELECT DISTINCT sha256 FROM member
+          WHERE chapter_declared IS NOT NULL AND chapter_source = 'hand'",
+    )
+    .and_then(|mut statement| statement.query_map([], |row| row.get(0))?.collect())
+    .map_err(|e| format!("reading the chapter numbers given by hand: {e}"))
 }
 
 /// Each member's declared chapter number by digest, the number [`place_in`]

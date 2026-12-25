@@ -6,7 +6,7 @@ use super::super::{Candidate, DeriveReport, Group, GroupKey};
 use super::ShownBy;
 use crate::copies::How;
 use crate::progress::{Outcome, Unwatched};
-use crate::scan::tests::write_archive;
+use crate::scan::tests::{write_archive, write_archive_labelled};
 use crate::{Library, derive, scan};
 
 /// `dir` added to the library Manga and walked: one library reaching every
@@ -1671,6 +1671,44 @@ fn a_key_a_gone_copy_held_is_skipped() {
     );
 }
 
+/// A copy that was `raw-2` of another volume takes a number of its own here,
+/// though it is filed ahead of this volume's `raw-2`: that copy keeps its
+/// number, and once it is gone its readers' rows wait on it.
+#[test]
+fn a_copy_from_another_volume_takes_no_number_held_here() {
+    for gone in [false, true] {
+        let dir = crate::tests::tempdir(&format!("copies-key-arrival-{gone}"));
+        let v01 = [("Foo v01.cbz", 6), ("Foo v01b.cbz", 4)];
+        let v02 = [("Foo v02.cbz", 9), ("Foo v02b.cbz", 5)];
+        foo(dir.path(), &[v01, v02].concat());
+        let library = Library::open_in_memory().expect("open");
+        let conn = library.conn();
+        let root = scanned(&conn, dir.path());
+        each_copy_apart(&conn, &root, true);
+        derive::derive(&conn).expect("derives");
+        let held = |key: &str, name: &str| holding(key, &under(dir.path(), name));
+        let v01 = [held("raw", "Foo v01.cbz"), held("raw-2", "Foo v01b.cbz")];
+        let v02 = [held("raw", "Foo v02.cbz"), held("raw-2", "Foo v02b.cbz")];
+        let both = [v01.clone(), v02.clone()].concat();
+        assert_eq!(editions(&conn), both, "the fixture");
+
+        let at = dir.path().join("Foo");
+        if gone {
+            std::fs::remove_file(at.join("Foo v01b.cbz")).expect("deletes v01b");
+        }
+        std::fs::rename(at.join("Foo v02b.cbz"), at.join("Foo v01c.cbz")).expect("renames v02b");
+        scan::scan_root(&conn, &root).expect("walks again");
+        derive::derive(&conn).expect("derives");
+
+        let arrived = [held("raw-3", "Foo v01c.cbz")];
+        assert_eq!(
+            editions(&conn),
+            [&v01[..], &arrived, &v02].concat(),
+            "gone {gone}"
+        );
+    }
+}
+
 /// v01b, `raw-2`, is renamed v01d: `raw-2` still holds its bytes, so v01d
 /// keeps that key and v01c `raw-3`, where reading the edition by a file's
 /// bytes and path at once would key v01d anew beside a stale `raw-2`.
@@ -1695,6 +1733,48 @@ fn a_copy_apart_whose_file_is_renamed_keeps_its_key() {
             holding("raw-3", &under(dir.path(), "Foo v01c.cbz")),
         ]
     );
+}
+
+/// The keys a set's copies hold are found by the bytes of its files or by
+/// their paths, whichever still match: with v01b gone and its `raw-2` waiting,
+/// v01c keeps `raw-3` when both files left are renamed, or both replaced in
+/// place by other bytes, where no key found would give it `raw-2`.
+#[test]
+fn a_set_renamed_or_replaced_whole_keeps_its_keys() {
+    for renamed in [true, false] {
+        let (dir, library, root) = three_apart(&format!("copies-key-whole-set-{renamed}"));
+        let conn = library.conn();
+        let at = |name: &str| dir.path().join("Foo").join(name);
+        std::fs::remove_file(at("Foo v01b.cbz")).expect("deletes v01b");
+        let [shown, apart] = if renamed {
+            [
+                ("Foo v01.cbz", "Foo v01e.cbz"),
+                ("Foo v01c.cbz", "Foo v01f.cbz"),
+            ]
+            .map(|(old, new)| {
+                std::fs::rename(at(old), at(new)).unwrap_or_else(|e| panic!("renames {old}: {e}"));
+                new
+            })
+        } else {
+            [("Foo v01.cbz", 5), ("Foo v01c.cbz", 3)].map(|(name, pages)| {
+                write_archive_labelled(&at(name), pages, "jpg", "other bytes");
+                name
+            })
+        };
+        scan::scan_root(&conn, &root).expect("walks again");
+
+        derive::derive(&conn).expect("derives");
+
+        assert_eq!(
+            editions(&conn),
+            [
+                holding("raw", &under(dir.path(), shown)),
+                holding("raw-2", &under(dir.path(), "Foo v01b.cbz")),
+                holding("raw-3", &under(dir.path(), apart)),
+            ],
+            "renamed: {renamed}"
+        );
+    }
 }
 
 /// Manga at `<dir>` and Kids at `<dir>/kids`, each a library of its own
@@ -2128,6 +2208,7 @@ fn a_file(digest: &str, path: &str) -> Candidate {
         held_by_rule: false,
         volume_hint: None,
         joined_by: None,
+        beside: false,
     }
 }
 
@@ -2162,6 +2243,7 @@ fn a_shown_copy_changes_when_a_member_shows_elsewhere_or_a_spare_shows() {
             unless_home: None,
             pages_before: 0,
             copy_chapter: None,
+            behind: false,
         });
         file
     };
