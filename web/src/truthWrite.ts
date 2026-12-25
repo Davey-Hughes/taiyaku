@@ -207,8 +207,8 @@ export type SaveOutcome =
  * Write a truth document. One attempt, no retry-and-merge: unlike notes,
  * nothing here guesses at combining two devices' labelling sessions, so a
  * stale validator is reported to the reader rather than papered over. The
- * boxes just drawn stay in the editor's own state regardless — nothing here
- * can lose them, only fail to have saved them yet.
+ * boxes just drawn stay in the editor's own state whatever the outcome, but
+ * only until another work is picked (O1007).
  */
 export async function saveTruth(
   work: string,
@@ -256,6 +256,68 @@ export async function commitSave(
     dispatch.setNotice(undefined)
   } else {
     dispatch.setNotice(outcome.notice)
+  }
+}
+
+/**
+ * One reading of a work's truth document, and the writes made from it: one at
+ * a time, each under the validator the one before it returned.
+ *
+ * The validator belongs to the reading, never to the work or to "the current
+ * one". A write goes out up to a debounce after its edit, by when another
+ * work may be on screen, or the same work may have been read again: sent
+ * under the newer reading's validator, a document folded from the older one
+ * would pass `If-Match` and overwrite whatever changed between the two.
+ */
+export interface TruthReading {
+  readonly work: string
+  /** `commitSave`, once every write asked of this reading before has been answered. */
+  save(
+    doc: TruthDoc,
+    ports: Pick<TruthPorts, 'put'>,
+    setNotice: SaveDispatch['setNotice'],
+  ): Promise<void>
+}
+
+/**
+ * A `TruthReading` of `work`, read with `etag`.
+ *
+ * **The validator is read when a write is sent, not when its edit is made.**
+ * The server's ETag is a hash of the stored document, so a write that lands
+ * retires the validator it was sent under. An edit made while a write is on
+ * its way knows only that retired one: sent with it, or sent before the
+ * answer names its successor, it is refused with 412 although nobody else
+ * touched the document.
+ */
+export function truthReading(
+  work: string,
+  etag: string | undefined,
+): TruthReading {
+  let validator = etag
+  /** The newest write not yet answered, which the next one waits behind. */
+  let unanswered: Promise<void> | undefined
+  return {
+    work,
+    save(doc, ports, setNotice) {
+      const send = () =>
+        commitSave(work, doc, validator, ports, {
+          setEtag: (next) => {
+            validator = next
+          },
+          setNotice,
+        })
+      // With nothing on its way the write is sent in this very call, which
+      // is what lets one flushed as the tab goes away leave with it. Behind
+      // another it goes on either outcome: a refusal is told to the reader
+      // through its own notice, and must not hold every later write.
+      const sent = unanswered ? unanswered.then(send, send) : send()
+      unanswered = sent
+      const done = () => {
+        if (unanswered === sent) unanswered = undefined
+      }
+      void sent.then(done, done)
+      return sent
+    },
   }
 }
 

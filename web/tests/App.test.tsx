@@ -4118,6 +4118,32 @@ describe('what a render that moves nothing costs', () => {
   })
 
   /**
+   * Comparing two editions is swapping between them, so the one swapped back
+   * to was read a moment ago and nothing about it has moved.
+   */
+  it('does not ask again for an edition a swap comes back to', async () => {
+    await open()
+    const askedFor = (edition: string) =>
+      vi
+        .mocked(allSlots)
+        .mock.calls.filter(
+          ([of, named]) => of === resolver && named === edition,
+        ).length
+    press('2')
+    await settle()
+    const raw = askedFor('raw')
+    const en = askedFor('en')
+    expect(raw).toBeGreaterThan(0)
+    expect(en).toBeGreaterThan(0)
+    press('1')
+    await settle()
+    press('2')
+    await settle()
+    expect(askedFor('raw')).toBe(raw)
+    expect(askedFor('en')).toBe(en)
+  })
+
+  /**
    * A stale correction's re-read installs a new resolver and leaves the
    * reader on the edition they were on, every name the same: only the
    * resolver's identity says the answers already in hand are the old one's.

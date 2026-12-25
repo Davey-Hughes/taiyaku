@@ -606,13 +606,12 @@ const selects = (host: HTMLElement) =>
   [...host.querySelectorAll('select')] as HTMLSelectElement[]
 
 /**
- * Send the labeller to a page the way a person does — by typing into the page
- * input.
+ * Send the labeller to a page by a step, as a spinner arrow does: the page
+ * field's whole value, in an event that names no edit. `typeKey` types one.
  *
  * React tracks a controlled input's value through its own property setter, so
  * mutating `.value` directly leaves that tracker stale and the subsequent
- * `input` event a no-op. The native setter, taken off the prototype, is what a
- * real keystroke goes through instead.
+ * `input` event a no-op. The native setter, off the prototype, avoids that.
  *
  * It matters here beyond convenience: choosing a page is exactly what
  * distinguishes a recorded observation from a page the labeller merely landed
@@ -628,6 +627,267 @@ function goToPage(host: HTMLElement, page: string) {
   act(() => {
     nativeSetter?.call(input, page)
     input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+}
+
+/**
+ * One keystroke in the page field, as a browser delivers it: the `keydown` on
+ * the field, which bubbles to the window, then the field's new value and an
+ * `input` event whose `inputType` says the value was typed.
+ *
+ * `goToPage` above replaces the whole value in one event that carries no
+ * `inputType`, which is what a spinner arrow sends. A page number typed by
+ * hand passes through every prefix of itself, and the key that produced each
+ * one reaches the window too; neither can be seen by setting the value whole.
+ */
+function typeKey(input: HTMLInputElement, key: string) {
+  const nativeSetter = Object.getOwnPropertyDescriptor(
+    window.HTMLInputElement.prototype,
+    'value',
+  )?.set
+  // A key reaches a field only while it has focus, and `Enter` gives it up.
+  act(() => input.focus())
+  act(() => {
+    input.dispatchEvent(
+      new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }),
+    )
+  })
+  const typed = /^[0-9]$/.test(key)
+  // Every other key these tests send (`Enter`, `Escape`, `Delete` with the
+  // caret at the end) changes no text, so the field sends no `input` event.
+  if (!typed && key !== 'Backspace') return
+  act(() => {
+    nativeSetter?.call(
+      input,
+      typed ? input.value + key : input.value.slice(0, -1),
+    )
+    input.dispatchEvent(
+      new InputEvent('input', {
+        bubbles: true,
+        inputType: typed ? 'insertText' : 'deleteContentBackward',
+        data: typed ? key : null,
+      }),
+    )
+  })
+}
+
+/**
+ * A number pasted over the page field's whole value: it waits there as typed
+ * digits do. `-3` cannot come through `typeKey`, because a number field holding
+ * `-` alone reports an empty value.
+ */
+function pastePage(input: HTMLInputElement, page: string) {
+  const nativeSetter = Object.getOwnPropertyDescriptor(
+    window.HTMLInputElement.prototype,
+    'value',
+  )?.set
+  act(() => input.focus())
+  act(() => {
+    nativeSetter?.call(input, page)
+    input.dispatchEvent(
+      new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste' }),
+    )
+  })
+}
+
+/** A sidecar whose two editions run to twenty pages, so `13` is a page. */
+const TWENTY_PAGES = JSON.stringify({
+  hub: 'raw-mono',
+  editions: {
+    'raw-mono': { members: [{ sha256: 'aa', pages: 20 }] },
+    'en-mono': { members: [{ sha256: 'bb', pages: 20 }] },
+  },
+})
+
+/** A truth document holding one dialogue box on `raw-mono` page 0. */
+const ONE_BOX_ON_PAGE_0: TruthDoc = {
+  taiyaku_truth: 1,
+  editions: {
+    'raw-mono': {
+      members: [{ sha256: 'aa' }],
+      pages: {
+        '0': [
+          {
+            x: 0.1,
+            y: 0.1,
+            w: 0.2,
+            h: 0.2,
+            axis: 'v',
+            kind: 'dialogue',
+            ignore: false,
+          },
+        ],
+      },
+    },
+  },
+}
+
+/**
+ * A truth route that checks `If-Match` as `taiyaku serve` does, and answers a
+ * write only when the test says so.
+ *
+ * `fakePorts` above answers each `put` at once and accepts any validator, so
+ * it can show neither a write still in flight nor one the server refuses. The
+ * validator here changes with every write that lands, as the server's does:
+ * it is a hash of the stored document.
+ */
+function heldPorts(): {
+  ports: TruthPorts
+  puts: { work: string; etag: string; doc: TruthDoc }[]
+  /** Answer the oldest write not yet answered, as the server would. */
+  answer(): void
+  /** Another labelling session's write landing: the validator moves on. */
+  changeElsewhere(): void
+} {
+  const puts: { work: string; etag: string; doc: TruthDoc }[] = []
+  const waiting: (() => void)[] = []
+  let stored: TruthDoc = ONE_BOX_ON_PAGE_0
+  let version = 1
+  const { ports } = fakePorts({
+    get: () => Promise.resolve({ doc: stored, etag: `v${version}` }),
+    put: (work, etag, sent) => {
+      puts.push({ work, etag, doc: sent })
+      return new Promise((resolve, reject) => {
+        waiting.push(() => {
+          if (etag !== `v${version}`) {
+            reject(
+              new Error(
+                'writing truth: 412 this truth document has changed since you read it',
+              ),
+            )
+            return
+          }
+          stored = sent
+          version += 1
+          resolve({ doc: stored, etag: `v${version}` })
+        })
+      })
+    },
+  })
+  return {
+    ports,
+    puts,
+    answer: () => waiting.shift()?.(),
+    changeElsewhere: () => {
+      version += 1
+    },
+  }
+}
+
+/**
+ * Two works, `a` and `b`, each with a box on page 0, behind a truth route
+ * that checks `If-Match` against that work's own document and answers a write
+ * only when the test says so.
+ *
+ * Page 0 being labelled in both is what `twoWorkPorts` above leaves out: the
+ * page a work opens on then saves itself on arrival, through the same debounce
+ * an edit in the work just left may still be waiting in.
+ */
+function twoHeldWorks() {
+  const stored: Record<string, { doc: TruthDoc; version: number }> = {
+    a: { doc: ONE_BOX_ON_PAGE_0, version: 1 },
+    b: { doc: ONE_BOX_ON_PAGE_0, version: 1 },
+  }
+  const puts: { work: string; etag: string; kind: string }[] = []
+  /** Every `get` in order, by work. */
+  const gets: string[] = []
+  const waiting: { work: string; settle(failure?: string): void }[] = []
+  const etagOf = (work: string) => `${work}${stored[work].version}`
+  const kindIn = (doc: TruthDoc) => doc.editions['raw-mono'].pages['0'][0]?.kind
+  const { ports } = fakePorts({
+    works: () => Promise.resolve(['a', 'b']),
+    get: (work) => {
+      gets.push(work)
+      return Promise.resolve({ doc: stored[work].doc, etag: etagOf(work) })
+    },
+    put: (work, etag, sent) => {
+      puts.push({ work, etag, kind: kindIn(sent) })
+      return new Promise((resolve, reject) => {
+        const settle = (failure?: string) => {
+          if (failure !== undefined) {
+            reject(new Error(failure))
+          } else if (etag !== etagOf(work)) {
+            reject(new Error('412 changed since you read it'))
+          } else {
+            stored[work] = { doc: sent, version: stored[work].version + 1 }
+            resolve({ doc: sent, etag: etagOf(work) })
+          }
+        }
+        waiting.push({ work, settle })
+      })
+    },
+  })
+  return {
+    ports,
+    puts,
+    gets,
+    /** The kind of the box the server holds for `work`. */
+    kind: (work: string) => kindIn(stored[work].doc),
+    /** Answer `work`'s oldest unanswered write; `failure` is one that never reached the server. */
+    answer: async (work: string, failure?: string) => {
+      const at = waiting.findIndex((write) => write.work === work)
+      if (at < 0) throw new Error(`no write of ${work} is waiting`)
+      waiting.splice(at, 1)[0].settle(failure)
+      await flush()
+    },
+    /** Another session's write landing: `work`'s box becomes a `logo`. */
+    changeElsewhere: (work: string) => {
+      const doc = structuredClone(stored[work].doc)
+      doc.editions['raw-mono'].pages['0'][0].kind = 'logo'
+      stored[work] = { doc, version: stored[work].version + 1 }
+    },
+  }
+}
+
+/** Choose a work in the picker, without waiting for it to open. */
+function pickWork(host: HTMLElement, work: string) {
+  const [workSelect] = selects(host)
+  act(() => {
+    workSelect.value = work
+    workSelect.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+}
+
+const textOf = (host: HTMLElement, id: string) =>
+  host.querySelector(`[data-testid="${id}"]`)?.textContent
+
+/** The kind of the first box drawn, or `undefined` when none is. */
+const kindShown = (host: HTMLElement) =>
+  host.querySelector('[data-kind]')?.getAttribute('data-kind')
+
+/**
+ * Give the page area and its image a size, and put the pointer at the middle
+ * of `ONE_BOX_ON_PAGE_0`'s box, where `Tab` looks for one to select.
+ */
+function pointAtTheBox(host: HTMLElement) {
+  const area = host.querySelector('[data-testid="label-page"]') as HTMLElement
+  const img = area.querySelector('img') as HTMLImageElement
+  for (const el of [area, img]) stubRect(el, { width: 100, height: 100 })
+  stubNatural(img, 100, 100)
+  act(() => {
+    area.dispatchEvent(
+      new PointerEvent('pointermove', {
+        clientX: 20,
+        clientY: 20,
+        bubbles: true,
+      }),
+    )
+  })
+}
+
+/** Select the one box on screen and tag it with a kind key. */
+function tagTheBox(host: HTMLElement, key: string) {
+  const box = host.querySelector('[data-testid^="region-"]') as HTMLElement
+  act(() => {
+    box.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+  })
+  press(key)
+}
+
+/** The tab going away, which sends a write still waiting out its debounce. */
+function hide() {
+  act(() => {
+    window.dispatchEvent(new Event('pagehide'))
   })
 }
 
@@ -1051,25 +1311,396 @@ describe('Labeller with ports', () => {
     expect(written.editions['raw-mono'].pages['2']).toEqual([])
   })
 
-  it('clamps a page number typed past the edition’s last page', async () => {
+  it('writes no key for page 0 on a switch to an edition labelled on the page left', async () => {
+    // `en-mono` already holds a box on page 2, and its page 0 has never been
+    // opened. The switch is made from page 2 of `raw-mono`.
+    const labelled = {
+      x: 0.3,
+      y: 0.3,
+      w: 0.2,
+      h: 0.2,
+      axis: 'h' as const,
+      kind: 'dialogue' as const,
+      ignore: false,
+    }
+    const { ports, puts } = fakePorts({
+      get: () =>
+        Promise.resolve({
+          doc: {
+            taiyaku_truth: 1,
+            editions: {
+              'en-mono': {
+                members: [{ sha256: 'bb' }],
+                pages: { '2': [labelled] },
+              },
+            },
+          },
+          etag: 'v1',
+        }),
+    })
+    const host = mount(<Labeller ports={ports} />)
+    await flush()
+    goToPage(host, '2')
+    await flush()
+    const [, edition] = selects(host)
+    act(() => {
+      edition.value = 'en-mono'
+      edition.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    await flush()
+    const page = host.querySelector('input[type="number"]') as HTMLInputElement
+    expect(page.value).toBe('0')
+    expect(host.querySelector('[data-testid="box-count"]')?.textContent).toBe(
+      '0',
+    )
+    act(() => {
+      window.dispatchEvent(new Event('pagehide'))
+    })
+    await flush()
+    // Page 0 is where the switch landed, not a page anybody chose, and the
+    // box on page 2 belongs to page 2: a key for page 0 would be the cover
+    // recorded as examined and empty.
+    const written = puts[puts.length - 1].doc
+    expect(written.editions['en-mono'].pages).toEqual({ '2': [labelled] })
+    expect(
+      host.querySelector('[data-testid="truth-progress"]')?.textContent,
+    ).toBe('1 / 3 pages labelled')
+  })
+
+  it('clamps a step past the edition’s last page', async () => {
     const { ports } = fakePorts()
     const host = mount(<Labeller ports={ports} />)
     await flush()
     const page = host.querySelector('input[type="number"]') as HTMLInputElement
-    // React tracks a controlled input's value through its own property
-    // setter, so mutating `.value` directly leaves that tracker stale and the
-    // subsequent `input` event a no-op — the native setter, taken off the
-    // prototype, is what a real keystroke goes through instead.
-    const nativeSetter = Object.getOwnPropertyDescriptor(
-      window.HTMLInputElement.prototype,
-      'value',
-    )?.set
-    act(() => {
-      nativeSetter?.call(page, '99')
-      page.dispatchEvent(new Event('input', { bubbles: true }))
-    })
+    goToPage(host, '99')
     await flush()
     expect(page.value).toBe('2') // pageCount 3, last index 2
+  })
+
+  it('goes to the last page for a number typed past it', async () => {
+    const { ports } = fakePorts({
+      sidecar: () => Promise.resolve(TWENTY_PAGES),
+    })
+    const host = mount(<Labeller ports={ports} />)
+    await flush()
+    const page = host.querySelector('input[type="number"]') as HTMLInputElement
+    typeKey(page, 'Backspace')
+    typeKey(page, '9')
+    typeKey(page, '9')
+    expect(page.value).toBe('99')
+    typeKey(page, 'Enter')
+    await flush()
+    expect(page.value).toBe('19')
+    expect(textOf(host, 'truth-progress')).toBe('1 / 20 pages labelled')
+  })
+
+  it('goes to the cover for a number below it, and does not record it as examined', async () => {
+    const { ports, puts } = fakePorts({
+      sidecar: () => Promise.resolve(TWENTY_PAGES),
+    })
+    const host = mount(<Labeller ports={ports} />)
+    await flush()
+    goToPage(host, '5')
+    await flush()
+    const page = host.querySelector('input[type="number"]') as HTMLInputElement
+    pastePage(page, '-3')
+    typeKey(page, 'Enter')
+    await flush()
+    expect(page.value).toBe('0')
+    hide()
+    await flush()
+    expect(
+      Object.keys(puts[puts.length - 1].doc.editions['raw-mono'].pages),
+    ).toEqual(['5'])
+  })
+
+  it('gives up a number half typed on Escape', async () => {
+    const { ports } = fakePorts({
+      sidecar: () => Promise.resolve(TWENTY_PAGES),
+    })
+    const host = mount(<Labeller ports={ports} />)
+    await flush()
+    const page = host.querySelector('input[type="number"]') as HTMLInputElement
+    typeKey(page, 'Backspace')
+    typeKey(page, '1')
+    typeKey(page, 'Escape')
+    expect(page.value, 'the field shows the page still on screen').toBe('0')
+    act(() => page.blur())
+    await flush()
+    expect(page.value).toBe('0')
+    expect(textOf(host, 'truth-progress')).toBe('0 / 20 pages labelled')
+  })
+
+  it('records only the page a typed number ends on, not the prefixes on the way', async () => {
+    const { ports, puts } = fakePorts({
+      sidecar: () => Promise.resolve(TWENTY_PAGES),
+    })
+    const host = mount(<Labeller ports={ports} />)
+    await flush()
+    const page = host.querySelector('input[type="number"]') as HTMLInputElement
+    // `13` from a field showing `0`: clear it, then the two digits. The field
+    // passes through the empty string, `1` and `13`, and only the last is a
+    // page anybody asked for.
+    typeKey(page, 'Backspace')
+    await flush()
+    typeKey(page, '1')
+    await flush()
+    typeKey(page, '3')
+    await flush()
+    expect(page.value, 'the field shows what was typed').toBe('13')
+    typeKey(page, 'Enter')
+    await flush()
+    act(() => {
+      window.dispatchEvent(new Event('pagehide'))
+    })
+    await flush()
+    expect(puts.length).toBeGreaterThan(0)
+    const written = puts[puts.length - 1].doc
+    // Not `pages['1']` and `pages['0']` beside it: each would be a present,
+    // empty key, which says a person looked at that page and found no text.
+    expect(Object.keys(written.editions['raw-mono'].pages)).toEqual(['13'])
+    expect(
+      host.querySelector('[data-testid="truth-progress"]')?.textContent,
+    ).toBe('1 / 20 pages labelled')
+  })
+
+  it('goes to a typed page when the field loses focus', async () => {
+    const { ports, puts } = fakePorts({
+      sidecar: () => Promise.resolve(TWENTY_PAGES),
+    })
+    const host = mount(<Labeller ports={ports} />)
+    await flush()
+    const page = host.querySelector('input[type="number"]') as HTMLInputElement
+    typeKey(page, 'Backspace')
+    typeKey(page, '7')
+    await flush()
+    // Still on the page it was on: the visit is recorded on arrival, so a
+    // count that moved here would be a page recorded before it was chosen.
+    expect(
+      host.querySelector('[data-testid="truth-progress"]')?.textContent,
+    ).toBe('0 / 20 pages labelled')
+    act(() => page.blur())
+    await flush()
+    act(() => {
+      window.dispatchEvent(new Event('pagehide'))
+    })
+    await flush()
+    expect(
+      Object.keys(puts[puts.length - 1].doc.editions['raw-mono'].pages),
+    ).toEqual(['7'])
+  })
+
+  it('hands the keyboard back to the boxes on Enter', async () => {
+    const { ports } = fakePorts({
+      sidecar: () => Promise.resolve(TWENTY_PAGES),
+    })
+    const host = mount(<Labeller ports={ports} />)
+    await flush()
+    const page = host.querySelector('input[type="number"]') as HTMLInputElement
+    typeKey(page, '3')
+    expect(document.activeElement).toBe(page)
+    typeKey(page, 'Enter')
+    // Still focused, the field would keep the next kind key for itself, and
+    // the digit would be the start of another page number.
+    expect(document.activeElement).not.toBe(page)
+  })
+
+  it.each(['Enter', 'Escape'])(
+    'leaves the %s that ends an input method’s composition to it',
+    async (key) => {
+      const { ports } = fakePorts({
+        sidecar: () => Promise.resolve(TWENTY_PAGES),
+      })
+      const host = mount(<Labeller ports={ports} />)
+      await flush()
+      const page = host.querySelector(
+        'input[type="number"]',
+      ) as HTMLInputElement
+      typeKey(page, 'Backspace')
+      typeKey(page, '7')
+      for (const composing of [{ isComposing: true }, { keyCode: 229 }]) {
+        act(() => {
+          page.dispatchEvent(
+            new KeyboardEvent('keydown', { key, bubbles: true, ...composing }),
+          )
+        })
+        await flush()
+        expect(document.activeElement, JSON.stringify(composing)).toBe(page)
+        expect(page.value, JSON.stringify(composing)).toBe('7')
+      }
+    },
+  )
+
+  it('draws no box from a press that also left the page field for another page', async () => {
+    const { ports } = fakePorts({
+      sidecar: () => Promise.resolve(TWENTY_PAGES),
+    })
+    const host = mount(<Labeller ports={ports} />)
+    await flush()
+    const page = host.querySelector('input[type="number"]') as HTMLInputElement
+    typeKey(page, 'Backspace')
+    typeKey(page, '7')
+    const area = host.querySelector('[data-testid="label-page"]') as HTMLElement
+    // Another page is another `img`, so the sheet is stubbed before each drag.
+    const layOut = () => {
+      const img = area.querySelector('img') as HTMLImageElement
+      for (const el of [area, img]) stubRect(el, { width: 100, height: 100 })
+      stubNatural(img, 100, 100)
+    }
+    layOut()
+    const send = (type: string, at: number) =>
+      act(() => {
+        area.dispatchEvent(
+          new PointerEvent(type, { clientX: at, clientY: at, bubbles: true }),
+        )
+      })
+    // A browser's order: the press, then the focus it takes from the field,
+    // which goes to page 7 under the hand. The drag was begun on page 0.
+    send('pointerdown', 20)
+    act(() => page.blur())
+    await flush()
+    send('pointermove', 60)
+    send('pointerup', 60)
+    await flush()
+    expect(page.value).toBe('7')
+    expect(host.querySelector('[data-testid="box-count"]')?.textContent).toBe(
+      '0',
+    )
+    // And the next press draws as ever.
+    layOut()
+    send('pointerdown', 20)
+    send('pointermove', 60)
+    send('pointerup', 60)
+    expect(host.querySelector('[data-testid="box-count"]')?.textContent).toBe(
+      '1',
+    )
+  })
+
+  it('goes nowhere when the page field is left empty', async () => {
+    const { ports, puts } = fakePorts({
+      sidecar: () => Promise.resolve(TWENTY_PAGES),
+    })
+    const host = mount(<Labeller ports={ports} />)
+    await flush()
+    goToPage(host, '5')
+    await flush()
+    const page = host.querySelector('input[type="number"]') as HTMLInputElement
+    // An emptied field reads as the number 0, and page 0 is the cover: the
+    // page whose correct detections an empty key charges as spurious.
+    typeKey(page, 'Backspace')
+    await flush()
+    expect(page.value).toBe('')
+    act(() => page.blur())
+    await flush()
+    expect(page.value, 'the field shows the page still on screen').toBe('5')
+    act(() => {
+      window.dispatchEvent(new Event('pagehide'))
+    })
+    await flush()
+    expect(
+      Object.keys(puts[puts.length - 1].doc.editions['raw-mono'].pages),
+    ).toEqual(['5'])
+  })
+
+  it('goes nowhere on an emptied page field whose event names no edit', async () => {
+    const { ports, puts } = fakePorts({
+      sidecar: () => Promise.resolve(TWENTY_PAGES),
+    })
+    const host = mount(<Labeller ports={ports} />)
+    await flush()
+    goToPage(host, '5')
+    await flush()
+    // The whole value replaced by nothing, in an event shaped like a step.
+    goToPage(host, '')
+    await flush()
+    act(() => {
+      window.dispatchEvent(new Event('pagehide'))
+    })
+    await flush()
+    expect(
+      Object.keys(puts[puts.length - 1].doc.editions['raw-mono'].pages),
+    ).toEqual(['5'])
+  })
+
+  it('leaves the selected box’s kind alone when a digit is typed into the page field', async () => {
+    const { ports, puts } = fakePorts({
+      sidecar: () => Promise.resolve(TWENTY_PAGES),
+      get: () => Promise.resolve({ doc: ONE_BOX_ON_PAGE_0, etag: 'v1' }),
+    })
+    const host = mount(<Labeller ports={ports} />)
+    await flush()
+    const box = host.querySelector('[data-testid^="region-"]') as HTMLElement
+    act(() => {
+      box.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    })
+    const page = host.querySelector('input[type="number"]') as HTMLInputElement
+    // `3` is `sfx` to the label keys and a digit to the field it is typed in.
+    typeKey(page, 'Backspace')
+    typeKey(page, '3')
+    expect(
+      host.querySelector('[data-testid="kind-readout"]')?.textContent,
+    ).toBe('dialogue')
+    typeKey(page, 'Enter')
+    await flush()
+    act(() => {
+      window.dispatchEvent(new Event('pagehide'))
+    })
+    await flush()
+    const written = puts[puts.length - 1].doc
+    expect(written.editions['raw-mono'].pages['0']).toEqual(
+      ONE_BOX_ON_PAGE_0.editions['raw-mono'].pages['0'],
+    )
+    expect(Object.keys(written.editions['raw-mono'].pages)).toEqual(['0', '3'])
+  })
+
+  it('keeps the selected box when Delete is pressed in the page field', async () => {
+    const { ports, puts } = fakePorts({
+      sidecar: () => Promise.resolve(TWENTY_PAGES),
+      get: () => Promise.resolve({ doc: ONE_BOX_ON_PAGE_0, etag: 'v1' }),
+    })
+    const host = mount(<Labeller ports={ports} />)
+    await flush()
+    const box = host.querySelector('[data-testid^="region-"]') as HTMLElement
+    act(() => {
+      box.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    })
+    const page = host.querySelector('input[type="number"]') as HTMLInputElement
+    // With the caret at the end of the field, where it removes no text.
+    typeKey(page, 'Delete')
+    await flush()
+    expect(host.querySelector('[data-testid="box-count"]')?.textContent).toBe(
+      '1',
+    )
+    act(() => {
+      window.dispatchEvent(new Event('pagehide'))
+    })
+    await flush()
+    expect(puts[puts.length - 1].doc.editions['raw-mono'].pages['0']).toEqual(
+      ONE_BOX_ON_PAGE_0.editions['raw-mono'].pages['0'],
+    )
+  })
+
+  it('still answers a label key pressed on the page itself', async () => {
+    const { ports } = fakePorts({
+      get: () => Promise.resolve({ doc: ONE_BOX_ON_PAGE_0, etag: 'v1' }),
+    })
+    const host = mount(<Labeller ports={ports} />)
+    await flush()
+    const box = host.querySelector('[data-testid^="region-"]') as HTMLElement
+    act(() => {
+      box.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+    })
+    // The target is the page area, as after a click or a drag on it: only a
+    // control that takes text keeps the label keys for itself.
+    const area = host.querySelector('[data-testid="label-page"]') as HTMLElement
+    act(() => {
+      area.dispatchEvent(
+        new KeyboardEvent('keydown', { key: '3', bubbles: true }),
+      )
+    })
+    expect(
+      host.querySelector('[data-testid="kind-readout"]')?.textContent,
+    ).toBe('sfx')
   })
 
   it('writes a pending edit to the work it was made in, not the one switched to', async () => {
@@ -1115,6 +1746,495 @@ describe('Labeller with ports', () => {
       puts[0].doc.editions['raw-mono'].members,
       'stamped from A’s sidecar, so the document is A’s throughout',
     ).toEqual([{ sha256: 'aa' }])
+  })
+
+  it('writes an edit made during a save under the validator that save returned', async () => {
+    const { ports, puts, answer } = heldPorts()
+    const host = mount(<Labeller ports={ports} />)
+    await flush()
+    tagTheBox(host, '3')
+    hide()
+    expect(puts).toHaveLength(1)
+    expect(puts[0].etag).toBe('v1')
+    // A second edit while the first write is still on its way: every
+    // validator this page has seen so far is the one that write is about to
+    // retire.
+    press('4')
+    answer()
+    await flush()
+    hide()
+    await flush()
+    expect(puts).toHaveLength(2)
+    expect(puts[1].etag).toBe('v2')
+    answer()
+    await flush()
+    expect(host.querySelector('[data-testid="truth-notice"]')).toBeNull()
+    expect(puts[1].doc.editions['raw-mono'].pages['0'][0].kind).toBe('logo')
+  })
+
+  it('holds a second write until the first has been answered', async () => {
+    const { ports, puts, answer } = heldPorts()
+    const host = mount(<Labeller ports={ports} />)
+    await flush()
+    tagTheBox(host, '3')
+    hide()
+    press('4')
+    hide()
+    await flush()
+    // Sent now, it could only carry the validator the first write is about to
+    // retire, and the server would refuse it.
+    expect(puts).toHaveLength(1)
+    answer()
+    await flush()
+    expect(puts).toHaveLength(2)
+    expect(puts[1].etag).toBe('v2')
+    answer()
+    await flush()
+    expect(host.querySelector('[data-testid="truth-notice"]')).toBeNull()
+  })
+
+  it('still says so when another session changed the document first', async () => {
+    const { ports, puts, answer, changeElsewhere } = heldPorts()
+    const host = mount(<Labeller ports={ports} />)
+    await flush()
+    tagTheBox(host, '3')
+    changeElsewhere()
+    hide()
+    answer()
+    await flush()
+    expect(puts).toHaveLength(1)
+    expect(
+      host.querySelector('[data-testid="truth-notice"]')?.textContent,
+    ).toMatch(/has changed since you read it/)
+    // And the refusal stands: a later edit is not sent under a validator this
+    // page never read, which would overwrite the other session's work.
+    press('4')
+    hide()
+    await flush()
+    expect(puts[1].etag).toBe('v1')
+    answer()
+    await flush()
+    expect(
+      host.querySelector('[data-testid="truth-notice"]')?.textContent,
+    ).toMatch(/has changed since you read it/)
+  })
+
+  it('sends an edit for its work when the next one opens on a labelled page', async () => {
+    const { ports, puts, gets, answer, kind } = twoHeldWorks()
+    const host = mount(<Labeller ports={ports} />)
+    await flush()
+    tagTheBox(host, '3')
+    pickWork(host, 'b')
+    await flush()
+    // Opening `b` waits for nothing of `a`'s.
+    expect(gets).toEqual(['a', 'b'])
+    expect(kindShown(host)).toBe('dialogue')
+    hide()
+    expect(puts).toEqual([
+      { work: 'a', etag: 'a1', kind: 'sfx' },
+      { work: 'b', etag: 'b1', kind: 'dialogue' },
+    ])
+    await answer('a')
+    await answer('b')
+    expect(kind('a')).toBe('sfx')
+    expect(textOf(host, 'truth-notice')).toBeUndefined()
+  })
+
+  it.each([
+    ['once the other work has opened', true],
+    ['before the other work has opened', false],
+  ])(
+    'keeps an edit when its work is left and picked again %s',
+    async (_, opened) => {
+      const { ports, puts, gets, answer, kind } = twoHeldWorks()
+      const host = mount(<Labeller ports={ports} />)
+      await flush()
+      tagTheBox(host, '3')
+      pickWork(host, 'b')
+      if (opened) await flush()
+      pickWork(host, 'a')
+      await flush()
+      const ofA = () => puts.filter((put) => put.work === 'a')
+      expect(ofA()).toEqual([{ work: 'a', etag: 'a1', kind: 'sfx' }])
+      // Read now, `a` would come back without the edit on its way.
+      expect(gets).toEqual(['a', 'b'])
+      expect(kindShown(host)).toBeUndefined()
+      await answer('a')
+      expect(gets).toEqual(['a', 'b', 'a'])
+      expect(kindShown(host)).toBe('sfx')
+      // And the next edit goes out under the validator that write returned.
+      tagTheBox(host, '4')
+      hide()
+      expect(ofA().at(-1)).toEqual({ work: 'a', etag: 'a2', kind: 'logo' })
+      await answer('a')
+      expect(kind('a')).toBe('logo')
+      expect(textOf(host, 'truth-notice')).toBeUndefined()
+    },
+  )
+
+  it('says a work picked again is waiting for its own save, until that is answered', async () => {
+    const { ports, answer } = twoHeldWorks()
+    const host = mount(<Labeller ports={ports} />)
+    await flush()
+    tagTheBox(host, '3')
+    // In a live region, so that it is read out as well.
+    const waiting = () =>
+      host.querySelector('[role="status"][data-testid="truth-waiting"]')
+        ?.textContent
+    pickWork(host, 'b')
+    expect(waiting()).toBe('')
+    pickWork(host, 'a')
+    await flush()
+    expect(waiting()).toMatch(/^Waiting for the server to answer/)
+    // It is `a` that waits, and nothing else.
+    pickWork(host, 'b')
+    expect(waiting()).toBe('')
+    pickWork(host, 'a')
+    await flush()
+    expect(waiting()).toMatch(/^Waiting for the server to answer/)
+    await answer('a')
+    expect(kindShown(host)).toBe('sfx')
+    expect(waiting()).toBe('')
+  })
+
+  it('goes on saying a work is waiting when another work’s save is answered', async () => {
+    const { ports, answer } = twoHeldWorks()
+    const host = mount(<Labeller ports={ports} />)
+    await flush()
+    tagTheBox(host, '3')
+    const waiting = () => textOf(host, 'truth-waiting')
+    pickWork(host, 'b')
+    await flush()
+    // `b` opened on a labelled page, whose save on arrival goes out as it is
+    // left, so each work now has a save of its own on its way.
+    pickWork(host, 'a')
+    pickWork(host, 'b')
+    await flush()
+    await answer('a')
+    expect(waiting()).toMatch(/^Waiting for the server to answer/)
+    await answer('b')
+    expect(waiting()).toBe('')
+  })
+
+  it('waits for the newest save of a work when an older one is answered first', async () => {
+    const { ports, gets, answer } = twoHeldWorks()
+    const host = mount(<Labeller ports={ports} />)
+    await flush()
+    tagTheBox(host, '3')
+    hide()
+    tagTheBox(host, '4')
+    hide()
+    await answer('a')
+    pickWork(host, 'b')
+    pickWork(host, 'a')
+    await flush()
+    expect(gets).toEqual(['a', 'b'])
+    expect(textOf(host, 'truth-waiting')).toMatch(
+      /^Waiting for the server to answer/,
+    )
+    await answer('a')
+    expect(gets).toEqual(['a', 'b', 'a'])
+    expect(kindShown(host)).toBe('logo')
+  })
+
+  it('does not say a work is waiting for a save already answered', async () => {
+    const { ports, answer } = twoHeldWorks()
+    const host = mount(<Labeller ports={ports} />)
+    await flush()
+    tagTheBox(host, '3')
+    hide()
+    await answer('a')
+    pickWork(host, 'b')
+    pickWork(host, 'a')
+    expect(textOf(host, 'truth-waiting')).toBe('')
+    await flush()
+  })
+
+  it('reads a work again only once every save it left behind is answered', async () => {
+    const { ports, puts, gets, answer, kind } = twoHeldWorks()
+    const host = mount(<Labeller ports={ports} />)
+    await flush()
+    tagTheBox(host, '3')
+    hide()
+    // A second edit, still in the debounce as the work is left.
+    press('4')
+    pickWork(host, 'b')
+    await flush()
+    pickWork(host, 'a')
+    await flush()
+    await answer('a')
+    expect(gets).toEqual(['a', 'b'])
+    await answer('a')
+    expect(gets).toEqual(['a', 'b', 'a'])
+    expect(puts.filter((put) => put.work === 'a')).toEqual([
+      { work: 'a', etag: 'a1', kind: 'sfx' },
+      { work: 'a', etag: 'a2', kind: 'logo' },
+    ])
+    expect(kind('a')).toBe('logo')
+    expect(kindShown(host)).toBe('logo')
+    expect(textOf(host, 'truth-notice')).toBeUndefined()
+  })
+
+  it.each([
+    ['refused', undefined, 'logo', /412 changed since you read it/],
+    ['failed', 'no connection', 'dialogue', /no connection/],
+  ])(
+    'opens a work whose own save was %s, and keeps saying so',
+    async (_, failure, kept, said) => {
+      const { ports, puts, answer, kind, changeElsewhere } = twoHeldWorks()
+      const host = mount(<Labeller ports={ports} />)
+      await flush()
+      tagTheBox(host, '3')
+      if (failure === undefined) changeElsewhere('a')
+      pickWork(host, 'b')
+      pickWork(host, 'a')
+      await flush()
+      await answer('a', failure)
+      expect(kindShown(host)).toBe(kept)
+      expect(textOf(host, 'truth-notice')).toMatch(said)
+      // The page it opens on saves itself, and that landing says nothing
+      // about the edit that was not kept.
+      hide()
+      await answer('a')
+      expect(puts.map((put) => put.kind)).toEqual(['sfx', kept])
+      expect(kind('a')).toBe(kept)
+      expect(textOf(host, 'truth-notice')).toMatch(said)
+    },
+  )
+
+  it('says a save was refused after its work was left, whatever the next work does', async () => {
+    const held = twoHeldWorks()
+    // `b` opens after the refusal, so its opening could clear it.
+    let openB = () => {}
+    const ports: TruthPorts = {
+      ...held.ports,
+      get: async (work) => {
+        if (work === 'b') await new Promise<void>((go) => (openB = go))
+        return held.ports.get(work)
+      },
+    }
+    const host = mount(<Labeller ports={ports} />)
+    await flush()
+    tagTheBox(host, '3')
+    held.changeElsewhere('a')
+    pickWork(host, 'b')
+    await held.answer('a')
+    // Named, since the work on screen is no longer the one it is about.
+    const said = 'a: 412 changed since you read it'
+    expect(textOf(host, 'truth-notice')).toBe(said)
+    openB()
+    await flush()
+    expect(kindShown(host)).toBe('dialogue')
+    expect(textOf(host, 'truth-notice')).toBe(said)
+    hide()
+    await held.answer('b')
+    expect(textOf(host, 'truth-notice')).toBe(said)
+    expect(held.kind('a')).toBe('logo')
+    // The next work picked starts clean.
+    pickWork(host, 'a')
+    await flush()
+    expect(textOf(host, 'truth-notice')).toBeUndefined()
+  })
+
+  it('keeps the refusal of the work left when the next work’s save is refused too', async () => {
+    const { ports, answer } = twoHeldWorks()
+    const host = mount(<Labeller ports={ports} />)
+    await flush()
+    tagTheBox(host, '3')
+    pickWork(host, 'b')
+    await flush()
+    await answer('a', 'no connection')
+    // `b` opened on a labelled page, whose save on arrival is still waiting.
+    hide()
+    await answer('b', '500 disk full')
+    expect(textOf(host, 'truth-notice')).toBe('a: no connection 500 disk full')
+    // A save of `b` that lands answers for `b` alone.
+    tagTheBox(host, '4')
+    hide()
+    await answer('b')
+    expect(textOf(host, 'truth-notice')).toBe('a: no connection')
+  })
+
+  it('keeps the refusal of an edit lost when its work is read again and saved', async () => {
+    const { ports, answer, kind } = twoHeldWorks()
+    const host = mount(<Labeller ports={ports} />)
+    await flush()
+    tagTheBox(host, '3')
+    pickWork(host, 'b')
+    pickWork(host, 'a')
+    await flush()
+    await answer('a', 'no connection')
+    // Read again without the edit, `a` is refused once more on arrival.
+    hide()
+    await answer('a', '500 disk full')
+    expect(textOf(host, 'truth-notice')).toBe('no connection 500 disk full')
+    tagTheBox(host, '4')
+    hide()
+    await answer('a')
+    expect(kind('a')).toBe('logo')
+    expect(textOf(host, 'truth-notice')).toBe('no connection')
+  })
+
+  it('says both that a save failed and that the next work could not be read', async () => {
+    const held = twoHeldWorks()
+    const ports: TruthPorts = {
+      ...held.ports,
+      get: (work) =>
+        work === 'b'
+          ? Promise.reject(new Error('b is unreadable'))
+          : held.ports.get(work),
+    }
+    const host = mount(<Labeller ports={ports} />)
+    await flush()
+    tagTheBox(host, '3')
+    pickWork(host, 'b')
+    await held.answer('a', 'no connection')
+    expect(textOf(host, 'truth-notice')).toBe(
+      'a: no connection b is unreadable',
+    )
+  })
+
+  it('goes to no page while a work is opening', async () => {
+    const held = twoHeldWorks()
+    let openB = () => {}
+    const ports: TruthPorts = {
+      ...held.ports,
+      // `b` keeps `fakePorts`' three pages, under the same edition name.
+      sidecar: (work) =>
+        work === 'a' ? Promise.resolve(TWENTY_PAGES) : held.ports.sidecar(work),
+      get: async (work) => {
+        if (work === 'b') await new Promise<void>((go) => (openB = go))
+        return held.ports.get(work)
+      },
+    }
+    const host = mount(<Labeller ports={ports} />)
+    await flush()
+    pickWork(host, 'b')
+    await flush()
+    // A page `a` has and `b` does not.
+    goToPage(host, '15')
+    await flush()
+    const page = host.querySelector('input[type="number"]') as HTMLInputElement
+    expect(page.value).toBe('0')
+    openB()
+    await flush()
+    // Page 0 alone, which `b` holds a box on.
+    expect(textOf(host, 'truth-progress')).toBe('1 / 3 pages labelled')
+    goToPage(host, '2')
+    await flush()
+    expect(textOf(host, 'truth-progress')).toBe('2 / 3 pages labelled')
+  })
+
+  it('draws no box while a work is opening', async () => {
+    const { ports } = twoHeldWorks()
+    const host = mount(<Labeller ports={ports} />)
+    await flush()
+    pickWork(host, 'b')
+    pointAtTheBox(host)
+    const area = host.querySelector('[data-testid="label-page"]') as HTMLElement
+    for (const [type, at] of [
+      ['pointerdown', 50],
+      ['pointermove', 90],
+      ['pointerup', 90],
+    ] as const) {
+      act(() => {
+        area.dispatchEvent(
+          new PointerEvent(type, { clientX: at, clientY: at, bubbles: true }),
+        )
+      })
+    }
+    // Nor any of the work just left: an edit to one would be saved nowhere.
+    expect(textOf(host, 'box-count')).toBe('0')
+    await flush()
+    expect(textOf(host, 'box-count')).toBe('1')
+  })
+
+  it.each([
+    ['a step', false],
+    ['a number half typed', true],
+  ])(
+    'hands the keyboard to the box Tab selects after %s in the page field',
+    async (_, typing) => {
+      const { ports, puts } = fakePorts({
+        sidecar: () => Promise.resolve(TWENTY_PAGES),
+        get: () => Promise.resolve({ doc: ONE_BOX_ON_PAGE_0, etag: 'v1' }),
+      })
+      const host = mount(<Labeller ports={ports} />)
+      await flush()
+      const page = host.querySelector(
+        'input[type="number"]',
+      ) as HTMLInputElement
+      act(() => page.focus())
+      if (typing) {
+        typeKey(page, '1')
+        expect(page.value).toBe('01')
+      } else {
+        goToPage(host, '1')
+        goToPage(host, '0')
+      }
+      await flush()
+      const visited = textOf(host, 'truth-progress')
+      pointAtTheBox(host)
+      act(() => {
+        page.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key: 'Tab',
+            bubbles: true,
+            cancelable: true,
+          }),
+        )
+      })
+      expect(textOf(host, 'kind-readout')).toBe('dialogue')
+      expect(document.activeElement).not.toBe(page)
+      await flush()
+      expect(page.value).toBe('0')
+      expect(textOf(host, 'truth-progress')).toBe(visited)
+      press('3')
+      hide()
+      await flush()
+      const pages = puts[puts.length - 1].doc.editions['raw-mono'].pages
+      expect(pages['0'][0].kind).toBe('sfx')
+      expect(Object.keys(pages)).toEqual(typing ? ['0'] : ['0', '1'])
+    },
+  )
+
+  it('leaves the page field alone when Tab finds no box to select', async () => {
+    const { ports } = fakePorts({
+      sidecar: () => Promise.resolve(TWENTY_PAGES),
+    })
+    const host = mount(<Labeller ports={ports} />)
+    await flush()
+    const page = host.querySelector('input[type="number"]') as HTMLInputElement
+    typeKey(page, '7')
+    typeKey(page, 'Tab')
+    expect(document.activeElement).toBe(page)
+    expect(page.value).toBe('07')
+  })
+
+  it('keeps a number half typed when the window loses the focus', async () => {
+    const { ports } = fakePorts({
+      sidecar: () => Promise.resolve(TWENTY_PAGES),
+    })
+    const host = mount(<Labeller ports={ports} />)
+    await flush()
+    const page = host.querySelector('input[type="number"]') as HTMLInputElement
+    typeKey(page, 'Backspace')
+    typeKey(page, '1')
+    // A window losing the focus blurs the field and leaves it the active
+    // element, which `blur()` does not.
+    act(() => {
+      page.dispatchEvent(new FocusEvent('focusout', { bubbles: true }))
+    })
+    await flush()
+    expect(document.activeElement).toBe(page)
+    expect(page.value).toBe('1')
+    expect(textOf(host, 'truth-progress')).toBe('0 / 20 pages labelled')
+    // Back in the window, the rest of the number follows.
+    typeKey(page, '3')
+    typeKey(page, 'Enter')
+    await flush()
+    expect(page.value).toBe('13')
+    expect(textOf(host, 'truth-progress')).toBe('1 / 20 pages labelled')
   })
 
   it('does not carry one work’s boxes onto the next work’s page', async () => {

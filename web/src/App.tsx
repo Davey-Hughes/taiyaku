@@ -381,6 +381,37 @@ const STARTUP_PORTS: StartupPorts = {
   },
 }
 
+/** Each edition's slots as one resolver gave them, for `slotsOnce`. */
+interface SlotsMemo {
+  resolver?: Resolver
+  slots: Map<string, Position[]>
+}
+
+/**
+ * `allSlots`, read once per resolver and edition.
+ *
+ * An entry per edition where `remember` keeps its last call: comparing two
+ * editions is swapping between them, and a last call forgets each one on
+ * showing the other. The resolver is compared by identity, as
+ * `alignedBreaksCached` compares it and for its reason.
+ */
+function slotsOnce(
+  memo: SlotsMemo,
+  resolver: Resolver,
+  edition: string,
+): Position[] {
+  if (memo.resolver !== resolver) {
+    memo.resolver = resolver
+    memo.slots = new Map()
+  }
+  let slots = memo.slots.get(edition)
+  if (slots === undefined) {
+    slots = allSlots(resolver, edition)
+    memo.slots.set(edition, slots)
+  }
+  return slots
+}
+
 /** `Resolver.credits` as a function of the resolver, for `remember`. */
 const creditsOf = (resolver: Resolver, edition: string) =>
   resolver.credits(edition)
@@ -1476,7 +1507,7 @@ function App({
   // render — a pointer move, a bar shown, the reading clock's tick — and the
   // first two cross the wasm boundary, once per slot for `slots`, though
   // nothing they are built from moves on such a render.
-  const slotsMemo = useRef(lastCall<Position[]>())
+  const slotsMemo = useRef<SlotsMemo>({ slots: new Map() })
   const creditsMemo = useRef(lastCall<number[]>())
   const skippedMemo = useRef(lastCall<Set<number>>())
   const groupedMemo = useRef(lastCall<Group[]>())
@@ -3880,7 +3911,7 @@ function App({
 
   // Remembered (`slotsMemo`): otherwise every render crosses the wasm
   // boundary once per slot of the edition.
-  const slots = remember(slotsMemo.current, allSlots, resolver, shown.edition)
+  const slots = slotsOnce(slotsMemo.current, resolver, shown.edition)
   // `shown.edition` — not `state.viewing` directly, though they're always
   // equal (see `reading.ts`'s `Display`) — because this is the edition the
   // page area is about to draw, which is what an override keyed by edition

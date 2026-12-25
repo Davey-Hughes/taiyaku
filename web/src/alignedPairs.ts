@@ -211,14 +211,13 @@ function tidy(slots: number[]): number[] {
 export interface DerivedBreaksCache {
   resolver?: Resolver
   hub?: string
-  edition?: string
-  reading?: 'rtl' | 'ltr'
-  breaks: number[]
+  /** The breaks of each edition and reading direction asked for, under the resolver and hub above. */
+  breaks: Map<string, number[]>
 }
 
 /** A fresh, empty cache — the initial value `App.tsx`'s ref takes. */
 export function emptyBreaksCache(): DerivedBreaksCache {
-  return { breaks: [] }
+  return { breaks: new Map() }
 }
 
 /**
@@ -244,20 +243,19 @@ export function alignedBreaksCached(
   edition: string,
   reading: 'rtl' | 'ltr',
 ): number[] {
-  if (
-    cache.resolver === resolver &&
-    cache.hub === hub &&
-    cache.edition === edition &&
-    cache.reading === reading
-  ) {
-    return cache.breaks
+  if (cache.resolver !== resolver || cache.hub !== hub) {
+    cache.resolver = resolver
+    cache.hub = hub
+    cache.breaks = new Map()
   }
+  // An entry per edition, not the last call alone: comparing two editions is
+  // flipping between them, and each flip back would walk again. `reading` is
+  // one of two fixed words, so the space cannot fall inside it.
+  const key = `${reading} ${edition}`
+  const held = cache.breaks.get(key)
+  if (held) return held
   const breaks = alignedBreaks(resolver, hub, edition, reading)
-  cache.resolver = resolver
-  cache.hub = hub
-  cache.edition = edition
-  cache.reading = reading
-  cache.breaks = breaks
+  cache.breaks.set(key, breaks)
   return breaks
 }
 
