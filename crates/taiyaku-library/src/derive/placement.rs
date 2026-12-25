@@ -46,6 +46,10 @@ pub(super) struct Placement {
     /// copy pick answers ([`copy_sets::Picked::unmeasured`]).
     pub unmeasured: HashSet<String>,
     pub anchored: Vec<Anchored>,
+    /// The set each chapter's copy pairs alone put it in, by digest, those split
+    /// among them, which tells [`super::retire`] a spare by number from one by
+    /// pages.
+    pub by_number: HashMap<String, usize>,
 }
 
 /// A loose chapter anchored in a volume and the pair that placed it.
@@ -115,11 +119,18 @@ pub(super) fn place_chapters(
         .map(|hand| hand.movement.chapter.as_str())
         .collect();
     let anchors = anchors(&groups, &volumes, &reach, &pairs, &hands, &hand_chapters);
-    let links = copy_links(&groups, &pairs, &reach);
-    let sets = chapter_copy_sets(&links);
+    let loose = loose_chapters(&groups);
+    let links = copy_links(&loose, &pairs, &reach);
+    let by_hand = chapter_entry::numbered_by_hand(conn)?;
+    let by_pages = links_by_pages(&loose, &links, &pairs, &anchors, &by_hand, &reach);
+    let sets = chapter_copy_sets(&links, &by_pages);
+    // By number alone: a link by pages joins two chapters their own pages
+    // placed, and a copy of the one in another volume would hold back a
+    // follower of the other.
+    let by_number = chapter_copy_sets(&links, &[]);
     let followers = followers(
         &groups,
-        &sets,
+        &by_number,
         &hand_moves,
         &anchors,
         &volumes,
@@ -198,7 +209,8 @@ pub(super) fn place_chapters(
     }
     follow_directories(conn, &mut groups, &tallies, setup, &hands)?;
     merge_unanchored_copy_series(conn, &mut groups, &sets, setup, &hands)?;
-    let unmeasured = pick_chapter_copies(conn, &mut groups, &sets, setup, watch, mode, report)?;
+    let sets_of = (&sets, &by_number);
+    let unmeasured = pick_chapter_copies(conn, &mut groups, sets_of, setup, watch, mode, report)?;
     file_joined(conn, &mut groups, &joined, setup, report)?;
     place_spare_chapters(&mut groups, &moved_anchors);
     split_between_volumes(&mut groups, setup, &hands, report);
@@ -242,8 +254,9 @@ pub(super) fn place_chapters(
             })
         })
         .collect();
-    // A follower's volume pages are some of its anchor's, so it is left out
-    // beside an anchor of its set or a follower of it shown before (O910).
+    // A follower's volume pages are some of its anchor's, which are those of
+    // every chapter linked to that anchor by pages, so it is left out beside an
+    // anchor of its set or a follower of it shown before (O910).
     let mut aligned_sets: BTreeSet<(GroupKey, String, usize)> = anchored
         .iter()
         .filter_map(|anchor| {
@@ -259,10 +272,23 @@ pub(super) fn place_chapters(
             anchored.push(follower);
         }
     }
+    // A pair split links nothing here, but a spare it made is one by number.
+    let split = chapter_matches::split_copies(conn)?;
+    let split: Vec<(&str, &str)> = split
+        .iter()
+        .map(|pair| &pair.new)
+        .filter(|pair| chapter_matches::links_copies(pair))
+        .map(|pair| (pair.chapter.as_str(), pair.other.as_str()))
+        .collect();
+    let by_number = chapter_copy_sets(&links, &split)
+        .into_iter()
+        .map(|(chapter, set)| (chapter.to_owned(), set))
+        .collect();
     Ok(Placement {
         groups,
         unmeasured,
         anchored,
+        by_number,
     })
 }
 
@@ -293,7 +319,9 @@ fn chapter_edition_holding(
 /// copy nearer the follower; `None` where no anchor of its set moved. Nearest
 /// by the fewest links, then by the digest order of the copies along the way,
 /// the one nearer the follower first ([`copy_links`] sorts each copy's
-/// links), so a derive takes the same route as the last.
+/// links), so a derive takes the same route as the last. A link by pages
+/// ([`links_by_pages`]) is on no route: it joins two anchors, and a route ends
+/// at the first.
 fn copy_route<'a>(
     movement: &ChapterMove,
     links: &BTreeMap<&str, Vec<(&str, &NewChapterPair)>>,
@@ -441,8 +469,9 @@ struct OriginInfo {
     chapters: Vec<(GroupKey, String, String, i64)>,
 }
 
-/// Merge unanchored loose chapters linked only by `same_number` copy sets so
-/// they share one winning series' chapter entry before copy folding runs.
+/// Merge the unanchored loose chapters one copy set joins, by number or by
+/// pages, so they share one winning series' chapter entry before copy folding
+/// runs.
 fn merge_unanchored_copy_series(
     conn: &Connection,
     groups: &mut BTreeMap<GroupKey, Group>,
@@ -679,24 +708,28 @@ fn counted_in(groups: &BTreeMap<GroupKey, Group>) -> (usize, usize) {
         .fold((0, 0), |(merged, spares), (m, s)| (merged + m, spares + s))
 }
 
-/// Each linked loose chapter's links, keyed by digest: the chapters a pair
-/// links it to as copies, in digest order, each with that pair. The pair's
-/// stored orientation has no bearing on which files are linked.
-/// A rename can leave a readable pair whose chapters no longer agree.
-/// A byte spare has no place of its own; its primary's reading applies.
-/// The store also keeps pairs after a library stops reaching both files.
-fn copy_links<'p>(
-    groups: &BTreeMap<GroupKey, Group>,
-    pairs: &'p [ChapterPair],
-    reach: &HashMap<i64, BTreeSet<i64>>,
-) -> BTreeMap<&'p str, Vec<(&'p str, &'p NewChapterPair)>> {
-    let loose: HashMap<&str, &Candidate> = groups
+/// Every loose chapter in `groups`' entries, by digest. A byte spare has no
+/// place of its own; its primary's reading applies.
+fn loose_chapters(groups: &BTreeMap<GroupKey, Group>) -> HashMap<&str, &Candidate> {
+    groups
         .values()
         .filter(|group| group.entry)
         .flat_map(|group| group.editions.values().flatten())
         .filter(|file| file.place.is_some())
         .map(|file| (file.sha256.as_str(), file))
-        .collect();
+        .collect()
+}
+
+/// Each loose chapter's links by number, keyed by digest: the chapters a copy
+/// pair links it to as copies, in digest order, each with that pair. The pair's
+/// stored orientation has no bearing on which files are linked.
+/// A rename can leave a readable pair whose chapters no longer agree.
+/// The store also keeps pairs after a library stops reaching both files.
+fn copy_links<'p>(
+    loose: &HashMap<&str, &Candidate>,
+    pairs: &'p [ChapterPair],
+    reach: &HashMap<i64, BTreeSet<i64>>,
+) -> BTreeMap<&'p str, Vec<(&'p str, &'p NewChapterPair)>> {
     let mut links: BTreeMap<&str, Vec<(&str, &NewChapterPair)>> = BTreeMap::new();
     for pair in pairs.iter().map(|pair| &pair.new) {
         let (a, b) = (pair.chapter.as_str(), pair.other.as_str());
@@ -716,12 +749,61 @@ fn copy_links<'p>(
     links
 }
 
-/// The component of each linked chapter of `links`, keyed by digest.
+/// The links by pages ([`chapter_matches::page_links`], O768): two `anchors`
+/// on the same pages of one volume file, whatever their numbers, unless a copy
+/// pair under the bar or a number given by hand (`by_hand`) says otherwise of
+/// the sets `links` makes. Each joins two anchors, so no copy pair need stand
+/// behind it: both have a volume pair of their own.
+fn links_by_pages<'p>(
+    loose: &HashMap<&str, &Candidate>,
+    links: &BTreeMap<&'p str, Vec<(&'p str, &'p NewChapterPair)>>,
+    pairs: &'p [ChapterPair],
+    anchors: &[Anchor],
+    by_hand: &'p HashSet<String>,
+    reach: &HashMap<i64, BTreeSet<i64>>,
+) -> Vec<(&'p str, &'p str)> {
+    // Each anchor by the pair that placed it, as stored, so the set's keys
+    // outlive the anchors once they move.
+    let placed: HashSet<i64> = anchors.iter().map(|anchor| anchor.pair.id).collect();
+    let chosen: Vec<&'p NewChapterPair> = pairs
+        .iter()
+        .filter(|pair| placed.contains(&pair.id))
+        .map(|pair| &pair.new)
+        .collect();
+    let by_number: Vec<(&'p str, &'p str)> = links
+        .iter()
+        .flat_map(|(&a, linked)| linked.iter().map(move |&(b, _)| (a, b)))
+        .collect();
+    let refuting: Vec<(&'p str, &'p str)> = pairs
+        .iter()
+        .map(|pair| &pair.new)
+        .filter(|pair| chapter_matches::refutes_copies(pair))
+        .map(|pair| (pair.chapter.as_str(), pair.other.as_str()))
+        .collect();
+    chapter_matches::page_links(&chosen, &by_number, &refuting, by_hand, |a, b| {
+        matches!(
+            (loose.get(a), loose.get(b)),
+            (Some(a_file), Some(b_file)) if shares_matching(a_file, b_file, reach)
+        )
+    })
+}
+
+/// The component of each linked chapter, keyed by digest, over its `links` by
+/// number and `by_pages` alike.
 fn chapter_copy_sets<'p>(
     links: &BTreeMap<&'p str, Vec<(&'p str, &'p NewChapterPair)>>,
+    by_pages: &[(&'p str, &'p str)],
 ) -> HashMap<&'p str, usize> {
+    let mut linked: BTreeMap<&str, Vec<&str>> = links
+        .iter()
+        .map(|(&digest, to)| (digest, to.iter().map(|&(other, _)| other).collect()))
+        .collect();
+    for &(a, b) in by_pages {
+        linked.entry(a).or_default().push(b);
+        linked.entry(b).or_default().push(a);
+    }
     let mut sets = HashMap::new();
-    for (set, &start) in links.keys().enumerate() {
+    for (set, &start) in linked.keys().enumerate() {
         if sets.contains_key(start) {
             continue;
         }
@@ -729,7 +811,7 @@ fn chapter_copy_sets<'p>(
         while let Some(digest) = pending.pop() {
             if let std::collections::hash_map::Entry::Vacant(entry) = sets.entry(digest) {
                 entry.insert(set);
-                pending.extend(links[digest].iter().map(|&(linked, _)| linked));
+                pending.extend(&linked[digest]);
             }
         }
     }
@@ -743,9 +825,9 @@ enum FollowerTarget<'a> {
 }
 
 /// Each unanchored chapter can follow a hand-placed or anchored member of its
-/// copy set only if every placed member of that set names the same group. The
-/// same destination must satisfy both the library check and the chapter's
-/// series hold.
+/// set of copies by number (`sets`) only if every placed member of that set
+/// names the same group. The same destination must satisfy both the library
+/// check and the chapter's series hold.
 #[expect(
     clippy::too_many_arguments,
     reason = "reads groups, copy sets, hand and page moves, volume reach and hands together"
@@ -859,11 +941,15 @@ fn followers(
 }
 
 /// Measure the linked copies before reading their order. An early pass
-/// leaves the group of a set whose order could change after measuring.
+/// leaves the group of a set whose order could change after measuring. A copy
+/// [`copy_sets::Filed::Shown`] after the first stays beside the chosen one, so
+/// a library that does not reach the chosen one reads its chapters in order
+/// (O912). In a volume's group one [`copy_sets::Filed::Apart`] is an edition of
+/// its own, as a volume's copy is (copies spec §5; O768).
 fn pick_chapter_copies(
     conn: &Connection,
     groups: &mut BTreeMap<GroupKey, Group>,
-    sets: &HashMap<&str, usize>,
+    (sets, by_number): (&HashMap<&str, usize>, &HashMap<&str, usize>),
     setup: &Setup,
     watch: &dyn Watch,
     mode: Mode,
@@ -873,39 +959,60 @@ fn pick_chapter_copies(
     if sets.is_empty() {
         return Ok(unmeasured);
     }
-    let editions: Vec<_> = groups
-        .values_mut()
-        .flat_map(|group| group.editions.iter_mut())
-        .filter_map(|(key, candidates)| {
-            let copies = chapter_copies(candidates, sets);
-            (!copies.is_empty()).then_some((key, candidates, copies))
+    let editions: Vec<(GroupKey, String, Vec<ChapterCopies>)> = groups
+        .iter()
+        .flat_map(|(at, group)| {
+            group.editions.iter().filter_map(move |(key, candidates)| {
+                let copies = chapter_copies(candidates, sets);
+                (!copies.is_empty()).then(|| (at.clone(), key.clone(), copies))
+            })
         })
         .collect();
     if editions.is_empty() {
         return Ok(unmeasured);
     }
     if mode == Mode::Full {
-        let files = editions.iter().flat_map(|(_, candidates, sets)| {
-            sets.iter().flatten().flatten().map(|&at| &candidates[at])
+        let files = editions.iter().flat_map(|(at, key, sets)| {
+            let candidates = &groups[at].editions[key];
+            sets.iter()
+                .flatten()
+                .flatten()
+                .map(move |&file| &candidates[file])
         });
         measure_files(conn, files, &setup.frozen, watch, report)?;
     }
     let reading = copy_sets::Reading::unlinked(conn, &setup.frozen)?;
-    for (key, candidates, sets) in editions {
+    let mut taken: BTreeMap<GroupKey, BTreeSet<String>> = BTreeMap::new();
+    for (at, key, sets) in editions {
+        let Some(group) = groups.get_mut(&at) else {
+            continue;
+        };
+        let in_volume = !group.entry;
+        let Some(candidates) = group.editions.get_mut(&key) else {
+            continue;
+        };
         let mut orders = Vec::with_capacity(sets.len());
         for copies in sets {
-            let order = copy_sets::chapter_copy_order(conn, &reading, key, candidates, &copies)?;
+            let order = copy_sets::chapter_copy_order(
+                conn, &reading, &key, candidates, &copies, by_number, in_volume,
+            )?;
             if mode == Mode::Early && order.waits {
                 unmeasured.extend(
                     copies
                         .iter()
                         .flatten()
-                        .map(|&at| candidates[at].path.clone()),
+                        .map(|&file| candidates[file].path.clone()),
                 );
             }
             orders.push((copies, order));
         }
-        file_chapter_copies(candidates, orders);
+        let apart = file_chapter_copies(candidates, orders);
+        if !apart.is_empty() {
+            let taken = taken
+                .entry(at)
+                .or_insert_with(|| group.editions.keys().cloned().collect());
+            copy_sets::file_apart(conn, group, &key, apart, taken, report)?;
+        }
     }
     Ok(unmeasured)
 }
@@ -927,41 +1034,52 @@ fn chapter_copies(candidates: &[Candidate], sets: &HashMap<&str, usize>) -> Vec<
         .collect()
 }
 
-/// File the set's spares under its shown member, so their offsets start at
-/// that chapter.
+/// File each set's spares under the shown member the order names for it, so
+/// their offsets start at that chapter. Every other copy stays a member, or,
+/// where the order sets it apart, leaves as the files of an edition of its own,
+/// which it answers in pick order.
 fn file_chapter_copies(
     candidates: &mut Vec<Candidate>,
     orders: Vec<(ChapterCopies, copy_sets::ChapterOrder)>,
-) {
+) -> Vec<Vec<Candidate>> {
     let mut slots: Vec<_> = std::mem::take(candidates).into_iter().map(Some).collect();
+    let mut editions = Vec::new();
     for (copies, selection) in orders {
-        let [shown, rest @ ..] = selection.order.as_slice() else {
-            continue;
-        };
-        let shown = copies[*shown][0];
-        let Some(mut file) = slots[shown].take() else {
-            continue;
-        };
-        for candidate in rest
-            .iter()
-            .filter(|copy| !selection.shown_beside.contains(copy))
-            .filter_map(|&copy| slots[copies[copy][0]].take())
-        {
-            copy_sets::file_spare(
-                &mut file.spares,
-                copy_sets::Spare {
-                    candidate,
-                    how: How::Name,
-                    pair: None,
-                    unless_home: None,
-                    pages_before: 0,
-                    copy_chapter: Some(true),
-                },
-            );
+        for (nth, (copy, filed)) in selection.order.into_iter().enumerate() {
+            let at = copies[copy][0];
+            match filed {
+                copy_sets::Filed::Shown => {
+                    if let Some(file) = &mut slots[at] {
+                        file.beside = nth > 0;
+                    }
+                }
+                copy_sets::Filed::Apart => {
+                    editions.extend(slots[at].take().map(|own| vec![own]));
+                }
+                copy_sets::Filed::Under { at: shown, behind } => {
+                    let Some(candidate) = slots[at].take() else {
+                        continue;
+                    };
+                    if let Some(file) = &mut slots[copies[shown][0]] {
+                        copy_sets::file_spare(
+                            &mut file.spares,
+                            copy_sets::Spare {
+                                candidate,
+                                how: How::Name,
+                                pair: None,
+                                unless_home: None,
+                                pages_before: 0,
+                                copy_chapter: Some(true),
+                                behind,
+                            },
+                        );
+                    }
+                }
+            }
         }
-        slots[shown] = Some(file);
     }
     candidates.extend(slots.into_iter().flatten());
+    editions
 }
 
 /// File each edition placed chapters joined that holds a copy of the volume

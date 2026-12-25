@@ -12,7 +12,8 @@ use super::super::placement::tests::{
     volume_pair, work_of,
 };
 use super::super::tests::commits_during;
-use crate::chapter_matches::Kind;
+use crate::chapter_matches::{self, Kind};
+use crate::matches::State;
 use crate::progress::{Outcome, Unwatched};
 use crate::scan::tests::write_archive_labelled;
 use crate::{Library, derive, scan};
@@ -250,6 +251,79 @@ fn a_folded_follower_aligns_through_its_volume_named_anchor() {
         "the volume's page for each of the follower's, through its anchor"
     );
     assert_eq!(report.unwritten_alignments, 0, "nothing unwritten");
+}
+
+/// A folded chapter is a copy by its pages of one the volumes' series names
+/// under another number (O768): both anchor on the same pages of volume 1, which
+/// shows the taller and keeps the folded one as its spare. A Split of either
+/// takes both pairs, and both go back to the volumes' series, the folded one
+/// too, as no volume names its own.
+#[test]
+fn a_folded_chapter_is_a_copy_by_pages_of_one_named_with_the_volumes_series() {
+    const NAMED: &str = "Bocchi the Rock! - v01 c001.4.cbz";
+    const FOLDED: &str = "Bocchi the Rock - v01 c001.6.cbz";
+    let volume = "Bocchi the Rock! v01.cbz";
+    let mut files = vec![V01.to_owned(), format!("fan/{VOLUMES}/{NAMED}")];
+    files.extend(fan(&[FOLDED]));
+    let (_tree, library, _, _) = shelf("fold-copy-by-pages", &files, &["Manga"], &["Manga"], false);
+    let conn = library.conn();
+    derive::derive(&conn).expect("derives before pairing");
+    for (name, height) in [(NAMED, 1800), (FOLDED, 1600)] {
+        pair_with_runs(
+            &conn,
+            Kind::Volume,
+            (name, volume),
+            &[((0, 1), (1, 2))],
+            (3, 3),
+            None,
+        );
+        crate::copies::put_height(&conn, &digest_named(&conn, name), Some(height))
+            .expect("stores the height");
+    }
+
+    let report = derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        report.folded_series,
+        ["Bocchi the Rock → Bocchi the Rock! (1 chapter)"],
+        "the fixture: one of the two is folded"
+    );
+    assert_eq!(
+        members(&conn),
+        [
+            on(VOLUMES, Some(1.0), "fan", NAMED),
+            on(VOLUMES, Some(1.0), "raw", volume),
+        ]
+    );
+    assert_eq!(
+        (report.spares, report.unwritten_alignments),
+        (1, 0),
+        "{report:?}"
+    );
+
+    let pair: i64 = conn
+        .query_row(
+            "SELECT id FROM chapter_match WHERE chapter = ?1",
+            [digest_named(&conn, FOLDED)],
+            |r| r.get(0),
+        )
+        .expect("the folded chapter's pair");
+    let split = chapter_matches::splits_for(&conn, pair)
+        .expect("reads what it splits")
+        .expect("a volume pair");
+    assert_eq!(split.len(), 2, "both chapters' pairs");
+    chapter_matches::set_state(&conn, &split, State::Split, None).expect("splits them");
+
+    derive::derive(&conn).expect("derives after the split");
+
+    assert_eq!(
+        members(&conn),
+        [
+            on(VOLUMES, None, "fan", FOLDED),
+            on(VOLUMES, None, "fan", NAMED),
+            on(VOLUMES, Some(1.0), "raw", volume),
+        ]
+    );
 }
 
 /// Never two volume series: `Foo!` and `Foo?` both fold to `foo`, so neither

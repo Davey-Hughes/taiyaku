@@ -72,7 +72,7 @@ use taiyaku_core::{
 
 use crate::EndObservation;
 use crate::derive::spreads::{page_pairs, slot_pairs};
-use crate::follow::{Carried, Onto, Row, Waiting, Why, follow_rekeyed};
+use crate::follow::{Carried, How, Onto, Row, Waiting, Why, follow, follow_rekeyed};
 use crate::state::{AtColumns, at_from_columns, resolve_note, resolve_position};
 
 /// What one absorption moved.
@@ -2115,7 +2115,8 @@ pub fn absorb(conn: &Connection, from_work: i64, into_work: i64) -> Result<Outco
         )));
     }
 
-    let entry_into_volume = is_entry(&tx, from_work)?
+    let from_is_entry = is_entry(&tx, from_work)?;
+    let entry_into_volume = from_is_entry
         && tx
             .query_row(
                 "SELECT volume IS NOT NULL AND chapter_entry = 0 FROM work WHERE id = ?1",
@@ -2288,6 +2289,13 @@ pub fn absorb(conn: &Connection, from_work: i64, into_work: i64) -> Result<Outco
         moved.truth_pages += pages;
         moved.collisions += collisions;
         moved.aliases += move_aliases(&tx, from_work, into_work, from_key, into_key)?;
+    }
+    // An entry's chapter that is a spare there opens the shown copy's pages,
+    // wherever the chapters before it now end.
+    if from_is_entry {
+        for key in onto_spares.iter().filter_map(|key| map.get(key)) {
+            follow(&tx, (into_work, key), &[], How::MoveChapter)?;
+        }
     }
     // Equal slot sequences can still divide their pages among members differently.
     // A waiting row keeps its evidence, as no edition is there to judge it by.

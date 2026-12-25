@@ -381,8 +381,9 @@ export interface Derived {
    * Editions this derive did not write, each of whose files is a spare, shown
    * by an edition it wrote, or gone, so deleted rather than left serving a
    * spare's pages or a file twice. Their readers' rows follow their page where
-   * the files went to another key, or a chapter's to another work, and
-   * otherwise wait on the old one.
+   * a file became a spare, or the files went to another key or a chapter's to
+   * another work, and wait on the old key where another directory's copy is
+   * shown for one of them, among other cases.
    */
   retired_editions: number
   /**

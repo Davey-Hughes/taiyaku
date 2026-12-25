@@ -202,9 +202,10 @@ pub(super) fn listed(read: Read, volumes: &[Entry]) -> Chapters {
 
 impl Chapters {
     /// The other chapters sharing a library with `at` whose names read its
-    /// number, in order: two chapters of two numbers are never copies, so a
-    /// chapter's copies are found by number, not by votes, which a copy's
-    /// twin in the same volume would take.
+    /// number, in order: two chapters of two numbers are copies only where a
+    /// volume holds both on the same pages, which their volume pairs show
+    /// (`chapter_matches::same_pages`), so a chapter's copies are scored by
+    /// number, not by votes, which a copy's twin in the same volume would take.
     fn of_its_number(&self, at: usize) -> impl Iterator<Item = usize> + '_ {
         let (entry, name) = (&self.entries[at], &self.names[at]);
         (0..self.entries.len()).filter(move |&other| {

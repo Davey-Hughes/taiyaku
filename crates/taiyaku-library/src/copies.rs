@@ -986,6 +986,54 @@ struct EditionSpareRow {
     picked: bool,
 }
 
+/// The hand placements that put a chapter in volume work `work_id`, of series
+/// `series` and volume `volume`, by chapter: those naming any other volume
+/// place nothing here, whatever work holds their chapter.
+fn hands_into(
+    conn: &Connection,
+    work_id: i64,
+    series: Option<&str>,
+    volume: Option<f64>,
+) -> Result<HashMap<String, HandPlacement>, String> {
+    Ok(chapter_placements::for_work(conn, work_id)?
+        .into_iter()
+        .filter(|(_, hand)| {
+            series == Some(hand.series_title.as_str())
+                && volume.is_some_and(|volume| same_volume(volume, hand.volume))
+        })
+        .collect())
+}
+
+/// The pair that places each chapter volume work `work_id` holds by its pages,
+/// as the panel names it ([`WorkReach::best_volume_anchor_pair`]). Derive put
+/// the chapter in this work, so every pair it passed over for another volume
+/// is out already. A chapter placed here by hand has none.
+///
+/// # Errors
+///
+/// If the store refuses a read.
+pub(crate) fn placing_pairs(conn: &Connection, work_id: i64) -> Result<Vec<ChapterPair>, String> {
+    let (series, volume): (Option<String>, Option<f64>) = conn
+        .query_row(
+            "SELECT s.sort_title, COALESCE(w.volume_hand, w.volume)
+               FROM work w LEFT JOIN series s ON s.id = w.series_id
+              WHERE w.id = ?1",
+            [work_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|e| format!("reading the volume of work {work_id}: {e}"))?;
+    let by_hand = hands_into(conn, work_id, series.as_deref(), volume)?;
+    let chapters = chapters_of(conn, work_id, None)?;
+    let reach = WorkReach::load(conn, work_id, &chapters)?;
+    let digests: BTreeSet<&String> = chapters.values().flatten().collect();
+    Ok(digests
+        .into_iter()
+        .filter(|digest| !by_hand.contains_key(*digest))
+        .filter_map(|digest| reach.best_volume_anchor_pair(digest))
+        .map(|(pair, _)| pair.clone())
+        .collect())
+}
+
 fn same_volume(a: f64, b: f64) -> bool {
     let norm = |v: f64| if v == 0.0 { 0.0 } else { v }.to_bits();
     norm(a) == norm(b)
@@ -1613,15 +1661,12 @@ pub fn curation_of(conn: &Connection, work_id: i64) -> Result<WorkCuration, Stri
         && snapshot.effective_volume.is_some()
         && snapshot.volume_end.is_none();
     let active_hands: HashMap<String, HandPlacement> = if single_volume {
-        chapter_placements::for_work(conn, work_id)?
-            .into_iter()
-            .filter(|(_, hp)| {
-                snapshot.series_sort_title.as_deref() == Some(hp.series_title.as_str())
-                    && snapshot
-                        .effective_volume
-                        .is_some_and(|v| same_volume(v, hp.volume))
-            })
-            .collect()
+        hands_into(
+            conn,
+            work_id,
+            snapshot.series_sort_title.as_deref(),
+            snapshot.effective_volume,
+        )?
     } else {
         HashMap::new()
     };

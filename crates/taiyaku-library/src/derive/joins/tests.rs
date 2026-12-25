@@ -7346,6 +7346,7 @@ fn bytes_again(candidate: &derive::Candidate, rel_path: &str) -> derive::Candida
         held_by_rule: false,
         volume_hint: None,
         joined_by: None,
+        beside: false,
     }
 }
 
