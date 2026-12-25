@@ -46909,3 +46909,53 @@ times come from the app's database and refresh records, read afterwards.
   batch of 6 to 24 series was saved in 0.01 to 0.05 s, now and then in 0.06 to
   0.16 s on the iPad and once in 0.53 s on the iPhone under load, and a reload
   took 1 to 9 ms.
+
+## O994: the glides the drags interrupt, by the frame (2026-12-25)
+
+`reseat.browser.test.tsx`'s "a second change 4 frames into a glide" and "a
+reversal 3 frames into a glide" failed now and then in full browser runs, with
+`interrupted: false` where the case asks for `true`: the second change found no
+cover gliding.
+
+- **What brings it.** The drag gives the window a size a frame, and the case
+  counts frames. The glide runs on the clock for 180 ms (`RESEAT_MS`). Three or
+  four frames are 50 or 67 ms when none is late. Where they come late enough,
+  the glide is over before the second change.
+- **Shown by force.** A probe logged each frame's time, and one frame in the
+  first glide was held for 150 ms. Three of the four cases (two drags, on two
+  pages) failed as in the gates, with the second change 200 to 217 ms after the
+  first. Under Chromium's CPU throttling at 8 times, three of four failed
+  again, the second change 250 to 300 ms after the first; at 4 times all four
+  passed, at 50 to 83 ms. The case that passed where the others failed did so
+  with its covers 0 and 1.3 px from rest, where it tests almost nothing.
+- **Not shown.** The gates that failed logged no frame times, so that their
+  frames were late is inferred from the same failure. What would have made them
+  late is not known. With no force, the four cases run without the rest of the
+  file passed three times of three at loads of 133 to 143, the second change 50
+  to 67 ms after the first; a full browser run was not probed.
+- **The fix**, in the test alone. `glidesByFrame` holds the glides from the
+  frame they start in and moves them on with the frames drawn, by a sixtieth of
+  a second at most; `recorded` counts its times the same way. After the drag the
+  glides run on by the clock. The two drags use it, and so do the other places
+  that need a glide to last some frames: "starts where drawn after a scroll
+  while the covers glide, then the next change", the three "cancels the glide
+  and keeps the anchor" cases, and "glides on a Cover size slider step", which
+  now asks for the glide in three frames rather than once after a key sent
+  through the test runner. The two drags also ask that some cover interrupted
+  had more than 0.5 px to go. "one column each way" stays on the clock
+  throughout. "snaps the covers and the Continue row on a turn" reads six
+  frames, and now waits for them.
+- **Watched.** `reseat.ts` was made to hold the page for 250 ms after each
+  change that starts glides, once in the next frame and once before it. Each
+  time eight of the file's 34 cases failed as they were, the four above among
+  them, and all 34 passed with the fix. The new cases still fail on a defect.
+  With a second change's start made to ignore the glide it interrupts, the four
+  and the one after a scroll failed. With the glides left filling at their end,
+  all six drag cases failed; with the phone layout's edge no longer snapping the
+  covers, the three "cancels the glide" cases; and with no glide at all, the
+  slider's.
+- **What remains.** Three cases hold the glides only after the drag that starts
+  them ("after a chip filter changes the list mid-glide", "follows a click on a
+  cover mid-glide, and Back" and the chip filter "alone, pressed while the
+  covers glide"), so a frame late enough there would still end the glide
+  first. The file runs in Chromium alone.
