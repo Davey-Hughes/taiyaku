@@ -368,7 +368,7 @@ const reseatOf = (tile: Element) =>
  */
 function holdGlides(list: Element): () => void {
   const held = [...list.children].flatMap((tile) => reseatOf(tile) ?? [])
-  for (const glide of held) glide.pause()
+  for (const glide of held) pauseNow(glide)
   return () => {
     // By its start time, as `reseat.ts` starts one: `play()` would leave it
     // where it is until the browser is next ready.
@@ -377,6 +377,75 @@ function holdGlides(list: Element): () => void {
       glide.startTime = now - Number(glide.currentTime)
     }
   }
+}
+
+/** A frame's length at sixty a second. */
+const FRAME_MS = 1000 / 60
+
+/**
+ * Moves the glides it is told to `hold` on with the frames drawn, by
+ * `FRAME_MS` at most however late a frame is, until `runOn` lets them go on
+ * from there by the clock. A drag here gives a size a frame while a glide
+ * lasts `RESEAT_MS` on the clock, so late frames can end a glide that the drag
+ * is to interrupt (`docs/notes.md`, "O994: the glides the drags interrupt, by
+ * the frame"). Hold a glide in the frame it starts in: one late frame can
+ * outlast it. `lag` is how far the clock has got ahead of the glides.
+ */
+function glidesByFrame() {
+  const held = new Set<Animation>()
+  let on = true
+  let lag = 0
+  let last = frameTime()
+  const tick = () => {
+    if (!on) return
+    const now = frameTime()
+    const step = Math.min(now - last, FRAME_MS)
+    lag += now - last - step
+    last = now
+    for (const glide of held) {
+      if (glide.playState === 'paused') {
+        glide.currentTime = Number(glide.currentTime) + step
+      } else {
+        held.delete(glide)
+      }
+    }
+    requestAnimationFrame(tick)
+  }
+  requestAnimationFrame(tick)
+  const runOn = () => {
+    if (!on) return
+    on = false
+    const now = frameTime()
+    for (const glide of held) {
+      if (glide.playState === 'paused') {
+        glide.startTime = now - Number(glide.currentTime)
+      }
+    }
+  }
+  beforeUnmount(runOn)
+  return {
+    hold: (glides: Iterable<Animation>) => {
+      if (!on) return
+      for (const glide of glides) {
+        if (held.has(glide)) continue
+        pauseNow(glide)
+        held.add(glide)
+      }
+    },
+    lag: () => lag,
+    runOn,
+  }
+}
+
+/**
+ * Pauses `glide` where it stands. `pause()` alone takes hold when the browser
+ * is next ready, which a late frame puts past the glide's end; a time written
+ * settles it at once.
+ */
+function pauseNow(glide: Animation) {
+  const at = glide.currentTime
+  glide.pause()
+  glide.currentTime = at
 }
 
 /** A transform's matrix, `none` as the identity. */
@@ -408,19 +477,21 @@ const columnsOfList = (list: HTMLElement) =>
 
 /**
  * Every frame from here to the test's end, as drawn (`eachFrame`), and
- * each reseat's start time, kept as it is first known.
+ * each reseat's start time, kept as it is first known. Given `paced`, the
+ * glides are held to the frames drawn, and the times leave out its `lag`.
  */
-function recorded(list: HTMLElement) {
+function recorded(list: HTMLElement, paced?: ReturnType<typeof glidesByFrame>) {
   const frames: Frame[] = []
   const starts = new Map<Animation, number>()
   eachFrame(() => {
+    const lag = paced?.lag() ?? 0
     const covers = coversOf(list)
     for (const { reseat } of covers) {
       if (reseat?.startTime != null)
-        starts.set(reseat, Number(reseat.startTime))
+        starts.set(reseat, Number(reseat.startTime) - lag)
     }
     const frame = {
-      time: frameTime(),
+      time: frameTime() - lag,
       width: window.innerWidth,
       phone: matchMedia(PHONE_LAYOUT).matches,
       columns: columnsOfList(list),
@@ -429,6 +500,7 @@ function recorded(list: HTMLElement) {
     }
     if (frames.at(-1)?.time === frame.time) frames[frames.length - 1] = frame
     else frames.push(frame)
+    paced?.hold(covers.flatMap(({ reseat }) => reseat ?? []))
   })
   return { frames, starts }
 }
@@ -761,20 +833,24 @@ describe.each(Object.entries(PAGES))('on %s', (_, { edges, open }) => {
         return drawn
       }
       const glided = await opened()
-      const record = recorded(glided.list)
+      const paced = interrupted ? glidesByFrame() : undefined
+      const record = recorded(glided.list, paced)
       await frames(2)
       await dragging(legs)
+      paced?.runOn()
       await afterMotion()
       const changes = changesIn(record.frames)
+      const offs = startsOff(record, changes[1])
       // The fixture tells: opened at the width asked and scrolled down, two
-      // changes, the second mid-glide where asked and needing the browser to
-      // scroll the page.
+      // changes, the second mid-glide where asked, with some way still to go,
+      // and needing the browser to scroll the page.
       expect({
         started,
         scrolled,
         changes: changes.length,
-        interrupted: startsOff(record, changes[1]).some(
-          (each) => each.gliding && each.glides,
+        interrupted: offs.some((each) => each.gliding && each.glides),
+        underway: offs.some(
+          (each) => each.gliding && each.glides && each.ahead > 0.5,
         ),
         moved: movesRow(record, changes[1], lineOf(glided.host)),
       }).toEqual({
@@ -782,6 +858,7 @@ describe.each(Object.entries(PAGES))('on %s', (_, { edges, open }) => {
         scrolled: [true],
         changes: 2,
         interrupted,
+        underway: interrupted,
         moved: true,
       })
       // The browser scrolls the page in the frame the second change lands,
@@ -868,11 +945,25 @@ describe('a glide on the Cover size slider', () => {
     const glides: boolean[] = []
     const drive = async ({ list }: Drawn) => {
       ;(await slider()).focus()
+      // Counted in each frame, by the frame: the press is a round trip
+      // through the test runner, and the glide can end before it returns.
+      // One that is cancelled as it starts is drawn in one frame.
+      const paced = glidesByFrame()
+      let drawn = 0
+      const stop = eachFrame(() => {
+        const gliding = [...list.children].flatMap(
+          (tile) => reseatOf(tile) ?? [],
+        )
+        if (gliding.length > 0) drawn += 1
+        paced.hold(gliding)
+      })
       await act(async () => {
         await userEvent.keyboard('{ArrowLeft}')
       })
-      await frames(2)
-      glides.push([...list.children].some((tile) => reseatOf(tile)))
+      await frames(4)
+      stop()
+      paced.runOn()
+      glides.push(drawn >= 3)
     }
     const glided = await opened()
     await drive(glided)
@@ -1413,6 +1504,8 @@ describe('a phone turn', () => {
     await frames(2)
     await sideways(turn)
     await afterMotion()
+    // The six read below, however few were drawn while the clock ran.
+    await frames(6)
     const at = seen.findIndex(({ width }) => width === 956)
     if (at < 1) {
       const sizes = seen.map(({ width, height }) => `${width} × ${height}`)
@@ -1754,6 +1847,7 @@ describe("a glide the phone layout's edge interrupts", () => {
       marked: number
       off: number
     }[] = []
+    const paced = glidesByFrame()
     // Made after the page's, so it reads each frame after the lists' and
     // the swap's observers, before it is painted.
     const observer = new ResizeObserver(() => {
@@ -1768,12 +1862,14 @@ describe("a glide the phone layout's edge interrupts", () => {
         marked: document.querySelectorAll('[data-reseating]').length,
         off: Math.abs(off) <= 1 ? 0 : off,
       })
+      paced.hold([...list.children].flatMap((tile) => reseatOf(tile) ?? []))
     })
     observer.observe(list)
     beforeUnmount(() => observer.disconnect())
     await act(async () => {
       await dragged(drive.widths.map((width) => ({ width })))
     })
+    paced.runOn()
     const at = seen.findIndex(({ phone }) => phone !== seen[0].phone)
     const changed = seen.findIndex(
       (frame, i) => i > 0 && frame.columns !== seen[i - 1].columns,
@@ -1815,7 +1911,8 @@ describe('a glide after a scroll', () => {
   ] as const)('starts where drawn after a scroll %s', async (_, gliding) => {
     const [edge] = PAGES['the home grid'].edges
     const host = await homeGrid({ width: edge - 2, coverSize: 144 })
-    const record = recorded(need(host, 'main .grid'))
+    const paced = gliding ? glidesByFrame() : undefined
+    const record = recorded(need(host, 'main .grid'), paced)
     await frames(2)
     await act(async () => {
       await dragged([{ width: edge + 2 }])
@@ -1834,6 +1931,7 @@ describe('a glide after a scroll', () => {
       await dragged([{ width: edge - 2 }])
     })
     await frames(1)
+    paced?.runOn()
     const changes = changesIn(record.frames)
     const offs = startsOff(record, changes[1])
     expect({
