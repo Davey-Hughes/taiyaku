@@ -119,6 +119,8 @@ public struct TaiyakuLibrary: Identifiable, Sendable, Hashable, Codable {
     public var name: String
     public var scanned: Bool
     public var sortOrder: Int
+    /// The `TaiyakuLibraryGroup` holding this library, if any.
+    public var groupID: String?
 
     public init(
         id: String,
@@ -126,7 +128,8 @@ public struct TaiyakuLibrary: Identifiable, Sendable, Hashable, Codable {
         remoteID: Int,
         name: String,
         scanned: Bool = false,
-        sortOrder: Int = 0
+        sortOrder: Int = 0,
+        groupID: String? = nil
     ) {
         self.id = id
         self.sourceID = sourceID
@@ -134,6 +137,7 @@ public struct TaiyakuLibrary: Identifiable, Sendable, Hashable, Codable {
         self.name = name
         self.scanned = scanned
         self.sortOrder = sortOrder
+        self.groupID = groupID
     }
 }
 
@@ -242,6 +246,47 @@ public struct TaiyakuLibrarySeriesMembership: Sendable, Hashable, Codable {
         finishedCount: Int? = nil
     ) {
         self.libraryID = libraryID
+        self.seriesID = seriesID
+        self.sourceID = sourceID
+        self.coverURL = coverURL
+        self.volumeCount = volumeCount
+        self.editionCount = editionCount
+        self.unreadCount = unreadCount
+        self.sortOrder = sortOrder
+        self.author = author
+        self.addedOrder = addedOrder
+        self.finishedCount = finishedCount
+    }
+}
+
+/// Series-level membership and group-scoped counts for a `TaiyakuLibraryGroup`.
+public struct TaiyakuGroupSeriesMembership: Sendable, Equatable {
+    public var groupID: String
+    public var seriesID: String
+    public var sourceID: String
+    public var coverURL: URL?
+    public var volumeCount: Int
+    public var editionCount: Int
+    public var unreadCount: Int
+    public var sortOrder: Int
+    public var author: String?
+    public var addedOrder: Int?
+    public var finishedCount: Int?
+
+    public init(
+        groupID: String,
+        seriesID: String,
+        sourceID: String,
+        coverURL: URL? = nil,
+        volumeCount: Int = 0,
+        editionCount: Int = 1,
+        unreadCount: Int = 0,
+        sortOrder: Int = 0,
+        author: String? = nil,
+        addedOrder: Int? = nil,
+        finishedCount: Int? = nil
+    ) {
+        self.groupID = groupID
         self.seriesID = seriesID
         self.sourceID = sourceID
         self.coverURL = coverURL

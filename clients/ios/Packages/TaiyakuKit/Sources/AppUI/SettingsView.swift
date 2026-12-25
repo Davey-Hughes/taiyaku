@@ -67,6 +67,12 @@ public struct SettingsView: View {
                 }
 
                 Toggle("Reading Progress", isOn: $env.preferences.readingProgress)
+
+                if ArrangeLibrariesSnapshot.isOffered(in: environment) {
+                    NavigationLink("Arrange Libraries") {
+                        ArrangeLibrariesView()
+                    }
+                }
             } header: {
                 Text("Library")
             } footer: {

@@ -2047,6 +2047,7 @@ struct AppUITests {
 
         let scopedCover = URL(string: "https://example.com/covers/lib-a.jpg")!
         let libraryScope = LibraryScope.taiyakuLibrary(sourceID: "src-1", libraryID: "lib-a")
+        let groupScope = LibraryScope.taiyakuGroup(sourceID: "src-1", groupID: "src-1:group:7")
         var book = Series(
             id: "ser-1",
             sourceID: "src-1",
@@ -2056,6 +2057,7 @@ struct AppUITests {
             standaloneVolumeID: "vol-1"
         )
         #expect(env.standaloneBookTileCoverURL(for: book, volume: downloadedVol, scope: libraryScope) == thumbURL)
+        #expect(env.standaloneBookTileFallbackCoverURL(for: book, volume: downloadedVol, scope: groupScope) == scopedCover)
 
         // When the local thumbnail file does not exist, fall back to the remote URL.
         try FileManager.default.removeItem(at: thumbURL)
@@ -2142,15 +2144,20 @@ struct AppUITests {
         ).first)
         #expect(resetSeries.coverURL == nil)
         #expect(sharedVolume.coverURL == coverB)
-        #expect(env.seriesDetailHeaderCoverURL(for: resetSeries, firstVolume: sharedVolume, taiyakuLibraryID: libraryA.id) == nil)
-        #expect(env.seriesDetailHeaderCoverURL(for: series, firstVolume: sharedVolume, taiyakuLibraryID: nil) == coverB)
+        let scopeA = LibraryScope.taiyakuLibrary(sourceID: source.id, libraryID: libraryA.id)
+        let scopeB = LibraryScope.taiyakuLibrary(sourceID: source.id, libraryID: libraryB.id)
+        let groupScope = LibraryScope.taiyakuGroup(sourceID: source.id, groupID: "tyk-header:group:7")
+        #expect(env.seriesDetailHeaderCoverURL(for: resetSeries, firstVolume: sharedVolume, scope: scopeA) == nil)
+        #expect(env.seriesDetailHeaderCoverURL(for: series, firstVolume: sharedVolume, scope: .all) == coverB)
+        #expect(env.seriesDetailHeaderCoverURL(for: resetSeries, firstVolume: sharedVolume, scope: groupScope) == nil)
 
         let thumbnail = DownloadManager.thumbnailURL(forArchiveURL: archiveURL)
         try Data([0xFF, 0xD8, 0xFF, 0xD9]).write(to: thumbnail)
-        #expect(env.seriesDetailHeaderCoverURL(for: resetSeries, firstVolume: sharedVolume, taiyakuLibraryID: libraryA.id) == thumbnail)
+        #expect(env.seriesDetailHeaderCoverURL(for: resetSeries, firstVolume: sharedVolume, scope: scopeA) == thumbnail)
+        #expect(env.seriesDetailHeaderFallbackCoverURL(for: resetSeries, firstVolume: sharedVolume, scope: groupScope) == nil)
 
         let siblingSeries = try scopedSeries(in: libraryB)
-        #expect(env.seriesDetailHeaderCoverURL(for: siblingSeries, firstVolume: sharedVolume, taiyakuLibraryID: libraryB.id) == coverB)
+        #expect(env.seriesDetailHeaderCoverURL(for: siblingSeries, firstVolume: sharedVolume, scope: scopeB) == coverB)
     }
 
     @Test("deleteDownloads(ids:) batch-deletes multiple downloads while preserving reading progress")
@@ -6680,33 +6687,6 @@ struct AppUITests {
         }
     }
 
-    private func loadAppUIContract<T: Decodable>(
-        _ name: String,
-        as type: T.Type,
-        filePath: StaticString = #filePath
-    ) throws -> T {
-        var cursor = URL(fileURLWithPath: "\(filePath)").deletingLastPathComponent()
-        var foundURL: URL?
-        for _ in 0..<12 {
-            let candidate = cursor.appendingPathComponent("docs/contracts/\(name).json")
-            if FileManager.default.fileExists(atPath: candidate.path) {
-                foundURL = candidate
-                break
-            }
-            let parent = cursor.deletingLastPathComponent()
-            if parent.path == cursor.path {
-                break
-            }
-            cursor = parent
-        }
-        let contractURL = try #require(
-            foundURL,
-            "Missing cross-client contract file docs/contracts/\(name).json"
-        )
-        let data = try Data(contentsOf: contractURL)
-        return try JSONDecoder().decode(T.self, from: data)
-    }
-
     @Test("Browse terminology matches docs/contracts/browse-terminology.json")
     func testBrowseTerminologyMatchesCrossClientContract() throws {
         let contract = try loadAppUIContract("browse-terminology", as: BrowseTerminologyContract.self)
@@ -6877,6 +6857,9 @@ struct AppUITests {
         let readingTwo = emptyScoped.whileReading(["Komga", "Stump"])
         #expect(readingTwo.title == "Reading “Komga” and “Stump”")
         #expect(readingTwo.message == nil)
+
+        let emptyGroup = LibraryEmptyState.emptyScope(isAllLibraries: false, canRefresh: true, isGroup: true)
+        #expect(emptyGroup.whileReading(["Stump"]) == readingOne)
 
         #expect(emptyAll.whileReading([]) == emptyAll)
         // The person can change a search or a filter that finds nothing, also while a source is read.

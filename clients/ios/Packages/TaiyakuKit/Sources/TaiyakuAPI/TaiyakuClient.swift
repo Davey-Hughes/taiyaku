@@ -68,6 +68,8 @@ public struct TaiyakuCatalogSnapshot: Sendable, Equatable {
     public let libraryVolumes: [TaiyakuLibraryVolumeMembership]
     public let prunableVolumeSeriesIDs: Set<String>
     public let clearedByVolumeID: [String: String]
+    public let groups: [TaiyakuLibraryGroup]
+    public let groupSeries: [TaiyakuGroupSeriesMembership]
 
     public init(
         libraries: [TaiyakuLibrary],
@@ -77,7 +79,9 @@ public struct TaiyakuCatalogSnapshot: Sendable, Equatable {
         librarySeries: [TaiyakuLibrarySeriesMembership],
         libraryVolumes: [TaiyakuLibraryVolumeMembership],
         prunableVolumeSeriesIDs: Set<String>,
-        clearedByVolumeID: [String: String] = [:]
+        clearedByVolumeID: [String: String] = [:],
+        groups: [TaiyakuLibraryGroup] = [],
+        groupSeries: [TaiyakuGroupSeriesMembership] = []
     ) {
         self.libraries = libraries
         self.series = series
@@ -87,6 +91,8 @@ public struct TaiyakuCatalogSnapshot: Sendable, Equatable {
         self.libraryVolumes = libraryVolumes
         self.prunableVolumeSeriesIDs = prunableVolumeSeriesIDs
         self.clearedByVolumeID = clearedByVolumeID
+        self.groups = groups
+        self.groupSeries = groupSeries
     }
 }
 
@@ -118,6 +124,8 @@ public struct TaiyakuClient: Sendable {
     public static let defaultPageTimeout: TimeInterval = 30
     /// Per-request idle timeout for full archive / EPUB file downloads.
     public static let defaultFileTimeout: TimeInterval = 60
+    /// How many of a server's libraries or groups are asked at once.
+    public static let maxConcurrentScopeRequests = 6
 
     public let baseURL: URL
     public let credentials: TaiyakuCredentials?
@@ -295,19 +303,32 @@ public struct TaiyakuClient: Sendable {
         return try JSONDecoder().decode(TaiyakuLibraryStatusDTO.self, from: data)
     }
 
-    /// Fetches `GET /api/library/series` (with optional `?library=\(libraryID)`), returning `nil` on `404`.
-    public func fetchLibraryGrid(libraryID: Int? = nil) async throws -> TaiyakuLibraryGridDTO? {
-        let queryItems = libraryID.map { [URLQueryItem(name: "library", value: String($0))] } ?? []
-        return try await fetchGrid(path: "/api/library/series", queryItems: queryItems)
+    /// Fetches `GET /api/library/series` (with optional `?library=` or `?group=`, which the server
+    /// refuses together), returning `nil` on `404`.
+    public func fetchLibraryGrid(libraryID: Int? = nil, groupID: Int? = nil) async throws -> TaiyakuLibraryGridDTO? {
+        try await fetchGrid(path: "/api/library/series", queryItems: scopeQueryItems(libraryID: libraryID, groupID: groupID))
     }
 
-    /// Searches server-indexed titles in the selected library, returning `nil` on `404`.
-    public func searchLibrary(query: String, libraryID: Int? = nil) async throws -> TaiyakuLibraryGridDTO? {
-        var queryItems = [URLQueryItem(name: "q", value: query)]
+    /// Searches server-indexed titles in the selected library or group, returning `nil` on `404`.
+    public func searchLibrary(
+        query: String,
+        libraryID: Int? = nil,
+        groupID: Int? = nil
+    ) async throws -> TaiyakuLibraryGridDTO? {
+        let queryItems = [URLQueryItem(name: "q", value: query)]
+            + scopeQueryItems(libraryID: libraryID, groupID: groupID)
+        return try await fetchGrid(path: "/api/library/search", queryItems: queryItems)
+    }
+
+    private func scopeQueryItems(libraryID: Int?, groupID: Int?) -> [URLQueryItem] {
+        var queryItems: [URLQueryItem] = []
         if let libraryID {
             queryItems.append(URLQueryItem(name: "library", value: String(libraryID)))
         }
-        return try await fetchGrid(path: "/api/library/search", queryItems: queryItems)
+        if let groupID {
+            queryItems.append(URLQueryItem(name: "group", value: String(groupID)))
+        }
+        return queryItems
     }
 
     private func fetchGrid(path: String, queryItems: [URLQueryItem]) async throws -> TaiyakuLibraryGridDTO? {
@@ -320,12 +341,15 @@ public struct TaiyakuClient: Sendable {
         return try JSONDecoder().decode(TaiyakuLibraryGridDTO.self, from: data)
     }
 
-    /// Fetches `GET /api/library/series/\(id)` (with optional `?library=\(libraryID)`), returning `nil` on `404`.
+    /// Fetches `GET /api/library/series/\(id)` (with optional `?library=\(libraryID)`), returning `nil` on a
+    /// `404` from the source's own server.
     public func fetchSeriesDetail(id: Int, libraryID: Int? = nil) async throws -> TaiyakuSeriesDetailDTO? {
         let queryItems = libraryID.map { [URLQueryItem(name: "library", value: String($0))] } ?? []
         let url = buildEndpointURL(encodedPath: "/api/library/series/\(id)", queryItems: queryItems)
         let (data, response) = try await performRawRequest(metadataRequest(for: url))
-        if response.statusCode == 404 {
+        // A `nil` answer takes a library's claim on the series away, so only the source's own server
+        // can give it.
+        if response.statusCode == 404, cameFromOwnServer(response) != false {
             return nil
         }
         try validateSuccess(response, data: data)
@@ -333,8 +357,8 @@ public struct TaiyakuClient: Sendable {
     }
 
     /// Fetches a fast grid-only catalog snapshot using `GET /api/library/status` and
-    /// `GET /api/library/series` (+ per-library `?library=N` grids, bounded to 6 concurrent
-    /// requests) without eager `/api/library/series/{id}` fan-out. Falls back to `GET /api/works`
+    /// `GET /api/library/series` (+ per-library `?library=N` and per-group `?group=N` grids,
+    /// bounded to 6 concurrent requests) without eager `/api/library/series/{id}` fan-out. Falls back to `GET /api/works`
     /// when `/api/library/series` returns `404`.
     public func fetchCatalogSnapshot(sourceID: String) async throws -> TaiyakuCatalogSnapshot {
         async let statusTask = fetchLibraryStatus()
@@ -683,10 +707,8 @@ public struct TaiyakuClient: Sendable {
             request.setValue(etag, forHTTPHeaderField: "If-None-Match")
         }
         let (data, response) = try await performRawRequest(request, rejectForeignRedirect: true)
-        if let authorization {
-            guard let finalURL = response.url, authorization.covers(finalURL) else {
-                throw TaiyakuAPIError.invalidResponse
-            }
+        guard cameFromOwnServer(response) != false else {
+            throw TaiyakuAPIError.invalidResponse
         }
         switch response.statusCode {
         case 200:
@@ -726,10 +748,8 @@ public struct TaiyakuClient: Sendable {
             request.setValue(etag, forHTTPHeaderField: "If-None-Match")
         }
         let (data, response) = try await performRawRequest(request, rejectForeignRedirect: true)
-        if let authorization {
-            guard let finalURL = response.url, authorization.covers(finalURL) else {
-                throw TaiyakuAPIError.invalidResponse
-            }
+        guard cameFromOwnServer(response) != false else {
+            throw TaiyakuAPIError.invalidResponse
         }
         switch response.statusCode {
         case 200:
@@ -845,251 +865,293 @@ public struct TaiyakuClient: Sendable {
         return try JSONDecoder().decode([TaiyakuWorkSummaryDTO].self, from: data)
     }
 
+    /// Fetches the grid of each of `groups`, with the series they list and each group's own
+    /// cover and counts for them. A group whose grid answers `404` has none.
+    public func fetchGroupSeries(
+        sourceID: String,
+        groups: [TaiyakuLibraryGroup]
+    ) async throws -> (series: [Series], memberships: [TaiyakuGroupSeriesMembership]) {
+        let grids = try await fetchGrids(groups.map { .group($0.remoteID) })
+        var rows = GridRows(sourceID: sourceID)
+        let memberships = groupMemberships(of: groups, in: grids, rows: &rows)
+        return (rows.series, memberships)
+    }
+
+    private enum GridScope: Hashable, Sendable {
+        case library(Int)
+        case group(Int)
+    }
+
+    /// The grid of each scope, at most `maxConcurrentScopeRequests` at once. A scope answering `404`
+    /// is left out.
+    private func fetchGrids(_ scopes: [GridScope]) async throws -> [GridScope: TaiyakuLibraryGridDTO] {
+        return try await withThrowingTaskGroup(of: (GridScope, TaiyakuLibraryGridDTO?).self) { tasks in
+            var waiting = scopes.makeIterator()
+            func startNext() {
+                guard let scope = waiting.next() else { return }
+                tasks.addTask {
+                    switch scope {
+                    case .library(let id):
+                        (scope, try await self.fetchLibraryGrid(libraryID: id))
+                    case .group(let id):
+                        (scope, try await self.fetchLibraryGrid(groupID: id))
+                    }
+                }
+            }
+            for _ in 0..<Self.maxConcurrentScopeRequests {
+                startNext()
+            }
+            var grids: [GridScope: TaiyakuLibraryGridDTO] = [:]
+            while let (scope, grid) = try await tasks.next() {
+                grids[scope] = grid
+                startNext()
+            }
+            return grids
+        }
+    }
+
+    /// The catalog rows gathered from several grids, each series and book once.
+    private struct GridRows {
+        let sourceID: String
+        let syncTimestamp = Date()
+        var series: [Series] = []
+        var seenSeriesIDs: Set<String> = []
+        var volumes: [Volume] = []
+        var editions: [Edition] = []
+        var seenSlugs: Set<String> = []
+        var prunableVolumeSeriesIDs: Set<String> = []
+        var clearedByVolumeID: [String: String] = [:]
+    }
+
+    /// A series as one grid lists it, with that grid's cover and counts.
+    private struct GridListing {
+        let seriesID: String
+        /// Set for a book outside a series.
+        var volumeID: String? = nil
+        let coverURL: URL?
+        let volumeCount: Int
+        let editionCount: Int
+        let unreadCount: Int
+        let author: String?
+        let addedOrder: Int?
+        let finishedCount: Int?
+    }
+
+    /// Adds what `grid` lists to `rows`, and returns its listings in order.
+    private func add(_ grid: TaiyakuLibraryGridDTO, to rows: inout GridRows) -> [GridListing] {
+        let sourceID = rows.sourceID
+        var listings: [GridListing] = []
+        var listedSeriesIDs: Set<String> = []
+
+        for card in grid.series {
+            let seriesID = Self.seriesID(sourceID: sourceID, remoteID: card.id)
+            let coverURL = resolveRelativeURL(card.cover)
+            let author = normalizedAuthor(card.author)
+            if rows.seenSeriesIDs.insert(seriesID).inserted {
+                rows.series.append(
+                    Series(
+                        id: seriesID,
+                        sourceID: sourceID,
+                        title: card.title,
+                        coverURL: coverURL,
+                        volumeCount: card.works,
+                        unreadCount: Self.unfinishedCount(for: card),
+                        updatedAt: rows.syncTimestamp,
+                        itemKind: .series,
+                        editionCount: max(1, card.editions),
+                        standaloneVolumeID: nil,
+                        author: author,
+                        addedOrder: card.added,
+                        finishedCount: card.finished
+                    )
+                )
+            }
+            if listedSeriesIDs.insert(seriesID).inserted {
+                listings.append(
+                    GridListing(
+                        seriesID: seriesID,
+                        coverURL: coverURL,
+                        volumeCount: card.works,
+                        editionCount: max(1, card.editions),
+                        unreadCount: Self.unfinishedCount(for: card),
+                        author: author,
+                        addedOrder: card.added,
+                        finishedCount: card.finished
+                    )
+                )
+            }
+        }
+
+        for workCard in grid.unfiled {
+            let seriesID = Self.unfiledSeriesID(sourceID: sourceID, slug: workCard.slug)
+            let volumeID = Self.volumeID(sourceID: sourceID, slug: workCard.slug)
+            if let cleared = workCard.cleared, PositionSaveID.isValid(cleared), rows.clearedByVolumeID[volumeID] == nil {
+                rows.clearedByVolumeID[volumeID] = cleared
+            }
+            let coverURL: URL?
+            let author: String?
+            if rows.seenSlugs.insert(workCard.slug).inserted {
+                let (volume, editions) = buildVolume(
+                    from: workCard,
+                    sourceID: sourceID,
+                    seriesID: seriesID
+                )
+                coverURL = volume.coverURL
+                author = volume.author
+                if rows.seenSeriesIDs.insert(seriesID).inserted {
+                    rows.series.append(
+                        Series(
+                            id: seriesID,
+                            sourceID: sourceID,
+                            title: workCard.title,
+                            coverURL: volume.coverURL,
+                            volumeCount: 1,
+                            unreadCount: Self.unfinishedCount(for: workCard),
+                            updatedAt: rows.syncTimestamp,
+                            itemKind: .book,
+                            editionCount: max(1, workCard.editions.count),
+                            standaloneVolumeID: volume.id,
+                            author: volume.author,
+                            addedOrder: workCard.id,
+                            finishedCount: workCard.finished.map { $0 ? 1 : 0 }
+                        )
+                    )
+                }
+                rows.prunableVolumeSeriesIDs.insert(seriesID)
+                rows.volumes.append(volume)
+                rows.editions.append(contentsOf: editions)
+            } else {
+                let preferredCover = workCard.editions.first(where: { $0.key == workCard.opens })?.cover
+                    ?? workCard.editions.compactMap(\.cover).first
+                coverURL = resolveRelativeURL(preferredCover)
+                author = preferredAuthor(for: workCard)
+            }
+            if listedSeriesIDs.insert(seriesID).inserted {
+                listings.append(
+                    GridListing(
+                        seriesID: seriesID,
+                        volumeID: volumeID,
+                        coverURL: coverURL,
+                        volumeCount: 1,
+                        editionCount: max(1, workCard.editions.count),
+                        unreadCount: Self.unfinishedCount(for: workCard),
+                        author: author,
+                        addedOrder: workCard.id,
+                        finishedCount: workCard.finished.map { $0 ? 1 : 0 }
+                    )
+                )
+            }
+        }
+        return listings
+    }
+
+    private func groupMemberships(
+        of groups: [TaiyakuLibraryGroup],
+        in grids: [GridScope: TaiyakuLibraryGridDTO],
+        rows: inout GridRows
+    ) -> [TaiyakuGroupSeriesMembership] {
+        var memberships: [TaiyakuGroupSeriesMembership] = []
+        for group in groups {
+            guard let grid = grids[.group(group.remoteID)] else { continue }
+            for (sortOrder, listing) in add(grid, to: &rows).enumerated() {
+                memberships.append(
+                    TaiyakuGroupSeriesMembership(
+                        groupID: group.id,
+                        seriesID: listing.seriesID,
+                        sourceID: rows.sourceID,
+                        coverURL: listing.coverURL,
+                        volumeCount: listing.volumeCount,
+                        editionCount: listing.editionCount,
+                        unreadCount: listing.unreadCount,
+                        sortOrder: sortOrder,
+                        author: listing.author,
+                        addedOrder: listing.addedOrder,
+                        finishedCount: listing.finishedCount
+                    )
+                )
+            }
+        }
+        return memberships
+    }
+
     private func buildCatalogSnapshot(
         globalGrid: TaiyakuLibraryGridDTO,
         status: TaiyakuLibraryStatusDTO?,
         sourceID: String
     ) async throws -> TaiyakuCatalogSnapshot {
         let libraryEntries = status?.libraries ?? []
+        let arrangement = status?.arrangement.map {
+            LibraryArrangementRows(items: $0, sourceID: sourceID, knownLibraries: Set(libraryEntries.map(\.id)))
+        }
         let libraries: [TaiyakuLibrary] = libraryEntries.enumerated().map { index, entry in
-            TaiyakuLibrary(
+            let place = arrangement?.places[entry.id]
+            return TaiyakuLibrary(
                 id: Self.libraryID(sourceID: sourceID, remoteID: entry.id),
                 sourceID: sourceID,
                 remoteID: entry.id,
                 name: entry.name,
                 scanned: entry.scanned,
-                sortOrder: index
+                // A library the arrangement does not place goes after those it does.
+                sortOrder: place?.sortOrder ?? (arrangement?.places.count ?? 0) + index,
+                groupID: place?.groupID
             )
         }
+        let groups = arrangement?.groups ?? []
+        // A group with no listed library has nothing to ask for.
+        let filledGroups = groups.filter { group in libraries.contains { $0.groupID == group.id } }
 
-        var perLibraryGrids: [Int: TaiyakuLibraryGridDTO] = [:]
-        if !libraryEntries.isEmpty {
-            let maxConcurrency = 6
-            try await withThrowingTaskGroup(of: (Int, TaiyakuLibraryGridDTO?).self) { group in
-                var iterator = libraryEntries.makeIterator()
-                for _ in 0..<min(maxConcurrency, libraryEntries.count) {
-                    if let entry = iterator.next() {
-                        group.addTask {
-                            (entry.id, try await self.fetchLibraryGrid(libraryID: entry.id))
-                        }
-                    }
-                }
-                while let (remoteLibraryID, grid) = try await group.next() {
-                    if let grid {
-                        perLibraryGrids[remoteLibraryID] = grid
-                    }
-                    if let nextEntry = iterator.next() {
-                        group.addTask {
-                            (nextEntry.id, try await self.fetchLibraryGrid(libraryID: nextEntry.id))
-                        }
-                    }
-                }
-            }
-        }
+        let grids = try await fetchGrids(
+            libraryEntries.map { .library($0.id) } + filledGroups.map { .group($0.remoteID) }
+        )
 
-        let syncTimestamp = Date()
-        var seriesList: [Series] = []
-        var seenSeriesIDs: Set<String> = []
-        var volumes: [Volume] = []
-        var allEditions: [Edition] = []
-        var seenSlugs: Set<String> = []
-        var prunableVolumeSeriesIDs: Set<String> = []
-        var clearedByVolumeID: [String: String] = [:]
+        var rows = GridRows(sourceID: sourceID)
+        _ = add(globalGrid, to: &rows)
+
         var librarySeries: [TaiyakuLibrarySeriesMembership] = []
         var libraryVolumes: [TaiyakuLibraryVolumeMembership] = []
-
-        for card in globalGrid.series {
-            let seriesID = Self.seriesID(sourceID: sourceID, remoteID: card.id)
-            guard seenSeriesIDs.insert(seriesID).inserted else { continue }
-            seriesList.append(
-                Series(
-                    id: seriesID,
-                    sourceID: sourceID,
-                    title: card.title,
-                    coverURL: resolveRelativeURL(card.cover),
-                    volumeCount: card.works,
-                    unreadCount: Self.unfinishedCount(for: card),
-                    updatedAt: syncTimestamp,
-                    itemKind: .series,
-                    editionCount: max(1, card.editions),
-                    standaloneVolumeID: nil,
-                    author: normalizedAuthor(card.author),
-                    addedOrder: card.added,
-                    finishedCount: card.finished
-                )
-            )
-        }
-
-        for workCard in globalGrid.unfiled {
-            guard seenSlugs.insert(workCard.slug).inserted else { continue }
-            let seriesID = Self.unfiledSeriesID(sourceID: sourceID, slug: workCard.slug)
-            let (volume, editions) = buildVolume(
-                from: workCard,
-                sourceID: sourceID,
-                seriesID: seriesID
-            )
-            if let cleared = workCard.cleared, PositionSaveID.isValid(cleared) {
-                clearedByVolumeID[volume.id] = cleared
-            }
-            if seenSeriesIDs.insert(seriesID).inserted {
-                seriesList.append(
-                    Series(
-                        id: seriesID,
-                        sourceID: sourceID,
-                        title: workCard.title,
-                        coverURL: volume.coverURL,
-                        volumeCount: 1,
-                        unreadCount: Self.unfinishedCount(for: workCard),
-                        updatedAt: syncTimestamp,
-                        itemKind: .book,
-                        editionCount: max(1, workCard.editions.count),
-                        standaloneVolumeID: volume.id,
-                        author: volume.author,
-                        addedOrder: workCard.id,
-                        finishedCount: workCard.finished.map { $0 ? 1 : 0 }
-                    )
-                )
-            }
-            prunableVolumeSeriesIDs.insert(seriesID)
-            volumes.append(volume)
-            allEditions.append(contentsOf: editions)
-        }
-
         for library in libraries {
-            guard let grid = perLibraryGrids[library.remoteID] else { continue }
-            var sortOrder = 0
-            var seenLibrarySeriesIDs: Set<String> = []
-            var seenLibraryVolumeIDs: Set<String> = []
-
-            for card in grid.series {
-                let seriesID = Self.seriesID(sourceID: sourceID, remoteID: card.id)
-                let coverURL = resolveRelativeURL(card.cover)
-                let author = normalizedAuthor(card.author)
-                if seenSeriesIDs.insert(seriesID).inserted {
-                    seriesList.append(
-                        Series(
-                            id: seriesID,
-                            sourceID: sourceID,
-                            title: card.title,
-                            coverURL: coverURL,
-                            volumeCount: card.works,
-                            unreadCount: Self.unfinishedCount(for: card),
-                            updatedAt: syncTimestamp,
-                            itemKind: .series,
-                            editionCount: max(1, card.editions),
-                            standaloneVolumeID: nil,
-                            author: author,
-                            addedOrder: card.added,
-                            finishedCount: card.finished
-                        )
-                    )
-                }
-                if seenLibrarySeriesIDs.insert(seriesID).inserted {
-                    librarySeries.append(
-                        TaiyakuLibrarySeriesMembership(
-                            libraryID: library.id,
-                            seriesID: seriesID,
-                            sourceID: sourceID,
-                            coverURL: coverURL,
-                            volumeCount: card.works,
-                            editionCount: max(1, card.editions),
-                            unreadCount: Self.unfinishedCount(for: card),
-                            sortOrder: sortOrder,
-                            author: author,
-                            addedOrder: card.added,
-                            finishedCount: card.finished
-                        )
-                    )
-                    sortOrder += 1
-                }
-            }
-
-            for workCard in grid.unfiled {
-                let seriesID = Self.unfiledSeriesID(sourceID: sourceID, slug: workCard.slug)
-                let volumeID = Self.volumeID(sourceID: sourceID, slug: workCard.slug)
-                if let cleared = workCard.cleared, PositionSaveID.isValid(cleared), clearedByVolumeID[volumeID] == nil {
-                    clearedByVolumeID[volumeID] = cleared
-                }
-                let coverURL: URL?
-                let author: String?
-                if seenSlugs.insert(workCard.slug).inserted {
-                    let (volume, editions) = buildVolume(
-                        from: workCard,
+            guard let grid = grids[.library(library.remoteID)] else { continue }
+            for (sortOrder, listing) in add(grid, to: &rows).enumerated() {
+                librarySeries.append(
+                    TaiyakuLibrarySeriesMembership(
+                        libraryID: library.id,
+                        seriesID: listing.seriesID,
                         sourceID: sourceID,
-                        seriesID: seriesID
+                        coverURL: listing.coverURL,
+                        volumeCount: listing.volumeCount,
+                        editionCount: listing.editionCount,
+                        unreadCount: listing.unreadCount,
+                        sortOrder: sortOrder,
+                        author: listing.author,
+                        addedOrder: listing.addedOrder,
+                        finishedCount: listing.finishedCount
                     )
-                    coverURL = volume.coverURL
-                    author = volume.author
-                    if seenSeriesIDs.insert(seriesID).inserted {
-                        seriesList.append(
-                            Series(
-                                id: seriesID,
-                                sourceID: sourceID,
-                                title: workCard.title,
-                                coverURL: volume.coverURL,
-                                volumeCount: 1,
-                                unreadCount: Self.unfinishedCount(for: workCard),
-                                updatedAt: syncTimestamp,
-                                itemKind: .book,
-                                editionCount: max(1, workCard.editions.count),
-                                standaloneVolumeID: volume.id,
-                                author: volume.author,
-                                addedOrder: workCard.id,
-                                finishedCount: workCard.finished.map { $0 ? 1 : 0 }
-                            )
-                        )
-                    }
-                    prunableVolumeSeriesIDs.insert(seriesID)
-                    volumes.append(volume)
-                    allEditions.append(contentsOf: editions)
-                } else {
-                    let preferredCover = workCard.editions.first(where: { $0.key == workCard.opens })?.cover
-                        ?? workCard.editions.compactMap(\.cover).first
-                    coverURL = resolveRelativeURL(preferredCover)
-                    author = preferredAuthor(for: workCard)
-                }
-
-                if seenLibrarySeriesIDs.insert(seriesID).inserted {
-                    librarySeries.append(
-                        TaiyakuLibrarySeriesMembership(
-                            libraryID: library.id,
-                            seriesID: seriesID,
-                            sourceID: sourceID,
-                            coverURL: coverURL,
-                            volumeCount: 1,
-                            editionCount: max(1, workCard.editions.count),
-                            unreadCount: Self.unfinishedCount(for: workCard),
-                            sortOrder: sortOrder,
-                            author: author,
-                            addedOrder: workCard.id,
-                            finishedCount: workCard.finished.map { $0 ? 1 : 0 }
-                        )
-                    )
-                    sortOrder += 1
-                }
-
-                if seenLibraryVolumeIDs.insert(volumeID).inserted {
+                )
+                if let volumeID = listing.volumeID {
                     libraryVolumes.append(
                         TaiyakuLibraryVolumeMembership(
                             libraryID: library.id,
                             volumeID: volumeID,
                             sourceID: sourceID,
-                            authorProjection: .init(author)
+                            authorProjection: .init(listing.author)
                         )
                     )
                 }
             }
         }
+        let groupSeries = groupMemberships(of: filledGroups, in: grids, rows: &rows)
 
         return TaiyakuCatalogSnapshot(
             libraries: libraries,
-            series: seriesList,
-            volumes: volumes,
-            editions: allEditions,
+            series: rows.series,
+            volumes: rows.volumes,
+            editions: rows.editions,
             librarySeries: librarySeries,
             libraryVolumes: libraryVolumes,
-            prunableVolumeSeriesIDs: prunableVolumeSeriesIDs,
-            clearedByVolumeID: clearedByVolumeID
+            prunableVolumeSeriesIDs: rows.prunableVolumeSeriesIDs,
+            clearedByVolumeID: rows.clearedByVolumeID,
+            groups: groups,
+            groupSeries: groupSeries
         )
     }
 
@@ -1246,6 +1308,14 @@ public struct TaiyakuClient: Sendable {
             throw TaiyakuAPIError.invalidResponse
         }
         return (data, httpResponse)
+    }
+
+    /// Whether `response` came from the source's own server, or `nil` when the client has no server to
+    /// hold it to.
+    func cameFromOwnServer(_ response: HTTPURLResponse) -> Bool? {
+        authorization.map { authorization in
+            response.url.map { authorization.covers($0) } ?? false
+        }
     }
 
     func performDataRequest(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {

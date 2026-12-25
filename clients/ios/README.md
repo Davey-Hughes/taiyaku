@@ -6,25 +6,25 @@ The app isn't on the App Store yet. To use it now, build it on a Mac with Xcode 
 
 ## Search the library
 
-Type in **Search library** above the cover grid. Search starts in the selected library or source. Tap **All Libraries** above the results to widen the same search, even when there are no matches. Tap **This Library**, **This Source**, or the original library’s chip to narrow it again. Clearing the search returns to your original library, Continue Reading and previous media filter.
+Type in **Search library** above the cover grid. Search starts in the selected library, group or source. Tap **All Libraries** above the results to widen the same search, even when there are no matches. Tap **This Library**, **This Group**, **This Source**, or the chip of the original library, group or source to narrow it again. Clearing the search returns to your original library, group or source, Continue Reading and previous media filter.
 
 With multiple sources configured, **All Libraries** search gives each matching source its own row with a result count. Swipe across a long row or tap **Show Grid** to expand that source. Tap **Show Row** to collapse it. The same title from two sources appears in both rows.
 
-Online Taiyaku search uses the same matches and relevance ranking as the web library for your account and library, including alternate titles, volume titles and authors. Cached results can appear while the server answers. If some server matches aren’t in the app’s catalog yet, tap **Refresh Library** in the search results.
+Online Taiyaku search uses the same matches and relevance ranking as the web library for your account and library or group, including alternate titles, volume titles and authors. Cached results can appear while the server answers. If some server matches aren’t in the app’s catalog yet, tap **Refresh Library** in the search results.
 
 You can leave out spaces and common punctuation (`oshinoko` finds `[Oshi no Ko]`) and use either half-width or full-width Japanese (`ｶﾞﾗｽ` finds `ガラス`). `カ` and `ガ` stay distinct. Searching by romanization requires that spelling in the catalog.
 
-Local imports, OPDS and offline Taiyaku search use titles and authors already cached in the app, ranking matches by quality with the same rules as the web library. In a selected Taiyaku library, cached volumes are searchable only if the app knows they belong to that library. Older servers supplement cached results with up to 20 series and 20 standalone books and may return a shared series when the matching volume is outside the selected library. OPDS search does not query the remote catalog.
+Local imports, OPDS and offline Taiyaku search use titles and authors already cached in the app, ranking matches by quality with the same rules as the web library. In a selected Taiyaku library or group, cached volumes are searchable only if the app knows they belong to that library, or to one of that group's. Older servers supplement cached results with up to 20 series and 20 standalone books and may return a shared series when the matching volume is outside the selected library. OPDS search does not query the remote catalog.
 
 ## Browsing OPDS libraries, sorting, and filtering
 
 OPDS servers that expose multiple libraries (such as Komga) become first-class browsable scopes alongside Taiyaku libraries:
 
-- **Collapsible sidebar sections (iPad and large windows):** An OPDS source with 2 or more discovered libraries appears as a collapsible sidebar section containing **All in \<Source\>** plus each discovered library. Sources with 0 or 1 library stay flattened as a single source row. Expansion state persists per source in `UserDefaults`; large multi-source setups default to collapsed while single-source or smaller setups default to expanded.
-- **Compact chip menu (iPhone):** On compact widths, selecting a multi-library OPDS source chip opens a menu to switch between **All in \<Source\>** and any individual library. Single-library OPDS sources stay flattened.
+- **Collapsible sidebar sections (iPad and large windows):** An OPDS source with 2 or more discovered libraries appears as a collapsible sidebar section containing **All in \<Source\>** plus each discovered library; one with 0 or 1 library stays flattened as a single source row. Beside other sources, a Taiyaku server's libraries and groups are a section of the same kind; the only source's are listed under **Libraries**. A section's name opens every library of its source on one page, and its chevron collapses it. Expansion state persists per source in `UserDefaults`. A Taiyaku server starts expanded, and an OPDS source too, unless it has more than 5 libraries beside other sources.
+- **Compact chip menu (iPhone):** On compact widths, selecting a multi-library OPDS source chip opens a menu to switch between **All in \<Source\>** and any individual library. Single-library OPDS sources stay flattened. Beside other sources, a Taiyaku server with 2 or more libraries has a chip that opens all of them, before the chips of its libraries and groups. Each Taiyaku library group with a library in it has one chip, whose menu holds **All in \<Group\>** and each of its libraries; a Taiyaku library in no group has its own chip. The row of chips scrolls to the open page's when it appears, when another page is opened, and when its width or the text size changes. If that chip is in view, it stays so as a search turns **All** into **All Libraries** and back.
 - **Scoped search and media chip:** Search scopes cleanly to the selected OPDS library and widens with **All Libraries**. The media filter chip for comics and manga is labeled **Comics & Manga**.
 - **Universal Sort & Filter menu:** The Library toolbar offers sort and status controls across every non-search scope and suspends the menu while searching or selecting local imports for deletion.
-  - **Sort order** (persisted in `UserDefaults`): **Default (Server Order)** is available inside Taiyaku libraries; OPDS libraries, sources, and **All Libraries** offer **Title (A–Z)** (the effective fallback when **Default** is saved), **Title (Z–A)**, **Recently Added / Updated**, and **Most Unread**.
+  - **Sort order** (persisted in `UserDefaults`): **Default (Server Order)** is available inside Taiyaku libraries and groups; OPDS libraries, sources, and **All Libraries** offer **Title (A–Z)** (the effective fallback when **Default** is saved), **Title (Z–A)**, **Recently Added / Updated**, and **Most Unread**.
   - **Status filter:** **All**, **Unread**, **In Progress**, and **Downloaded** work across Taiyaku, OPDS, local, and combined views.
 
 ## Read and unread marks
@@ -99,9 +99,9 @@ Each source that is being read has a line of its own. It changes at most twice a
 
 “, waiting for the server” stands behind the line of an OPDS source from a request that its own server did not answer until that server answers again.
 
-- **The button in the corner of Library** refreshes the library or source on screen. While any source is being read it shows a spinner instead, and a tap opens a list with the line of every such source and the time at which its read began, such as “Since 20:14”. That includes sources that are not on screen and those that the app reads by itself. The one that has run longest comes first. A source leaves the list when its read ends, and the list closes after the last one. For half a second after that a tap on the button does nothing, so that a tap meant for the list does not start a refresh. To refresh another library while a source is being read, pull down.
-- **The spinner of a pull** closes in **Library** when the refresh ends, and after one second at most; a longer refresh goes on. On the page of a series and in the OPDS browser it closes when the page has loaded. On all three it also closes when the app leaves the screen.
-- **A second pull** in the same library or source waits for the refresh of the first and starts no other. The exception is a pull on a single Taiyaku source or one of its libraries: if the app was away since the first pull, or you have edited the source, the app reads the source again. After an edit of an OPDS source, a pull on that source alone waits for the read that the edit began.
+- **The button in the corner of Library** refreshes the library, group or source on screen. While any source is being read it shows a spinner instead, and a tap opens a list with the line of every such source and the time at which its read began, such as “Since 20:14”. That includes sources that are not on screen and those that the app reads by itself. The one that has run longest comes first. A source leaves the list when its read ends, and the list closes after the last one. For half a second after that a tap on the button does nothing, so that a tap meant for the list does not start a refresh. To refresh another library while a source is being read, pull down.
+- **The spinner of a pull** closes in **Library** when the refresh ends, and after one second at most; a longer refresh goes on. On the page of a series, in the OPDS browser and in **Arrange Libraries** it closes when the page has loaded. On all four it also closes when the app leaves the screen.
+- **A second pull** in the same library, group or source waits for the refresh of the first and starts no other. The exception is a pull on a single Taiyaku source or one of its libraries or groups: if the app was away since the first pull, you have edited the source, or **Arrange Libraries** has saved a change or shown one from another device, the app reads the source again. After an edit of an OPDS source, a pull on that source alone waits for the read that the edit began.
 
 ### What a notice says
 
@@ -165,10 +165,14 @@ cd clients/ios/Packages/TaiyakuKit
 xcodebuild test -scheme TaiyakuKit-Package \
   -destination 'platform=iOS Simulator,name=iPhone 17 Pro' \
   -parallel-testing-enabled NO \
+  -only-testing:AppUITests/ArrangeLibrariesListTests \
   -only-testing:AppUITests/AuthenticatedCoverImageTests \
+  -only-testing:AppUITests/ChipStripTests \
   -only-testing:AppUITests/ContinueReadLineLayoutTests \
   -only-testing:AppUITests/CoverCaptionLayoutTests \
   -only-testing:AppUITests/DownloadFailureLabelTests \
+  -only-testing:AppUITests/LibraryGroupChipTests \
+  -only-testing:AppUITests/LibraryGroupRowTests \
   -only-testing:AppUITests/PullReturnTests \
   -only-testing:AppUITests/ReadingProgressSettingTests \
   -only-testing:AppUITests/SourceEditorFieldTests \

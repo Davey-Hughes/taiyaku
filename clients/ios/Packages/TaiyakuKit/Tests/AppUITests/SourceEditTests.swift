@@ -753,24 +753,9 @@ private final class ArchiveServer: @unchecked Sendable {
     init(_ archive: Data) throws {
         self.archive = archive
         half = archive.count / 2
-        let descriptor = socket(AF_INET, SOCK_STREAM, 0)
-        var address = sockaddr_in()
-        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        address.sin_family = sa_family_t(AF_INET)
-        address.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let isListening = withUnsafeMutablePointer(to: &address) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                bind(descriptor, $0, length) == 0
-                    && listen(descriptor, 32) == 0
-                    && getsockname(descriptor, $0, &length) == 0
-            }
-        }
-        guard descriptor >= 0, isListening else {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-        }
+        let (descriptor, boundPort) = try listenOnLoopback()
         listener = descriptor
-        port = UInt16(bigEndian: address.sin_port)
+        port = boundPort
         Thread.detachNewThread { [weak self] in
             while true {
                 let client = accept(descriptor, nil, nil)

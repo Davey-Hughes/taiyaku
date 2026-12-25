@@ -3281,6 +3281,60 @@ struct OPDSRefreshTests {
         #expect(library.seriesTitles == ["New"])
     }
 
+    /// Neither edit drops the groups, and a new name leaves even their arrangement as it was.
+    @Test(
+        "A pull on a group after an edit of its server that keeps the groups reads the server again",
+        .timeLimit(.minutes(1)), arguments: [(name: "Renamed", password: "old"), (name: "Taiyaku", password: "new")]
+    )
+    func secondPullOnAGroupAfterAnEdit(name: String, password: String) async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        environment.longestPull = .seconds(60)
+        let (source, server) = try await library.addTaiyakuSource()
+        func edit(name: String, password: String) async throws {
+            try await environment.saveSource(
+                existingID: source.id, kind: .taiyaku, name: name, baseURL: source.baseURL,
+                sourceCredentials: .basic(username: "reader", password: password)
+            )
+        }
+        func list(_ title: String) {
+            server.listTaiyakuSeries(title)
+            for query in ["library=11", "group=7"] {
+                server["/api/library/series?\(query)"] = server["/api/library/series"]
+            }
+            server["/api/library/status"] = .feed(#"""
+            {
+              "libraries": [{ "id": 11, "name": "Volumes", "scanned": true }], "restricted": false,
+              "arrangement": [{ "kind": "group", "id": 7, "name": "Manga", "libraries": [11] }]
+            }
+            """#)
+        }
+        try await edit(name: "Taiyaku", password: "old")
+        list("Old")
+        await environment.refresh(scope: .source(sourceID: source.id))
+        let group = LibraryScope.taiyakuGroup(
+            sourceID: source.id, groupID: TaiyakuLibraryGroup.id(sourceID: source.id, remoteID: 7)
+        )
+        environment.selectedLibraryScope = group
+        #expect(environment.scopedSeries(for: group).map(\.title) == ["Old"])
+
+        let oldGate = server.hold("/api/library/series?group=7")
+        let first = RefreshUnderWay { await environment.refreshCurrentScopeForPull() }
+        await oldGate.reached()
+        server.hold("/api/library/series?group=7").open()
+        list("New")
+        try await edit(name: name, password: password)
+        #expect(environment.selectedLibraryScope == group)
+        let second = RefreshUnderWay { await environment.refreshCurrentScopeForPull() }
+        try await second.end().get()
+
+        #expect(first.result == nil)
+        #expect(environment.scopedSeries(for: group).map(\.title) == ["New"])
+        oldGate.open()
+        try await first.end().get()
+        #expect(environment.scopedSeries(for: group).map(\.title) == ["New"])
+    }
+
     @Test("A pull of another source does not wait for the refresh of the first", .timeLimit(.minutes(1)))
     func secondPullOfAnotherSource() async throws {
         let library = try await OPDSLibrary()
@@ -3748,10 +3802,10 @@ final class RefreshUnderWay {
 /// Returns once the condition holds, and fails when it does not within ten seconds.
 @MainActor
 func eventually(
-    _ failure: Comment, sourceLocation: SourceLocation = #_sourceLocation, _ condition: () -> Bool
+    _ failure: Comment, sourceLocation: SourceLocation = #_sourceLocation, _ condition: () throws -> Bool
 ) async throws {
     let deadline = ContinuousClock.now + .seconds(10)
-    while !condition() {
+    while try !condition() {
         try #require(ContinuousClock.now < deadline, failure, sourceLocation: sourceLocation)
         try await Task.sleep(for: .milliseconds(2))
     }

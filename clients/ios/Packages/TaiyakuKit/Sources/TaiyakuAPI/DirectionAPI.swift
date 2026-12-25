@@ -161,10 +161,7 @@ extension TaiyakuClient {
             // A 404 or 204 from another server would falsely mark the source unsupported, discard
             // a frozen write, or acknowledge an unsaved choice.
             let (data, response) = try await performRawRequest(request, rejectForeignRedirect: true)
-            guard let authorization,
-                  let finalURL = response.url,
-                  authorization.covers(finalURL)
-            else {
+            guard cameFromOwnServer(response) == true else {
                 throw DirectionAPIError.invalidResponse
             }
             return (data, response)

@@ -36,6 +36,7 @@ public struct SeriesDetailView: View {
 
     private let series: Series
     private let taiyakuLibraryID: String?
+    private let taiyakuGroupID: String?
 
     @State private var hydratedSeries: Series?
     @State private var volumes: [Volume] = []
@@ -59,16 +60,33 @@ public struct SeriesDetailView: View {
         GridItem(.adaptive(minimum: 112, maximum: 156), spacing: 14, alignment: .top),
     ]
 
-    public init(series: Series, taiyakuLibraryID: String? = nil) {
+    public init(series: Series, taiyakuLibraryID: String? = nil, taiyakuGroupID: String? = nil) {
         self.series = series
         self.taiyakuLibraryID = taiyakuLibraryID
+        self.taiyakuGroupID = taiyakuGroupID
+    }
+
+    /// `nil` once the group is gone, so that a page left open lists the whole series, not nothing.
+    private var openGroupID: String? {
+        environment.usableTaiyakuGroup(id: taiyakuGroupID, sourceID: series.sourceID)?.id
+    }
+
+    /// What the page is narrowed to.
+    private var openScope: LibraryScope {
+        if let taiyakuLibraryID {
+            return .taiyakuLibrary(sourceID: series.sourceID, libraryID: taiyakuLibraryID)
+        }
+        if let openGroupID {
+            return .taiyakuGroup(sourceID: series.sourceID, groupID: openGroupID)
+        }
+        return .all
     }
 
     private var liveSeries: Series {
         if let hydratedSeries {
             return hydratedSeries
         }
-        if taiyakuLibraryID == nil,
+        if !openScope.hasOwnTiles,
            let global = environment.series.first(where: { $0.id == series.id })
         {
             return global
@@ -95,7 +113,7 @@ public struct SeriesDetailView: View {
     }
 
     private var hydrationTaskID: String {
-        "\(series.id):\(taiyakuLibraryID ?? "")"
+        environment.seriesPageLoadID(seriesID: series.id, libraryID: taiyakuLibraryID, groupID: openGroupID)
     }
 
     public var body: some View {
@@ -348,10 +366,14 @@ public struct SeriesDetailView: View {
         HStack(alignment: .top, spacing: 16) {
             AuthenticatedCoverImage(
                 url: environment.seriesDetailHeaderCoverURL(
-                    for: liveSeries, firstVolume: volumes.first, taiyakuLibraryID: taiyakuLibraryID
+                    for: liveSeries,
+                    firstVolume: volumes.first,
+                    scope: openScope
                 ),
                 fallbackURL: environment.seriesDetailHeaderFallbackCoverURL(
-                    for: liveSeries, firstVolume: volumes.first, taiyakuLibraryID: taiyakuLibraryID
+                    for: liveSeries,
+                    firstVolume: volumes.first,
+                    scope: openScope
                 ),
                 authHeader: environment.authHeader(for: series.sourceID),
                 sourceID: series.sourceID,
@@ -369,7 +391,7 @@ public struct SeriesDetailView: View {
                     .fixedSize(horizontal: false, vertical: true)
 
                 if let source = environment.source(id: series.sourceID) {
-                    Label(source.name, systemImage: sourceIcon(source.kind))
+                    Label(source.name, systemImage: CompactScopeModel.icon(for: source.kind))
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                 }
@@ -1124,10 +1146,13 @@ public struct SeriesDetailView: View {
             wasLocalSource = true
         }
         do {
+            let openGroupID = openGroupID
+            let openScope = openScope
             let resolvedSeriesID = environment.currentSeriesID(for: liveSeries, knownVolumes: volumes)
             let loadedVolumes = try environment.catalogStore.fetchVolumes(
                 seriesID: resolvedSeriesID,
                 taiyakuLibraryID: taiyakuLibraryID,
+                taiyakuGroupID: openGroupID,
                 includeEPUB: true
             )
             if wasLocalSource,
@@ -1143,10 +1168,11 @@ public struct SeriesDetailView: View {
             if validVolumeIDs.isEmpty {
                 isSelectingLocalVolumes = false
             }
-            if let taiyakuLibraryID,
+            if openScope.hasOwnTiles,
                let scoped = try? environment.catalogStore.fetchSeries(
                    sourceID: series.sourceID,
                    taiyakuLibraryID: taiyakuLibraryID,
+                   taiyakuGroupID: openGroupID,
                    includeEPUBOnly: true
                ).first(where: { $0.id == resolvedSeriesID })
             {
@@ -1162,7 +1188,7 @@ public struct SeriesDetailView: View {
             cachedSeriesMediaKinds = DirectionPresentation.singleSeriesMediaKinds(
                 seriesID: resolvedSeriesID,
                 loadedVolumes: volumesWithEditions,
-                taiyakuLibraryID: taiyakuLibraryID,
+                scope: openScope,
                 catalogStore: environment.catalogStore
             )
             if let source = environment.source(id: liveSeries.sourceID) {
@@ -1193,6 +1219,7 @@ public struct SeriesDetailView: View {
         await environment.refreshSeriesDetail(
             series: liveSeries,
             taiyakuLibraryID: taiyakuLibraryID,
+            taiyakuGroupID: openGroupID,
             userInitiated: userInitiated
         )
     }
@@ -1265,14 +1292,6 @@ public struct SeriesDetailView: View {
             return edition.label.caseInsensitiveCompare("EPUB") == .orderedSame ? nil : "EPUB"
         }
         return edition.pageCount > 0 ? "\(edition.pageCount) pages" : nil
-    }
-
-    private func sourceIcon(_ kind: SourceKind) -> String {
-        switch kind {
-        case .taiyaku: return "books.vertical.fill"
-        case .opds: return "globe"
-        case .local: return "folder"
-        }
     }
 }
 #endif

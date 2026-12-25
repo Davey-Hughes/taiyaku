@@ -83,13 +83,14 @@ public enum DirectionPresentation: Sendable {
     public static func singleSeriesMediaKinds(
         seriesID: String,
         loadedVolumes: [Volume],
-        taiyakuLibraryID: String?,
+        scope: LibraryScope,
         catalogStore: CatalogStore
     ) -> Set<MediaKind> {
         if !loadedVolumes.isEmpty {
             return LibraryMediaClassifier.mediaKinds(for: loadedVolumes)
         }
-        guard taiyakuLibraryID != nil,
+        // In any other scope the loaded volumes are all that the store has.
+        guard scope.hasOwnTiles,
               let unscoped = try? catalogStore.fetchVolumes(seriesID: seriesID, includeEPUB: true),
               !unscoped.isEmpty
         else {

@@ -527,6 +527,212 @@ struct TaiyakuAPITests {
         #expect(!requested.contains { $0.hasPrefix("/api/library/series/") })
     }
 
+    // MARK: - Library groups
+
+    private struct ArrangementContract: Decodable {
+        struct Library: Decodable {
+            let id: Int
+            let name: String
+        }
+        struct Case: Decodable {
+            struct Expect: Decodable {
+                let items: [LibraryArrangementItem]
+            }
+            let visible: [Int]
+            let expect: Expect
+        }
+        let libraries: [Library]
+        let arrangements: [Case]
+    }
+
+    /// A server holding one of the contract's read cases, recording the query of each grid it is asked for.
+    private func makeArrangedServer(
+        case index: Int,
+        sendsArrangement: Bool = true,
+        groupStatus: [Int: Int] = [:]
+    ) throws -> (client: TaiyakuClient, requests: LockedBox<[String]>, cleanup: () -> Void) {
+        let contract = try loadContract("library-arrangement", as: ArrangementContract.self)
+        let read = contract.arrangements[index]
+        let status = TaiyakuLibraryStatusDTO(
+            libraries: contract.libraries
+                .filter { read.visible.contains($0.id) }
+                .map { TaiyakuLibraryEntryDTO(id: $0.id, name: $0.name, scanned: true) },
+            restricted: false,
+            arrangement: sendsArrangement ? read.expect.items : nil
+        )
+        let statusData = try JSONEncoder().encode(status)
+        // Group 7 lists a series and a book that no other grid does.
+        let groupSeven = """
+        {
+          "series": [{ "id": 90, "title": "Grouped", "works": 4, "editions": 2, "aligned": 0, "added": 9, "unread": 3 }],
+          "unfiled": [{
+            "id": 91, "slug": "grouped-book", "title": "Grouped Book", "aligned": false, "pages": 8,
+            "opens": "raw", "unread": true,
+            "editions": [{ "key": "raw", "label": "Raw", "members": 1, "pages": 8, "missing": 0 }]
+          }]
+        }
+        """
+        let empty = #"{ "series": [], "unfiled": [] }"#
+        let requests = LockedBox<[String]>([])
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            var code = 200
+            let body: Data
+            if url.path == "/api/library/status" {
+                requests.withLock { $0.append("status") }
+                body = statusData
+            } else {
+                #expect(url.path == "/api/library/series")
+                let query = url.query ?? ""
+                requests.withLock { $0.append(query) }
+                if query.hasPrefix("group="), let id = Int(query.dropFirst("group=".count)) {
+                    code = groupStatus[id] ?? 200
+                }
+                body = Data((query == "group=7" ? groupSeven : empty).utf8)
+            }
+            return (HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: nil)!, body)
+        }
+        let client = TaiyakuClient(baseURL: URL(string: "https://\(host)")!, session: session)
+        return (client, requests, cleanup)
+    }
+
+    @Test func aRefreshFetchesOneGridPerGroupThatHasLibraries() async throws {
+        let server = try makeArrangedServer(case: 1)
+        defer { server.cleanup() }
+
+        let snapshot = try await server.client.fetchCatalogSnapshot(sourceID: "src")
+
+        let expected = ["", "group=7", "group=8", "status"] + (11...16).map { "library=\($0)" }
+        #expect(server.requests.get().sorted() == expected.sorted())
+        #expect(snapshot.groups.map(\.id) == ["src:group:7", "src:group:8"])
+        #expect(snapshot.groups.map(\.name) == ["Manga", "Ebooks"])
+        #expect(snapshot.groups.map(\.position) == [0, 2])
+        let ordered = snapshot.libraries.sorted { $0.sortOrder < $1.sortOrder }
+        #expect(ordered.map(\.remoteID) == [11, 12, 15, 13, 14, 16])
+        #expect(ordered.map(\.groupID) == ["src:group:7", "src:group:7", nil, "src:group:8", nil, nil])
+
+        let listed = ["src:series:90", "src:unfiled:grouped-book"]
+        #expect(snapshot.series.map(\.id) == listed)
+        #expect(snapshot.volumes.map(\.id) == ["src:work:grouped-book"])
+        #expect(snapshot.groupSeries.map(\.groupID) == ["src:group:7", "src:group:7"])
+        #expect(snapshot.groupSeries.map(\.seriesID) == listed)
+        #expect(snapshot.groupSeries.map(\.sortOrder) == [0, 1])
+        #expect(snapshot.groupSeries.first?.volumeCount == 4)
+        #expect(snapshot.groupSeries.first?.unreadCount == 3)
+
+        let refetched = try await server.client.fetchGroupSeries(sourceID: "src", groups: [snapshot.groups[0]])
+        #expect(refetched.series.map(\.id) == listed)
+        #expect(refetched.memberships == snapshot.groupSeries)
+    }
+
+    @Test func aGroupWithNoListedLibraryIsNotAskedFor() async throws {
+        let server = try makeArrangedServer(case: 3)
+        defer { server.cleanup() }
+
+        let snapshot = try await server.client.fetchCatalogSnapshot(sourceID: "src")
+
+        let expected = ["", "status"] + (11...15).map { "library=\($0)" }
+        #expect(server.requests.get().sorted() == expected.sorted())
+        #expect(snapshot.groups.map(\.id) == ["src:group:9", "src:group:10"])
+        #expect(snapshot.groupSeries.isEmpty)
+    }
+
+    @Test func aServerWithoutAnArrangementListsNoGroups() async throws {
+        let server = try makeArrangedServer(case: 1, sendsArrangement: false)
+        defer { server.cleanup() }
+
+        let snapshot = try await server.client.fetchCatalogSnapshot(sourceID: "src")
+
+        #expect(!server.requests.get().contains { $0.contains("group") })
+        #expect(snapshot.groups.isEmpty)
+        #expect(snapshot.libraries.map(\.remoteID) == Array(11...16))
+        #expect(snapshot.libraries.map(\.sortOrder) == Array(0...5))
+        #expect(snapshot.libraries.allSatisfy { $0.groupID == nil })
+    }
+
+    @Test func aGroupGridThatFailsFailsTheRefresh() async throws {
+        let server = try makeArrangedServer(case: 1, groupStatus: [8: 500])
+        defer { server.cleanup() }
+
+        await #expect(throws: (any Error).self) {
+            try await server.client.fetchCatalogSnapshot(sourceID: "src")
+        }
+    }
+
+    @Test func aGroupGridThatIsGoneIsSkipped() async throws {
+        let server = try makeArrangedServer(case: 1, groupStatus: [7: 404])
+        defer { server.cleanup() }
+
+        let snapshot = try await server.client.fetchCatalogSnapshot(sourceID: "src")
+
+        #expect(snapshot.groups.map(\.remoteID) == [7, 8])
+        #expect(snapshot.groupSeries.isEmpty)
+    }
+
+    @Test func librariesAndGroupsShareSixRequestsAtOnce() async throws {
+        let contract = try loadContract("library-arrangement", as: ArrangementContract.self)
+        let status = TaiyakuLibraryStatusDTO(
+            libraries: contract.libraries.map { TaiyakuLibraryEntryDTO(id: $0.id, name: $0.name, scanned: true) },
+            restricted: false,
+            arrangement: contract.libraries.enumerated().map { index, library in
+                .group(LibraryArrangementGroup(id: index + 1, name: library.name, libraries: [library.id]))
+            }
+        )
+        let statusData = try JSONEncoder().encode(status)
+        let scoped = LockedBox<(active: Int, peak: Int, asked: [String])>((0, 0, []))
+        let (session, host, cleanup) = makeMockSession(concurrent: true) { request in
+            let url = try #require(request.url)
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            if url.path == "/api/library/status" {
+                return (response, statusData)
+            }
+            // The whole grid is asked for beside the status, outside the pool.
+            if let query = url.query, !query.isEmpty {
+                scoped.withLock { state in
+                    state.active += 1
+                    state.peak = max(state.peak, state.active)
+                    state.asked.append(query)
+                }
+                // Held until six are in flight, and then long enough for any sent beyond them to join.
+                let deadline = Date().addingTimeInterval(10)
+                while scoped.get().peak < 6, Date() < deadline {
+                    Thread.sleep(forTimeInterval: 0.01)
+                }
+                Thread.sleep(forTimeInterval: 0.3)
+                scoped.withLock { $0.active -= 1 }
+            }
+            return (response, Data(#"{ "series": [], "unfiled": [] }"#.utf8))
+        }
+        defer { cleanup() }
+
+        let client = TaiyakuClient(baseURL: URL(string: "https://\(host)")!, session: session)
+        _ = try await client.fetchCatalogSnapshot(sourceID: "src")
+
+        let count = contract.libraries.count
+        #expect(scoped.get().asked.filter { $0.hasPrefix("library=") }.count == count)
+        #expect(scoped.get().asked.filter { $0.hasPrefix("group=") }.count == count)
+        #expect(count > 3)
+        #expect(scoped.get().peak == 6)
+    }
+
+    @Test func aSearchInAGroupNamesTheGroupAlone() async throws {
+        let queries = LockedBox<[String]>([])
+        let (session, host, cleanup) = makeMockSession { request in
+            let url = try #require(request.url)
+            queries.withLock { $0.append(url.query ?? "") }
+            return (
+                HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+                Data(#"{ "series": [], "unfiled": [] }"#.utf8)
+            )
+        }
+        defer { cleanup() }
+        let client = TaiyakuClient(baseURL: URL(string: "https://\(host)")!, session: session)
+
+        _ = try await client.searchLibrary(query: "a", groupID: 7)
+
+        #expect(queries.get() == ["q=a&group=7"])
+    }
+
     @Test func testFetchCatalogSnapshotDegradesOn404AndEmptyStatus() async throws {
         let gridJSON = """
         {
@@ -1396,7 +1602,7 @@ struct TaiyakuAPITests {
 
         let concurrencyState = LockedBox<(active: Int, peak: Int)>((0, 0))
 
-        let (session, host, cleanup) = makeMockSession { request in
+        let (session, host, cleanup) = makeMockSession(concurrent: true) { request in
             let url = try #require(request.url)
             #expect(request.cachePolicy == .reloadIgnoringLocalCacheData)
             if url.path == "/api/library/status" {
@@ -1415,6 +1621,11 @@ struct TaiyakuAPITests {
                     concurrencyState.withLock { state in
                         state.active += 1
                         state.peak = max(state.peak, state.active)
+                    }
+                    // Held until a second is in flight, which a client sending one by one never has.
+                    let deadline = Date().addingTimeInterval(10)
+                    while concurrencyState.get().peak < 2, Date() < deadline {
+                        Thread.sleep(forTimeInterval: 0.005)
                     }
                     Thread.sleep(forTimeInterval: 0.015)
                     concurrencyState.withLock { state in
@@ -1460,6 +1671,7 @@ struct TaiyakuAPITests {
         #expect(snapshot.series.count == 12)
         #expect(snapshot.volumes.isEmpty)
         #expect(snapshot.librarySeries.count == 12)
+        #expect(concurrencyState.get().peak > 1)
         #expect(concurrencyState.get().peak <= 6)
     }
 
@@ -3139,11 +3351,14 @@ struct TaiyakuAPITests {
         return try JSONDecoder().decode(T.self, from: data)
     }
 
+    /// `concurrent` runs the handler off the loading thread, so that requests sent at once are answered
+    /// at once.
     private func makeMockSession(
+        concurrent: Bool = false,
         handler: @escaping @Sendable (URLRequest) throws -> (HTTPURLResponse, Data)
     ) -> (URLSession, String, () -> Void) {
         let host = "mock-\(UUID().uuidString.lowercased()).taiyaku.test"
-        MockURLProtocol.register(host: host, handler: handler)
+        MockURLProtocol.register(host: host, concurrent: concurrent, handler: handler)
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [MockURLProtocol.self]
         let session = URLSession(configuration: config)
@@ -3728,17 +3943,22 @@ private final class MockURLProtocol: URLProtocol, @unchecked Sendable {
 
     private static let lock = NSLock()
     private static nonisolated(unsafe) var handlers: [String: Handler] = [:]
+    private static nonisolated(unsafe) var concurrentHosts: Set<String> = []
 
-    static func register(host: String, handler: @escaping Handler) {
+    static func register(host: String, concurrent: Bool = false, handler: @escaping Handler) {
         lock.lock()
         defer { lock.unlock() }
         handlers[host] = handler
+        if concurrent {
+            concurrentHosts.insert(host)
+        }
     }
 
     static func unregister(host: String) {
         lock.lock()
         defer { lock.unlock() }
         handlers.removeValue(forKey: host)
+        concurrentHosts.remove(host)
     }
 
     private static func handler(for host: String) -> Handler? {
@@ -3762,8 +3982,24 @@ private final class MockURLProtocol: URLProtocol, @unchecked Sendable {
             client?.urlProtocol(self, didFailWithError: URLError(.cannotFindHost))
             return
         }
+        guard Self.lock.withLock({ Self.concurrentHosts.contains(host) }) else {
+            deliver(Result { try handler(request) })
+            return
+        }
+        // The handler runs elsewhere, so that handlers overlap, and the client is answered on this
+        // thread, as `URLProtocol` requires.
+        nonisolated(unsafe) let loop: CFRunLoop = CFRunLoopGetCurrent()
+        let mode: CFRunLoopMode = CFRunLoopCopyCurrentMode(loop) ?? CFRunLoopMode.defaultMode
+        DispatchQueue.global().async { [self] in
+            let outcome = Result { try handler(request) }
+            CFRunLoopPerformBlock(loop, mode.rawValue) { self.deliver(outcome) }
+            CFRunLoopWakeUp(loop)
+        }
+    }
+
+    private func deliver(_ outcome: Result<(HTTPURLResponse, Data), any Error>) {
         do {
-            let (response, data) = try handler(request)
+            let (response, data) = try outcome.get()
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: data)
             client?.urlProtocolDidFinishLoading(self)

@@ -54,6 +54,7 @@ public final class DirectionCoordinator {
     @ObservationIgnored private var deviceDefaultProvider: @MainActor () -> ReadingDirection
     @ObservationIgnored private var credentialsProvider: @MainActor (Source) -> SourceCredentials?
     @ObservationIgnored private var sourceLookup: (@MainActor (String) -> Source?)?
+    @ObservationIgnored private var accountVerified: (@MainActor (_ sourceID: String, _ userID: Int) -> Void)?
 
     private struct CacheKey: Hashable {
         let sourceID: String
@@ -90,11 +91,13 @@ public final class DirectionCoordinator {
     internal func configureProviders(
         deviceDefault: @escaping @MainActor () -> ReadingDirection,
         credentialsProvider: @escaping @MainActor (Source) -> SourceCredentials?,
-        sourceLookup: @escaping @MainActor (String) -> Source?
+        sourceLookup: @escaping @MainActor (String) -> Source?,
+        accountVerified: @escaping @MainActor (_ sourceID: String, _ userID: Int) -> Void
     ) {
         self.deviceDefaultProvider = deviceDefault
         self.credentialsProvider = credentialsProvider
         self.sourceLookup = sourceLookup
+        self.accountVerified = accountVerified
     }
 
     // MARK: - Public Interface
@@ -193,6 +196,14 @@ public final class DirectionCoordinator {
                 }
             }
         }
+    }
+
+    /// The account that the credentials now in use for `sourceID` were verified as, or `nil`
+    /// until they have been, so that nothing is read or kept under another account's id. A change
+    /// of password alone, for the same Basic user, keeps the id: the account is the same.
+    public func verifiedUserID(forSourceID sourceID: String) -> Int? {
+        _ = revision
+        return sourceStates[sourceID]?.verifiedBinding?.userID
     }
 
     /// Returns `true` when `source` is a Taiyaku server confirmed not to support reading-direction sync
@@ -483,6 +494,7 @@ public final class DirectionCoordinator {
         persistStates()
         refreshCache(for: source)
         bumpRevision()
+        accountVerified?(sourceID, verifiedUserID)
 
         // 3. Probe capability and migrate staged/unsupported choices when not yet known supported.
         var didFetchInitialSnapshot = false

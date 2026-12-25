@@ -256,9 +256,11 @@ struct LibrarySearchLookup: Sendable {
         }
     }
 
+    /// A server to search, narrowed to one of its libraries or groups if either is set.
     struct Target: Sendable {
         let sourceID: String
         let libraryID: Int?
+        var groupID: Int?
 
         func matches(in grid: TaiyakuLibraryGridDTO) -> [String] {
             let fallback = grid.series.map { TaiyakuClient.seriesID(sourceID: sourceID, remoteID: $0.id) }
@@ -330,44 +332,47 @@ struct LibrarySearchLookup: Sendable {
         scope: LibraryScope,
         sources: [Source],
         libraries: [TaiyakuLibrary],
+        groups: [TaiyakuLibraryGroup] = [],
         opdsLibraries: [OPDSLibrary] = [],
         catalog: CatalogStore
     ) throws {
         let sourceID: String?
-        let library: TaiyakuLibrary?
-        let opdsLibraryID: String?
+        var library: TaiyakuLibrary?
+        var group: TaiyakuLibraryGroup?
+        var opdsLibraryID: String?
         switch scope {
         case .all:
             sourceID = nil
-            library = nil
-            opdsLibraryID = nil
         case .source(let id):
             guard sources.contains(where: { $0.id == id }) else { return nil }
             sourceID = id
-            library = nil
-            opdsLibraryID = nil
         case .taiyakuLibrary(let id, let libraryID):
             guard sources.contains(where: { $0.id == id && $0.kind == .taiyaku }),
                   let resolved = libraries.first(where: { $0.id == libraryID && $0.sourceID == id })
             else { return nil }
             sourceID = id
             library = resolved
-            opdsLibraryID = nil
+        case .taiyakuGroup(let id, let groupID):
+            guard sources.contains(where: { $0.id == id && $0.kind == .taiyaku }),
+                  let resolved = groups.first(where: { $0.id == groupID && $0.sourceID == id })
+            else { return nil }
+            sourceID = id
+            group = resolved
         case .opdsLibrary(let id, let libraryID):
             guard sources.contains(where: { $0.id == id && $0.kind == .opds }),
                   opdsLibraries.contains(where: { $0.id == libraryID && $0.sourceID == id })
             else { return nil }
             sourceID = id
-            library = nil
             opdsLibraryID = libraryID
         }
 
         targets = sources.filter { $0.kind == .taiyaku && (sourceID == nil || $0.id == sourceID) }
-            .map { Target(sourceID: $0.id, libraryID: library?.remoteID) }
+            .map { Target(sourceID: $0.id, libraryID: library?.remoteID, groupID: group?.remoteID) }
         // A missing scoped author must not match a credit from another library's cover.
         series = try catalog.fetchSeries(
             sourceID: sourceID,
             taiyakuLibraryID: library?.id,
+            taiyakuGroupID: group?.id,
             opdsLibraryID: opdsLibraryID,
             includeEPUBOnly: true,
             fallbackToGlobalAuthor: false
@@ -375,6 +380,7 @@ struct LibrarySearchLookup: Sendable {
         let volumes = try catalog.fetchVolumeSearchMetadata(
             sourceID: sourceID,
             taiyakuLibraryID: library?.id,
+            taiyakuGroupID: group?.id,
             opdsLibraryID: opdsLibraryID
         )
         metadata = series.map { Metadata(seriesID: $0.id, title: $0.title, titleField: 0, author: $0.author) }

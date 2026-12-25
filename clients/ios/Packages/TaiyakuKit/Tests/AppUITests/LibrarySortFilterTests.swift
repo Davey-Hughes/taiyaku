@@ -65,6 +65,17 @@ struct LibrarySortFilterTests {
         }
     }
 
+    @Test func aGroupOffersServerOrder() {
+        let state = LibraryBrowseControlsState(
+            scope: .taiyakuGroup(sourceID: "tyk", groupID: "tyk:group:7"),
+            storedSortOrder: .default,
+            selectedStatusFilter: .all,
+            isSearching: false
+        )
+        #expect(state.availableSortOptions.first == .default)
+        #expect(state.effectiveSortOrder == .default)
+    }
+
     @Test("LibraryBrowseControlsState.nextSortOrder preserves stored .default when tapping checked Title (A–Z) outside Taiyaku libraries")
     func testNextSortOrderPreservesDefaultOutsideTaiyakuLibrary() {
         let taiyakuScope = LibraryScope.taiyakuLibrary(sourceID: "tyk", libraryID: "tyk:library:1")

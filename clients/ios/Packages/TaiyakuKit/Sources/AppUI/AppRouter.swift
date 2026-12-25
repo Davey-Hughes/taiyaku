@@ -335,10 +335,11 @@ public enum AppTab: String, CaseIterable, Identifiable, Sendable, Hashable {
 }
 
 /// Active scope for the Library browse view (all sources, a specific Taiyaku or OPDS server library,
-/// or a single non-library source).
+/// a group of a Taiyaku server's libraries, or a single non-library source).
 public enum LibraryScope: Sendable, Hashable {
     case all
     case taiyakuLibrary(sourceID: String, libraryID: String)
+    case taiyakuGroup(sourceID: String, groupID: String)
     case opdsLibrary(sourceID: String, libraryID: String)
     case source(sourceID: String)
 }
@@ -348,7 +349,8 @@ public struct SidebarLayoutModel: Sendable, Equatable {
     public struct TaiyakuSection: Sendable, Equatable, Identifiable {
         public var id: String { source.id }
         public let source: Source
-        public let libraries: [TaiyakuLibrary]
+        /// Without the groups that hold no library: a heading over nothing would read as a fault.
+        public let entries: [TaiyakuLibraryEntry]
     }
 
     public struct SourceSection: Sendable, Equatable, Identifiable {
@@ -376,6 +378,7 @@ public struct SidebarLayoutModel: Sendable, Equatable {
     public static func build(
         sources: [Source],
         taiyakuLibrariesBySourceID: [String: [TaiyakuLibrary]],
+        taiyakuGroupsBySourceID: [String: [TaiyakuLibraryGroup]],
         opdsLibrariesBySourceID: [String: [OPDSLibrary]]
     ) -> SidebarLayoutModel {
         var taiyakuSections: [TaiyakuSection] = []
@@ -387,7 +390,14 @@ public struct SidebarLayoutModel: Sendable, Equatable {
             case .taiyaku:
                 let libraries = taiyakuLibrariesBySourceID[source.id] ?? []
                 if !libraries.isEmpty {
-                    taiyakuSections.append(TaiyakuSection(source: source, libraries: libraries))
+                    taiyakuSections.append(TaiyakuSection(
+                        source: source,
+                        entries: TaiyakuLibraryLayout.entries(
+                            libraries: libraries,
+                            groups: taiyakuGroupsBySourceID[source.id] ?? [],
+                            keepingEmptyGroups: false
+                        )
+                    ))
                 } else {
                     otherSources.append(source)
                 }
@@ -1121,9 +1131,12 @@ public final class AppEnvironment {
 
     public private(set) var sources: [Source] = []
     public private(set) var taiyakuLibraries: [TaiyakuLibrary] = []
+    public private(set) var taiyakuLibraryGroups: [TaiyakuLibraryGroup] = []
     public private(set) var opdsLibraries: [OPDSLibrary] = []
     public private(set) var opdsLibrariesBySourceID: [String: [OPDSLibrary]] = [:]
-    private var opdsSidebarExpansionOverrides: [String: Bool] = [:]
+    private var sidebarExpansionOverrides: [String: Bool] = [:]
+    let libraryGroupCollapse: LibraryGroupCollapse
+    let libraryArrangements = LibraryArrangements()
     public private(set) var series: [Series] = []
     public private(set) var continueReading: [Volume] = []
     public private(set) var isRefreshing: Bool = false
@@ -1489,7 +1502,7 @@ public final class AppEnvironment {
 
     @ObservationIgnored private var rootAlertDismissTask: Task<Void, Never>?
     @ObservationIgnored private let userDefaults: UserDefaults
-    @ObservationIgnored private let customURLSession: URLSession?
+    @ObservationIgnored let customURLSession: URLSession?
     /// Tests of a server that fails on purpose set this, so that they wait through no pause.
     @ObservationIgnored internal var opdsCrawlPatience: OPDSCrawlPatience = .standard
     private enum ProgressSyncOutcome: Sendable {
@@ -1736,6 +1749,7 @@ public final class AppEnvironment {
         self.epubCacheDirectory = resolvedEPUBCacheDirectory
         self.epubCacheLimitBytes = max(0, epubCacheLimitBytes)
         self.userDefaults = userDefaults
+        self.libraryGroupCollapse = LibraryGroupCollapse(userDefaults: userDefaults)
         self.unshownPositions = Set(userDefaults.stringArray(forKey: Self.unshownPositionsDefaultsKey) ?? [])
         self.unfinishedFirstReads = Set(userDefaults.stringArray(forKey: Self.unfinishedFirstReadsDefaultsKey) ?? [])
         self.customURLSession = urlSession
@@ -1762,6 +1776,9 @@ public final class AppEnvironment {
             },
             sourceLookup: { [weak self] sourceID in
                 self?.source(id: sourceID)
+            },
+            accountVerified: { [weak self] sourceID, userID in
+                self?.libraryGroupCollapse.keepChoices(sourceID: sourceID, userID: userID)
             }
         )
         dlManager.setPostVerificationHook { [weak self] record, mediaKind in
@@ -1827,6 +1844,7 @@ public final class AppEnvironment {
             }
             sources = updatedSources
             taiyakuLibraries = try catalogStore.fetchTaiyakuLibraries()
+            taiyakuLibraryGroups = try catalogStore.fetchTaiyakuLibraryGroups()
             let updatedOPDSLibraries = try catalogStore.fetchOPDSLibraries()
             opdsLibraries = updatedOPDSLibraries
             opdsLibrariesBySourceID = Dictionary(grouping: updatedOPDSLibraries, by: \.sourceID)
@@ -1855,11 +1873,19 @@ public final class AppEnvironment {
             if !sources.contains(where: { $0.id == sourceID }) {
                 librarySearchText = ""
                 selectedLibraryScope = .all
+            } else if sidebarLayout.mergesSingleTaiyakuSectionIntoRoot {
+                // The only server's page is All Libraries, and has neither a row nor a chip of its own.
+                selectedLibraryScope = .all
             }
         case .taiyakuLibrary(let sourceID, let libraryID):
             let hasSource = sources.contains { $0.id == sourceID }
             let hasLibrary = taiyakuLibraries.contains { $0.id == libraryID && $0.sourceID == sourceID }
             if !hasSource || !hasLibrary {
+                librarySearchText = ""
+                selectedLibraryScope = .all
+            }
+        case .taiyakuGroup(let sourceID, let groupID):
+            if usableTaiyakuGroup(id: groupID, sourceID: sourceID) == nil {
                 librarySearchText = ""
                 selectedLibraryScope = .all
             }
@@ -1906,26 +1932,28 @@ public final class AppEnvironment {
         opdsLibraries.first { $0.id == id }
     }
 
-    public static func opdsSidebarExpandedDefaultsKey(for sourceID: String) -> String {
+    /// Names OPDS for a source of any kind, because devices hold choices under it.
+    public static func sidebarExpandedDefaultsKey(for sourceID: String) -> String {
         "taiyaku.opdsSidebarExpanded.\(sourceID)"
     }
 
-    public func isOPDSSidebarSectionExpanded(for sourceID: String) -> Bool {
-        if let override = opdsSidebarExpansionOverrides[sourceID] {
+    public func isSidebarSectionExpanded(for sourceID: String) -> Bool {
+        if let override = sidebarExpansionOverrides[sourceID] {
             return override
         }
-        if let stored = userDefaults.object(forKey: Self.opdsSidebarExpandedDefaultsKey(for: sourceID)) as? Bool {
+        if let stored = userDefaults.object(forKey: Self.sidebarExpandedDefaultsKey(for: sourceID)) as? Bool {
             return stored
         }
+        // A Taiyaku server has no OPDS library to count, so it starts open however many libraries it has.
         return SidebarLayoutModel.defaultOPDSExpansionState(
             libraryCount: opdsLibraries(for: sourceID).count,
             sourceCount: sources.count
         )
     }
 
-    public func setOPDSSidebarSectionExpanded(_ expanded: Bool, for sourceID: String) {
-        opdsSidebarExpansionOverrides[sourceID] = expanded
-        userDefaults.set(expanded, forKey: Self.opdsSidebarExpandedDefaultsKey(for: sourceID))
+    public func setSidebarSectionExpanded(_ expanded: Bool, for sourceID: String) {
+        sidebarExpansionOverrides[sourceID] = expanded
+        userDefaults.set(expanded, forKey: Self.sidebarExpandedDefaultsKey(for: sourceID))
     }
 
     func searchLibrary(target: LibrarySearchLookup.Target, query: String) async throws -> TaiyakuLibraryGridDTO? {
@@ -1937,7 +1965,7 @@ public final class AppEnvironment {
             credentials: credentials(for: source)?.taiyakuCredentials,
             session: customURLSession
         )
-        return try await client.searchLibrary(query: query, libraryID: target.libraryID)
+        return try await client.searchLibrary(query: query, libraryID: target.libraryID, groupID: target.groupID)
     }
 
     public func scopedSeries(
@@ -1979,6 +2007,14 @@ public final class AppEnvironment {
             fetched = (try? catalogStore.fetchSeries(
                 sourceID: sourceID,
                 taiyakuLibraryID: libraryID,
+                includeEPUBOnly: true,
+                sortOrder: effectiveSortOrder,
+                statusFilter: statusFilter
+            )) ?? []
+        case .taiyakuGroup(let sourceID, let groupID):
+            fetched = (try? catalogStore.fetchSeries(
+                sourceID: sourceID,
+                taiyakuGroupID: groupID,
                 includeEPUBOnly: true,
                 sortOrder: effectiveSortOrder,
                 statusFilter: statusFilter
@@ -2035,6 +2071,14 @@ public final class AppEnvironment {
                 limit: 20,
                 sourceID: sourceID,
                 taiyakuLibraryID: libraryID,
+                includeEPUB: true,
+                statusFilter: statusFilter
+            )) ?? []
+        case .taiyakuGroup(let sourceID, let groupID):
+            fetched = (try? catalogStore.fetchContinueReading(
+                limit: 20,
+                sourceID: sourceID,
+                taiyakuGroupID: groupID,
                 includeEPUB: true,
                 statusFilter: statusFilter
             )) ?? []
@@ -2246,7 +2290,7 @@ public final class AppEnvironment {
     }
 
     func standaloneBookTileCoverURL(for item: Series, volume: Volume?, scope: LibraryScope) -> URL? {
-        if case .taiyakuLibrary = scope {
+        if scope.hasOwnTiles {
             if let remoteURL = item.coverURL, CoverImageSizing.isTaiyakuCustomCoverURL(remoteURL) {
                 return remoteURL
             }
@@ -2257,7 +2301,7 @@ public final class AppEnvironment {
 
     func standaloneBookTileFallbackCoverURL(for item: Series, volume: Volume?, scope: LibraryScope) -> URL? {
         let localThumb = volume.flatMap { localCoverThumbnailURL(for: $0) }
-        if case .taiyakuLibrary = scope {
+        if scope.hasOwnTiles {
             if let remoteURL = item.coverURL, CoverImageSizing.isTaiyakuCustomCoverURL(remoteURL) {
                 return localThumb
             }
@@ -2266,21 +2310,21 @@ public final class AppEnvironment {
         return volume.flatMap { fallbackCoverURL(for: $0) }
     }
 
-    func seriesDetailHeaderCoverURL(for series: Series, firstVolume: Volume?, taiyakuLibraryID: String?) -> URL? {
+    func seriesDetailHeaderCoverURL(for series: Series, firstVolume: Volume?, scope: LibraryScope) -> URL? {
         series.coverURL ?? firstVolume.flatMap { volume in
             // Scoped remote artwork is already projected onto the series.
-            if taiyakuLibraryID != nil {
+            if scope.hasOwnTiles {
                 return localCoverThumbnailURL(for: volume)
             }
             return preferredCoverURL(for: volume)
         }
     }
 
-    func seriesDetailHeaderFallbackCoverURL(for series: Series, firstVolume: Volume?, taiyakuLibraryID: String?) -> URL? {
+    func seriesDetailHeaderFallbackCoverURL(for series: Series, firstVolume: Volume?, scope: LibraryScope) -> URL? {
         if series.coverURL != nil {
             return firstVolume.flatMap { localCoverThumbnailURL(for: $0) }
         }
-        if taiyakuLibraryID != nil {
+        if scope.hasOwnTiles {
             return nil
         }
         return firstVolume.flatMap { fallbackCoverURL(for: $0) }
@@ -2600,6 +2644,26 @@ public final class AppEnvironment {
         endWorkOnSource(id: sourceID, recordAfterwards: kind == .opds ? opdsRefreshRecords[sourceID]?.afterEdit : nil)
         let opdsServerChanged = previous?.kind == .opds && kind == .opds
             && previous?.baseURL.flatMap(WebOrigin.init) != baseURL.flatMap(WebOrigin.init)
+        let previousURL = previous?.baseURL.map(DirectionScope.normalizeServerURL)
+        let updatedURL = baseURL.map(DirectionScope.normalizeServerURL)
+        let urlOrKindChanged = previous.map { $0.kind != kind || previousURL != updatedURL } ?? false
+        let updatedCredentials = credentials(for: source)
+        let updatedAuthHeader = authHeader(for: source)
+        let credentialsActuallyChanged =
+            previousCredentials != updatedCredentials || previousAuthHeader != updatedAuthHeader
+        let sameBasicUsername: Bool
+        if !urlOrKindChanged,
+           case .basic(let oldUser, _) = previousCredentials,
+           case .basic(let newUser, _) = updatedCredentials,
+           !oldUser.isEmpty,
+           oldUser == newUser
+        {
+            sameBasicUsername = true
+        } else {
+            sameBasicUsername = false
+        }
+        let accountMayChange = previous != nil
+            && (urlOrKindChanged || (replaceCredentials && credentialsActuallyChanged))
         do {
             // A refresh notes the address at which it finds books. Books without a noted address are from a version
             // of the app that notes none, which most likely found them at the one that is replaced now.
@@ -2615,6 +2679,16 @@ public final class AppEnvironment {
                 try catalogStore.volumeServers(sourceID: sourceID)
             } else {
                 nil
+            }
+            if accountMayChange {
+                // Before the writes below, because a grid asked for with the old sign-in can reach the store ahead
+                // of each of them.
+                libraryArrangements.moveEpoch(forSourceID: sourceID)
+                // A group id means nothing to another account. Dropped before the source is written, so
+                // that the new account is never stored beside the old one's groups.
+                if !sameBasicUsername {
+                    try catalogStore.clearLibraryGroups(sourceID: sourceID)
+                }
             }
             try catalogStore.upsertSources([source])
             if kind != .opds {
@@ -2643,13 +2717,6 @@ public final class AppEnvironment {
         }
         AuthenticatedSessionPool.shared.invalidate(authHeader: previousAuthHeader)
         if let previous {
-            let previousURL = previous.baseURL.map(DirectionScope.normalizeServerURL)
-            let updatedURL = baseURL.map(DirectionScope.normalizeServerURL)
-            let urlOrKindChanged = previous.kind != kind || previousURL != updatedURL
-            let updatedCredentials = credentials(for: source)
-            let updatedAuthHeader = authHeader(for: source)
-            let credentialsActuallyChanged =
-                previousCredentials != updatedCredentials || previousAuthHeader != updatedAuthHeader
             if urlOrKindChanged {
                 coverCache.removeEntries(forSourceID: source.id)
                 removeEPUBCache(forSourceID: source.id)
@@ -2676,27 +2743,22 @@ public final class AppEnvironment {
                     resetPendingKnewToEmpty: true
                 )
             }
-            if urlOrKindChanged || (replaceCredentials && credentialsActuallyChanged) {
+            if accountMayChange {
                 sourceSessionEpoch[source.id, default: 0] &+= 1
+                libraryArrangements.discard(sourceID: source.id)
                 cancelProgressSyncTasks(forSourceID: source.id)
                 // The choices for an OPDS library are never sent, and the next refresh tells whose they are.
                 let isSameOPDSLibrary = previous.kind == .opds && kind == .opds
-                let sameBasicUsername: Bool
-                if !urlOrKindChanged,
-                   case .basic(let oldUser, _) = previousCredentials,
-                   case .basic(let newUser, _) = updatedCredentials,
-                   !oldUser.isEmpty,
-                   oldUser == newUser
-                {
-                    sameBasicUsername = true
-                } else {
-                    sameBasicUsername = false
-                }
                 directionCoordinator.invalidateSource(
                     sourceID: source.id,
                     removeStoredScopes: urlOrKindChanged && !isSameOPDSLibrary,
                     preserveVerifiedBinding: sameBasicUsername
                 )
+                if urlOrKindChanged {
+                    libraryGroupCollapse.forgetSource(id: source.id)
+                } else if !sameBasicUsername {
+                    libraryGroupCollapse.forgetChoicesOfUnknownAccount(sourceID: source.id)
+                }
             }
         }
         reloadFromStore()
@@ -2729,6 +2791,7 @@ public final class AppEnvironment {
         // Until this succeeds the source stays, and needs its refresh and its password.
         try catalogStore.deleteSource(id: source.id)
         sourceSessionEpoch[source.id, default: 0] &+= 1
+        libraryArrangements.discard(sourceID: source.id)
         cancelProgressSyncTasks(matchingKeys: matchingSyncKeys)
         endWorkOnSource(id: source.id, recordAfterwards: nil)
         unfinishedFirstReads.remove(source.id)
@@ -2751,8 +2814,9 @@ public final class AppEnvironment {
         clearSyncMemory(forSourceID: source.id, knownVolumeIDs: matchingMemoryVolumeIDs)
         try? progressStore.clearCheckedSaveState(forSourceID: source.id, resetPendingKnewToEmpty: false)
         directionCoordinator.removeSource(sourceID: source.id)
-        opdsSidebarExpansionOverrides.removeValue(forKey: source.id)
-        userDefaults.removeObject(forKey: Self.opdsSidebarExpandedDefaultsKey(for: source.id))
+        sidebarExpansionOverrides.removeValue(forKey: source.id)
+        userDefaults.removeObject(forKey: Self.sidebarExpandedDefaultsKey(for: source.id))
+        libraryGroupCollapse.forgetSource(id: source.id)
         reloadFromStore()
     }
 
@@ -2974,7 +3038,8 @@ public final class AppEnvironment {
         switch scope {
         case .all:
             await refreshAllSources()
-        case .taiyakuLibrary(let sourceID, _), .opdsLibrary(let sourceID, _), .source(let sourceID):
+        case .taiyakuLibrary(let sourceID, _), .taiyakuGroup(let sourceID, _), .opdsLibrary(let sourceID, _),
+             .source(let sourceID):
             guard let target = source(id: sourceID) else {
                 reloadFromStore()
                 bumpCoverRefreshToken()
@@ -3003,14 +3068,17 @@ public final class AppEnvironment {
     ///
     /// Whoever pulls again meanwhile waits for the same refresh, because a second one would only slow down a server
     /// that is slow already. Not after an absence, in which the refresh has probably lost its connection, nor after an
-    /// edit of the source, whose old refresh saves nothing.
+    /// edit of the source, whose old refresh saves nothing, nor after a change of the libraries' arrangement, for which
+    /// the old refresh leaves the groups and their series as they are.
     func refreshCurrentScopeForPull() async {
         let scope = displayedLibraryScope
         let departures = foregroundGate.departuresInFront
-        let revision = sourceRevision(for: scope)
+        // An edit can leave the arrangement as it was, so each is asked for by itself.
+        let revision = scope.sourceID.flatMap(sourceRevision(for:))
         let refresh: Task<Void, Never>
         if let earlier = activePull,
-           earlier.scope == scope, earlier.departures == departures, earlier.revision == revision {
+           earlier.scope == scope, earlier.departures == departures, earlier.revision == revision,
+           earlier.arrangementIsCurrent?() != false {
             refresh = earlier.task
         } else {
             let id = UUID()
@@ -3019,19 +3087,13 @@ public final class AppEnvironment {
                 // By then a later pull can have taken its place.
                 if activePull?.id == id { activePull = nil }
             }
-            activePull = ActivePull(id: id, scope: scope, departures: departures, revision: revision, task: refresh)
+            activePull = ActivePull(
+                id: id, scope: scope, departures: departures, revision: revision,
+                arrangementIsCurrent: scope.sourceID.map(libraryArrangements.currentEpochCheck(forSourceID:)),
+                task: refresh
+            )
         }
         await foregroundGate.waitUntilDeparture(orEndOf: refresh, atMost: longestPull)
-    }
-
-    /// The revision of the only source in a scope.
-    private func sourceRevision(for scope: LibraryScope) -> Int? {
-        switch scope {
-        case .all:
-            nil
-        case .taiyakuLibrary(let sourceID, _), .opdsLibrary(let sourceID, _), .source(let sourceID):
-            sourceRevision(for: sourceID)
-        }
     }
 
     /// Returns when the work of a pull has ended or the app leaves, and then the work goes on. For pages that have no
@@ -3069,7 +3131,10 @@ public final class AppEnvironment {
         let scope: LibraryScope
         /// The `departuresInFront` of the gate when it began.
         let departures: Int?
+        /// The revision of the only source in the scope.
         let revision: Int?
+        /// Whether the arrangement of that source's libraries is still the one from when it began.
+        let arrangementIsCurrent: (() -> Bool)?
         let task: Task<Void, Never>
     }
 
@@ -3529,11 +3594,13 @@ public final class AppEnvironment {
 
     /// Hydrates volumes and editions for a Taiyaku series on demand via `GET /api/library/series/{id}`
     /// (with optional `?library=N`), persisting them to SQLite off the main actor and reloading UI state.
+    /// In a group, each of its libraries holding the series is asked.
     /// When `userInitiated` is `true` (pull-to-refresh), the refresh survives caller task cancellation
     /// and reports errors even when cached volumes already exist.
     public func refreshSeriesDetail(
         series: Series,
         taiyakuLibraryID: String? = nil,
+        taiyakuGroupID: String? = nil,
         userInitiated: Bool = false
     ) async {
         defer {
@@ -3546,6 +3613,7 @@ public final class AppEnvironment {
                 await self?.runRefreshSeriesDetail(
                     series: series,
                     taiyakuLibraryID: taiyakuLibraryID,
+                    taiyakuGroupID: taiyakuGroupID,
                     reportErrorsWhenCached: true
                 )
             }.value
@@ -3553,6 +3621,7 @@ public final class AppEnvironment {
             await runRefreshSeriesDetail(
                 series: series,
                 taiyakuLibraryID: taiyakuLibraryID,
+                taiyakuGroupID: taiyakuGroupID,
                 reportErrorsWhenCached: false
             )
         }
@@ -3561,6 +3630,7 @@ public final class AppEnvironment {
     private func runRefreshSeriesDetail(
         series: Series,
         taiyakuLibraryID: String?,
+        taiyakuGroupID: String? = nil,
         reportErrorsWhenCached: Bool,
         flushPendingMarks: Bool = true
     ) async {
@@ -3583,6 +3653,9 @@ public final class AppEnvironment {
             resolvedLibraryID = nil
             resolvedLibraryRemoteID = nil
         }
+        let resolvedGroup = resolvedLibraryID == nil
+            ? usableTaiyakuGroup(id: taiyakuGroupID, sourceID: source.id)
+            : nil
 
         let client = TaiyakuClient(
             baseURL: baseURL,
@@ -3602,28 +3675,44 @@ public final class AppEnvironment {
                 guard isStillCurrent() else { return }
             }
             let clearSeqFloors = (try? progressStore.fetchKnownClearSequences(forSourceID: source.id)) ?? [:]
-            guard let hydrated = try await client.fetchSeriesVolumes(
-                sourceID: source.id,
-                remoteSeriesID: remoteSeriesID,
-                libraryRemoteID: resolvedLibraryRemoteID
-            ), isStillCurrent() else {
-                return
+            let volumes: [Volume]
+            let clearedByVolumeID: [String: String]
+            if let resolvedGroup {
+                guard let loaded = try await loadSeries(
+                    id: series.id,
+                    remoteSeriesID: remoteSeriesID,
+                    inGroup: resolvedGroup,
+                    client: client,
+                    isStillCurrent: isStillCurrent
+                ) else {
+                    return
+                }
+                (volumes, clearedByVolumeID) = loaded
+            } else {
+                guard let hydrated = try await client.fetchSeriesVolumes(
+                    sourceID: source.id,
+                    remoteSeriesID: remoteSeriesID,
+                    libraryRemoteID: resolvedLibraryRemoteID
+                ), isStillCurrent() else {
+                    return
+                }
+                try await catalogStore.upsertSeriesDetailAsync(
+                    sourceID: source.id,
+                    series: hydrated.series,
+                    volumes: hydrated.volumes,
+                    editions: hydrated.editions,
+                    taiyakuLibraryID: resolvedLibraryID,
+                    shouldWrite: isStillCurrent
+                )
+                (volumes, clearedByVolumeID) = (hydrated.volumes, hydrated.clearedByVolumeID)
             }
-            try await catalogStore.upsertSeriesDetailAsync(
-                sourceID: source.id,
-                series: hydrated.series,
-                volumes: hydrated.volumes,
-                editions: hydrated.editions,
-                taiyakuLibraryID: resolvedLibraryID,
-                shouldWrite: isStillCurrent
-            )
             guard isStillCurrent() else { return }
             let delta = (try? progressStore.reconcileServerReadStates(
-                hydrated.volumes.map { ($0.id, $0.serverReadState) }
+                volumes.map { ($0.id, $0.serverReadState) }
             )) ?? ProgressStore.ReconciledProgressDelta()
-            if !hydrated.clearedByVolumeID.isEmpty {
+            if !clearedByVolumeID.isEmpty {
                 try? progressStore.recordCatalogClears(
-                    hydrated.clearedByVolumeID.map { (volumeID: $0.key, clearID: $0.value) },
+                    clearedByVolumeID.map { (volumeID: $0.key, clearID: $0.value) },
                     sourceID: source.id,
                     seqFloors: clearSeqFloors
                 )
@@ -3631,9 +3720,15 @@ public final class AppEnvironment {
             removeUnshownPositions(for: delta.deletedEditions)
             let pendingSeriesIDs = (try? catalogStore.fetchSeriesIDsWithPendingLibraryMarks(sourceID: source.id)) ?? []
             let unsyncedVolumeIDs = Set(((try? progressStore.fetchUnsyncedStoredProgress()) ?? []).map(\.progress.volumeID))
-            let hydratedVolumeIDs = Set(hydrated.volumes.map(\.id))
+            let hydratedVolumeIDs = Set(volumes.map(\.id))
             if pendingSeriesIDs.contains(series.id) || !unsyncedVolumeIDs.isDisjoint(with: hydratedVolumeIDs) {
                 recalculateUnreadCount(forSeriesID: series.id)
+            } else if let resolvedGroup {
+                // The full recount replaces the server's count for all libraries with an estimate while
+                // a library holding the series has not loaded it, so it runs only when it has to. A
+                // group's tile is counted from stored volumes, which are no older than the server's
+                // count only where this load has just answered for them.
+                try? catalogStore.recalculateGroupUnreadCounts(seriesID: series.id, groupID: resolvedGroup.id)
             }
             reloadFromStore(preservingLibraryMembership: true)
         } catch {
@@ -3645,6 +3740,7 @@ public final class AppEnvironment {
             let hasCachedVolumes = ((try? catalogStore.fetchVolumes(
                 seriesID: series.id,
                 taiyakuLibraryID: resolvedLibraryID,
+                taiyakuGroupID: resolvedGroup?.id,
                 includeEPUB: true
             )) ?? []).isEmpty == false
             if !hasCachedVolumes {
@@ -3723,7 +3819,9 @@ public final class AppEnvironment {
         sources.filter { source in
             switch scope {
             case .all: true
-            case .taiyakuLibrary(let sourceID, _), .opdsLibrary(let sourceID, _), .source(let sourceID): source.id == sourceID
+            case .taiyakuLibrary(let sourceID, _), .taiyakuGroup(let sourceID, _), .opdsLibrary(let sourceID, _),
+                 .source(let sourceID):
+                source.id == sourceID
             }
         }
     }
@@ -3903,6 +4001,8 @@ public final class AppEnvironment {
                     session: customURLSession
                 )
                 let clearSeqFloors = (try? progressStore.fetchKnownClearSequences(forSourceID: source.id)) ?? [:]
+                let arrangements = libraryArrangements
+                let arrangementIsCurrent = arrangements.currentEpochCheck(forSourceID: source.id)
                 let snapshot = try await client.fetchCatalogSnapshot(sourceID: source.id)
                 try checkUnchanged(source, since: revision)
                 try await catalogStore.upsertTaiyakuCatalog(
@@ -3916,10 +4016,22 @@ public final class AppEnvironment {
                     seriesMemberships: snapshot.librarySeries,
                     volumeMemberships: snapshot.libraryVolumes,
                     pruneVolumeMembershipsForSeriesIDs: snapshot.prunableVolumeSeriesIDs,
+                    groups: snapshot.groups,
+                    groupSeries: snapshot.groupSeries,
+                    arrangementIsCurrent: arrangementIsCurrent,
                     shouldWrite: canWrite,
-                    beforeCommit: claimCommit
+                    beforeCommit: {
+                        guard claimCommit() else { return false }
+                        // With an older arrangement the write leaves the groups' series as they are.
+                        if arrangementIsCurrent() { arrangements.noteRefreshedGroups(ofSourceID: sourceID) }
+                        return true
+                    }
                 )
                 try checkUnchanged(source, since: revision)
+                if arrangementIsCurrent() {
+                    // The snapshot had every group's series.
+                    libraryArrangements.groupsAwaitingSeries[source.id] = nil
+                }
                 let delta = (try? progressStore.reconcileServerReadStates(
                     snapshot.volumes.map { ($0.id, $0.serverReadState) }
                 )) ?? ProgressStore.ReconciledProgressDelta()
@@ -5603,6 +5715,10 @@ public final class AppEnvironment {
                 reportErrorsWhenCached: false,
                 flushPendingMarks: false
             )
+            // The mark counted each group's tile again from stored volumes, which the load has now
+            // put back, and a load in no group leaves those tiles as they are.
+            try? catalogStore.recalculateGroupUnreadCounts(seriesID: matchedSeries.id)
+            reloadFromStore(preservingLibraryMembership: true)
         } else {
             let read = beginRead(of: source)
             defer { endRead(read) }
@@ -10989,35 +11105,15 @@ public struct RootNavigationView: View {
         )
     }
 
-    private var sidebarLayout: SidebarLayoutModel {
-        SidebarLayoutModel.build(
-            sources: environment.sources,
-            taiyakuLibrariesBySourceID: Dictionary(grouping: environment.taiyakuLibraries, by: \.sourceID),
-            opdsLibrariesBySourceID: environment.opdsLibrariesBySourceID
-        )
-    }
-
-    private func opdsSectionExpandedBinding(for sourceID: String) -> Binding<Bool> {
-        Binding(
-            get: { environment.isOPDSSidebarSectionExpanded(for: sourceID) },
-            set: { environment.setOPDSSidebarSectionExpanded($0, for: sourceID) }
-        )
-    }
-
     private var splitViewShell: some View {
-        let layout = sidebarLayout
+        let layout = environment.sidebarLayout
 
         return NavigationSplitView(columnVisibility: $columnVisibility) {
             List(selection: sidebarSelectionBinding) {
                 if layout.mergesSingleTaiyakuSectionIntoRoot {
                     Section(BrowseLabelFormatter.sidebarHeading) {
                         allLibrariesRow
-                        ForEach(layout.taiyakuSections[0].libraries) { library in
-                            taiyakuLibraryRow(
-                                sourceID: layout.taiyakuSections[0].source.id,
-                                library: library
-                            )
-                        }
+                        TaiyakuLibraryRows(entries: layout.taiyakuSections[0].entries)
                     }
                 } else if environment.sources.isEmpty {
                     Section(BrowseLabelFormatter.sidebarHeading) {
@@ -11029,21 +11125,13 @@ public struct RootNavigationView: View {
                     }
 
                     ForEach(layout.taiyakuSections) { entry in
-                        Section(entry.source.name) {
-                            ForEach(entry.libraries) { library in
-                                taiyakuLibraryRow(
-                                    sourceID: entry.source.id,
-                                    library: library
-                                )
-                            }
+                        SidebarSourceSection(source: entry.source) {
+                            TaiyakuLibraryRows(entries: entry.entries)
                         }
                     }
 
                     ForEach(layout.opdsSections) { entry in
-                        Section(
-                            entry.source.name,
-                            isExpanded: opdsSectionExpandedBinding(for: entry.source.id)
-                        ) {
+                        SidebarSourceSection(source: entry.source) {
                             opdsAllInSourceRow(source: entry.source, title: entry.allRowTitle)
                             ForEach(entry.libraries) { library in
                                 opdsLibraryRow(
@@ -11092,21 +11180,9 @@ public struct RootNavigationView: View {
         }
     }
 
-    private func taiyakuLibraryRow(sourceID: String, library: TaiyakuLibrary) -> some View {
-        NavigationLink(
-            value: SidebarDestination.library(
-                .taiyakuLibrary(sourceID: sourceID, libraryID: library.id)
-            )
-        ) {
-            Label(library.name, systemImage: "tray.full")
-                .lineLimit(1)
-                .truncationMode(.tail)
-        }
-    }
-
     private func opdsAllInSourceRow(source: Source, title: String) -> some View {
         NavigationLink(value: SidebarDestination.library(.source(sourceID: source.id))) {
-            Label(title, systemImage: Self.sidebarIcon(for: .opds))
+            Label(title, systemImage: CompactScopeModel.icon(for: .opds))
                 .lineLimit(1)
                 .truncationMode(.tail)
         }
@@ -11126,7 +11202,7 @@ public struct RootNavigationView: View {
 
     private func otherSourceRow(_ source: Source) -> some View {
         NavigationLink(value: SidebarDestination.library(.source(sourceID: source.id))) {
-            Label(source.name, systemImage: Self.sidebarIcon(for: source.kind))
+            Label(source.name, systemImage: CompactScopeModel.icon(for: source.kind))
                 .lineLimit(1)
                 .truncationMode(.tail)
         }
@@ -11225,14 +11301,6 @@ public struct RootNavigationView: View {
             NavigationStack {
                 SettingsView()
             }
-        }
-    }
-
-    private static func sidebarIcon(for kind: SourceKind) -> String {
-        switch kind {
-        case .taiyaku: return "books.vertical.fill"
-        case .opds: return "globe"
-        case .local: return "folder"
         }
     }
 }

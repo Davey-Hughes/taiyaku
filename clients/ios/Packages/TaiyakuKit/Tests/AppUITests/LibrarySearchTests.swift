@@ -635,6 +635,8 @@ struct LibrarySearchTests {
             .taiyakuLibrary(sourceID: "first", libraryID: "first:library:999"),
             .taiyakuLibrary(sourceID: "second", libraryID: "first:library:7"),
             .taiyakuLibrary(sourceID: "opds", libraryID: "first:library:7"),
+            .taiyakuGroup(sourceID: "first", groupID: "first:group:9"),
+            .taiyakuGroup(sourceID: "second", groupID: "first:group:7"),
         ] {
             let request = LibrarySearch.Request(query: "Canonical", scope: scope, dataVersion: 0)
             await search.run(request, load: { try fixture.lookup(scope) }) { _, _ in
@@ -1035,6 +1037,9 @@ struct LibrarySearchTests {
             TaiyakuLibrary(id: "first:library:7", sourceID: "first", remoteID: 7, name: "Selected"),
             TaiyakuLibrary(id: "first:library:8", sourceID: "first", remoteID: 8, name: "Sibling"),
         ]
+        let groups = [
+            TaiyakuLibraryGroup(id: "first:group:7", sourceID: "first", remoteID: 7, name: "Manga", position: 0),
+        ]
         var narrowed: LibraryScope { .taiyakuLibrary(sourceID: "first", libraryID: "first:library:7") }
 
         init() throws {
@@ -1077,7 +1082,7 @@ struct LibrarySearchTests {
         }
 
         func lookup(_ scope: LibraryScope) throws -> LibrarySearchLookup? {
-            try LibrarySearchLookup(scope: scope, sources: sources, libraries: libraries, catalog: store)
+            try LibrarySearchLookup(scope: scope, sources: sources, libraries: libraries, groups: groups, catalog: store)
         }
     }
 }

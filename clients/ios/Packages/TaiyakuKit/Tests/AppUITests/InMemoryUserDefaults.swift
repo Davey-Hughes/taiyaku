@@ -10,6 +10,8 @@ import os
 /// Reads and writes of every type go through `object(forKey:)`,
 /// `set(_:forKey:)` and `removeObject(forKey:)`.
 /// `InMemoryUserDefaultsTests` holds that for each type.
+/// `dictionaryRepresentation()` goes through none of them, so it has an
+/// override of its own.
 final class InMemoryUserDefaults: UserDefaults {
     private let suiteName: String
     private let values = OSAllocatedUnfairLock<[String: Any]>(uncheckedState: [:])
@@ -36,6 +38,10 @@ final class InMemoryUserDefaults: UserDefaults {
 
     override func removeObject(forKey defaultName: String) {
         values.withLockUnchecked { $0[defaultName] = nil }
+    }
+
+    override func dictionaryRepresentation() -> [String: Any] {
+        values.withLockUnchecked { $0 }
     }
 
     override func removePersistentDomain(forName domainName: String) {

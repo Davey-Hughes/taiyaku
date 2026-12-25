@@ -21,6 +21,7 @@ struct OPDSLibraryNavigationTests {
         let layout = SidebarLayoutModel.build(
             sources: [taiyaku, multi, single, flat, local],
             taiyakuLibrariesBySourceID: [taiyaku.id: [taiyakuManga]],
+            taiyakuGroupsBySourceID: [:],
             opdsLibrariesBySourceID: [
                 multi.id: [komgaComics, komgaManga],
                 single.id: [stumpOnly],
@@ -65,7 +66,7 @@ struct OPDSLibraryNavigationTests {
             libraries: sixLibraries
         )
         environment.reloadFromStore()
-        #expect(environment.isOPDSSidebarSectionExpanded(for: komga.id) == true)
+        #expect(environment.isSidebarSectionExpanded(for: komga.id) == true)
 
         // Five libraries with two sources still default to expanded.
         let second = Source(id: "local", kind: .local, name: "On Device")
@@ -76,24 +77,86 @@ struct OPDSLibraryNavigationTests {
         let multiSourceLayout = SidebarLayoutModel.build(
             sources: [komga, second],
             taiyakuLibrariesBySourceID: [:],
+            taiyakuGroupsBySourceID: [:],
             opdsLibrariesBySourceID: [komga.id: sixLibraries]
         )
         #expect(multiSourceLayout.opdsSections.first?.defaultIsExpanded == false)
         environment.reloadFromStore()
-        #expect(environment.isOPDSSidebarSectionExpanded(for: komga.id) == false)
+        #expect(environment.isSidebarSectionExpanded(for: komga.id) == false)
 
         // Explicit toggle persists across AppEnvironment instances sharing UserDefaults.
-        environment.setOPDSSidebarSectionExpanded(true, for: komga.id)
+        environment.setSidebarSectionExpanded(true, for: komga.id)
         let key = "taiyaku.opdsSidebarExpanded.\(komga.id)"
         #expect(defaults.object(forKey: key) as? Bool == true)
-        #expect(environment.isOPDSSidebarSectionExpanded(for: komga.id) == true)
+        #expect(environment.isSidebarSectionExpanded(for: komga.id) == true)
 
         let reloaded = AppEnvironment(database: database, userDefaults: defaults)
-        #expect(reloaded.isOPDSSidebarSectionExpanded(for: komga.id) == true)
+        #expect(reloaded.isSidebarSectionExpanded(for: komga.id) == true)
 
-        reloaded.setOPDSSidebarSectionExpanded(false, for: komga.id)
+        reloaded.setSidebarSectionExpanded(false, for: komga.id)
         #expect(defaults.object(forKey: key) as? Bool == false)
-        #expect(reloaded.isOPDSSidebarSectionExpanded(for: komga.id) == false)
+        #expect(reloaded.isSidebarSectionExpanded(for: komga.id) == false)
+    }
+
+    @Test func aTaiyakuServersSectionStartsOpenAndIsRememberedUntilItIsDeleted() throws {
+        let defaults = InMemoryUserDefaults(suiteName: "taiyaku.test")
+        // Collapsed by a build that kept this for OPDS sources alone.
+        defaults.set(false, forKey: "taiyaku.opdsSidebarExpanded.feed")
+        let database = try DatabaseManager.inMemory()
+        let environment = AppEnvironment(database: database, userDefaults: defaults)
+        let home = Source(id: "home", kind: .taiyaku, name: "Home")
+        let feed = Source(id: "feed", kind: .opds, name: "Comics Feed")
+        try environment.catalogStore.upsertSources([home, feed])
+        // As many as leave the section of an OPDS source collapsed at first.
+        try Self.store(Self.arranged(home.id, [11, 12, 13, 14, 15, 16].map { .library($0) }), of: home, in: environment)
+        environment.reloadFromStore()
+        #expect(environment.taiyakuLibraries(for: home.id).count == 6)
+
+        #expect(environment.isSidebarSectionExpanded(for: home.id))
+        #expect(!environment.isSidebarSectionExpanded(for: feed.id))
+
+        environment.setSidebarSectionExpanded(false, for: home.id)
+        let relaunched = AppEnvironment(database: database, userDefaults: defaults)
+        relaunched.reloadFromStore()
+        #expect(!relaunched.isSidebarSectionExpanded(for: home.id))
+
+        try relaunched.deleteSource(home)
+        #expect(defaults.object(forKey: AppEnvironment.sidebarExpandedDefaultsKey(for: home.id)) == nil)
+        try relaunched.catalogStore.upsertSources([home, feed])
+        relaunched.reloadFromStore()
+        #expect(relaunched.isSidebarSectionExpanded(for: home.id))
+        #expect(!relaunched.isSidebarSectionExpanded(for: feed.id))
+    }
+
+    @Test func theOnlyServersPageIsAllLibraries() throws {
+        let environment = AppEnvironment(
+            database: try DatabaseManager.inMemory(), userDefaults: InMemoryUserDefaults(suiteName: "taiyaku.test")
+        )
+        let home = Source(id: "home", kind: .taiyaku, name: "Home")
+        let feed = Source(id: "feed", kind: .opds, name: "Comics Feed")
+        let page = LibraryScope.source(sourceID: home.id)
+        try environment.catalogStore.upsertSources([home])
+        environment.reloadFromStore()
+        environment.selectedLibraryScope = page
+        environment.librarySearchText = "shared"
+        environment.reloadFromStore()
+        // Before its first refresh it is one of the other sources, with a row and a chip.
+        #expect(environment.selectedLibraryScope == page)
+
+        try Self.store(Self.arranged(home.id, [.library(11), .library(12)]), of: home, in: environment)
+        environment.reloadFromStore()
+        #expect(environment.selectedDestination == .library(.all))
+        #expect(environment.librarySearchText == "shared")
+
+        try environment.catalogStore.upsertSources([home, feed])
+        environment.reloadFromStore()
+        environment.selectedLibraryScope = page
+        environment.reloadFromStore()
+        #expect(environment.selectedDestination == .library(page))
+
+        try environment.deleteSource(feed)
+        #expect(environment.selectedDestination == .library(.all))
+        #expect(environment.librarySearchText == "shared")
     }
 
     @Test func completeCrawlRemovingLibraryFallsBackToSourcePartialCrawlKeepsSelectionAndDeleteFallsBackToAll() async throws {
@@ -158,14 +221,14 @@ struct OPDSLibraryNavigationTests {
 
         // Deleting the source falls back from an active .opdsLibrary scope to .library(.all)
         // and clears the persisted sidebar collapse state and in-memory override.
-        let expandedKey = AppEnvironment.opdsSidebarExpandedDefaultsKey(for: source.id)
-        environment.setOPDSSidebarSectionExpanded(false, for: source.id)
+        let expandedKey = AppEnvironment.sidebarExpandedDefaultsKey(for: source.id)
+        environment.setSidebarSectionExpanded(false, for: source.id)
         #expect(defaults.object(forKey: expandedKey) as? Bool == false)
         environment.selectedDestination = .library(.opdsLibrary(sourceID: source.id, libraryID: comics.id))
         try environment.deleteSource(source)
         #expect(environment.selectedDestination == .library(.all))
         #expect(defaults.object(forKey: expandedKey) == nil)
-        #expect(environment.isOPDSSidebarSectionExpanded(for: source.id) == true)
+        #expect(environment.isSidebarSectionExpanded(for: source.id) == true)
     }
 
     @Test func compactScopeChipsCollapseMultiLibraryOPDSIntoOneMenuChip() {
@@ -186,13 +249,12 @@ struct OPDSLibraryNavigationTests {
         let allChips = CompactScopeModel.build(
             sources: [komga, single, flat],
             taiyakuLibrariesBySourceID: [:],
+            taiyakuGroupsBySourceID: [:],
             opdsLibrariesBySourceID: [
                 komga.id: komgaLibraries,
                 single.id: [stumpOnly],
             ],
-            selectedLibraryScope: .all,
-            activeScope: .all,
-            searching: false
+            activeScope: .all
         )
 
         #expect(allChips.map(\.id) == ["scope:all", "scope:opds:komga", "scope:source:stump", "scope:source:calibre"])
@@ -213,16 +275,243 @@ struct OPDSLibraryNavigationTests {
         let selectedChips = CompactScopeModel.build(
             sources: [komga, single, flat],
             taiyakuLibrariesBySourceID: [:],
+            taiyakuGroupsBySourceID: [:],
             opdsLibrariesBySourceID: [
                 komga.id: komgaLibraries,
                 single.id: [stumpOnly],
             ],
-            selectedLibraryScope: .opdsLibrary(sourceID: komga.id, libraryID: comics.id),
-            activeScope: .opdsLibrary(sourceID: komga.id, libraryID: comics.id),
-            searching: false
+            activeScope: .opdsLibrary(sourceID: komga.id, libraryID: comics.id)
         )
         #expect(selectedChips[1].title == "Example Komga · Comics")
         #expect(selectedChips[1].isSelected(for: .opdsLibrary(sourceID: komga.id, libraryID: comics.id)) == true)
+    }
+
+    @Test func chipsFollowTheArrangement() {
+        let home = Source(id: "home", kind: .taiyaku, name: "Home")
+        let server = Self.arranged(home.id, [
+            .group(LibraryArrangementGroup(id: 7, name: "Manga", libraries: [11, 12])),
+            .group(LibraryArrangementGroup(id: 9, name: "Later", libraries: [])),
+            .library(15),
+            .group(LibraryArrangementGroup(id: 8, name: "Ebooks", libraries: [13])),
+            .library(14),
+            .library(16),
+        ])
+
+        let chips = Self.chips([home], [server])
+
+        #expect(chips.map(\.title) == ["All", "Manga", "comics", "Ebooks", "Light Novels", "Poetry"])
+        #expect(chips[1].systemImage == "rectangle.stack.fill")
+        #expect(chips[1].scope == .taiyakuGroup(sourceID: home.id, groupID: "home:group:7"))
+        #expect(chips[1].menuOptions.map(\.title) == ["All in Manga", "Volumes", "Raw"])
+        #expect(chips[1].menuOptions.map(\.scope) == [
+            .taiyakuGroup(sourceID: home.id, groupID: "home:group:7"),
+            .taiyakuLibrary(sourceID: home.id, libraryID: "home:library:11"),
+            .taiyakuLibrary(sourceID: home.id, libraryID: "home:library:12"),
+        ])
+        #expect(chips[2].menuOptions.isEmpty)
+        #expect(chips[3].menuOptions.map(\.title) == ["All in Ebooks", "Literature"])
+    }
+
+    @Test func everyLibraryAndGroupIsReachable() {
+        let home = Source(id: "home", kind: .taiyaku, name: "Home")
+        let away = Source(id: "away", kind: .taiyaku, name: "Away")
+        let servers = [home, away].map { source in
+            Self.arranged(source.id, [
+                .group(LibraryArrangementGroup(id: 7, name: "Manga", libraries: [11, 12])),
+                .library(15),
+                .group(LibraryArrangementGroup(id: 8, name: "Ebooks", libraries: [13])),
+                .library(14),
+                .library(16),
+            ])
+        }
+
+        // A menu chip is reached through its options, any other by its own scope.
+        let reachable = Self.chips([home, away], servers).flatMap { chip in
+            chip.menuOptions.isEmpty ? [chip.scope] : chip.menuOptions.map(\.scope)
+        }
+
+        var expected: [LibraryScope] = [.all, .source(sourceID: home.id), .source(sourceID: away.id)]
+        for server in servers {
+            expected += server.groups.map { .taiyakuGroup(sourceID: $0.sourceID, groupID: $0.id) }
+            expected += server.libraries.map { .taiyakuLibrary(sourceID: $0.sourceID, libraryID: $0.id) }
+        }
+        #expect(reachable.count == expected.count)
+        #expect(Set(reachable) == Set(expected))
+    }
+
+    @Test func aServerBesideOtherSourcesHasAChipForAllOfIt() {
+        let home = Source(id: "home", kind: .taiyaku, name: "Home")
+        let away = Source(id: "away", kind: .taiyaku, name: "Away")
+        let local = Source(id: "local", kind: .local, name: "On Device")
+        let homeServer = Self.arranged(home.id, [
+            .group(LibraryArrangementGroup(id: 7, name: "Manga", libraries: [11, 12])),
+            .library(15),
+        ])
+        // All of a server with one library is that library.
+        let awayServer = Self.arranged(away.id, [.library(16)])
+
+        let chips = Self.chips([home, away, local], [homeServer, awayServer])
+        #expect(chips.map(\.title) == ["All", "Home", "Manga", "comics", "Poetry", "On Device"])
+        #expect(chips[1].scope == .source(sourceID: home.id))
+        #expect(chips[1].menuOptions.isEmpty)
+
+        // All of the only source is All.
+        #expect(Self.chips([home], [homeServer]).map(\.title) == ["All", "Manga", "comics"])
+    }
+
+    @Test func aServersChipHasTheIconOfItsSearchResults() {
+        let home = Source(id: "home", kind: .taiyaku, name: "Home")
+        let local = Source(id: "local", kind: .local, name: "On Device")
+        let server = Self.arranged(home.id, [.library(15), .library(16)])
+
+        let chips = Self.chips([home, local], [server])
+
+        #expect(chips.map(\.title) == ["All", "Home", "comics", "Poetry", "On Device"])
+        #expect(chips[1].systemImage == CompactScopeModel.icon(for: .taiyaku))
+        #expect(chips[4].systemImage == CompactScopeModel.icon(for: .local))
+    }
+
+    @Test func aServersChipDiffersFromItsLibrarysOfTheSameName() {
+        let comics = Source(id: "comics", kind: .taiyaku, name: "comics")
+        let local = Source(id: "local", kind: .local, name: "On Device")
+        let server = Self.arranged(comics.id, [.library(15), .library(16)])
+
+        let chips = Self.chips([comics, local], [server])
+
+        #expect(chips.map(\.title) == ["All", "comics", "comics", "Poetry", "On Device"])
+        #expect(chips[1].systemImage != chips[2].systemImage)
+        #expect(chips.map { $0.spokenTitle ?? $0.title } == ["All", "comics, all libraries", "comics", "Poetry", "On Device"])
+    }
+
+    @Test func everyPageLightsOneChip() {
+        let home = Source(id: "home", kind: .taiyaku, name: "Home")
+        let small = Source(id: "small", kind: .taiyaku, name: "Small")
+        let grouped = Source(id: "grouped", kind: .taiyaku, name: "Grouped")
+        let new = Source(id: "new", kind: .taiyaku, name: "New")
+        let feed = Source(id: "feed", kind: .opds, name: "Comics Feed")
+        let shelf = Source(id: "shelf", kind: .opds, name: "Shelf")
+        let local = Source(id: "local", kind: .local, name: "On Device")
+        let sources = [home, small, grouped, new, feed, shelf, local]
+        let servers = [
+            Self.arranged(home.id, [
+                .group(LibraryArrangementGroup(id: 7, name: "Manga", libraries: [11, 12])),
+                .library(15),
+            ]),
+            Self.arranged(small.id, [.library(16)]),
+            Self.arranged(grouped.id, [.group(LibraryArrangementGroup(id: 7, name: "Ebooks", libraries: [13]))]),
+        ]
+        let opdsLibraries = [(feed, "comics"), (feed, "zines"), (shelf, "main")].map { source, key in
+            CoreModels.OPDSLibrary(sourceID: source.id, remoteKey: key, name: key.capitalized, sortOrder: 0)
+        }
+
+        var pages: [LibraryScope] = [.all]
+        pages += sources.map { .source(sourceID: $0.id) }
+        pages += servers.flatMap(\.groups).map { .taiyakuGroup(sourceID: $0.sourceID, groupID: $0.id) }
+        pages += servers.flatMap(\.libraries).map { .taiyakuLibrary(sourceID: $0.sourceID, libraryID: $0.id) }
+        pages += opdsLibraries.map { .opdsLibrary(sourceID: $0.sourceID, libraryID: $0.id) }
+
+        for page in pages {
+            let lit = Self.chips(sources, servers, opdsLibraries: opdsLibraries, active: page)
+                .filter { $0.isSelected(for: page) }
+            #expect(lit.count == 1, "\(page): \(lit.map(\.title))")
+        }
+    }
+
+    @Test func aGroupsChipNamesItsOpenLibrary() {
+        let home = Source(id: "home", kind: .taiyaku, name: "Home")
+        let server = Self.arranged(home.id, [
+            .group(LibraryArrangementGroup(id: 7, name: "Manga", libraries: [11, 12])),
+            .library(15),
+            .group(LibraryArrangementGroup(id: 8, name: "Ebooks", libraries: [13])),
+        ])
+        let raw = LibraryScope.taiyakuLibrary(sourceID: home.id, libraryID: "home:library:12")
+        let manga = LibraryScope.taiyakuGroup(sourceID: home.id, groupID: "home:group:7")
+        let comics = LibraryScope.taiyakuLibrary(sourceID: home.id, libraryID: "home:library:15")
+
+        let inRaw = Self.chips([home], [server], active: raw)
+        #expect(inRaw.map(\.title) == ["All", "Manga · Raw", "comics", "Ebooks"])
+        #expect(inRaw.map { $0.isSelected(for: raw) } == [false, true, false, false])
+
+        // The parts of a title, so that a narrow chip can cut the group's name before what follows it.
+        #expect(inRaw[1].groupTitle == CompactScopeModel.GroupTitle(name: "Manga", rest: " · Raw"))
+        #expect(inRaw.map { $0.groupTitle != nil } == [false, true, false, true])
+
+        let inManga = Self.chips([home], [server], active: manga)
+        #expect(inManga[1].groupTitle == CompactScopeModel.GroupTitle(name: "Manga", rest: ""))
+        #expect(inManga.map(\.title) == ["All", "Manga", "comics", "Ebooks"])
+        #expect(inManga.map { $0.isSelected(for: manga) } == [false, true, false, false])
+
+        let inComics = Self.chips([home], [server], active: comics)
+        #expect(inComics.map { $0.isSelected(for: comics) } == [false, false, true, false])
+    }
+
+    @Test func sharedGroupNamesSayTheirServer() {
+        let home = Source(id: "home", kind: .taiyaku, name: "Home")
+        let away = Source(id: "away", kind: .taiyaku, name: "Away")
+        let homeServer = Self.arranged(home.id, [
+            .group(LibraryArrangementGroup(id: 7, name: "Manga", libraries: [11, 12])),
+            .group(LibraryArrangementGroup(id: 8, name: "Poetry", libraries: [13])),
+            .group(LibraryArrangementGroup(id: 9, name: "Ebooks", libraries: [14])),
+        ])
+        let awayServer = Self.arranged(away.id, [
+            .group(LibraryArrangementGroup(id: 7, name: "manga", libraries: [11])),
+            .library(16),
+        ])
+        let raw = LibraryScope.taiyakuLibrary(sourceID: home.id, libraryID: "home:library:12")
+
+        let chips = Self.chips([home, away], [homeServer, awayServer], active: raw)
+
+        #expect(chips.map(\.title) == [
+            "All", "Home", "Manga · Raw (Home)", "Poetry (Home)", "Ebooks", "Away", "manga (Away)", "Poetry (Away)",
+        ])
+        #expect(chips[2].groupTitle == CompactScopeModel.GroupTitle(name: "Manga", rest: " · Raw (Home)"))
+        #expect(chips[6].groupTitle == CompactScopeModel.GroupTitle(name: "manga", rest: " (Away)"))
+        // The menu is already under its chip's server.
+        #expect(chips[2].menuOptions.map(\.title) == ["All in Manga", "Volumes", "Raw"])
+    }
+
+    private struct ArrangedLibraries {
+        let libraries: [TaiyakuLibrary]
+        let groups: [TaiyakuLibraryGroup]
+    }
+
+    /// The libraries of docs/contracts/library-arrangement.json that `items` places, stored as a refresh stores them.
+    private static func arranged(_ sourceID: String, _ items: [LibraryArrangementItem]) -> ArrangedLibraries {
+        let names = [11: "Volumes", 12: "Raw", 13: "Literature", 14: "Light Novels", 15: "comics", 16: "Poetry"]
+        let rows = LibraryArrangementRows(items: items, sourceID: sourceID, knownLibraries: Set(names.keys))
+        let libraries = rows.places.map { remoteID, place in
+            TaiyakuLibrary(
+                id: "\(sourceID):library:\(remoteID)",
+                sourceID: sourceID,
+                remoteID: remoteID,
+                name: names[remoteID] ?? "",
+                sortOrder: place.sortOrder,
+                groupID: place.groupID
+            )
+        }
+        return ArrangedLibraries(libraries: libraries, groups: rows.groups)
+    }
+
+    private static func chips(
+        _ sources: [Source],
+        _ servers: [ArrangedLibraries],
+        opdsLibraries: [CoreModels.OPDSLibrary] = [],
+        active: LibraryScope = .all
+    ) -> [CompactScopeModel.Chip] {
+        CompactScopeModel.build(
+            sources: sources,
+            taiyakuLibrariesBySourceID: Dictionary(grouping: servers.flatMap(\.libraries), by: \.sourceID),
+            taiyakuGroupsBySourceID: Dictionary(grouping: servers.flatMap(\.groups), by: \.sourceID),
+            opdsLibrariesBySourceID: Dictionary(grouping: opdsLibraries, by: \.sourceID),
+            activeScope: active
+        )
+    }
+
+    /// Stores what a refresh of `source` that found these libraries stores.
+    private static func store(_ server: ArrangedLibraries, of source: Source, in environment: AppEnvironment) throws {
+        try environment.catalogStore.upsertTaiyakuLibraries(
+            sourceID: source.id, libraries: server.libraries, seriesMemberships: [], volumeMemberships: []
+        )
     }
 
     private static func librariesHub(entries: [(title: String, href: String)]) -> String {
