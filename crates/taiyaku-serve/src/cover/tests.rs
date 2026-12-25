@@ -2638,6 +2638,37 @@ fn a_pdf_page_is_drawn_no_larger_than_the_largest_fit() {
     assert_eq!(ceiling, MAX_FIT_LONG_EDGE, "{signature}");
 }
 
+/// The sizes the clients ask a reading page at, pinned to literals as
+/// `TILE_LONG_EDGES` is above: `web/src/pageSize.ts`'s `SIZE_LADDER`, and the
+/// two `TaiyakuRemotePageProvider` reads at in the iOS app. Each must be a
+/// rung, or the server sends a larger page than the one the address names.
+#[test]
+fn every_size_a_client_asks_a_page_at_is_a_rung_of_its_own() {
+    for asked in [512, 768, 1024, 1536, 2048, 3072, 2200] {
+        assert_eq!(page_rung(asked), asked);
+        assert!(PAGE_LONG_EDGES.contains(&asked), "{asked}");
+    }
+}
+
+/// Every width the page route can be asked at lands on a rung no smaller than
+/// it, and there are no more places to land than there are rungs: that count,
+/// and not the ceiling, is how many cache files a page can be given.
+#[test]
+fn every_width_is_served_at_one_of_the_rungs_and_never_smaller() {
+    let mut landed = std::collections::BTreeSet::new();
+    for width in 2..=MAX_FIT_LONG_EDGE {
+        let rung = page_rung(width);
+        assert!(rung >= width, "{width} is served at {rung}");
+        assert!(
+            PAGE_LONG_EDGES.contains(&rung),
+            "{width} is served at {rung}"
+        );
+        landed.insert(rung);
+    }
+    assert_eq!(landed.len(), PAGE_LONG_EDGES.len());
+    assert_eq!(landed.len(), 24);
+}
+
 #[test]
 fn cover_long_edges_match_cross_client_contract() {
     #[derive(serde::Deserialize)]

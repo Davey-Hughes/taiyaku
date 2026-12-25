@@ -109,6 +109,86 @@ fn markup_in_a_title_is_escaped_rather_than_emitted() {
     assert_eq!(escape("Bisque Doll de Chu ♡"), "Bisque Doll de Chu ♡");
 }
 
+/// Whether XML 1.0 lets `c` stand in a document: its `Char` production (§2.2),
+/// written out apart from `escape`'s own list so the two can disagree.
+fn is_an_xml_char(c: char) -> bool {
+    matches!(
+        c,
+        '\t' | '\n' | '\r' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..
+    )
+}
+
+/// A character XML 1.0 forbids has no escaped form either: `&#1;` is as much
+/// a fatal error as the raw byte. Each one is replaced, and the three C0
+/// controls XML allows, a DEL and the characters either side of the forbidden
+/// ranges are left as they are.
+#[test]
+fn a_character_xml_forbids_is_replaced_and_its_legal_neighbours_are_kept() {
+    for forbidden in ('\u{0}'..='\u{1F}')
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .chain(['\u{FFFE}', '\u{FFFF}'])
+    {
+        assert_eq!(
+            escape(&format!("a{forbidden}b")),
+            "a\u{FFFD}b",
+            "U+{:04X}",
+            u32::from(forbidden)
+        );
+    }
+    let kept = "a\tb\nc\rd e\u{7F}f\u{FFFD}g\u{E000}h\u{D7FF}i\u{10000}j";
+    assert_eq!(escape(kept), kept);
+    assert!(
+        escape(&('\u{0}'..='\u{FFFF}').collect::<String>())
+            .chars()
+            .all(is_an_xml_char),
+        "nothing `escape` writes is outside XML's `Char`"
+    );
+}
+
+/// The feed every work is named in stays a document a strict parser reads
+/// when one title holds characters XML forbids: the title is listed, with
+/// each of them replaced.
+#[tokio::test]
+async fn the_works_feed_stays_xml_when_a_title_holds_a_control_character() {
+    let tmp = crate::test_support::Fixture::new("opds-works-control-title");
+    let mut state = crate::test_support::state(&tmp);
+    let json = r#"{
+          "taiyaku": 1,
+          "work": { "title": "Vol\u0001ume\u000b \uffff1", "reading": "rtl" },
+          "editions": {
+            "raw": { "label": "Raw", "members": [
+              { "path": "c1.cbz", "sha256": "x", "pages": 2 }
+            ], "spreads": [] }
+          },
+          "hub": "raw",
+          "alignments": []
+        }"#;
+    state.works = crate::Works::fixed(vec![crate::Work::new(
+        "t".into(),
+        tmp.join("taiyaku.json"),
+        taiyaku_core::Sidecar::from_json(json).unwrap(),
+    )]);
+    let app = feed_router().with_state(Arc::new(state));
+
+    let response = app
+        .oneshot(
+            Request::get("/opds/v1.2/works")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_of(response).await;
+
+    let illegal: Vec<char> = body.chars().filter(|c| !is_an_xml_char(*c)).collect();
+    assert!(illegal.is_empty(), "{illegal:?} in {body:?}");
+    assert!(
+        body.contains("<title>Vol\u{FFFD}ume\u{FFFD} \u{FFFD}1</title>"),
+        "{body:?}"
+    );
+}
+
 /// The root has to be reachable and say what it is, or no client gets
 /// past the first request.
 #[tokio::test]

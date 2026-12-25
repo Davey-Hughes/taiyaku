@@ -197,13 +197,30 @@ fn edit_work_raw_applying(
     edit: impl FnOnce(&mut LibraryDoc),
     apply: impl FnOnce(&rusqlite::Connection, i64, &LibraryDoc) -> Result<(), String>,
 ) -> Result<(serde_json::Value, hand::Saved), NoAnswer> {
+    let saved = apply_and_save(conn, work_id, edit, apply)?;
+    Ok((projected(conn, work_id)?, saved))
+}
+
+/// [`edit_work_raw_applying`]'s first two steps, without the third: for a
+/// work whose document is saved and is not what the client is answered with,
+/// as every work of [`patch_series`]'s loop but its last is.
+fn apply_and_save(
+    conn: &rusqlite::Connection,
+    work_id: i64,
+    edit: impl FnOnce(&mut LibraryDoc),
+    apply: impl FnOnce(&rusqlite::Connection, i64, &LibraryDoc) -> Result<(), String>,
+) -> Result<hand::Saved, NoAnswer> {
     let mut doc = librarydoc::of(conn, work_id).map_err(NoAnswer::Refused)?;
     edit(&mut doc);
     apply(conn, work_id, &doc).map_err(NoAnswer::Refused)?;
-    let saved = hand::save(conn, work_id).map_err(NoAnswer::Refused)?;
+    hand::save(conn, work_id).map_err(NoAnswer::Refused)
+}
+
+/// [`edit_work_raw_applying`]'s third step: one work's document as the store
+/// holds it, which is what a client is answered with.
+fn projected(conn: &rusqlite::Connection, work_id: i64) -> Result<serde_json::Value, NoAnswer> {
     let doc = librarydoc::of(conn, work_id).map_err(NoAnswer::Refused)?;
-    let body = serde_json::to_value(&doc).map_err(|e| NoAnswer::Refused(e.to_string()))?;
-    Ok((body, saved))
+    serde_json::to_value(&doc).map_err(|e| NoAnswer::Refused(e.to_string()))
 }
 
 /// [`edit_work_raw_applying`], through the ordinary [`librarydoc::apply`] —
@@ -216,7 +233,7 @@ fn edit_work_raw(
     edit_work_raw_applying(conn, work_id, edit, librarydoc::apply)
 }
 
-/// [`edit_work_raw_applying`], through [`librarydoc::apply_with_series_id`]
+/// [`apply_and_save`], through [`librarydoc::apply_with_series_id`]
 /// rather than [`librarydoc::apply`] — [`patch_series`]'s own per-work loop,
 /// once [`librarydoc::set_series_titles`] has already written the series
 /// named in the URL by id. `series_id` is that same id, passed straight
@@ -233,8 +250,8 @@ fn edit_series_member_raw(
     work_id: i64,
     series_id: i64,
     edit: impl FnOnce(&mut LibraryDoc),
-) -> Result<(serde_json::Value, hand::Saved), NoAnswer> {
-    edit_work_raw_applying(conn, work_id, edit, |conn, work_id, doc| {
+) -> Result<hand::Saved, NoAnswer> {
+    apply_and_save(conn, work_id, edit, |conn, work_id, doc| {
         librarydoc::apply_with_series_id(conn, work_id, Some(series_id), doc)
     })
 }
@@ -877,10 +894,6 @@ fn apply_series_edit(doc: &mut LibraryDoc, edit: &SeriesEdit) {
 /// **`why` in the answer is always a JSON array** — [`merge_worst_case`]'s own
 /// doc comment has the shape — carrying as many reasons as occurred across
 /// every work in the series, never collapsed to the last one.
-#[expect(
-    clippy::similar_names,
-    reason = "saved is one save's outcome and saves holds every one"
-)]
 pub(crate) async fn patch_series(
     State(state): State<Arc<ServeState>>,
     Extension(principal): Extension<Principal>,
@@ -965,15 +978,16 @@ pub(crate) async fn patch_series(
         // path. A stale title not matching what the fresh scan derived is
         // exactly the case `apply_series` handles by minting or moving, so the
         // document is never lost, only silently re-homed.
-        let mut last_doc = None;
         let mut saves = Vec::new();
-        for work_id in works {
-            let (doc, saved) =
-                edit_series_member_raw(&conn, work_id, id, |doc| apply_series_edit(doc, &edit))?;
-            saves.push(saved);
-            last_doc = Some(doc);
+        for &work_id in &works {
+            saves.push(edit_series_member_raw(&conn, work_id, id, |doc| {
+                apply_series_edit(doc, &edit);
+            })?);
         }
-        let mut body = last_doc.expect("checked works.is_empty() above");
+        // The answer is the last work's document, read once every work is
+        // saved; no other work's is read back to be dropped.
+        let last = *works.last().expect("checked works.is_empty() above");
+        let mut body = projected(&conn, last)?;
         let (persisted, why, keeps_documents) = worst_case(saves);
         merge_worst_case(&mut body, persisted, why, keeps_documents);
         Ok(body)

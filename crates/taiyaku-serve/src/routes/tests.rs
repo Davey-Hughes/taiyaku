@@ -2826,7 +2826,11 @@ async fn an_edition_of_rar_members_serves_its_pages_resized_and_as_thumbs() {
 
     let (_, _, first) = fetch(&router, &page(0), None).await;
     let whole = image::load_from_memory(&first).expect("page 0 decodes");
-    let edge = whole.width().max(whole.height()) / 2;
+    let long = whole.width().max(whole.height());
+    let edge = crate::cover::PAGE_LONG_EDGES
+        .into_iter()
+        .rfind(|rung| *rung < long)
+        .expect("a rung smaller than the page");
     let (status, headers, body) = fetch(&router, &format!("{}?w={edge}", page(0)), None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers[header::CONTENT_TYPE], "image/jpeg");
@@ -3271,9 +3275,65 @@ async fn a_width_above_the_ceiling_carries_the_ceilings_tag() {
     assert_eq!(above, at, "a width above the ceiling is served the ceiling");
 }
 
+/// A width between two of `cover::PAGE_LONG_EDGES` is resized to, tagged with
+/// and cached under the next one up, so a `?w=` that counts up by one leaves
+/// one cache file where it would leave one for each value. The tall page is
+/// 600x900, larger than every width asked for here.
+#[tokio::test]
+async fn a_width_between_two_rungs_is_served_tagged_and_cached_at_the_next_one_up() {
+    let (state, _fixture) = crate::test_support::state_with_tall_pages();
+    let dir = state.thumb_cache_dir();
+    let app = build_router(state);
+
+    let (_, at_the_rung, rung_body) = fetch(&app, "/api/works/w/a/pages/1?w=384", None).await;
+    assert!(
+        at_the_rung[header::ETAG]
+            .to_str()
+            .unwrap()
+            .contains("-r384v"),
+        "{:?}",
+        at_the_rung[header::ETAG]
+    );
+    for between in [257, 300, 301, 383] {
+        let uri = format!("/api/works/w/a/pages/1?w={between}");
+        let (status, headers, body) = fetch(&app, &uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        assert_eq!(headers[header::ETAG], at_the_rung[header::ETAG], "{uri}");
+        assert_eq!(long_edge_of(&body), 384, "{uri}");
+        assert_eq!(body, rung_body, "{uri}: the rung's own cache file");
+        let own = crate::cover::page_cache_path(&dir, "tall", 1, between, None);
+        assert!(!own.exists(), "{uri} left {}", own.display());
+    }
+    assert!(crate::cover::page_cache_path(&dir, "tall", 1, 384, None).exists());
+}
+
+/// A page's `?v=` keeps its address for good only where the address names
+/// the size sent. A `w` between two rungs is sent the next one up, and kept
+/// for good it would hold that size after the rungs moved, so it is
+/// revalidated; a `w` that is a rung, and one below 2, which is no width at
+/// all, still name what they are sent.
+#[tokio::test]
+async fn a_width_that_is_no_rung_is_never_kept_for_good() {
+    let (state, _fixture) = crate::test_support::state_with_tall_pages();
+    let app = build_router(state);
+    let v = crate::cover::cover_version("tall", 1, None);
+
+    for (w, kept) in [(384, true), (1, true), (300, false), (385, false)] {
+        let uri = format!("/api/works/w/a/pages/1?w={w}&v={v}");
+        let (status, headers, _) = fetch(&app, &uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        let expected = if kept {
+            COVER_CACHE_CONTROL
+        } else {
+            PAGE_CACHE_CONTROL
+        };
+        assert_eq!(cache_control(&headers), expected, "{uri}");
+    }
+}
+
 /// A width outside the sensible range is clamped rather than refused: a
-/// hand-typed URL or a client bug should still draw a page. The ceiling is
-/// what stops one cache entry per pixel value.
+/// hand-typed URL or a client bug should still draw a page. The ceiling bounds
+/// the size a page is drawn at, not how many sizes are cached.
 #[tokio::test]
 async fn an_absurd_width_is_clamped_rather_than_refused() {
     let (state, _fixture) = crate::test_support::state_with_real_pages();
@@ -15646,7 +15706,7 @@ mod a_turned_jpeg_page {
     async fn every_rendering_the_server_makes_is_drawn_turned() {
         let (_page, router, _fixture) = turned();
         for (uri, long_edge) in [
-            (format!("{PAGE}?w=320"), 320),
+            (format!("{PAGE}?w=384"), 384),
             (TILE.to_owned(), crate::cover::THUMB_LONG_EDGE),
             (format!("{TILE}?w=480"), 480),
             (format!("{TILE}?w=256"), 256),
@@ -15694,10 +15754,10 @@ mod a_turned_jpeg_page {
     #[tokio::test]
     async fn a_tag_from_before_orientation_was_applied_gets_the_turned_page() {
         let (_page, router, _fixture) = turned();
-        let uri = format!("{PAGE}?w=320");
+        let uri = format!("{PAGE}?w=384");
         let (_, headers, _) = fetch(&router, &uri, None).await;
         let tag = headers[header::ETAG].to_str().unwrap().to_owned();
-        let at = tag.find("-r320v").expect("a resized page's tag") + "-r320v".len();
+        let at = tag.find("-r384v").expect("a resized page's tag") + "-r384v".len();
         let digits = tag[at..].chars().take_while(char::is_ascii_digit).count();
         let old = format!("{}2{}", &tag[..at], &tag[at + digits..]);
 
@@ -16704,8 +16764,8 @@ async fn priority_header_does_not_add_vary_header() {
     let app = build_router(state);
 
     for (name, value, uri) in [
-        ("x-taiyaku-priority", "low", "/api/works/w/a/pages/0?w=300"),
-        ("priority", "u=6, i", "/api/works/w/a/pages/0?w=301"),
+        ("x-taiyaku-priority", "low", "/api/works/w/a/pages/0?w=256"),
+        ("priority", "u=6, i", "/api/works/w/a/pages/0?w=384"),
     ] {
         let response = app
             .clone()
@@ -16872,7 +16932,7 @@ async fn a_request_dropped_while_it_waits_for_a_permit_leaves_the_queue() {
 /// permit is held.
 ///
 /// The size is planted smaller than the page's own 600x900, so the answer
-/// shows which of the two decided: the header would have it resized to 300.
+/// shows which of the two decided: the header would have it resized to 384.
 #[tokio::test]
 async fn a_page_whose_remembered_size_fits_is_sent_as_stored_without_a_permit() {
     let (state, _fixture) = crate::test_support::state_with_tall_pages_hashed("remembered-to-fit");
@@ -16882,7 +16942,7 @@ async fn a_page_whose_remembered_size_fits_is_sent_as_stored_without_a_permit() 
     let held = crate::test_support::HeldPermits::every();
     let answered = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        fetch(&app, "/api/works/w/a/pages/1?w=300", None),
+        fetch(&app, "/api/works/w/a/pages/1?w=384", None),
     )
     .await;
     drop(held);
@@ -16910,7 +16970,7 @@ async fn a_page_whose_tile_or_cover_was_made_is_sent_by_its_remembered_size() {
         let sha = format!("tile-then-page-{page}");
         let (state, _fixture) = crate::test_support::state_with_tall_pages_hashed(&sha);
         let planted =
-            crate::cover::page_cache_path(&state.thumb_cache_dir(), &sha, page, 900, None);
+            crate::cover::page_cache_path(&state.thumb_cache_dir(), &sha, page, 1024, None);
         std::fs::create_dir_all(planted.parent().unwrap()).unwrap();
         std::fs::write(&planted, crate::test_support::marked_jpeg(8, 8)).unwrap();
         let app = build_router(state);
@@ -16924,7 +16984,7 @@ async fn a_page_whose_tile_or_cover_was_made_is_sent_by_its_remembered_size() {
         );
 
         let (status, headers, body) =
-            fetch(&app, &format!("/api/works/w/a/pages/{page}?w=900"), None).await;
+            fetch(&app, &format!("/api/works/w/a/pages/{page}?w=1024"), None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
             headers[header::CONTENT_TYPE],
