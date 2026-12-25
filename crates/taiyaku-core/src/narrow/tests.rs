@@ -174,6 +174,56 @@ fn every_narrowed_slot_round_trips_and_keeps_its_half_in_both_directions() {
     }
 }
 
+/// One narrowed edition asked for every slot in both reading directions,
+/// turn about and twice over, answers each time as the full fixture reads:
+/// full slots 3 and 4 are B's hidden spread, 5 its hidden second page, 6 and
+/// 7 the visible spread on D. The tables it translates through are kept
+/// between calls, so a second ask and a change of direction must not differ.
+#[test]
+fn one_narrowed_edition_answers_every_slot_the_same_in_both_directions_and_again() {
+    let full = fixture();
+    let narrowed = narrowed(&full);
+    let hidden = FromFull::Hidden { fallback: 2 };
+    let visible = FromFull::Visible;
+
+    for round in 0..2 {
+        for reading in READINGS {
+            let to_full: Vec<Option<u32>> =
+                (0..9).map(|s| narrowed.slot_to_full(s, reading)).collect();
+            assert_eq!(
+                to_full,
+                [0, 1, 2, 6, 7, 8, 9, 10]
+                    .map(Some)
+                    .into_iter()
+                    .chain([None])
+                    .collect::<Vec<_>>(),
+                "{reading:?}, round {round}"
+            );
+            let from_full: Vec<FromFull> = (0..12)
+                .map(|s| narrowed.slot_from_full(s, reading))
+                .collect();
+            assert_eq!(
+                from_full,
+                [
+                    visible(0),
+                    visible(1),
+                    visible(2),
+                    hidden,
+                    hidden,
+                    hidden,
+                    visible(3),
+                    visible(4),
+                    visible(5),
+                    visible(6),
+                    visible(7),
+                    FromFull::Outside
+                ],
+                "{reading:?}, round {round}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_slot_on_a_hidden_page_falls_back_to_the_first_slot_of_the_visible_page_before_it() {
     let full = fixture();

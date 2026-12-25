@@ -282,6 +282,44 @@ fn member_page_and_slot_at_take_a_spreads_halves_in_reading_order() {
     }
 }
 
+/// Every per-slot getter, over every slot of every edition of four
+/// fixtures, against the core's own table for that edition: a spread among
+/// several members and one archive standing twice, a spread read left to
+/// right, and a real volume. The getters answer from a table held since
+/// `from_json`, so this is what says that table is the core's.
+#[test]
+fn every_per_slot_getter_answers_as_the_cores_table_does() {
+    for fixture in [FIXTURE, TWICE_FIXTURE, LTR_FIXTURE, REAL_FIXTURE] {
+        let b = Binding::from_json(fixture).expect("parses");
+        let s = Sidecar::from_json(fixture).expect("parses");
+        let reading = s.work.reading;
+        for (key, edition) in &s.editions {
+            let table = edition.slots(reading);
+            let count = u32::try_from(table.len()).expect("a small table");
+            assert_eq!(b.slot_count(key), Some(count), "{key}");
+            for (index, &slot) in (0..count).zip(&table) {
+                let what = format!("{key} slot {index}");
+                assert_eq!(b.slot_at(key, index), Some(slot), "{what}");
+                assert_eq!(b.index_of(key, slot), Some(index), "{what}");
+                assert_eq!(
+                    b.member_page(key, index),
+                    edition.member_page(index, reading),
+                    "{what}"
+                );
+                let (member, _) = edition.locate(slot.page).expect("a page of the edition");
+                assert_eq!(
+                    b.member_path(key, index).as_deref(),
+                    Some(edition.members[member].path.as_str()),
+                    "{what}"
+                );
+            }
+            assert_eq!(b.slot_at(key, count), None, "{key}: one past the end");
+            assert_eq!(b.member_page(key, count), None, "{key}: one past the end");
+            assert_eq!(b.member_path(key, count), None, "{key}: one past the end");
+        }
+    }
+}
+
 /// The two are inverses over every slot of every edition. This is the
 /// property the reader depends on: a swap converts index → pair → resolve →
 /// pair → index, and a mismatch anywhere silently moves the reader.

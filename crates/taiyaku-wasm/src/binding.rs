@@ -4,6 +4,7 @@
 //! exercises the code that ships rather than a native stand-in for it.
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 
 use taiyaku_core::{ChapterAt, Half, MemberPage, Route, Sidecar, Slot, Via, route};
 
@@ -42,6 +43,11 @@ use taiyaku_core::{ChapterAt, Half, MemberPage, Route, Sidecar, Slot, Via, route
 #[derive(Debug, Clone)]
 pub struct Binding {
     sidecar: Sidecar,
+    /// Each edition's slot table by its key, built once in `from_json`. The
+    /// reader asks for one slot per call and walks whole editions that way,
+    /// so a table built per call is the edition's length squared. Nothing
+    /// changes `sidecar` after `from_json`, so the tables cannot go stale.
+    slots: BTreeMap<String, Vec<Slot>>,
     route_cache: RefCell<Option<CachedRoute>>,
     /// How many times `resolve` actually rebuilt a `Route` rather than
     /// reusing the memo — a cache-miss counter, not anything a shipped
@@ -94,8 +100,16 @@ impl Binding {
     /// resolving pages through a document half of whose geometry was silently
     /// discarded is the failure it prevents.
     pub fn from_json(json: &str) -> Result<Self, String> {
+        let sidecar = Sidecar::from_json(json)?;
+        let reading = sidecar.work.reading;
+        let slots = sidecar
+            .editions
+            .iter()
+            .map(|(key, edition)| (key.clone(), edition.slots(reading)))
+            .collect();
         Ok(Self {
-            sidecar: Sidecar::from_json(json)?,
+            sidecar,
+            slots,
             route_cache: RefCell::new(None),
             #[cfg(test)]
             route_builds: std::cell::Cell::new(0),
@@ -149,12 +163,11 @@ impl Binding {
     /// Slots rather than pages, because a joined spread is two of them and the
     /// slot is the addressed unit everywhere else in the format.
     pub fn slot_count(&self, edition: &str) -> Option<u32> {
-        let reading = self.sidecar.work.reading;
-        let count = self.sidecar.editions.get(edition)?.slots(reading).len();
+        let count = self.slots.get(edition)?.len();
         #[expect(
             clippy::cast_possible_truncation,
-            reason = "count is at most twice the edition's page count (crate::expand's \
-                      flat_map in taiyaku-core/src/slot.rs emits at most two Slots per page), \
+            reason = "count is at most twice the edition's page count (crate::expand \
+                      in taiyaku-core/src/slot.rs emits at most two Slots per page), \
                       and a page count is bounded by what a book can physically contain, far \
                       below u32::MAX. Tried taiyaku-core::solve's page_index pattern — a named \
                       helper that panics on the impossible case — and rejected it here: this \
@@ -182,13 +195,7 @@ impl Binding {
     /// second derivation of it is the defect `taiyaku-read` was extracted to
     /// prevent, one language further out.
     pub fn slot_at(&self, edition: &str, index: u32) -> Option<Slot> {
-        let reading = self.sidecar.work.reading;
-        self.sidecar
-            .editions
-            .get(edition)?
-            .slots(reading)
-            .get(index as usize)
-            .copied()
+        self.slots.get(edition)?.get(index as usize).copied()
     }
 
     /// The page of one member that a flat slot index shows, or `None` for an
@@ -196,11 +203,8 @@ impl Binding {
     /// position is written with (O240), from the core so the web never
     /// derives one itself.
     pub fn member_page(&self, edition: &str, index: u32) -> Option<MemberPage> {
-        let reading = self.sidecar.work.reading;
-        self.sidecar
-            .editions
-            .get(edition)?
-            .member_page(index, reading)
+        let at = self.slot_at(edition, index)?;
+        self.sidecar.editions.get(edition)?.member_page_of(at)
     }
 
     /// The member path recorded for the archive holding `index`, or `None`
@@ -211,9 +215,8 @@ impl Binding {
     /// slot geometry without changing `MemberPage` on the wire or duplicating
     /// zero-page skipping in TypeScript.
     pub fn member_path(&self, edition: &str, index: u32) -> Option<String> {
-        let reading = self.sidecar.work.reading;
+        let slot = self.slot_at(edition, index)?;
         let ed = self.sidecar.editions.get(edition)?;
-        let slot = ed.slots(reading).get(index as usize).copied()?;
         let (position, _) = ed.locate(slot.page)?;
         ed.members.get(position).map(|m| m.path.clone())
     }
@@ -221,23 +224,20 @@ impl Binding {
     /// The flat index of a `(page, half)` pair, or `None` where this edition
     /// presents no such slot.
     ///
-    /// A linear scan: the longest edition measured is 202 slots (One Piece
-    /// v092's all-spread copy — `docs/status.md`'s "All-spread edition ↔
-    /// ordinary" entry), and a map would have to be built per call or cached
-    /// against a mutation this type does not have.
+    /// A linear scan of the table `from_json` built: the longest edition
+    /// measured is 202 slots (One Piece v092's all-spread copy —
+    /// `docs/status.md`'s "All-spread edition ↔ ordinary" entry), too few
+    /// for a second index beside the table to repay.
     pub fn index_of(&self, edition: &str, slot: Slot) -> Option<u32> {
-        let reading = self.sidecar.work.reading;
-        self.sidecar
-            .editions
+        self.slots
             .get(edition)?
-            .slots(reading)
             .iter()
             .position(|candidate| *candidate == slot)
             .map(|found| {
                 #[expect(
                     clippy::cast_possible_truncation,
                     reason = "found is a position within edition.slots(reading), at most \
-                              twice the edition's page count (crate::expand's flat_map in \
+                              twice the edition's page count (crate::expand in \
                               taiyaku-core/src/slot.rs emits at most two Slots per page), and \
                               a page count is bounded by what a book can physically contain, \
                               far below u32::MAX. Same reasoning, and the same rejection of \

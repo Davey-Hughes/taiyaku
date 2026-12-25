@@ -382,6 +382,25 @@ fn a_short_run_average_is_fragmented_even_when_runs_per_page_looks_healthy() {
     assert_eq!(verdict(&runs, 210), Verdict::Fragmented);
 }
 
+/// `solve_calibrated` is `solve` and `calibrate` in one measurement, so it
+/// must give what the two give apart: for a pair that aligns, one that is
+/// refused, and each side empty, where `solve` returns before it measures.
+#[test]
+fn solving_with_the_calibration_gives_what_solve_and_calibrate_give_apart() {
+    let a: Vec<PageHash> = (0..12).map(h).collect();
+    let related: Vec<PageHash> = a.iter().skip(2).map(|&p| degrade(p, 40)).collect();
+    let unrelated: Vec<PageHash> = (100..109).map(h).collect();
+
+    for (b, accepted) in [(&related, Some(true)), (&unrelated, Some(false))] {
+        let (runs, calibration) = solve_calibrated(&a, b);
+        assert_eq!(runs, solve(&a, b));
+        assert_eq!(calibration, calibrate(&a, b));
+        assert_eq!(calibration.map(|cal| cal.accepted()), accepted);
+    }
+    assert_eq!(solve_calibrated(&[], &a), (Vec::new(), None));
+    assert_eq!(solve_calibrated(&a, &[]), (solve(&a, &[]), None));
+}
+
 /// `percentile` is what turns the similarity matrix into `Calibration`'s
 /// three medians, and every acceptance decision rests on those. The
 /// index arithmetic is off-by-one-prone in both directions: the `- 1.0`
@@ -406,6 +425,90 @@ fn percentile_selects_by_position_across_the_whole_range() {
     // An even count has no middle element; the round is what picks a side.
     assert_eq!(percentile(&mut [0.0f32, 10.0, 20.0, 30.0], 0.5), 20.0);
     assert_eq!(median(&mut [0.0f32, 10.0, 20.0, 30.0]), 20.0);
+}
+
+/// A stream of numbers that is the same on every run, for the two
+/// comparisons below.
+fn stream(seed: u64) -> impl FnMut() -> u64 {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    }
+}
+
+/// The noise is read from counts of cells, and must be the very cell the
+/// sort it stands in for would pick. Compared bit for bit over counts drawn
+/// at random: sparse and dense, one cell alone, odd and even totals (where
+/// the round picks a side), and the two ends, 0 and 256 bits, which a walk
+/// that started or stopped one count out would miss.
+#[test]
+fn the_median_from_counts_is_the_cell_a_sort_would_pick() {
+    let mut next = stream(7);
+    for case in 0..2000 {
+        let mut cells = [0usize; 257];
+        let filled = 1 + next() % 6;
+        for _ in 0..filled {
+            let bits = match next() % 4 {
+                0 => 0,
+                1 => 256,
+                _ => next() % 257,
+            };
+            cells[usize::try_from(bits).unwrap()] += usize::try_from(next() % 5).unwrap();
+        }
+        if cells.iter().sum::<usize>() == 0 {
+            cells[usize::try_from(next() % 257).unwrap()] = 1;
+        }
+        let mut sorted: Vec<f32> = (0..=256u16)
+            .flat_map(|bits| std::iter::repeat_n(agreement(bits), cells[usize::from(bits)]))
+            .collect();
+
+        assert_eq!(
+            median_of_cells(&cells).to_bits(),
+            median(&mut sorted).to_bits(),
+            "case {case}: {:?}",
+            cells
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| **n > 0)
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+/// The same through `calibrate`, against the matrix held whole and sorted,
+/// as the noise was first measured: editions of random lengths whose pages
+/// are unrelated, near copies of each other, or blank, so the cells range
+/// from identical to opposite.
+#[test]
+fn the_calibrated_noise_is_the_median_of_the_whole_similarity_matrix() {
+    let mut next = stream(11);
+    fn page(next: &mut impl FnMut() -> u64) -> PageHash {
+        match next() % 5 {
+            0 => PageHash([0; 4]),
+            1 => PageHash([u64::MAX; 4]),
+            2 => degrade(h(next() % 4), u32::try_from(next() % 80).unwrap()),
+            _ => h(next()),
+        }
+    }
+    for case in 0..300 {
+        let a: Vec<PageHash> = (0..1 + next() % 24).map(|_| page(&mut next)).collect();
+        let b: Vec<PageHash> = (0..1 + next() % 24).map(|_| page(&mut next)).collect();
+        let mut all: Vec<f32> = (a.iter())
+            .flat_map(|&pa| b.iter().map(move |&pb| similarity(pa, pb)))
+            .collect();
+
+        let noise = calibrate(&a, &b).expect("neither side is empty").noise;
+        assert_eq!(
+            noise.to_bits(),
+            median(&mut all).to_bits(),
+            "case {case}: {} by {}",
+            a.len(),
+            b.len()
+        );
+    }
 }
 
 /// `margin` is the one calibration statistic that does not inflate with

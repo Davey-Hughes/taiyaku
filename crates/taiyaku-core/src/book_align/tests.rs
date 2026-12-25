@@ -249,6 +249,125 @@ fn a_narrow_band_still_reaches_the_end() {
     assert!(links.iter().all(|l| l.a.len() == 1 && l.b.len() == 2));
 }
 
+/// `align_blocks` as it stands with every row of the cost table kept, and
+/// its `cell` beside it: the reference for the ring of rows the function
+/// holds, which must read the same cells.
+fn align_blocks_keeping_every_row(
+    a_len: usize,
+    b_len: usize,
+    scorer: &impl BlockScorer,
+    params: BlockParams,
+) -> Vec<BlockLink> {
+    fn cell(cost: &[Vec<f64>], band: &Band, i: usize, j: usize) -> f64 {
+        if j < band.lo(i) || j > band.hi(i) {
+            return f64::INFINITY;
+        }
+        cost[i][j - band.lo(i)]
+    }
+    let band = Band::new(a_len, b_len, params.band);
+    let steps = steps(params.max_group.max(1), params.max_skip.clamp(1, 255));
+
+    let mut cost: Vec<Vec<f64>> = Vec::with_capacity(a_len + 1);
+    let mut from: Vec<Vec<(u8, u8)>> = Vec::with_capacity(a_len + 1);
+    for i in 0..=a_len {
+        let width = band.hi(i) - band.lo(i) + 1;
+        cost.push(vec![f64::INFINITY; width]);
+        from.push(vec![(0, 0); width]);
+        for j in band.lo(i)..=band.hi(i) {
+            if i == 0 && j == 0 {
+                cost[0][0] = 0.0;
+                continue;
+            }
+            let mut best = (f64::INFINITY, (0, 0));
+            for &(di, dj) in &steps {
+                if di > i || dj > j {
+                    continue;
+                }
+                let earlier = cell(&cost, &band, i - di, j - dj);
+                if earlier.is_infinite() {
+                    continue;
+                }
+                let step = if di == 0 || dj == 0 {
+                    params.skip_cost + params.skip_extend * count(di + dj - 1)
+                } else {
+                    scorer.cost(i - di..i, j - dj..j)
+                };
+                if earlier + step < best.0 {
+                    best = (earlier + step, (di, dj));
+                }
+            }
+            cost[i][j - band.lo(i)] = best.0;
+            from[i][j - band.lo(i)] = (
+                u8::try_from(best.1.0).unwrap_or(u8::MAX),
+                u8::try_from(best.1.1).unwrap_or(u8::MAX),
+            );
+        }
+    }
+
+    let mut links = Vec::new();
+    let (mut i, mut j) = (a_len, b_len);
+    while i > 0 || j > 0 {
+        let (di, dj) = from[i][j - band.lo(i)];
+        let (di, dj) = (usize::from(di), usize::from(dj));
+        links.push(BlockLink {
+            a: i - di..i,
+            b: j - dj..j,
+        });
+        i -= di;
+        j -= dj;
+    }
+    links.reverse();
+    links
+}
+
+/// The rows of the cost table that no step can still read are let go, and
+/// the links must be the ones the whole table gives: over random lengths up
+/// to a hundred and twenty blocks, groups and one-sided runs of every size
+/// up to six, so a step reaches back further than one row, and bands from
+/// none to wider than the book. Three cases leave a side or both empty.
+#[test]
+fn letting_old_cost_rows_go_gives_the_links_the_whole_table_gives() {
+    let mut x = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = |below: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        usize::try_from(x % below).unwrap()
+    };
+    for case in 0..200 {
+        let long = if case % 50 == 0 { 120 } else { 30 };
+        let lengths = |n: usize, next: &mut dyn FnMut(u64) -> usize| -> Vec<u32> {
+            (0..n)
+                .map(|_| u32::try_from(1 + next(400)).unwrap())
+                .collect()
+        };
+        let (a_len, b_len) = match case {
+            1 => (0, next(long)),
+            2 => (next(long), 0),
+            3 => (0, 0),
+            _ => (next(long), next(long)),
+        };
+        let a = lengths(a_len, &mut next);
+        let b = lengths(b_len, &mut next);
+        let scorer = LengthScorer::new(&a, &b, GALE_CHURCH_VARIANCE);
+        let params = BlockParams {
+            max_group: 1 + next(6),
+            skip_cost: 4.5,
+            max_skip: 1 + next(6),
+            skip_extend: [4.5, 0.5][next(2)],
+            band: [0, 3, 400][next(3)],
+        };
+
+        assert_eq!(
+            align_blocks(a.len(), b.len(), &scorer, params),
+            align_blocks_keeping_every_row(a.len(), b.len(), &scorer, params),
+            "case {case}: {} by {}, {params:?}",
+            a.len(),
+            b.len()
+        );
+    }
+}
+
 #[test]
 fn the_band_holds_the_diagonal_and_not_far_from_it() {
     let band = Band::new(100, 200, 10);

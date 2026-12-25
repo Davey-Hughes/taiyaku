@@ -8,7 +8,10 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension};
-use taiyaku_core::{Alignment, Anchor, Direction, Edition, Half, Merged, Sidecar, Source, Verdict};
+use taiyaku_core::{
+    Alignment, Anchor, Direction, Edition, Half, Merged, RunEntry, Sidecar, Source, Verdict,
+    hand_runs_over_new_spreads,
+};
 
 /// **A document declaring a format version this build does not know is
 /// refused, before a row is written.**
@@ -274,15 +277,14 @@ fn import_with(
 /// to [`sidecar`] and returns no `Merged` outcomes.
 ///
 /// **The hub edition is not a spoke** and is skipped in the merge loop; only
-/// `merge_spoke` ever touches a spoke, and it does not touch the hub.
+/// `merge_spoke` ever touches a spoke, and it does not touch the hub. A
+/// spoke's `credits` list, like the hub's, is the incoming document's.
 ///
 /// **An incoming edition with no alignment to the hub** — solving refused it,
 /// or it holds only a direct edge to some other spoke — has no `Alignment` for
-/// `merge_spoke` to take, so it cannot go through the one rule that decides
-/// what a re-solve does to a hand correction. Rather than drop it silently or
-/// overwrite it without that protection, it is added if the library has never
-/// held it — nothing to carry forward there — and otherwise left exactly as the
-/// library already had it, corrections and all.
+/// `merge_spoke` to take, so nothing decides what a re-solve does to a hand
+/// correction. It is added if never held, and otherwise left as the library
+/// had it, corrections and all, but for the `credits` list of the same bytes.
 ///
 /// # Errors
 ///
@@ -367,7 +369,14 @@ pub fn reimport(
             .iter()
             .find(|a| a.from == incoming.hub && a.to == *name)
         else {
-            if !held.editions.contains_key(name) {
+            if let Some(kept) = held.editions.get_mut(name) {
+                // The held edition stays, and takes the document's `credits`
+                // list where the document describes the same bytes: the list
+                // names pages, so it is true of the held members or of none.
+                if same_bytes(kept, edition) {
+                    kept.credits.clone_from(&edition.credits);
+                }
+            } else {
                 held.editions.insert(name.clone(), edition.clone());
             }
             continue;
@@ -380,8 +389,20 @@ pub fn reimport(
             edition.clone(),
             alignment.clone(),
         );
-        outcomes.push(match outcome {
-            Ok(merged) => merged,
+        match outcome {
+            Ok(merged) => {
+                // `merge_spoke` keeps the `credits` list `held` had wherever
+                // the spoke's bytes are unchanged, because `align --write`
+                // hands it a fresh edition with none. Here the edition comes
+                // from a document, which speaks for its own list as it does
+                // for the hub's below: one filled by `taiyaku credits
+                // --write`, or cleared by hand, must reach the library. Where
+                // the bytes changed the incoming list is already in place.
+                if let Some(spoke) = held.editions.get_mut(name) {
+                    spoke.credits.clone_from(&edition.credits);
+                }
+                outcomes.push(merged);
+            }
             // C1b: a re-solve wins, and `serve` must never fail to start over a
             // stale alignment. Whatever `held` stored for this spoke could not
             // be safely carried forward — overwhelmingly because the hub moved
@@ -391,14 +412,10 @@ pub fn reimport(
             // `Result<Merged, String>` carries a plain string, and every
             // refusal means the same thing here: the stored edge cannot be
             // trusted, so it goes.
-            Err(_) => drop_stale_spoke(
-                &mut held,
-                &incoming.hub,
-                name,
-                edition.clone(),
-                alignment.clone(),
-            ),
-        });
+            Err(_) => outcomes.extend(drop_stale_spoke(
+                &mut held, incoming, name, edition, alignment,
+            )),
+        }
     }
 
     // 3. the incoming document's work block, hub name and hub edition carry
@@ -413,14 +430,25 @@ pub fn reimport(
     Ok((work_id, outcomes))
 }
 
+/// Whether two editions are the same members in the same order, by content.
+/// Paths are not compared: the idiom `Sidecar::merge_spoke`'s guards state.
+fn same_bytes(held: &Edition, incoming: &Edition) -> bool {
+    held.members.len() == incoming.members.len()
+        && held
+            .members
+            .iter()
+            .zip(&incoming.members)
+            .all(|(here, there)| here.sha256 == there.sha256)
+}
+
 /// A spoke `merge_spoke` refused to merge onto `held` — see `reimport`'s own
 /// doc comment for why this is never propagated as a hard error. Drops
 /// whatever stored edge exists between `hub` and `name` and replaces it with
 /// the incoming, freshly-solved `edition`/`alignment` — exactly what
 /// `merge_spoke` would have done had it not refused — and reports the loss in
-/// the same vocabulary `merge_spoke` itself uses: `Added` or `Replaced` when
-/// nothing of value was lost, `DroppedHandRuns` when a hand-corrected run
-/// was.
+/// its vocabulary: `Added` or `Replaced` where the edge held no hand run, else
+/// `CarriedHandRuns` for those [`over_new_spreads`] kept whole and
+/// `DroppedHandRuns` for the rest, one cut short among them.
 ///
 /// **Scoped to the `hub` <-> `name` edge specifically**, not every alignment
 /// mentioning `name` — the same scope `merge_spoke`'s own O13 stored-edge
@@ -432,26 +460,94 @@ pub fn reimport(
 /// `merge_spoke` success would leave it.
 fn drop_stale_spoke(
     held: &mut Sidecar,
-    hub: &str,
+    incoming: &Sidecar,
     name: &str,
-    edition: Edition,
-    alignment: Alignment,
-) -> Merged {
-    let dropped_hand_runs: usize = held
+    edition: &Edition,
+    alignment: &Alignment,
+) -> Vec<Merged> {
+    let hub = &incoming.hub;
+    let hand_runs: usize = held
         .alignments
         .iter()
-        .filter(|a| (a.from == hub && a.to == name) || (a.from == name && a.to == hub))
+        .filter(|a| (a.from == *hub && a.to == name) || (a.from == name && a.to == *hub))
         .map(|a| a.runs.iter().filter(|r| r.by == Some(Source::Hand)).count())
         .sum();
+    let (alignment, carried) =
+        over_new_spreads(held, incoming, name, alignment).unwrap_or_else(|| (alignment.clone(), 0));
     held.alignments
-        .retain(|a| !((a.from == hub && a.to == name) || (a.from == name && a.to == hub)));
-    let replaced = held.editions.insert(name.to_string(), edition).is_some();
+        .retain(|a| !((a.from == *hub && a.to == name) || (a.from == name && a.to == *hub)));
+    let replaced = (held.editions)
+        .insert(name.to_string(), edition.clone())
+        .is_some();
     held.alignments.push(alignment);
-    match (replaced, dropped_hand_runs) {
-        (_, n) if n > 0 => Merged::DroppedHandRuns(n),
-        (true, _) => Merged::Replaced,
-        (false, _) => Merged::Added,
+    if hand_runs == 0 {
+        return vec![if replaced {
+            Merged::Replaced
+        } else {
+            Merged::Added
+        }];
     }
+    // The store may hold several edges for one pair, and one is carried from:
+    // a hand run on any other goes with its edge.
+    let dropped = hand_runs - carried;
+    let mut merged = Vec::new();
+    if carried > 0 {
+        merged.push(Merged::CarriedHandRuns(carried));
+    }
+    if dropped > 0 {
+        merged.push(Merged::DroppedHandRuns(dropped));
+    }
+    merged
+}
+
+/// `alignment`, `incoming`'s from its hub to `name`, holding what is left of
+/// the hand-corrected runs on `held`'s first edge from the one to the other, and
+/// how many of those it holds whole. `None` where nothing is left of any.
+///
+/// The library's spread flags are not always its document's: a derive
+/// measures them from page sizes and a fold writes them (O124), so the two
+/// can hold the same files under other flags. Every slot on a page both flag
+/// alike is still there, and a correction on one still stands.
+fn over_new_spreads(
+    held: &Sidecar,
+    incoming: &Sidecar,
+    name: &str,
+    alignment: &Alignment,
+) -> Option<(Alignment, usize)> {
+    let reading = incoming.work.reading;
+    if held.work.reading != reading {
+        return None;
+    }
+    let hub = &incoming.hub;
+    let stored = (held.alignments.iter()).find(|a| a.from == *hub && a.to == name)?;
+    let hand: Vec<RunEntry> = (stored.runs.iter())
+        .filter(|r| r.by == Some(Source::Hand))
+        .cloned()
+        .collect();
+    let was = (held.editions.get(hub)?, held.editions.get(name)?);
+    let now = (incoming.editions.get(hub)?, incoming.editions.get(name)?);
+    let (kept, cut) = hand_runs_over_new_spreads(&hand, was, now, reading);
+    if kept.is_empty() {
+        return None;
+    }
+    // Through `merge_spoke`, over `incoming`'s own editions, so one rule
+    // decides what a hand run takes from a solved one.
+    let mut merged = incoming.clone();
+    merged.alignments = vec![Alignment {
+        runs: kept,
+        ..stored.clone()
+    }];
+    merged
+        .merge_spoke(
+            reading,
+            Anchor::Hub,
+            now.0,
+            name,
+            now.1.clone(),
+            alignment.clone(),
+        )
+        .ok()?;
+    Some((merged.alignments.pop()?, hand.len() - cut))
 }
 
 /// The work holding `key`: `content_key` is unique across the store, so
