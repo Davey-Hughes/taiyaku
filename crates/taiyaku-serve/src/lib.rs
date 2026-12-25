@@ -500,6 +500,10 @@ pub struct ServeOptions {
     /// Stops the server as a signal would, once notified.
     #[cfg(test)]
     pub(crate) stop: Option<Arc<tokio::sync::Notify>>,
+    /// How often the running server sweeps sessions and login attempts, for
+    /// a test that cannot wait [`session::SWEEP_EVERY`]; `None` is that.
+    #[cfg(test)]
+    pub(crate) sweep_every: Option<std::time::Duration>,
 }
 
 /// Says, line by line to `say`, why each directory the server was started with
@@ -572,6 +576,8 @@ pub async fn serve(
             log: held_log,
         #[cfg(test)]
             stop: stop_now,
+        #[cfg(test)]
+        sweep_every,
     } = options;
     // Before the listener binds, so no request opens a PDF under another
     // budget.
@@ -689,8 +695,8 @@ pub async fn serve(
     });
 
     // §4's other half: expired sessions are deleted lazily on lookup, and swept
-    // once here. Neither is enough alone — a server that runs for a month never
-    // reaches this line again, and a row nobody presents is never looked up.
+    // here and then each hour (`session::spawn_sweeper`, below). The lookup is
+    // not enough alone, since a row nobody presents is never looked up.
     // Reported rather than fatal: a library that cannot be swept can still be
     // read, and refusing to start over housekeeping would be the worse trade.
     // §5: "It logs loudly at startup and on every request it serves, because a
@@ -743,11 +749,12 @@ pub async fn serve(
         Ok(swept) => eprintln!("swept {swept} expired session(s)"),
         Err(complaint) => eprintln!("could not sweep expired sessions: {complaint}"),
     }
-    // The rate limiter's own windows, which nothing else removes: a successful
-    // login clears one exact key, so every other row would stay for good and a
-    // loop of logins for random names would be an unauthenticated way to grow
-    // the shared database. Beside the sessions because it is the same kind of
-    // housekeeping and has the same "reported, never fatal" answer.
+    // The rate limiter's own windows, which only this and the hourly sweep
+    // remove: a successful login clears one exact key, so without them every
+    // other row would stay for good and a loop of logins for random names
+    // would be an unauthenticated way to grow the shared database. Beside the
+    // sessions because it is the same kind of housekeeping and has the same
+    // "reported, never fatal" answer.
     match taiyaku_library::account::sweep_lapsed_attempts(&state.library.conn()) {
         Ok(0) => {}
         Ok(swept) => eprintln!("swept {swept} lapsed login-attempt window(s)"),
@@ -809,6 +816,13 @@ pub async fn serve(
         fingerprint_pass::at_startup(&state);
     }
     cache_sweep::spawn(&state, cache_max);
+    // The two sweeps above the bind, again each hour: a server runs for
+    // months, and a failed sign-in under a new name leaves a row each time.
+    #[cfg(not(test))]
+    let sweep_every = session::SWEEP_EVERY;
+    #[cfg(test)]
+    let sweep_every = sweep_every.unwrap_or(session::SWEEP_EVERY);
+    session::spawn_sweeper(Arc::clone(&state), sweep_every);
     // Named the same way the bind failure is. Both are reported by a process
     // that may be serving several addresses over its life and prints nothing
     // else about them; "Address already in use" without one is a message that

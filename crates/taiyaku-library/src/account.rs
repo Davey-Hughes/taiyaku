@@ -88,25 +88,33 @@ pub fn by_api_key(conn: &Connection, secret: &str) -> Result<Option<Account>, St
             // minted against it would authenticate while the claim route stays
             // open and `user promote` treats the row as unclaimed, renaming it
             // out from under a live credential.
-            "SELECT u.id, u.name, u.role, u.can_download, u.can_stream, u.can_stamp
-               FROM api_key k
-               JOIN user u ON u.id = k.user_id
-              WHERE k.secret_sha256 = ?1
-                AND u.password_hash <> ?2
-                AND (k.expires IS NULL OR k.expires > datetime('now'))",
+            &format!(
+                "SELECT u.id, u.name, u.role, u.can_download, u.can_stream, u.can_stamp,
+                        (k.last_used IS NULL OR {touch_due}) AS touch_due
+                   FROM api_key k
+                   JOIN user u ON u.id = k.user_id
+                  WHERE k.secret_sha256 = ?1
+                    AND u.password_hash <> ?2
+                    AND (k.expires IS NULL OR k.expires > datetime('now'))",
+                touch_due = is_due("k.last_used", KEY_TOUCH_AFTER_SECS)
+            ),
             params![hashed, credential::LOCKED],
-            account_from_row,
+            |row| Ok((account_from_row(row)?, row.get::<_, bool>("touch_due")?)),
         )
         .optional()
         .map_err(|e| format!("looking up an API key: {e}"))?;
+    let Some((found, touch_due)) = found else {
+        return Ok(None);
+    };
 
-    if found.is_some() {
+    if touch_due {
         // Best effort, deliberately: a failed touch must not fail the request
         // it was recording. The credential was already valid, and an account
         // screen missing one `last_used` is a smaller problem than a page that
         // did not load. An account screen where every row says nothing at all,
         // though, is unusable for deciding which key to revoke — which is why
-        // it is recorded and not skipped. Never waited for (O272): an OPDS
+        // it is recorded and not skipped. Only once it is due
+        // ([`KEY_TOUCH_AFTER_SECS`]) and never waited for (O272): an OPDS
         // client using a key sends it with every page.
         let _ = crate::without_waiting(conn, |conn| {
             conn.execute(
@@ -115,7 +123,20 @@ pub fn by_api_key(conn: &Connection, secret: &str) -> Result<Option<Account>, St
             )
         });
     }
-    Ok(found)
+    Ok(Some(found))
+}
+
+/// How old a key's `last_used` must be before a request presenting the key
+/// writes it again. A write takes the store's write lock on the server's one
+/// shared connection, and a client that reads with a key sends it with every
+/// page. [`SESSION_SLIDE_AFTER_SECS`], so an account's screen shows a key's
+/// last use as closely as it shows the last sight of a session beside it.
+pub const KEY_TOUCH_AFTER_SECS: i64 = SESSION_SLIDE_AFTER_SECS;
+
+/// SQL for whether the time in `column` is due to be written again: `after`
+/// seconds old, or ahead of a clock since set back, where it would else stand.
+fn is_due(column: &str, after: i64) -> String {
+    format!("({column} < datetime('now', '-{after} seconds') OR {column} > datetime('now'))")
 }
 
 /// What an account may see: the libraries it was granted, and the directories
@@ -443,16 +464,34 @@ pub struct SessionCheck {
     pub needs_slide: bool,
 }
 
-/// Record a new session.
+/// Record a new session if the account's hash is still `verified`, the one the
+/// password was checked against, answering whether it was.
 ///
-/// **Takes the raw token and is the only thing that writes the column**, so no
-/// caller can pass the stored form by mistake and no caller has to remember to
-/// hash. The raw value leaves here in the `Set-Cookie` header and is never
-/// written anywhere.
+/// **The check is in the statement that writes.** A password is verified holding
+/// no lock, so a change can commit before this, and ends only the sessions there
+/// are: one opened after it on the old password would outlive it.
 ///
 /// # Errors
 ///
 /// Returns an error if the insert fails.
+pub fn open_verified_session(
+    conn: &Connection,
+    user_id: i64,
+    verified: &str,
+    token: &str,
+    user_agent: Option<&str>,
+    ip: Option<&str>,
+) -> Result<bool, String> {
+    insert_session(conn, user_id, Some(verified), token, user_agent, ip)
+}
+
+/// Record a new session, whatever the account's password. **Tests only**: a
+/// request opens one with [`open_verified_session`].
+///
+/// # Errors
+///
+/// Returns an error if there is no such account or the insert fails.
+#[cfg(any(test, feature = "test-support"))]
 pub fn open_session(
     conn: &Connection,
     user_id: i64,
@@ -460,18 +499,40 @@ pub fn open_session(
     user_agent: Option<&str>,
     ip: Option<&str>,
 ) -> Result<(), String> {
+    if insert_session(conn, user_id, None, token, user_agent, ip)? {
+        Ok(())
+    } else {
+        Err(format!("opening a session: no account with id {user_id}"))
+    }
+}
+
+/// The insert behind both; `verified` is the hash the account must still hold,
+/// `None` for any. **Takes the raw token and is the only thing that writes the
+/// column**, so no caller can pass the stored form by mistake or forget to hash.
+/// The raw value leaves in the `Set-Cookie` header and is never written.
+fn insert_session(
+    conn: &Connection,
+    user_id: i64,
+    verified: Option<&str>,
+    token: &str,
+    user_agent: Option<&str>,
+    ip: Option<&str>,
+) -> Result<bool, String> {
     conn.execute(
         "INSERT INTO session (token_sha256, user_id, expires, user_agent, ip)
-         VALUES (?1, ?2, datetime('now', ?3), ?4, ?5)",
+         SELECT ?1, id, datetime('now', ?3), ?4, ?5
+           FROM user
+          WHERE id = ?2 AND (?6 IS NULL OR password_hash = ?6)",
         params![
             credential::token_sha256(token),
             user_id,
             format!("+{SESSION_DAYS} days"),
             user_agent,
-            ip
+            ip,
+            verified
         ],
     )
-    .map(|_| ())
+    .map(|rows| rows > 0)
     .map_err(|e| format!("opening a session: {e}"))
 }
 
@@ -496,11 +557,11 @@ pub fn session_owner_checked(
     conn.query_row(
         &format!(
             "SELECT u.id, u.name, u.role, u.can_download, u.can_stream, u.can_stamp,
-                    (s.last_seen < datetime('now', '-{SESSION_SLIDE_AFTER_SECS} seconds'))
-                      AS needs_slide
+                    {needs_slide} AS needs_slide
                FROM session s
                JOIN user u ON u.id = s.user_id
-              WHERE s.token_sha256 = ?1 AND s.expires > datetime('now')"
+              WHERE s.token_sha256 = ?1 AND s.expires > datetime('now')",
+            needs_slide = is_due("s.last_seen", SESSION_SLIDE_AFTER_SECS)
         ),
         params![hashed],
         |row| {
@@ -537,8 +598,8 @@ pub fn slide_session(conn: &Connection, token: &str) -> bool {
 }
 
 /// Delete `token`'s session if it has expired: the lazy half of §4's sweep,
-/// with [`sweep_expired_sessions`] the other, since a server that runs for a
-/// month never sweeps at startup. Best effort and without waiting (O272).
+/// at the request that presents it, with [`sweep_expired_sessions`] the other,
+/// for the rows no request names. Best effort and without waiting (O272).
 pub fn sweep_expired_session(conn: &Connection, token: &str) {
     let hashed = credential::token_sha256(token);
     let _ = crate::without_waiting(conn, |conn| {
@@ -547,6 +608,25 @@ pub fn sweep_expired_session(conn: &Connection, token: &str) {
             params![hashed],
         )
     });
+}
+
+/// Whether `token` names a session that has expired, so one for
+/// [`sweep_expired_session`] to delete. A read, for the guard to ask on the
+/// connection that found no live session: a `DELETE` takes the store's write
+/// lock even where it matches nothing (O272), and a cookie naming no session
+/// at all is one any caller can send.
+///
+/// # Errors
+///
+/// Returns an error if the query fails.
+pub fn session_has_expired(conn: &Connection, token: &str) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM session
+                         WHERE token_sha256 = ?1 AND expires <= datetime('now'))",
+        params![credential::token_sha256(token)],
+        |row| row.get(0),
+    )
+    .map_err(|e| format!("reading whether a session has expired: {e}"))
 }
 
 /// [`session_owner_checked`], then its write on the same connection: the
@@ -612,7 +692,8 @@ pub fn close_other_sessions(conn: &Connection, user_id: i64, keep: &str) -> Resu
 /// key.** A loop of `POST /api/session` with a fresh random name each time
 /// would leave a row for every name it fails with in a `WITHOUT ROWID` table,
 /// for good: an unauthenticated disk-exhaustion path against the one database
-/// `serve` and `library import` share. Swept beside the sessions at startup.
+/// `serve` and `library import` share. Swept beside the sessions, at `serve`'s
+/// start and then each hour it runs.
 ///
 /// # Errors
 ///
@@ -625,7 +706,8 @@ pub fn sweep_lapsed_attempts(conn: &Connection) -> Result<usize, String> {
     .map_err(|e| format!("sweeping lapsed login attempts: {e}"))
 }
 
-/// Delete every expired session. Called once at `serve` startup.
+/// Delete every expired session. Called at `serve`'s start and then each
+/// hour it runs.
 ///
 /// # Errors
 ///
@@ -660,8 +742,24 @@ pub const LOCKOUT_AFTER: i64 = 10;
 /// character an address could hold would let two different pairs share a key.
 #[must_use]
 pub fn attempt_key(address: &str, name: &str) -> String {
-    format!("{address}\n{name}")
+    if name.len() <= ATTEMPT_NAME_BYTES {
+        format!("{address}\n{name}")
+    } else {
+        format!("{address}\nsha256:{}", credential::token_sha256(name))
+    }
 }
+
+/// The longest name, in bytes, [`attempt_key`] writes into a key whole; a
+/// longer one is keyed by its digest, which bounds the row. No account name has
+/// a maximum length to refuse a longer one by, so a long name is counted as any
+/// other is. A digest's form (`sha256:` and 64 hex digits)
+/// is longer than this, so it is no whole name's key.
+pub const ATTEMPT_NAME_BYTES: usize = 64;
+
+const _: () = assert!(
+    ATTEMPT_NAME_BYTES < "sha256:".len() + 64,
+    "a name written whole must be shorter than a digest's form, or the two could share a key"
+);
 
 /// The address half of every rate-limiter key (O278): an IPv4 address whole,
 /// and an IPv6 one as its /64, rendered `<network>/64`. One host holds a whole
@@ -743,6 +841,18 @@ pub const ALARM_AFTER: i64 = 3 * LOCKOUT_AFTER;
 #[must_use]
 pub fn account_key(id: i64) -> String {
     format!("account {id}")
+}
+
+/// The key an account's wrong guesses at its own current password are counted
+/// under, from one address half: by account too, so that one reader's mistakes
+/// lock nobody else behind the address out of changing theirs.
+///
+/// **No sign-in's key equals it**, so only the change form spends this
+/// allowance: no newline, which every [`attempt_key`] holds,
+/// a space, which no address half does, and not [`account_key`]'s first word.
+#[must_use]
+pub fn password_change_key(address: &str, id: i64) -> String {
+    format!("password change {id} {address}")
 }
 
 /// Record one failed attempt and answer how many are now in the window.
@@ -899,6 +1009,26 @@ pub fn promote(
     password: &str,
     role: &str,
 ) -> Result<i64, WriteError> {
+    promoted(conn, name, password, role).map(|(id, _)| id)
+}
+
+/// [`promote`] to administrator, answering the account and the hash it stored,
+/// for [`open_verified_session`] to sign the claimant in over.
+///
+/// # Errors
+///
+/// As [`promote`].
+pub fn claim(conn: &Connection, name: &str, password: &str) -> Result<(i64, String), WriteError> {
+    promoted(conn, name, password, "admin")
+}
+
+/// [`promote`], answering the hash it stored beside the account.
+fn promoted(
+    conn: &Connection,
+    name: &str,
+    password: &str,
+    role: &str,
+) -> Result<(i64, String), WriteError> {
     if let Some(why) = refused_name(name) {
         return Err(WriteError::Unusable(why.to_string()));
     }
@@ -920,18 +1050,38 @@ pub fn promote(
         )));
     }
     let phc = credential::hash_password(password).map_err(WriteError::Unusable)?;
-    conn.execute(
-        "UPDATE user SET name = ?2, password_hash = ?3, role = ?4 WHERE id = ?1",
-        params![id, name, phc, role],
-    )
-    .map_err(|e| {
-        if is_unique_violation(&e) {
-            WriteError::Unusable(taken(name))
-        } else {
-            WriteError::Failed(format!("promoting account {id} to `{name}`: {e}"))
-        }
-    })?;
-    Ok(id)
+    take_unclaimed(conn, id, name, &phc, role)?;
+    Ok((id, phc))
+}
+
+/// Give the unclaimed account `id` its name, hash and role, refused in the
+/// statement that writes where another process, such as the CLI beside a server
+/// serving the claim route, claimed it since [`unclaimed_row`] found it. By id
+/// alone, the later claim would take the account from its owner.
+fn take_unclaimed(
+    conn: &Connection,
+    id: i64,
+    name: &str,
+    phc: &str,
+    role: &str,
+) -> Result<(), WriteError> {
+    let taken_up = conn
+        .execute(
+            "UPDATE user SET name = ?2, password_hash = ?3, role = ?4
+              WHERE id = ?1 AND password_hash = ?5",
+            params![id, name, phc, role, credential::LOCKED],
+        )
+        .map_err(|e| {
+            if is_unique_violation(&e) {
+                WriteError::Unusable(taken(name))
+            } else {
+                WriteError::Failed(format!("promoting account {id} to `{name}`: {e}"))
+            }
+        })?;
+    if taken_up == 0 {
+        return Err(WriteError::Refused(NOTHING_TO_PROMOTE.to_string()));
+    }
+    Ok(())
 }
 
 /// Why no account is given an empty name. An account's page is at its name
@@ -1096,8 +1246,8 @@ pub enum Grant {
 ///
 /// **`password` is an administrator resetting somebody else's**, and it is
 /// here rather than left to [`set_password`] because the two have to succeed
-/// or fail together. [`update`] commits its own scope and `set_password` opens
-/// none, so a store fault on a password set separately would leave the role
+/// or fail together. [`update`] commits its own scope and `set_password` its
+/// own, so a store fault on a password set separately would leave the role
 /// and capability changes **committed** beside a failed request. A
 /// half-applied `PATCH`, on the one route that edits permissions.
 ///
@@ -1352,7 +1502,7 @@ pub fn update(
 
     // **The password lands inside this scope, with the columns above it.**
     // Written here rather than through [`set_password`] for the reason
-    // [`Patch`]'s own doc gives: that function opens no transaction of its
+    // [`Patch`]'s own doc gives: that function commits a scope of its
     // own, so calling it *after* this one committed would leave a store fault
     // able to produce a half-applied patch.
     //
@@ -1400,22 +1550,66 @@ pub fn set_password(
     password: &str,
     keep: Option<&str>,
 ) -> Result<usize, String> {
+    // Before the scope opens: no argon2 runs inside a transaction.
     let phc = credential::hash_password(password)?;
+    store_password(conn, user_id, None, &phc, keep)?
+        .ok_or_else(|| format!("no account with id {user_id}"))
+}
+
+/// [`set_password`] for a caller that verified the current password against
+/// `verified`: stores the hash `next`, which the caller makes before it takes the
+/// connection, and answers true only while `verified` is still the account's.
+/// Checked in the statement that writes, or the holder of a password reset since
+/// the verify would overwrite the reset.
+///
+/// # Errors
+///
+/// Returns an error if either write fails.
+pub fn change_password(
+    conn: &Connection,
+    user_id: i64,
+    verified: &str,
+    next: &str,
+    keep: Option<&str>,
+) -> Result<bool, String> {
+    store_password(conn, user_id, Some(verified), next, keep).map(|ended| ended.is_some())
+}
+
+/// The two writes of a password change, answering how many sessions ended, or
+/// `None` with nothing written where no account `user_id` holds `verified`
+/// (any hash, where that is `None`).
+fn store_password(
+    conn: &Connection,
+    user_id: i64,
+    verified: Option<&str>,
+    phc: &str,
+    keep: Option<&str>,
+) -> Result<Option<usize>, String> {
+    // One scope, so a store fault ending the sessions leaves the old password
+    // too: committed apart, the new one would stand beside every session it
+    // was set to end, and the caller would be told the change had failed.
+    let scope = crate::Nested::open(conn, "set_password")
+        .map_err(|e| format!("setting the password for account {user_id}: {e}"))?;
     let changed = conn
         .execute(
-            "UPDATE user SET password_hash = ?2 WHERE id = ?1",
-            params![user_id, phc],
+            "UPDATE user SET password_hash = ?2
+              WHERE id = ?1 AND (?3 IS NULL OR password_hash = ?3)",
+            params![user_id, phc, verified],
         )
         .map_err(|e| format!("setting the password for account {user_id}: {e}"))?;
     if changed == 0 {
-        return Err(format!("no account with id {user_id}"));
+        return Ok(None);
     }
-    match keep {
+    let ended = match keep {
         Some(token) => close_other_sessions(conn, user_id, token),
         None => conn
             .execute("DELETE FROM session WHERE user_id = ?1", params![user_id])
             .map_err(|e| format!("ending sessions for account {user_id}: {e}")),
-    }
+    }?;
+    scope
+        .commit()
+        .map_err(|e| format!("committing the password of account {user_id}: {e}"))?;
+    Ok(Some(ended))
 }
 
 /// Mint an API key for an account and store only its hash.
@@ -1442,6 +1636,66 @@ pub fn create_key(conn: &Connection, user_id: i64, name: &str) -> Result<String,
     )
     .map_err(|e| format!("creating an API key for account {user_id}: {e}"))?;
     Ok(secret)
+}
+
+/// What a request showed to be let in, for a write that must not outlive it.
+pub enum Shown {
+    /// A session's raw token, as the cookie carries it.
+    Session(String),
+    /// The stored hash its password verified against.
+    Password(String),
+}
+
+/// By hand, so that no log line can print the token or the hash.
+impl std::fmt::Debug for Shown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Session(_) => "Session(..)",
+            Self::Password(_) => "Password(..)",
+        })
+    }
+}
+
+/// [`create_key`] for a request, answering `None` where what it was let in by
+/// no longer stands: its session has ended, or its account holds another hash.
+///
+/// **Asked inside the insert.** A reset ends the account's sessions and leaves
+/// its keys, so a key created after one by a request admitted before it would
+/// outlive the reset.
+///
+/// # Errors
+///
+/// Returns an error if the insert fails.
+pub fn create_key_while(
+    conn: &Connection,
+    user_id: i64,
+    name: &str,
+    shown: &Shown,
+) -> Result<Option<String>, String> {
+    let (token, verified) = match shown {
+        Shown::Session(token) => (Some(credential::token_sha256(token)), None),
+        Shown::Password(hash) => (None, Some(hash)),
+    };
+    let secret = credential::mint_api_key();
+    conn.execute(
+        "INSERT INTO api_key (user_id, name, secret_sha256)
+         SELECT id, ?2, ?3
+           FROM user
+          WHERE id = ?1
+            AND (password_hash = ?4
+                 OR EXISTS (SELECT 1 FROM session
+                             WHERE token_sha256 = ?5 AND user_id = ?1
+                               AND expires > datetime('now')))",
+        params![
+            user_id,
+            name,
+            credential::token_sha256(&secret),
+            verified,
+            token
+        ],
+    )
+    .map(|rows| (rows > 0).then_some(secret))
+    .map_err(|e| format!("creating an API key for account {user_id}: {e}"))
 }
 
 /// Revoke one API key **of this account**, answering whether there was one.
@@ -1496,7 +1750,7 @@ pub fn list(conn: &Connection) -> Result<Vec<(Account, bool)>, String> {
 ///
 /// `last_used` is `None` for a key nobody has presented yet, and that is the
 /// column a person reads when deciding which of three keys is the tablet they
-/// lost.
+/// lost. It may be up to [`KEY_TOUCH_AFTER_SECS`] behind the key's last use.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeySummary {
     pub id: i64,

@@ -347,12 +347,37 @@ pub(crate) struct WorkSummary {
     pub(crate) cover: String,
 }
 
-/// Build one work's listing entry.
+/// What the library's rows hold of each work's listing entry, by slug: its
+/// volume and its series' sort title. [`summary`] answers a work with no row
+/// here with neither.
+pub(crate) type Filed = std::collections::HashMap<String, (Option<f64>, Option<String>)>;
+
+/// Every work's [`Filed`] pair, in one statement for the whole list: asked per
+/// work, `routes::list_works` would send a statement for each work it lists.
 ///
 /// A bare `SELECT` against `state.library`, never a write — unlike
 /// `row_id_for_write`, this is a read and `find_row`'s rule applies: a work
 /// this library has never been told to remember stays unremembered rather
 /// than being minted a row just because someone listed it.
+///
+/// # Errors
+///
+/// Returns an error if the `SELECT` against `conn` fails.
+pub(crate) fn filed(conn: &rusqlite::Connection) -> Result<Filed, String> {
+    let failed = |e: rusqlite::Error| format!("reading the works' library metadata: {e}");
+    let mut statement = conn
+        .prepare(
+            "SELECT w.slug, w.volume, s.sort_title FROM work w \
+             LEFT JOIN series s ON s.id = w.series_id",
+        )
+        .map_err(failed)?;
+    let rows = statement
+        .query_map([], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))
+        .map_err(failed)?;
+    rows.collect::<rusqlite::Result<Filed>>().map_err(failed)
+}
+
+/// Build one work's listing entry.
 ///
 /// `cover` is a thumbnail URL, not bytes: page 0 of the hub edition, through
 /// the existing `/api/works/{work}/{edition}/pages/{index}/thumb` route
@@ -371,27 +396,13 @@ pub(crate) struct WorkSummary {
 /// `list_works` never calls this for a work with no visible edition at all —
 /// `browse::visible_editions` has no entry for one — so the fallback always
 /// finds something.
-///
-/// # Errors
-///
-/// Returns an error if the `SELECT` against `conn` fails.
 pub(crate) fn summary(
-    conn: &rusqlite::Connection,
+    filed: &Filed,
     work: &Work,
     visible: Option<&std::collections::HashSet<String>>,
-) -> Result<WorkSummary, String> {
+) -> WorkSummary {
     let sidecar = work.sidecar();
-    let (volume, series): (Option<f64>, Option<String>) = conn
-        .query_row(
-            "SELECT w.volume, s.sort_title FROM work w \
-             LEFT JOIN series s ON s.id = w.series_id \
-             WHERE w.slug = ?1",
-            [&work.id],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(|e| format!("reading library metadata for `{}`: {e}", work.id))?
-        .unwrap_or((None, None));
+    let (volume, series) = filed.get(&work.id).cloned().unwrap_or((None, None));
 
     let editions: Vec<String> = sidecar
         .editions
@@ -413,14 +424,14 @@ pub(crate) fn summary(
         crate::opds::percent_encode(&cover_edition),
     );
 
-    Ok(WorkSummary {
+    WorkSummary {
         slug: work.id.clone(),
         title: sidecar.work.title.clone(),
         series,
         volume,
         editions,
         cover,
-    })
+    }
 }
 
 /// The library's own numeric id for a work this server already knows by its

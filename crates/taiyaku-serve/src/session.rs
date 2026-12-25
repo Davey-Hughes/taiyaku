@@ -68,12 +68,11 @@ pub struct AuthConfig {
 /// The count is a decision and not a measurement. The memory it bounds does
 /// not depend on how fast the host is.
 ///
-/// **Verifies, not hashes.** The routes that set a password hash it while
-/// they hold the library's one connection, so at most one of those runs at a
-/// time already, and none of them takes a permit. They hash in a memory
-/// `credential::hash_password` keeps for the process. It is one memory for as
-/// long as those routes run one at a time, and the only one argon2 runs in
-/// here that is not a permit's.
+/// **Of hashes, only a password change's**, made in its verify's memory. The
+/// other routes that set a password hash it while they hold the library's one
+/// connection, so one at a time, and take no permit. They hash in a memory
+/// `credential::hash_password` keeps for the process: one for as long as they
+/// run one at a time, and the only one here that is not a permit's.
 pub(crate) const MAX_CONCURRENT_VERIFIES: usize = 4;
 
 /// The permits a password verify runs under, [`MAX_CONCURRENT_VERIFIES`] of
@@ -117,6 +116,9 @@ struct Verifies {
     /// How many requests are waiting for a permit now.
     #[cfg(test)]
     waiting: std::sync::atomic::AtomicUsize,
+    /// What a test has happen between a verify and the write it leads to.
+    #[cfg(test)]
+    before_the_write: tests::BeforeTheWrite,
 }
 
 impl Default for VerifyLimit {
@@ -128,6 +130,8 @@ impl Default for VerifyLimit {
             made: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             waiting: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            before_the_write: tests::BeforeTheWrite::default(),
         }))
     }
 }
@@ -202,6 +206,14 @@ impl VerifyLimit {
             .build()
             .expect("builds a runtime to wait on")
             .block_on(self.permit())
+    }
+
+    /// The seam a login and a password change call once their password has
+    /// verified, last thing before they take the connection to write: whatever
+    /// a test set there, once.
+    #[cfg(test)]
+    fn before_the_write(&self) -> &tests::BeforeTheWrite {
+        &self.0.before_the_write
     }
 
     /// How many requests are waiting for a permit now.
@@ -286,6 +298,12 @@ impl Drop for Waiting<'_> {
 /// has no name to pass here.
 pub(crate) fn verify_holding(permit: &mut VerifyPermit, password: &str, phc: &str) -> bool {
     taiyaku_library::credential::verify_password_in(&mut permit.memory, password, phc)
+}
+
+/// `password` hashed for storage, for a caller holding a permit, computed in
+/// that permit's working memory.
+fn hash_holding(permit: &mut VerifyPermit, password: &str) -> Result<String, String> {
+    taiyaku_library::credential::hash_password_in(&mut permit.memory, password)
 }
 
 /// Count one wrong password against `account` (O279), and print
@@ -598,18 +616,30 @@ pub(crate) fn from_cookie(
                 else {
                     return FromCookie::Unknown;
                 };
-                Some((
+                Ok((
                     Principal::from_account(&check.account, access),
                     check.needs_slide,
                 ))
             }
-            Ok(None) => None,
+            // Whether the cookie names an expired row, read here so that only
+            // one that does takes the shared connection for its sweep: any
+            // caller can send a cookie naming no session, and a `DELETE` takes
+            // the write lock even where it matches nothing (O272). A refused
+            // read sweeps nothing.
+            Ok(None) => {
+                Err(taiyaku_library::account::session_has_expired(snapshot, token).unwrap_or(false))
+            }
             Err(_) => return FromCookie::Unknown,
         }
     };
-    let Some((principal, needs_slide)) = checked else {
-        taiyaku_library::account::sweep_expired_session(&state.library.conn(), token);
-        return FromCookie::Unknown;
+    let (principal, needs_slide) = match checked {
+        Ok(resolved) => resolved,
+        Err(expired) => {
+            if expired {
+                taiyaku_library::account::sweep_expired_session(&state.library.conn(), token);
+            }
+            return FromCookie::Unknown;
+        }
     };
     // On the shared connection, as a read one refuses writes, and only once
     // the window has passed, so most cookie requests never wait for it.
@@ -772,46 +802,41 @@ pub(crate) async fn login(
             // Verified holding the permit and not the library's connection — see
             // `auth::from_basic`.
             if !verify_holding(&mut permit, &body.password, &phc) {
-                let conn = state.library.conn();
-                // An unrecordable failure is an unbounded one; the safe reading of
-                // "the limiter is not working" is to stop rather than to continue.
-                // **Both, unconditionally.** `||` short-circuits, so a pair-key
-                // failure that errored would skip the wide key entirely — the one
-                // counter that bounds the cost, dropped on the path that most
-                // needs it. The decision is taken after both have been recorded.
-                let pair = account::note_failure(&conn, &key);
-                let address = account::note_failure(&conn, &wide);
-                count_wrong_password(&conn, &found);
-                if pair.is_err() || address.is_err() {
-                    return Attempt::TooMany;
-                }
-                return Attempt::No;
+                return wrong_password(&state.library.conn(), &key, &wide, &found);
             }
             // The verify passed and there is no failure to record, so the next
             // one may start.
             drop(permit);
 
             let token = credential::mint_token();
+            #[cfg(test)]
+            state.auth.verifies.before_the_write().run();
             {
                 let conn = state.library.conn();
-                // **Not `Attempt::No`.** The password was right; the database
-                // refused the write — `serve` and `library import` share one file,
-                // so an INSERT can lose to a busy writer. Answering 401 makes every
-                // client say "that name and password did not match", which is
-                // actively false and leaves the reader retrying a correct password
-                // forever with nothing recorded anywhere. The two database failures
-                // above it in this same closure reason about this error class and
-                // answer 429.
-                if account::open_session(
+                match account::open_verified_session(
                     &conn,
                     found.id,
+                    &phc,
                     &token,
                     user_agent.as_deref(),
                     Some(&address.to_string()),
-                )
-                .is_err()
-                {
-                    return Attempt::Failed;
+                ) {
+                    Ok(true) => {}
+                    // The password changed, or the account went, during the verify.
+                    // **Counted, as it is a wrong password now**, so the lockout
+                    // answers it as it answers any other. Holding no
+                    // permit, which O57's bound can spare: only a login that had
+                    // verified when the change committed comes here.
+                    Ok(false) => return wrong_password(&conn, &key, &wide, &found),
+                    // **Not `Attempt::No`.** The password was right; the database
+                    // refused the write — `serve` and `library import` share one
+                    // file, so an INSERT can lose to a busy writer. Answering 401
+                    // makes every client say "that name and password did not match",
+                    // which is actively false and leaves the reader retrying a
+                    // correct password forever with nothing recorded anywhere. A
+                    // failure that cannot be recorded is the same class of error, and
+                    // is answered 429.
+                    Err(_) => return Attempt::Failed,
                 }
                 // Getting it right forgets the mistakes before it, so two typos and
                 // then the right password leave nothing to accumulate against the
@@ -857,6 +882,33 @@ pub(crate) async fn login(
         )
             .into_response(),
     }
+}
+
+/// Records a login refused for its password under the pair and the address, and
+/// against the account it named, and answers what the login came to.
+///
+/// An unrecordable failure is an unbounded one; the safe reading of "the
+/// limiter is not working" is to stop rather than to continue.
+///
+/// **Both, unconditionally.** `||` short-circuits, so a pair-key failure that
+/// errored would skip the wide key entirely — the one counter that bounds the
+/// cost, dropped on the path that most needs it. The decision is taken after
+/// both have been recorded.
+fn wrong_password(
+    conn: &rusqlite::Connection,
+    key: &str,
+    wide: &str,
+    found: &taiyaku_library::account::Account,
+) -> Attempt {
+    use taiyaku_library::account;
+
+    let pair = account::note_failure(conn, key);
+    let address = account::note_failure(conn, wide);
+    count_wrong_password(conn, found);
+    if pair.is_err() || address.is_err() {
+        return Attempt::TooMany;
+    }
+    Attempt::No
 }
 
 /// What one login attempt came to. Three outcomes rather than an `Option`,
@@ -919,8 +971,8 @@ pub(crate) async fn logout(
 /// itself a signal: a server that has been claimed looks exactly like a server
 /// built without the flag.
 ///
-/// One code path with the CLI, per §5: this calls the same `account::promote`,
-/// so "promotion updates the seeded row rather than inserting beside it" is one
+/// One code path with the CLI, per §5: `account::claim` and the CLI's
+/// `account::promote` share the write, so "promotion updates the seeded row rather than inserting beside it" is one
 /// rule with one implementation rather than two that can drift.
 pub(crate) async fn claim(
     State(state): State<Arc<ServeState>>,
@@ -982,19 +1034,16 @@ pub(crate) async fn claim(
         // already claimed, and the person would stop trying. Every other
         // refusal stays shut, since one that is not the caller's mistake says
         // only that this server cannot be claimed now.
-        match account::promote(&conn, &body.name, &body.password, "admin") {
-            Ok(_) => {}
+        let (id, phc) = match account::claim(&conn, &body.name, &body.password) {
+            Ok(claimed) => claimed,
             Err(account::WriteError::Unusable(why)) => return Claimed::Unusable(why),
             Err(_) => return Claimed::Shut,
-        }
-        let Ok(Some(id)) = account::id_of(&conn, &body.name) else {
-            return Claimed::Shut;
         };
         let token = credential::mint_token();
-        if account::open_session(&conn, id, &token, None, None).is_err() {
-            return Claimed::Shut;
+        match account::open_verified_session(&conn, id, &phc, &token, None, None) {
+            Ok(true) => Claimed::Token(token),
+            Ok(false) | Err(_) => Claimed::Shut,
         }
-        Claimed::Token(token)
     })
     .await;
 
@@ -1156,11 +1205,16 @@ pub(crate) struct NamedBody {
     name: String,
 }
 
+/// `POST /api/keys` — mint a key for this account, answered 401 where what the
+/// request was let in by has stopped standing since (`account::create_key_while`).
 pub(crate) async fn create_key(
     State(state): State<Arc<ServeState>>,
     extensions: axum::http::Extensions,
+    headers: axum::http::HeaderMap,
     axum::Json(body): axum::Json<NamedBody>,
 ) -> Response {
+    use taiyaku_library::account;
+
     let Some(user_id) = principal_of(&extensions).map(|p| p.user_id) else {
         return shut();
     };
@@ -1174,15 +1228,27 @@ pub(crate) async fn create_key(
         )
             .into_response();
     }
+    // The verified hash first: the guard leaves one only where the header let
+    // the request in, and a cookie beside it is then one that did not resolve.
+    let shown = extensions
+        .get::<crate::auth::VerifiedHash>()
+        .map(|verified| account::Shown::Password(verified.0.clone()))
+        .or_else(|| token_of(&headers).map(account::Shown::Session));
+    let Some(shown) = shown else {
+        return crate::auth::refuse("/api/keys");
+    };
     let created = tokio::task::spawn_blocking(move || {
         let conn = state.library.conn();
-        taiyaku_library::account::create_key(&conn, user_id, &body.name)
+        account::create_key_while(&conn, user_id, &body.name, &shown)
     })
     .await;
     match created {
         // **The only time the secret leaves the server.** Only its sha256 is
         // stored, so there is no route that could answer it a second time.
-        Ok(Ok(secret)) => (axum::Json(serde_json::json!({ "secret": secret })),).into_response(),
+        Ok(Ok(Some(secret))) => {
+            (axum::Json(serde_json::json!({ "secret": secret })),).into_response()
+        }
+        Ok(Ok(None)) => crate::auth::refuse("/api/keys"),
         _ => failed("creating a key"),
     }
 }
@@ -1347,6 +1413,22 @@ enum Outcome {
     TooMany,
 }
 
+/// Records a wrong current password under `key` and against the account (O279),
+/// and answers what the change came to: a lockout where `key`'s record cannot
+/// be made, as [`wrong_password`] has it.
+fn wrong_current(
+    conn: &rusqlite::Connection,
+    key: &str,
+    account: &taiyaku_library::account::Account,
+) -> Outcome {
+    let recorded = taiyaku_library::account::note_failure(conn, key);
+    count_wrong_password(conn, account);
+    if recorded.is_err() {
+        return Outcome::TooMany;
+    }
+    Outcome::Wrong
+}
+
 /// Whether this account has spent its guesses at its own password from this
 /// address. Fails closed, as [`locked_out`] does.
 fn change_locked_out(state: &ServeState, key: &str) -> bool {
@@ -1401,19 +1483,9 @@ pub(crate) async fn change_password(
     // guesses at the one secret standing between a borrowed session and
     // permanent account takeover, which is the exact scenario this route's
     // own doc says the current-password requirement exists for.
-    // **Keyed on the account as well as the address.** A bare
-    // `"  change-password"` would make one counter for every reader behind
-    // one address: a household where somebody mistyped their old password
-    // ten times would lock everyone at that address out of changing theirs,
-    // and a guesser working on one account would spend a budget the others
-    // need. The leading spaces are the sentinel that keeps this out of
-    // `by_name`'s namespace — a name reaching `attempt_key` from the login
-    // route comes from a JSON body or a Basic header, either of which
-    // could carry this string, so it is a separation of concerns rather
-    // than a guarantee.
-    let key = taiyaku_library::account::attempt_key(
+    let key = taiyaku_library::account::password_change_key(
         &taiyaku_library::account::limiter_address(address),
-        &format!("  change-password {user_id}"),
+        user_id,
     );
 
     // The same three steps as `login`, so the wait holds no thread (O214).
@@ -1436,31 +1508,34 @@ pub(crate) async fn change_password(
                 return Some(Outcome::TooMany);
             }
 
-            let phc = {
+            let (found, phc) = {
                 let conn = state.library.conn();
                 let name: String = conn
                     .query_row("SELECT name FROM user WHERE id = ?1", [user_id], |row| {
                         row.get(0)
                     })
                     .ok()?;
-                account::by_name(&conn, &name).ok()??.1
+                account::by_name(&conn, &name).ok()??
             };
             // Verified holding the permit and not the connection.
             if !verify_holding(&mut permit, &body.current, &phc) {
-                let conn = state.library.conn();
-                if account::note_failure(&conn, &key).is_err() {
-                    return Some(Outcome::TooMany);
-                }
-                return Some(Outcome::Wrong);
+                return Some(wrong_current(&state.library.conn(), &key, &found));
             }
-            // Given back before the new password is hashed. `set_password` hashes
-            // while it holds the connection, as every route that sets a password
-            // does, and none of them holds a permit.
+            // Hashed under the permit, in the memory the verify ran in, and
+            // before the connection is taken, so that no request waits for argon2.
+            let next = hash_holding(&mut permit, &body.next).ok()?;
             drop(permit);
+            #[cfg(test)]
+            state.auth.verifies.before_the_write().run();
             let conn = state.library.conn();
             // `token` is kept, so a reader is not signed out of the browser they
             // changed it from. Every other session ends (§4).
-            account::set_password(&conn, user_id, &body.next, token.as_deref()).ok()?;
+            if !account::change_password(&conn, user_id, &phc, &next, token.as_deref()).ok()? {
+                // Reset or changed while this was verifying the old password, so
+                // that password is a wrong one now, and is counted as `login`
+                // counts one.
+                return Some(wrong_current(&conn, &key, &found));
+            }
             // Getting it right forgets the guesses before it.
             let _ = account::clear_failures(&conn, &key);
             Some(Outcome::Changed)
@@ -1526,6 +1601,72 @@ pub(crate) fn me_body(principal: &Principal) -> serde_json::Value {
             "jxl": crate::cover::JXL_JPEG_VERSION.to_string(),
             "render_tags": crate::cover::render_tags(),
         },
+    })
+}
+
+/// How often a running server sweeps its expired sessions and lapsed
+/// login-attempt windows, after `serve`'s sweep at its start. A window lasts
+/// fifteen minutes and a failed sign-in under a new name leaves a row, so a
+/// day between sweeps would keep a day of an address's failures.
+pub(crate) const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_hours(1);
+
+/// One sweep of the expired sessions and the lapsed login-attempt windows,
+/// answering a line for stderr for each that deleted a row or failed. On a
+/// connection of its own, so a sweep that waits for the store's write lock
+/// holds up no request on the shared one. Never fatal, as `serve`'s is not.
+pub(crate) fn sweep(library: &taiyaku_library::Library) -> Vec<String> {
+    use taiyaku_library::account;
+
+    let conn = match library.working() {
+        Ok(conn) => conn,
+        Err(why) => {
+            return vec![format!(
+                "could not sweep expired sessions and lapsed login attempts: {why}"
+            )];
+        }
+    };
+    let mut lines = Vec::new();
+    match account::sweep_expired_sessions(&conn) {
+        Ok(0) => {}
+        Ok(swept) => lines.push(format!("swept {swept} expired session(s)")),
+        Err(why) => lines.push(format!("could not sweep expired sessions: {why}")),
+    }
+    match account::sweep_lapsed_attempts(&conn) {
+        Ok(0) => {}
+        Ok(swept) => lines.push(format!("swept {swept} lapsed login-attempt window(s)")),
+        Err(why) => lines.push(format!("could not sweep lapsed login attempts: {why}")),
+    }
+    lines
+}
+
+/// Runs [`sweep`] every `every`, each on the blocking pool since it writes
+/// the store, the first one `every` from now: `serve` has swept at its start.
+/// A sweep that panics is said and the schedule goes on. It runs for the
+/// runtime's life, and answers the task so that a test can stop it.
+pub(crate) fn spawn_sweeper(
+    state: Arc<ServeState>,
+    every: std::time::Duration,
+) -> tokio::task::JoinHandle<()> {
+    use std::io::Write as _;
+
+    tokio::spawn(async move {
+        let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticks.tick().await;
+            let sweeping = Arc::clone(&state);
+            let swept = tokio::task::spawn_blocking(move || sweep(&sweeping.library)).await;
+            let lines = swept.unwrap_or_else(|panicked| {
+                vec![format!(
+                    "taiyaku: the sweep of sessions and login attempts panicked: {panicked}"
+                )]
+            });
+            // Not `eprintln!`, which panics when nothing reads stderr.
+            let mut stderr = std::io::stderr();
+            for line in lines {
+                let _ = writeln!(stderr, "{line}");
+            }
+        }
     })
 }
 

@@ -46,6 +46,10 @@ exec`:
 docker exec taiyaku taiyaku library key create <name> --name ipad
 ```
 
+The account screen and `taiyaku library key list <name>` say when a key was last
+used. That time is recorded at most once every fifteen minutes, so it can be
+up to that far behind.
+
 ## Sharing some libraries
 
 Share some libraries rather than all of them with a grant. **A grant is a
@@ -88,7 +92,10 @@ says why beside each control a rule holds: the last administrator who can log
 in can be neither removed nor demoted, and nobody may demote themselves.
 Resetting somebody's password ends every session they have and leaves their
 API keys alone; resetting your own is refused here and belongs to your account
-screen at `/account`, which the refusal links to. Removing an account states
+screen at `/account`, which the refusal links to. A password change, whoever
+makes it, also refuses a sign-in or another change that was still checking the
+old password, as a wrong password is refused, and an API key still being
+created by a session it ends or with the old password. Removing an account states
 five counts and the name first, takes no work, edition or member with it, and
 goes back to the table, which says the account was removed.
 
@@ -106,7 +113,8 @@ old one.
 
 ## Wrong passwords
 
-When one account's wrong passwords reach 30 in one 15-minute window, from
+When one account's wrong passwords, at a sign-in or as the current password
+of a password change, reach 30 in one 15-minute window, from
 however many addresses, taiyaku logs one warning naming it and the Users
 screen marks it; nothing is locked, and each address, or an IPv6 client's /64,
 and each address-and-name pair keeps its own allowance.

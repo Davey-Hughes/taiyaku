@@ -148,6 +148,28 @@ async fn a_text_of_more_than_16_code_points_is_refused() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
+/// A language with no dictionary here is not found whatever is asked of it:
+/// a text too long to look up is refused as too long only where there is a
+/// dictionary to look it up in, and a server given no dictionaries directory
+/// has none for any language.
+#[tokio::test]
+async fn no_dictionary_is_said_before_anything_about_the_text() {
+    let tmp = crate::test_support::Fixture::new("dictionary-at-nodict-long");
+    let long = "a".repeat(17);
+    let (status, body) = asked_at(state(&tmp, true), "es", &long).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert!(body.contains("no dictionary for es"), "{body}");
+    let (status, _) = asked_at(state(&tmp, true), "ru", &long).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    for (status, body) in [
+        asked_at(state(&tmp, false), "ru", &long).await,
+        asked(state(&tmp, false), "ru", "говорит").await,
+    ] {
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert!(body.contains("no dictionary for ru"), "{body}");
+    }
+}
+
 #[tokio::test]
 async fn at_with_no_dictionary_here_is_not_found_and_says_so() {
     let tmp = crate::test_support::Fixture::new("dictionary-at-nodict");
@@ -182,7 +204,7 @@ async fn the_word_at_is_still_a_word_to_the_existing_route() {
 }
 
 /// What the router answers at `route` where the Russian dictionary is no
-/// database. The file is there, so `dictionary_for` passes it, and only the
+/// database. The file is there, so `open` passes it, and only the
 /// first query finds out what it holds.
 async fn routed_to_an_unreadable_dictionary(fixture: &str, route: &str) -> (StatusCode, String) {
     let tmp = crate::test_support::Fixture::new(fixture);

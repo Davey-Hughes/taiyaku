@@ -324,9 +324,18 @@ fn hash_in<'a>(
 /// if the hasher rejects the input, which it does only for inputs beyond
 /// argon2's own maximum length.
 pub fn hash_password(password: &str) -> Result<String, String> {
+    HASH_MEMORIES.lend(|memory| hash_password_in(memory, password))
+}
+
+/// [`hash_password`] in `memory`, which comes back holding nothing of the run.
+///
+/// # Errors
+///
+/// As [`hash_password`].
+pub fn hash_password_in(memory: &mut WorkingMemory, password: &str) -> Result<String, String> {
     let mut salt = [0u8; SALT_BYTES];
     rand::fill(&mut salt);
-    hash_with_salt(&HASH_MEMORIES, password, &salt)
+    salted_hash_in(memory, password, &salt)
 }
 
 /// Working memories kept between the runs that use them.
@@ -441,25 +450,32 @@ impl Drop for Lent<'_> {
 /// that has hashed. A memory taken from here and put back is one run's cost
 /// however many threads hash.
 ///
-/// **In the server this is one memory.** Every route that sets a password
-/// hashes while it holds the library's one connection, so no two hashes run
-/// at once and each takes the memory the last one put back. Nothing here
-/// makes that so. Where hashes do run at once there come to be as many
-/// memories as ran at once, each kept and used again, and none of them is
-/// given back.
+/// **In the server this is one memory.** Every route that hashes in these
+/// does so while it holds the library's one connection, so no two run at once
+/// and each takes the memory the last one put back; an account's own password
+/// change hashes in its verify permit's memory. Nothing here makes that so.
+/// Where hashes do run at once there come to be as many memories as ran at
+/// once, each kept and used again, and none of them is given back.
 static HASH_MEMORIES: KeptMemories = KeptMemories::new();
 
-/// [`hash_password`] with the memories it runs in and the salt named by the
-/// caller.
+/// [`hash_password`] with the memories it runs in and the salt named.
+#[cfg(test)]
+fn hash_with_salt(memories: &KeptMemories, password: &str, salt: &[u8]) -> Result<String, String> {
+    memories.lend(|memory| salted_hash_in(memory, password, salt))
+}
+
+/// [`hash_password_in`] with the salt named by the caller.
 ///
-/// A stored hash's salt is random and its memory is the process's, so
-/// `hash_password` is the only caller outside the tests. They name a salt to
-/// hold the string this writes against the one `argon2`'s own hasher writes
-/// for it, and a store of their own to see what is kept in it.
+/// The tests name one, to hold the string this writes against the one
+/// `argon2`'s own hasher writes for it.
 ///
 /// **The empty password is refused in here**, where the string is made, so
 /// that nothing in this module can make one for it.
-fn hash_with_salt(memories: &KeptMemories, password: &str, salt: &[u8]) -> Result<String, String> {
+fn salted_hash_in(
+    memory: &mut WorkingMemory,
+    password: &str,
+    salt: &[u8],
+) -> Result<String, String> {
     use argon2::password_hash::SaltString;
 
     if password.is_empty() {
@@ -467,19 +483,16 @@ fn hash_with_salt(memories: &KeptMemories, password: &str, salt: &[u8]) -> Resul
     }
 
     let salt = SaltString::encode_b64(salt).map_err(|e| format!("encoding the salt: {e}"))?;
-    memories
-        .lend(|memory| {
-            hash_in(
-                memory,
-                ALGORITHM,
-                VERSION,
-                hasher().params().clone(),
-                password.as_bytes(),
-                salt.as_salt(),
-            )
-            .map(|hash| hash.to_string())
-        })
-        .map_err(|e| format!("hashing the password: {e}"))
+    hash_in(
+        memory,
+        ALGORITHM,
+        VERSION,
+        hasher().params().clone(),
+        password.as_bytes(),
+        salt.as_salt(),
+    )
+    .map(|hash| hash.to_string())
+    .map_err(|e| format!("hashing the password: {e}"))
 }
 
 /// Whether `password` matches the stored PHC string, computed in `memory`.

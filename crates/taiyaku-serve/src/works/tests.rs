@@ -174,9 +174,80 @@ fn summary_reads_series_and_volume_from_the_row_when_present() {
     }
     let works = crate::test_support::works_in(&library);
     let conn = library.conn();
-    let summary = crate::works::summary(&conn, &works[0], None).expect("summary");
+    let filed = crate::works::filed(&conn).expect("the filed pairs");
+    let summary = crate::works::summary(&filed, &works[0], None);
     assert_eq!(summary.series.as_deref(), Some("Some Series"));
     assert_eq!(summary.volume, Some(1.0));
+}
+
+/// How many statements reading a work's series and volume the traced
+/// connection has begun. One test's, and a static since the route reads on
+/// the blocking pool.
+static FILED_READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A trace callback that counts each such statement as it begins.
+fn count_filed_reads(event: rusqlite::trace::TraceEvent<'_>) {
+    if let rusqlite::trace::TraceEvent::Stmt(_, sql) = event
+        && sql.contains("s.sort_title FROM work w")
+    {
+        FILED_READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// `GET /api/works` reads the series and volume of the works it lists in one
+/// statement, not one for each, and answers each work with its own row's.
+#[tokio::test]
+async fn the_works_list_reads_every_series_and_volume_in_one_statement() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+
+    let (router, state, _fixture) =
+        crate::test_support::router_over_two_scanned_volumes_of_one_series();
+    assert!(
+        state.library.path().is_none(),
+        "the route reads on the shared connection, which the trace is on"
+    );
+    state
+        .library
+        .conn()
+        .trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(count_filed_reads))
+        .expect("installs the trace");
+    let listed = crate::test_support::get_json(&router, "/api/works").await;
+    state
+        .library
+        .conn()
+        .trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+        .expect("clears the trace");
+
+    let listed = listed.as_array().expect("a list");
+    assert_eq!(listed.len(), 2, "both volumes are listed");
+    assert_eq!(
+        FILED_READS.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "statements reading series and volume, for two works"
+    );
+    let conn = state.library.conn();
+    let mut volumes = Vec::new();
+    for entry in listed {
+        let (volume, series): (Option<f64>, Option<String>) = conn
+            .query_row(
+                "SELECT w.volume, s.sort_title FROM work w
+                   LEFT JOIN series s ON s.id = w.series_id WHERE w.slug = ?1",
+                [entry["slug"].as_str().expect("a slug")],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("the work's row");
+        assert_eq!(
+            (entry["volume"].as_f64(), entry["series"].as_str()),
+            (volume, series.as_deref()),
+            "{entry}"
+        );
+        assert_eq!(series.as_deref(), Some("Go-Toubun no Hanayome"), "{entry}");
+        volumes.push(volume);
+    }
+    assert_ne!(
+        volumes[0], volumes[1],
+        "the fixture: two volumes, so a work answered with another's row would show"
+    );
 }
 
 /// A `Work` with no library row at all — `load_works`'s shape — answers `None`
@@ -189,7 +260,8 @@ fn summary_answers_none_for_series_and_volume_with_no_row_at_all() {
     let tmp = crate::test_support::Fixture::new("works-summary-no-row");
     let work = crate::test_support::work(&tmp);
     let conn = library.conn();
-    let summary = crate::works::summary(&conn, &work, None).expect("summary");
+    let filed = crate::works::filed(&conn).expect("the filed pairs");
+    let summary = crate::works::summary(&filed, &work, None);
     assert_eq!(summary.slug, "t");
     assert_eq!(summary.title, "T");
     assert_eq!(summary.series, None);
@@ -235,7 +307,8 @@ fn summary_filters_editions_and_falls_back_off_a_hidden_hub() {
     // The hub (`fixture_doc`'s "raw") is outside the grant; only "en" is
     // inside it.
     let visible: std::collections::HashSet<String> = ["en".to_string()].into_iter().collect();
-    let summary = crate::works::summary(&conn, &works[0], Some(&visible)).expect("summary");
+    let filed = crate::works::filed(&conn).expect("the filed pairs");
+    let summary = crate::works::summary(&filed, &works[0], Some(&visible));
 
     assert_eq!(
         summary.editions,

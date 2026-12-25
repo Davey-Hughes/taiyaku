@@ -1499,6 +1499,78 @@ async fn serve_sweeps_a_live_library_s_cache_once_it_is_listening() {
     assert!(young.exists(), "{} was swept", young.display());
 }
 
+/// A running server sweeps again after its start: a session that has expired
+/// and a login-attempt window that has lapsed, both planted once the server
+/// answers and so after the sweep above its bind, go with no restart.
+/// `multi_thread` and the poll are `serve_binds_the_address_and_answers_on_it`'s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serve_sweeps_expired_sessions_and_lapsed_login_attempts_while_it_runs() {
+    let tmp = crate::test_support::Fixture::new("serve-sweeps-running");
+    let works = vec![crate::test_support::work(&tmp)];
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let addr = probe.local_addr().unwrap().to_string();
+    drop(probe);
+    let library = crate::test_support::library();
+    let planted = |library: &taiyaku_library::Library| -> i64 {
+        library
+            .conn()
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM session WHERE token_sha256 = 'expired')
+                      + (SELECT COUNT(*) FROM login_attempt WHERE key = 'lapsed')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("counts the planted rows")
+    };
+
+    let serving = tokio::spawn({
+        let options = crate::ServeOptions {
+            addr: addr.clone(),
+            cache: Some(tmp.join("cache")),
+            sweep_every: Some(std::time::Duration::from_millis(50)),
+            ..crate::ServeOptions::default()
+        };
+        let library = std::sync::Arc::clone(&library);
+        async move { crate::serve(library, crate::Works::fixed(works), options).await }
+    });
+    let url = format!("http://{addr}/api/works");
+    first_answer(&serving, |left| {
+        ureq::get(&url)
+            .header(
+                "authorization",
+                crate::test_support::fixture_authorization(),
+            )
+            .config()
+            .timeout_global(Some(left))
+            .build()
+            .call()
+    })
+    .await
+    .expect("serve answers");
+    library
+        .conn()
+        .execute_batch(
+            "INSERT INTO session (token_sha256, user_id, expires)
+             VALUES ('expired', 1, datetime('now', '-1 hour'));
+             INSERT INTO login_attempt (key, window_start, count)
+             VALUES ('lapsed', datetime('now', '-1 day'), 3);",
+        )
+        .expect("plants an expired session and a lapsed window");
+    assert_eq!(planted(&library), 2, "the fixture: both rows are planted");
+
+    let deadline = std::time::Instant::now() + SERVE_ANSWERS_WITHIN;
+    while planted(&library) > 0 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    serving.abort();
+
+    assert_eq!(
+        planted(&library),
+        0,
+        "the rows a running server left unswept"
+    );
+}
+
 /// Every connection [`serve`]'s listener accepts has `TCP_NODELAY` set.
 #[tokio::test]
 async fn every_connection_the_listener_accepts_is_sent_without_delay() {

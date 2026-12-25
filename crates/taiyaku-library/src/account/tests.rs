@@ -130,6 +130,77 @@ fn using_a_key_records_that_it_was_used() {
     );
 }
 
+/// A key presented again is recorded again only once its record is
+/// [`KEY_TOUCH_AFTER_SECS`] old: a reader's client sends its key with every
+/// page, and each record is a write on the connection every request shares.
+#[test]
+fn a_key_used_again_is_recorded_again_only_once_its_record_is_old() {
+    let library = claimed_library();
+    let conn = library.conn();
+    let secret = credential::mint_api_key();
+    conn.execute(
+        "INSERT INTO api_key (user_id, name, secret_sha256) VALUES (1, 'phone', ?1)",
+        [credential::token_sha256(&secret)],
+    )
+    .expect("inserts");
+    // The record as it reads once it is `age` seconds old and the key is
+    // presented.
+    let presented_at = |age: i64| -> (String, String) {
+        conn.execute(
+            "UPDATE api_key SET last_used = datetime('now', ?1)",
+            [format!("-{age} seconds")],
+        )
+        .expect("ages the record");
+        let recorded = || -> String {
+            conn.query_row("SELECT last_used FROM api_key", [], |row| row.get(0))
+                .expect("reads")
+        };
+        let before = recorded();
+        by_api_key(&conn, &secret)
+            .expect("reads")
+            .expect("resolves");
+        (before, recorded())
+    };
+
+    let (before, after) = presented_at(KEY_TOUCH_AFTER_SECS - 60);
+    assert_eq!(
+        after, before,
+        "a record a minute short of the interval was written again"
+    );
+    let (before, after) = presented_at(KEY_TOUCH_AFTER_SECS + 60);
+    assert!(
+        after > before,
+        "a record a minute past the interval was left at {before}: {after}"
+    );
+}
+
+/// A record ahead of the clock, as a clock since set back leaves one, is made
+/// again at the next use.
+#[test]
+fn a_key_recorded_ahead_of_the_clock_is_recorded_again() {
+    let library = claimed_library();
+    let conn = library.conn();
+    let secret = create_key(&conn, 1, "phone").expect("creates a key");
+    conn.execute(
+        "UPDATE api_key SET last_used = datetime('now', '+30 days')",
+        [],
+    )
+    .expect("puts the record ahead");
+
+    by_api_key(&conn, &secret)
+        .expect("reads")
+        .expect("resolves");
+
+    let ahead: bool = conn
+        .query_row(
+            "SELECT last_used > datetime('now') FROM api_key",
+            [],
+            |row| row.get(0),
+        )
+        .expect("reads");
+    assert!(!ahead, "the record was left ahead of the clock");
+}
+
 /// §8: `every_library` decides, and the rows name what "only these" sees.
 /// A new account sees every library; set to "only these" with no row it sees
 /// nothing; a grant written by hand reads back as the directories of the library
@@ -533,6 +604,48 @@ fn the_key_cannot_be_confused_between_pairs() {
     assert_ne!(attempt_key("10.0.0.1", "a"), attempt_key("10.0.0.1", "a "));
 }
 
+/// A long name's key holds a digest of it: as short however long the name,
+/// still one key per name, and never the key of a name written whole.
+#[test]
+fn a_long_name_is_keyed_by_its_digest_and_a_short_one_as_given() {
+    let address = "203.0.113.9";
+    let longest_whole = "a".repeat(ATTEMPT_NAME_BYTES);
+    assert_eq!(
+        attempt_key(address, &longest_whole),
+        format!("{address}\n{longest_whole}"),
+        "a name of {ATTEMPT_NAME_BYTES} bytes is written whole"
+    );
+
+    let long = "a".repeat(2 * 1024 * 1024);
+    let key = attempt_key(address, &long);
+    assert_eq!(
+        key.len(),
+        address.len() + 1 + "sha256:".len() + 64,
+        "the key of a 2 MB name"
+    );
+    assert_eq!(
+        key,
+        attempt_key(address, &long),
+        "one name must keep one key, or its failures would never add up"
+    );
+    assert_ne!(
+        key,
+        attempt_key(address, &format!("{long}b")),
+        "two long names that begin alike share a key"
+    );
+    assert_ne!(
+        attempt_key(address, &format!("{longest_whole}a")),
+        attempt_key(address, &format!("{longest_whole}b")),
+        "the first names past the limit share a key"
+    );
+    let named_for_the_digest = key.split_once('\n').expect("a pair's key").1;
+    assert_ne!(
+        attempt_key(address, named_for_the_digest),
+        key,
+        "an account named for a long name's digest shares its key"
+    );
+}
+
 /// O279: an account's wrong passwords sound the alarm once a window, at the
 /// thirtieth, and lapse with the window as the limiter's keys do.
 #[test]
@@ -591,6 +704,28 @@ fn the_account_key_cannot_collide_with_a_pair_or_an_address() {
             assert_ne!(attempt_key(&address, name), key);
         }
     }
+}
+
+/// The password change's key names no row a sign-in, an address or the alarm
+/// can, and tells one account and one address from another.
+#[test]
+fn the_password_change_key_is_no_other_counters() {
+    let address = limited("203.0.113.9");
+    let key = password_change_key(&address, 1);
+    let spelled = key.replace(&format!(" {address}"), "");
+    for other in [address.clone(), limited("2001:db8:1:2::1"), String::new()] {
+        for name in ["", "1", "  change-password 1", key.as_str(), &spelled, "\n"] {
+            assert_ne!(attempt_key(&other, name), key, "a sign-in as {name:?}");
+        }
+        assert_ne!(address_key(&other), key);
+    }
+    assert!(!key.contains('\n'), "{key:?} holds a pair's newline");
+    assert!(key.contains(' '), "{key:?} holds no space, as an address");
+    for id in [1, 11, 2] {
+        assert_ne!(account_key(id), key);
+    }
+    assert_ne!(password_change_key(&address, 11), key);
+    assert_ne!(password_change_key(&limited("203.0.113.90"), 1), key);
 }
 
 /// **§5's constraint, and the one this whole command exists to satisfy.**
@@ -696,6 +831,28 @@ fn there_is_nothing_to_promote_twice() {
         refused.to_string().contains("user add"),
         "the refusal must name the command that does what was wanted: {refused}"
     );
+}
+
+/// An account claimed since it was found unclaimed is refused to the later
+/// claim, and keeps the name and the password of the first.
+#[test]
+fn an_account_claimed_meanwhile_is_not_claimed_again() {
+    let library = library();
+    let conn = library.conn();
+    let found = unclaimed(&conn).expect("the seeded account");
+    let (id, phc) = claim(&conn, "davey", "a password").expect("claims");
+    assert_eq!(id, found);
+
+    let refused = take_unclaimed(&conn, found, "someone-else", "another hash", "admin");
+
+    assert!(
+        matches!(&refused, Err(WriteError::Refused(why)) if why.contains("already has a password")),
+        "{refused:?}"
+    );
+    let (kept, stored) = by_name(&conn, "davey")
+        .expect("reads")
+        .expect("still there");
+    assert_eq!((kept.id, stored), (id, phc));
 }
 
 /// [`unclaimed`] answers the seeded account on a fresh library and nothing
@@ -1055,6 +1212,187 @@ fn changing_a_password_ends_the_other_sessions_only() {
     ));
 }
 
+/// §4: a password change that cannot end the sessions it was made to end is
+/// no change. With the store refusing the delete, the old password still
+/// stands and so does every session, whether the change keeps one session or
+/// none: set apart from the delete, the new password would be committed beside
+/// the sessions and the caller told that the change had failed.
+#[test]
+fn a_password_change_that_cannot_end_the_sessions_changes_nothing() {
+    let library = library();
+    let conn = library.conn();
+    promote(&conn, "davey", "first", "admin").expect("promotes");
+    let mine = credential::mint_token();
+    let theirs = credential::mint_token();
+    open_session(&conn, 1, &mine, None, None).expect("opens");
+    open_session(&conn, 1, &theirs, None, None).expect("opens");
+    let (_, before) = by_name(&conn, "davey").expect("reads").expect("exists");
+    conn.execute_batch(
+        "CREATE TRIGGER a_session_fault BEFORE DELETE ON session
+         BEGIN SELECT RAISE(ABORT, 'a planted store fault'); END;",
+    )
+    .expect("plants the fault");
+
+    for keep in [Some(mine.as_str()), None] {
+        let refused = set_password(&conn, 1, "second", keep).expect_err("the delete is refused");
+        assert!(refused.contains("a planted store fault"), "{refused}");
+
+        let (_, after) = by_name(&conn, "davey").expect("reads").expect("exists");
+        assert_eq!(
+            after, before,
+            "keeping {keep:?}: the password changed though its sessions could not be ended"
+        );
+        assert_eq!(
+            sessions_of(&conn, 1, None).expect("lists").len(),
+            2,
+            "keeping {keep:?}: the sessions left"
+        );
+        assert!(conn.is_autocommit(), "keeping {keep:?}: a scope left open");
+    }
+}
+
+/// A session is opened over the hash that was verified and no other: not one
+/// since replaced, though by the same password, nor a removed account's.
+#[test]
+fn a_session_opens_only_over_the_hash_that_was_verified() {
+    let library = library();
+    let conn = library.conn();
+    let alex = add(&conn, "alex", "theirs", "user").expect("adds");
+    let hash = || by_name(&conn, "alex").expect("reads").expect("exists").1;
+    let verified = hash();
+    let opened = |id: i64, verified: &str| {
+        open_verified_session(&conn, id, verified, &credential::mint_token(), None, None)
+            .expect("the store is well")
+    };
+
+    assert!(opened(alex, &verified), "nothing has changed");
+    set_password(&conn, alex, "theirs", None).expect("resets to the same password");
+    assert!(!opened(alex, &verified), "over a hash since replaced");
+    assert!(!opened(1, &hash()), "over another account's hash");
+    assert!(sessions_of(&conn, alex, None).expect("lists").is_empty());
+
+    let last = hash();
+    remove(&conn, alex).expect("removes");
+    assert!(!opened(alex, &last), "for an account that is gone");
+}
+
+/// [`create_key_while`] with a session mints only while that session is this
+/// account's and open.
+#[test]
+fn a_key_is_created_only_while_the_session_that_asked_is_open() {
+    let library = library();
+    let conn = library.conn();
+    let alex = add(&conn, "alex", "theirs", "user").expect("adds");
+    let created = |id: i64, token: &str| {
+        create_key_while(&conn, id, "phone", &Shown::Session(token.to_string()))
+            .expect("the store is well")
+    };
+    let sign_in = || {
+        let token = credential::mint_token();
+        open_session(&conn, alex, &token, None, None).expect("opens");
+        token
+    };
+
+    let token = sign_in();
+    let secret = created(alex, &token).expect("the session is open");
+    assert_eq!(
+        by_api_key(&conn, &secret).expect("reads").map(|a| a.id),
+        Some(alex),
+        "whose key it is"
+    );
+    assert!(created(1, &token).is_none(), "by another account's session");
+    assert!(
+        created(alex, &credential::mint_token()).is_none(),
+        "by a session nobody opened"
+    );
+
+    set_password(&conn, alex, "reset", None).expect("resets");
+    assert!(
+        created(alex, &token).is_none(),
+        "by a session a reset ended"
+    );
+
+    let lapsed = sign_in();
+    conn.execute(
+        "UPDATE session SET expires = datetime('now', '-1 minutes')",
+        [],
+    )
+    .expect("ages it");
+    assert!(created(alex, &lapsed).is_none(), "by an expired session");
+    assert_eq!(keys_of(&conn, alex).expect("lists").len(), 1);
+    assert!(keys_of(&conn, 1).expect("lists").is_empty());
+}
+
+/// What let a request in prints as its kind alone.
+#[test]
+fn what_a_request_showed_prints_neither_the_token_nor_the_hash() {
+    let shown = [
+        Shown::Session("a token".to_string()),
+        Shown::Password("a hash".to_string()),
+    ];
+    assert_eq!(format!("{shown:?}"), "[Session(..), Password(..)]");
+}
+
+/// [`create_key_while`] with a password mints only while the account holds the
+/// hash it verified against.
+#[test]
+fn a_key_is_created_only_over_the_hash_that_was_verified() {
+    let library = library();
+    let conn = library.conn();
+    let alex = add(&conn, "alex", "theirs", "user").expect("adds");
+    let verified = by_name(&conn, "alex").expect("reads").expect("exists").1;
+    let created = |id: i64| {
+        create_key_while(&conn, id, "phone", &Shown::Password(verified.clone()))
+            .expect("the store is well")
+            .is_some()
+    };
+
+    assert!(created(alex), "nothing has changed");
+    assert!(!created(1), "over another account's hash");
+    set_password(&conn, alex, "theirs", None).expect("resets to the same password");
+    assert!(!created(alex), "over a hash since replaced");
+    remove(&conn, alex).expect("removes");
+    assert!(!created(alex), "for an account that is gone");
+    assert!(keys_of(&conn, 1).expect("lists").is_empty());
+}
+
+/// [`change_password`] writes only over the hash that was verified: over any
+/// other, the password and the sessions are left as they were.
+#[test]
+fn a_password_is_changed_only_over_the_hash_that_was_verified() {
+    let library = library();
+    let conn = library.conn();
+    let alex = add(&conn, "alex", "theirs", "user").expect("adds");
+    let hash = || by_name(&conn, "alex").expect("reads").expect("exists").1;
+    let verified = hash();
+    let next = credential::hash_password("next").expect("hashes");
+    let (mine, other) = (credential::mint_token(), credential::mint_token());
+    let sign_in = || {
+        for token in [&mine, &other] {
+            open_session(&conn, alex, token, None, None).expect("opens");
+        }
+    };
+
+    set_password(&conn, alex, "reset", None).expect("resets");
+    let reset = hash();
+    sign_in();
+    assert_eq!(
+        change_password(&conn, alex, &verified, &next, Some(&mine)),
+        Ok(false)
+    );
+    assert_eq!(hash(), reset, "a reset was overwritten");
+    assert_eq!(sessions_of(&conn, alex, None).expect("lists").len(), 2);
+    assert!(conn.is_autocommit(), "a refused change left a scope open");
+
+    assert_eq!(
+        change_password(&conn, alex, &reset, &next, Some(&mine)),
+        Ok(true)
+    );
+    assert_eq!(hash(), next);
+    assert!(session_owner(&conn, &mine).expect("reads").is_some());
+    assert!(session_owner(&conn, &other).expect("reads").is_none());
+}
+
 /// An admin resetting somebody else's password ends every session that account
 /// has, because there is no "current" one to keep.
 #[test]
@@ -1252,6 +1590,34 @@ fn the_sweep_takes_the_expired_sessions_and_counts_them() {
         sweep_expired_sessions(&conn).expect("sweeps"),
         0,
         "a second sweep found something to delete"
+    );
+}
+
+/// Only a session that has expired is one for the lazy sweep: not a live one,
+/// and not a token that names no session, which is what an invented cookie is.
+#[test]
+fn only_an_expired_session_has_expired() {
+    let library = claimed_library();
+    let conn = library.conn();
+    let live = credential::mint_token();
+    open_session(&conn, 1, &live, None, None).expect("opens");
+    let expired = credential::mint_token();
+    conn.execute(
+        "INSERT INTO session (token_sha256, user_id, expires)
+         VALUES (?1, 1, datetime('now', '-1 day'))",
+        rusqlite::params![credential::token_sha256(&expired)],
+    )
+    .expect("a lapsed session");
+
+    let has_expired = |token: &str| session_has_expired(&conn, token).expect("reads");
+    assert_eq!(
+        (
+            has_expired(&expired),
+            has_expired(&live),
+            has_expired(&credential::mint_token())
+        ),
+        (true, false, false),
+        "(an expired session, a live one, a token naming none)"
     );
 }
 
@@ -2579,6 +2945,19 @@ fn session_owner_checked_sets_needs_slide_only_past_throttle_window() {
         .expect("checks after slide")
         .expect("found");
     assert!(!slid.needs_slide, "slid session is fresh again");
+
+    conn.execute(
+        "UPDATE session SET last_seen = datetime('now', '+30 days')",
+        [],
+    )
+    .expect("puts last_seen ahead, as a clock since set back leaves it");
+    let ahead = session_owner_checked(&conn, &token)
+        .expect("checks ahead")
+        .expect("found");
+    assert!(
+        ahead.needs_slide,
+        "a session last seen ahead of the clock needs slide"
+    );
 
     close_session(&conn, &token).expect("logs out");
     assert!(
