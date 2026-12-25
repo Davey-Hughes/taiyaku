@@ -2180,6 +2180,7 @@ struct FirstReadTests {
         #expect(environment.sourcesBeingRead(in: .all) == beingRead)
         let expected: [(scope: LibraryScope, beingRead: [Source])] = [
             (.taiyakuLibrary(sourceID: sources[0].id, libraryID: "1"), [sources[0]]),
+            (.taiyakuGroup(sourceID: sources[0].id, groupID: "1"), [sources[0]]),
             (.opdsLibrary(sourceID: sources[1].id, libraryID: "1"), [sources[1]]),
             (.source(sourceID: sources[2].id), []),
             (.source(sourceID: sources[3].id), [sources[3]]),

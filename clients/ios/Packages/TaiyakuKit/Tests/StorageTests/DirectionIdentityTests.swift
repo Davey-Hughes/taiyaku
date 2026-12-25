@@ -126,9 +126,9 @@ struct DirectionIdentityStorageTests {
             ]
         )
 
-        #expect(try catalog.directionLibraryIDs(forSeriesID: seriesID, sourceID: sourceA.id) == Set([1, 2]))
-        #expect(try catalog.directionLibraryIDs(forSeriesID: unfiledSeriesID, sourceID: sourceA.id) == Set([2]))
-        #expect(try catalog.directionLibraryIDs(forSeriesID: seriesID, sourceID: sourceB.id).isEmpty)
+        #expect(try catalog.libraryRemoteIDs(holdingSeriesID: seriesID, sourceID: sourceA.id) == Set([1, 2]))
+        #expect(try catalog.libraryRemoteIDs(holdingSeriesID: unfiledSeriesID, sourceID: sourceA.id) == Set([2]))
+        #expect(try catalog.libraryRemoteIDs(holdingSeriesID: seriesID, sourceID: sourceB.id).isEmpty)
 
         // A library-scoped series detail refresh must keep series-wide memberships intact.
         try catalog.upsertSeriesDetail(
@@ -138,7 +138,7 @@ struct DirectionIdentityStorageTests {
             editions: [],
             taiyakuLibraryID: lib1.id
         )
-        #expect(try catalog.directionLibraryIDs(forSeriesID: seriesID, sourceID: sourceA.id) == Set([1, 2]))
+        #expect(try catalog.libraryRemoteIDs(holdingSeriesID: seriesID, sourceID: sourceA.id) == Set([1, 2]))
     }
 
     @Test func directionDownloadV7MigrationAndPersistence() throws {

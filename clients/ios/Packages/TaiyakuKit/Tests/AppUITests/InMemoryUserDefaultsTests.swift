@@ -79,6 +79,16 @@ struct InMemoryUserDefaultsTests {
         #expect(defaults.object(forKey: "kept") == nil)
     }
 
+    @Test("a stored key is listed until its suite is removed")
+    func valuesAreListed() {
+        let defaults: UserDefaults = InMemoryUserDefaults(suiteName: "mine")
+        defaults.set([1, 2], forKey: "key")
+        #expect(defaults.dictionaryRepresentation()["key"] as? [Int] == [1, 2])
+
+        defaults.removePersistentDomain(forName: "mine")
+        #expect(defaults.dictionaryRepresentation()["key"] == nil)
+    }
+
     @Test("two suites share nothing, whatever their names")
     func suitesAreSeparate() {
         let first = InMemoryUserDefaults(suiteName: "same")

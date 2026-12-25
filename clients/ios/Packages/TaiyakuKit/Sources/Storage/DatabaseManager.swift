@@ -687,6 +687,58 @@ public final class DatabaseManager: Sendable {
             }
         }
 
+        migrator.registerMigration("v20_library_groups") { db in
+            try db.create(table: "taiyaku_library_groups", options: [.ifNotExists]) { t in
+                t.primaryKey("id", .text).notNull()
+                t.column("sourceID", .text).notNull().references("sources", onDelete: .cascade)
+                t.column("remoteID", .integer).notNull()
+                t.column("name", .text).notNull()
+                t.column("position", .integer).notNull()
+            }
+            try db.create(
+                index: "idx_taiyaku_library_groups_source_remote",
+                on: "taiyaku_library_groups",
+                columns: ["sourceID", "remoteID"],
+                unique: true,
+                ifNotExists: true
+            )
+
+            let libraryColumns = Set(try db.columns(in: "taiyaku_libraries").map(\.name))
+            if !libraryColumns.contains("groupID") {
+                try db.alter(table: "taiyaku_libraries") { t in
+                    t.add(column: "groupID", .text).references("taiyaku_library_groups", onDelete: .setNull)
+                }
+            }
+            try db.create(
+                index: "idx_taiyaku_libraries_groupID",
+                on: "taiyaku_libraries",
+                columns: ["groupID"],
+                ifNotExists: true
+            )
+
+            // Apart from `taiyaku_library_series`, whose rows each count as one library holding a series.
+            try db.create(table: "taiyaku_group_series", options: [.ifNotExists]) { t in
+                t.column("groupID", .text).notNull().references("taiyaku_library_groups", onDelete: .cascade)
+                t.column("seriesID", .text).notNull().references("series", onDelete: .cascade)
+                t.column("sourceID", .text).notNull().references("sources", onDelete: .cascade)
+                t.column("coverURL", .text)
+                t.column("volumeCount", .integer).notNull().defaults(to: 0)
+                t.column("editionCount", .integer).notNull().defaults(to: 1)
+                t.column("unreadCount", .integer).notNull().defaults(to: 0)
+                t.column("sortOrder", .integer).notNull().defaults(to: 0)
+                t.column("author", .text)
+                t.column("addedOrder", .integer)
+                t.column("finishedCount", .integer)
+                t.primaryKey(["groupID", "seriesID"])
+            }
+            try db.create(
+                index: "idx_taiyaku_group_series_seriesID",
+                on: "taiyaku_group_series",
+                columns: ["seriesID"],
+                ifNotExists: true
+            )
+        }
+
         return migrator
     }
 }

@@ -304,8 +304,9 @@ saved", the list is back at what was last saved. If the server had stored the
 change and only its answer was lost, the list then shows the change after all
 and the line says "Saved."
 
-The iOS app takes the same order at its next refresh. It does not show the
-groups yet, and has no editor for them.
+The iOS app takes the same order and groups at its next refresh, or when you
+open its **Arrange Libraries** screen, and arranges them too: see
+[Libraries in the iOS app](#libraries-in-the-ios-app).
 
 ### Moving between volumes
 
@@ -324,6 +325,55 @@ pages of a comic spread or a book's closing illustration. You can still move
 on if the ending fails to load. Choose **Cancel** or press Escape to stay
 where you are. If the next volume fails to open, choose **Back to Vol. …**
 to keep reading, **Try again**, or go back to the series or library.
+
+## Libraries in the iOS app
+
+On a wide screen such as an iPad's, the sidebar lists a server's groups and
+libraries under **Libraries**, or under the server's name if you have added
+other sources too, including the **Local Imports** that importing a file
+creates. A group's libraries are indented under it. Tap the name of a server or
+a group to show everything in it, and the chevron after the name to collapse or
+open it. Each device remembers what you collapsed. While the library you have
+open is hidden that way, the name it is under is drawn in the accent color, as
+a server's name is while you have everything on it open. An OPDS source with
+more than one library is a section of the same kind, with a row of its own for
+everything in it.
+
+On a narrow screen such as an iPhone's, each group is one chip above the
+covers. Tap it and choose **All in** the group or one of its libraries.
+Libraries in no group have their own chip. If you have added other sources too,
+a server with more than one library also has a chip with its name, for
+everything on it. The row scrolls to the chip of what you have open.
+
+A group with no library in it is left out of the sidebar and the chips. A
+search started in a group stays in it until you tap **All Libraries**. A series
+opened from a group lists the volumes of that group's libraries.
+
+To arrange them, open **Settings** and tap **Arrange Libraries** in the
+**Library** section. Each server has its own list.
+
+- Drag a row by its handle. A group moves with its libraries. A library dropped
+  above the thin line that ends a group is in the group, and one dropped below
+  it is not. An empty group has a taller space to drop into, and a library
+  dragged down onto that space lands in the group.
+- Or tap a row's **⋯** and choose **Move Up** or **Move Down**. A library's menu
+  also moves it into or out of a group.
+- **New Group** asks for a name, and **Save** adds an empty group with that
+  name at the end. A group's **⋯** has **Rename** and **Delete Group**, which
+  asks nothing and leaves its libraries where the group stood. A group's name
+  follows the same rules as on the web.
+
+Each change is saved as you make it, and the bar at the bottom of the screen
+says what became of it. With more than one server it begins with the server's
+name. A change that was not saved stays in the bar until your next change on
+that server, or until a later one on another server is not saved either.
+Without a connection to the server, or on a server too old to hold an
+arrangement, the list can be read but not changed. Offline, the sidebar and
+chips keep the groups the app last read from the server.
+
+If the group you have open is deleted or left without a library, the app goes
+back to everything: **All Libraries** in the sidebar, or the **All** chip on a
+narrow screen.
 
 ## Reading progress in the iOS app
 

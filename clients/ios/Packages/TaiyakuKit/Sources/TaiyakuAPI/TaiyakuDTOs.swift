@@ -18,10 +18,40 @@ public struct TaiyakuLibraryEntryDTO: Codable, Sendable, Equatable {
 public struct TaiyakuLibraryStatusDTO: Codable, Sendable, Equatable {
     public let libraries: [TaiyakuLibraryEntryDTO]
     public let restricted: Bool
+    /// `nil` from a server that sends none, and from one whose arrangement
+    /// cannot be read: the libraries are worth having without it.
+    public let arrangement: [LibraryArrangementItem]?
 
-    public init(libraries: [TaiyakuLibraryEntryDTO], restricted: Bool) {
+    public init(
+        libraries: [TaiyakuLibraryEntryDTO],
+        restricted: Bool,
+        arrangement: [LibraryArrangementItem]? = nil
+    ) {
         self.libraries = libraries
         self.restricted = restricted
+        self.arrangement = arrangement
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        libraries = try container.decode([TaiyakuLibraryEntryDTO].self, forKey: .libraries)
+        restricted = try container.decode(Bool.self, forKey: .restricted)
+        arrangement = (try? container.decodeIfPresent([LenientArrangementItem].self, forKey: .arrangement))?
+            .compactMap(\.item)
+    }
+
+    /// An item of a kind this app does not know reads as none.
+    private struct LenientArrangementItem: Decodable {
+        let item: LibraryArrangementItem?
+
+        private enum CodingKeys: String, CodingKey {
+            case kind
+        }
+
+        init(from decoder: Decoder) throws {
+            let kind = try decoder.container(keyedBy: CodingKeys.self).decode(String.self, forKey: .kind)
+            item = ["group", "library"].contains(kind) ? try LibraryArrangementItem(from: decoder) : nil
+        }
     }
 }
 

@@ -309,8 +309,7 @@ public struct CatalogStore: Sendable {
                     let id: String = row["id"]
                     let serverReadState = (row["serverReadState"] as String?)
                         .flatMap(ServerReadState.init(rawValue:))
-                    let isCompleted = progressByVolume[id]?.isCompleted ?? (serverReadState == .finished)
-                    return !isCompleted
+                    return !Self.isFinished(progressByVolume[id], serverReadState: serverReadState)
                 }.count
 
                 if remainingRows.count == 1 {
@@ -441,6 +440,10 @@ public struct CatalogStore: Sendable {
     /// Writes a Taiyaku catalog snapshot and its library memberships off the caller's thread in one
     /// atomic transaction. Throws `CancellationError` without committing when `shouldWrite` returns
     /// `false` or `sourceID` is no longer present in `sources`.
+    ///
+    /// `arrangementIsCurrent` is asked inside the transaction, so an arrangement stored after its
+    /// answer lands after this write. When it returns `false`, the stored groups, their series and
+    /// each library's place stay, and a library new to the store goes last.
     public func upsertTaiyakuCatalog(
         sourceID: String,
         series: [Series],
@@ -453,6 +456,9 @@ public struct CatalogStore: Sendable {
         seriesMemberships: [TaiyakuLibrarySeriesMembership],
         volumeMemberships: [TaiyakuLibraryVolumeMembership],
         pruneVolumeMembershipsForSeriesIDs: Set<String>? = nil,
+        groups: [TaiyakuLibraryGroup] = [],
+        groupSeries: [TaiyakuGroupSeriesMembership] = [],
+        arrangementIsCurrent: (@Sendable () -> Bool)? = nil,
         shouldWrite: (@Sendable () -> Bool)? = nil,
         beforeCommit: (@Sendable () -> Bool)? = nil
     ) async throws {
@@ -475,6 +481,9 @@ public struct CatalogStore: Sendable {
                 seriesMemberships: seriesMemberships,
                 volumeMemberships: volumeMemberships,
                 pruneVolumeMembershipsForSeriesIDs: pruneVolumeMembershipsForSeriesIDs,
+                groups: groups,
+                groupSeries: groupSeries,
+                keepsStoredArrangement: arrangementIsCurrent.map { !$0() } ?? false,
                 db: db
             )
             // Re-check before commit so an edit or delete that raced the write rolls back the transaction.
@@ -1191,7 +1200,7 @@ public struct CatalogStore: Sendable {
     /// Surviving `taiyaku_libraries` rows are updated in place via `ON CONFLICT(id) DO UPDATE`
     /// so existing `taiyaku_library_volumes` rows are not cascade-wiped. Stale volume
     /// memberships are pruned only for `pruneVolumeMembershipsForSeriesIDs` (or across the
-    /// whole source when `nil`), plus any orphaned `volumeID`s.
+    /// whole source when `nil`), plus any orphaned `volumeID`s. The source is left with no groups.
     public func upsertTaiyakuLibraries(
         sourceID: String,
         libraries: [TaiyakuLibrary],
@@ -1206,6 +1215,9 @@ public struct CatalogStore: Sendable {
                 seriesMemberships: seriesMemberships,
                 volumeMemberships: volumeMemberships,
                 pruneVolumeMembershipsForSeriesIDs: pruneVolumeMembershipsForSeriesIDs,
+                groups: [],
+                groupSeries: [],
+                keepsStoredArrangement: false,
                 db: db
             )
         }
@@ -1217,9 +1229,15 @@ public struct CatalogStore: Sendable {
         seriesMemberships: [TaiyakuLibrarySeriesMembership],
         volumeMemberships: [TaiyakuLibraryVolumeMembership],
         pruneVolumeMembershipsForSeriesIDs: Set<String>?,
+        groups: [TaiyakuLibraryGroup],
+        groupSeries: [TaiyakuGroupSeriesMembership],
+        keepsStoredArrangement: Bool,
         db: Database
     ) throws {
         let keptLibraryIDs = Set(libraries.map(\.id))
+        if keepsStoredArrangement {
+            try Self.closeUpGroupPositions(sourceID: sourceID, keeping: keptLibraryIDs, db: db)
+        }
         let existingLibraryIDs = try String.fetchAll(
             db,
             sql: "SELECT id FROM taiyaku_libraries WHERE sourceID = ?",
@@ -1229,17 +1247,34 @@ public struct CatalogStore: Sendable {
             try db.execute(sql: "DELETE FROM taiyaku_libraries WHERE id = ?", arguments: [staleID])
         }
 
+        // When the stored places stay, only a library new to the store is given one: after the rest, in no group.
+        let placeAssignments: String
+        let firstSortOrder: Int
+        let placeableGroupIDs: Set<String>
+        if keepsStoredArrangement {
+            placeAssignments = ""
+            firstSortOrder = try Int.fetchOne(
+                db,
+                sql: "SELECT MAX(sortOrder) + 1 FROM taiyaku_libraries WHERE sourceID = ?",
+                arguments: [sourceID]
+            ) ?? 0
+            placeableGroupIDs = []
+        } else {
+            try Self.replaceLibraryGroups(groups, sourceID: sourceID, db: db)
+            placeAssignments = ", sortOrder = excluded.sortOrder, groupID = excluded.groupID"
+            firstSortOrder = 0
+            placeableGroupIDs = Set(groups.map(\.id))
+        }
         for library in libraries {
             try db.execute(
                 sql: """
-                INSERT INTO taiyaku_libraries (id, sourceID, remoteID, name, scanned, sortOrder)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO taiyaku_libraries (id, sourceID, remoteID, name, scanned, sortOrder, groupID)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     sourceID = excluded.sourceID,
                     remoteID = excluded.remoteID,
                     name = excluded.name,
-                    scanned = excluded.scanned,
-                    sortOrder = excluded.sortOrder
+                    scanned = excluded.scanned\(placeAssignments)
                 """,
                 arguments: [
                     library.id,
@@ -1247,8 +1282,17 @@ public struct CatalogStore: Sendable {
                     library.remoteID,
                     library.name,
                     library.scanned,
-                    library.sortOrder,
+                    firstSortOrder + library.sortOrder,
+                    library.groupID.flatMap { placeableGroupIDs.contains($0) ? $0 : nil },
                 ]
+            )
+        }
+        if !keepsStoredArrangement {
+            try db.execute(sql: "DELETE FROM taiyaku_group_series WHERE sourceID = ?", arguments: [sourceID])
+            try Self.insertGroupSeries(
+                groupSeries.filter { placeableGroupIDs.contains($0.groupID) },
+                sourceID: sourceID,
+                db: db
             )
         }
 
@@ -1340,6 +1384,183 @@ public struct CatalogStore: Sendable {
         }
     }
 
+    /// Stores an account's arrangement over the libraries of `sourceID`, and returns the ids of the
+    /// stored groups whose set of libraries it changed, new groups included: their stored series no
+    /// longer match.
+    ///
+    /// A library the store lacks is skipped, and a stored library that `items` does not place goes
+    /// last, in no group.
+    public func storeLibraryArrangement(_ items: [LibraryArrangementItem], sourceID: String) throws -> Set<String> {
+        return try database.dbQueue.write { db in
+            let libraries = try Self.fetchTaiyakuLibraries(sourceID: sourceID, db: db)
+            let rows = LibraryArrangementRows(
+                items: items,
+                sourceID: sourceID,
+                knownLibraries: Set(libraries.map(\.remoteID))
+            )
+            let before = try Self.fetchLibraryIDsByGroup(sourceID: sourceID, db: db)
+            try Self.replaceLibraryGroups(rows.groups, sourceID: sourceID, db: db)
+            var nextSortOrder = (rows.places.values.map(\.sortOrder).max() ?? -1) + 1
+            for library in libraries {
+                let place: LibraryArrangementRows.Place
+                if let listed = rows.places[library.remoteID] {
+                    place = listed
+                } else {
+                    place = LibraryArrangementRows.Place(groupID: nil, sortOrder: nextSortOrder)
+                    nextSortOrder += 1
+                }
+                try db.execute(
+                    sql: "UPDATE taiyaku_libraries SET groupID = ?, sortOrder = ? WHERE id = ?",
+                    arguments: [place.groupID, place.sortOrder, library.id]
+                )
+            }
+            let after = try Self.fetchLibraryIDsByGroup(sourceID: sourceID, db: db)
+            return Set(after.keys.filter { after[$0] != before[$0] })
+        }
+    }
+
+    /// Replaces the stored series of `groupIDs` with `memberships`, leaving other groups alone and
+    /// skipping a group the store lacks. Throws `CancellationError` without committing when
+    /// `shouldWrite` returns `false` or `sourceID` is no longer present in `sources`.
+    ///
+    /// Of `series`, only those the store lacks are written: a group's grid carries the group's
+    /// counts, and a stored series has those of the whole source.
+    public func replaceGroupSeries(
+        sourceID: String,
+        groupIDs: Set<String>,
+        series: [Series],
+        memberships: [TaiyakuGroupSeriesMembership],
+        shouldWrite: @escaping @Sendable () -> Bool
+    ) async throws {
+        try await database.dbQueue.write { db in
+            try Self.verifySourceWritable(sourceID: sourceID, shouldWrite: shouldWrite, db: db)
+            let storedGroupIDs = groupIDs.intersection(
+                try Self.fetchTaiyakuLibraryGroups(sourceID: sourceID, db: db).map(\.id)
+            )
+            let storedSeriesIDs = Set(try String.fetchAll(
+                db,
+                sql: "SELECT id FROM series WHERE sourceID = ?",
+                arguments: [sourceID]
+            ))
+            for item in series where !storedSeriesIDs.contains(item.id) {
+                try upsertSeriesRow(item, sourceID: sourceID, db: db)
+            }
+            for groupID in storedGroupIDs {
+                try db.execute(sql: "DELETE FROM taiyaku_group_series WHERE groupID = ?", arguments: [groupID])
+            }
+            try Self.insertGroupSeries(
+                memberships.filter { storedGroupIDs.contains($0.groupID) },
+                sourceID: sourceID,
+                db: db
+            )
+            if !shouldWrite() {
+                throw CancellationError()
+            }
+        }
+    }
+
+    /// Deletes the groups of `sourceID` and their series. Their libraries stay, in no group.
+    public func clearLibraryGroups(sourceID: String) throws {
+        try database.dbQueue.write { db in
+            try Self.replaceLibraryGroups([], sourceID: sourceID, db: db)
+        }
+    }
+
+    /// Makes `groups` the only groups of `sourceID`. A group that stays keeps its series and libraries.
+    private static func replaceLibraryGroups(
+        _ groups: [TaiyakuLibraryGroup],
+        sourceID: String,
+        db: Database
+    ) throws {
+        let keptIDs = Set(groups.map(\.id))
+        for stored in try fetchTaiyakuLibraryGroups(sourceID: sourceID, db: db) where !keptIDs.contains(stored.id) {
+            try db.execute(sql: "DELETE FROM taiyaku_library_groups WHERE id = ?", arguments: [stored.id])
+        }
+        for group in groups {
+            try db.execute(
+                sql: """
+                INSERT INTO taiyaku_library_groups (id, sourceID, remoteID, name, position)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    name = excluded.name,
+                    position = excluded.position
+                """,
+                arguments: [group.id, sourceID, group.remoteID, group.name, group.position]
+            )
+        }
+    }
+
+    /// Moves each stored group up past the top-level libraries outside `keptLibraryIDs`. Call it
+    /// while those are still stored: once they are gone, the layout fills their positions with the
+    /// libraries from below.
+    private static func closeUpGroupPositions(
+        sourceID: String,
+        keeping keptLibraryIDs: Set<String>,
+        db: Database
+    ) throws {
+        let remaining = TaiyakuLibraryLayout.entries(
+            libraries: try fetchTaiyakuLibraries(sourceID: sourceID, db: db),
+            groups: try fetchTaiyakuLibraryGroups(sourceID: sourceID, db: db),
+            keepingEmptyGroups: true
+        ).filter { entry in
+            if case .library(let library) = entry { return keptLibraryIDs.contains(library.id) }
+            return true
+        }
+        for (position, entry) in remaining.enumerated() {
+            if case .group(let group, _) = entry {
+                try db.execute(
+                    sql: "UPDATE taiyaku_library_groups SET position = ? WHERE id = ?",
+                    arguments: [position, group.id]
+                )
+            }
+        }
+    }
+
+    private static func insertGroupSeries(
+        _ memberships: [TaiyakuGroupSeriesMembership],
+        sourceID: String,
+        db: Database
+    ) throws {
+        for membership in memberships {
+            try db.execute(
+                sql: """
+                INSERT OR REPLACE INTO taiyaku_group_series (
+                    groupID, seriesID, sourceID, coverURL, volumeCount, editionCount, unreadCount, sortOrder, author,
+                    addedOrder, finishedCount
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                arguments: [
+                    membership.groupID,
+                    membership.seriesID,
+                    sourceID,
+                    membership.coverURL?.absoluteString,
+                    membership.volumeCount,
+                    membership.editionCount,
+                    membership.unreadCount,
+                    membership.sortOrder,
+                    membership.author,
+                    membership.addedOrder,
+                    membership.finishedCount,
+                ]
+            )
+        }
+    }
+
+    /// The libraries of each stored group, an empty group's included.
+    private static func fetchLibraryIDsByGroup(sourceID: String, db: Database) throws -> [String: Set<String>] {
+        var result: [String: Set<String>] = [:]
+        for group in try fetchTaiyakuLibraryGroups(sourceID: sourceID, db: db) {
+            result[group.id] = []
+        }
+        for library in try fetchTaiyakuLibraries(sourceID: sourceID, db: db) {
+            if let groupID = library.groupID {
+                result[groupID, default: []].insert(library.id)
+            }
+        }
+        return result
+    }
+
     /// Upserts on-demand series detail (series metadata, volumes, and editions).
     ///
     /// When `taiyakuLibraryID` is `nil`, replaces stale volumes and editions for `series.id`
@@ -1387,6 +1608,65 @@ public struct CatalogStore: Sendable {
                 db: db
             )
             if let shouldWrite, !shouldWrite() {
+                throw CancellationError()
+            }
+        }
+    }
+
+    /// Stores a series' detail from each of several libraries in one transaction, forgets what is stored
+    /// for the series of each library in `absent`, which answered that it does not hold it, then counts
+    /// the tiles of the groups of the libraries in `details` again. Throws `CancellationError` without
+    /// committing when `shouldWrite` returns `false` or `sourceID` is no longer present in `sources`.
+    public func upsertSeriesDetails(
+        sourceID: String,
+        details: [(libraryID: String, series: Series, volumes: [Volume], editions: [Edition])],
+        absent: [(libraryID: String, seriesID: String)] = [],
+        shouldWrite: @escaping @Sendable () -> Bool
+    ) async throws {
+        try await database.dbQueue.write { db in
+            try Self.verifySourceWritable(sourceID: sourceID, shouldWrite: shouldWrite, db: db)
+            for detail in details {
+                try upsertSeriesDetail(
+                    sourceID: sourceID,
+                    series: detail.series,
+                    volumes: detail.volumes,
+                    editions: detail.editions,
+                    taiyakuLibraryID: detail.libraryID,
+                    db: db
+                )
+            }
+            // A library's stored rows would go on counting its volumes in the group, at this load and at
+            // every later mark.
+            for (libraryID, seriesID) in absent {
+                try db.execute(
+                    sql: "DELETE FROM taiyaku_library_series WHERE libraryID = ? AND seriesID = ?",
+                    arguments: [libraryID, seriesID]
+                )
+                try db.execute(
+                    sql: """
+                    DELETE FROM taiyaku_library_volumes
+                    WHERE libraryID = ? AND volumeID IN (SELECT id FROM volumes WHERE seriesID = ?)
+                    """,
+                    arguments: [libraryID, seriesID]
+                )
+            }
+            // Another group's stored volumes may be older than the server's counts for its tile.
+            let groupIDs = try String.fetchSet(
+                db,
+                sql: """
+                SELECT groupID FROM taiyaku_libraries
+                WHERE id IN (SELECT value FROM json_each(?)) AND groupID IS NOT NULL
+                """,
+                arguments: [try Self.encodeJSONIDList(details.map(\.libraryID))]
+            )
+            for seriesID in Set(details.map(\.series.id)) {
+                for groupID in groupIDs {
+                    try Self.recalculateGroupCounts(
+                        seriesID: seriesID, groupID: groupID, claimsAreFresh: true, db: db
+                    )
+                }
+            }
+            if !shouldWrite() {
                 throw CancellationError()
             }
         }
@@ -1532,27 +1812,58 @@ public struct CatalogStore: Sendable {
     /// Fetches synced Taiyaku server libraries, optionally filtered by `sourceID`.
     public func fetchTaiyakuLibraries(sourceID: String? = nil) throws -> [TaiyakuLibrary] {
         try database.dbQueue.read { db in
-            var sql = """
-            SELECT id, sourceID, remoteID, name, scanned, sortOrder
-            FROM taiyaku_libraries
-            """
-            var arguments: StatementArguments = []
-            if let sourceID {
-                sql += " WHERE sourceID = ?"
-                arguments += [sourceID]
-            }
-            sql += " ORDER BY sortOrder ASC, name COLLATE NOCASE ASC, remoteID ASC, id ASC"
-            let rows = try Row.fetchAll(db, sql: sql, arguments: arguments)
-            return rows.map { row in
-                TaiyakuLibrary(
-                    id: row["id"],
-                    sourceID: row["sourceID"],
-                    remoteID: row["remoteID"],
-                    name: row["name"],
-                    scanned: row["scanned"],
-                    sortOrder: row["sortOrder"]
-                )
-            }
+            try Self.fetchTaiyakuLibraries(sourceID: sourceID, db: db)
+        }
+    }
+
+    private static func fetchTaiyakuLibraries(sourceID: String?, db: Database) throws -> [TaiyakuLibrary] {
+        var sql = """
+        SELECT id, sourceID, remoteID, name, scanned, sortOrder, groupID
+        FROM taiyaku_libraries
+        """
+        var arguments: StatementArguments = []
+        if let sourceID {
+            sql += " WHERE sourceID = ?"
+            arguments += [sourceID]
+        }
+        sql += " ORDER BY sortOrder ASC, name COLLATE NOCASE ASC, remoteID ASC, id ASC"
+        let rows = try Row.fetchAll(db, sql: sql, arguments: arguments)
+        return rows.map { row in
+            TaiyakuLibrary(
+                id: row["id"],
+                sourceID: row["sourceID"],
+                remoteID: row["remoteID"],
+                name: row["name"],
+                scanned: row["scanned"],
+                sortOrder: row["sortOrder"],
+                groupID: row["groupID"]
+            )
+        }
+    }
+
+    /// Fetches the stored groups of Taiyaku libraries, optionally filtered by `sourceID`.
+    public func fetchTaiyakuLibraryGroups(sourceID: String? = nil) throws -> [TaiyakuLibraryGroup] {
+        try database.dbQueue.read { db in
+            try Self.fetchTaiyakuLibraryGroups(sourceID: sourceID, db: db)
+        }
+    }
+
+    private static func fetchTaiyakuLibraryGroups(sourceID: String?, db: Database) throws -> [TaiyakuLibraryGroup] {
+        var sql = "SELECT id, sourceID, remoteID, name, position FROM taiyaku_library_groups"
+        var arguments: StatementArguments = []
+        if let sourceID {
+            sql += " WHERE sourceID = ?"
+            arguments += [sourceID]
+        }
+        sql += " ORDER BY position ASC, remoteID ASC, id ASC"
+        return try Row.fetchAll(db, sql: sql, arguments: arguments).map { row in
+            TaiyakuLibraryGroup(
+                id: row["id"],
+                sourceID: row["sourceID"],
+                remoteID: row["remoteID"],
+                name: row["name"],
+                position: row["position"]
+            )
         }
     }
 
@@ -1602,7 +1913,7 @@ public struct CatalogStore: Sendable {
     /// Returns all Taiyaku remote library IDs containing `seriesID` under `sourceID`.
     /// Reads series-wide projections from `taiyaku_library_series` (including synthetic unfiled
     /// series) so disjoint volume distributions or scoped detail refreshes do not narrow the set.
-    public func directionLibraryIDs(forSeriesID seriesID: String, sourceID: String) throws -> Set<Int> {
+    public func libraryRemoteIDs(holdingSeriesID seriesID: String, sourceID: String) throws -> Set<Int> {
         try database.dbQueue.read { db in
             let remoteIDs = try Int.fetchAll(
                 db,
@@ -1647,6 +1958,15 @@ public struct CatalogStore: Sendable {
     public func recalculateUnreadCount(seriesID: String) throws {
         try database.dbQueue.write { db in
             try Self.recalculateSeriesCounts(seriesID: seriesID, db: db)
+        }
+    }
+
+    /// Recomputes a single series' unread and finished counts in one library group, or in each group
+    /// listing it, against the volume count its tile there holds, and leaves that count and the counts
+    /// of the series itself and of its libraries alone.
+    public func recalculateGroupUnreadCounts(seriesID: String, groupID: String? = nil) throws {
+        try database.dbQueue.write { db in
+            try Self.recalculateGroupCounts(seriesID: seriesID, groupID: groupID, db: db)
         }
     }
 
@@ -1931,11 +2251,12 @@ public struct CatalogStore: Sendable {
         }
     }
 
-    /// Fetches series optionally filtered by `sourceID`, `taiyakuLibraryID`, `opdsLibraryID`,
-    /// EPUB visibility, and `statusFilter`, ordered deterministically by `sortOrder`.
+    /// Fetches series optionally filtered by `sourceID`, `taiyakuLibraryID`, `taiyakuGroupID`,
+    /// `opdsLibraryID`, EPUB visibility, and `statusFilter`, ordered deterministically by `sortOrder`.
     public func fetchSeries(
         sourceID: String? = nil,
         taiyakuLibraryID: String? = nil,
+        taiyakuGroupID: String? = nil,
         opdsLibraryID: String? = nil,
         includeEPUBOnly: Bool = true,
         fallbackToGlobalAuthor: Bool = true,
@@ -1946,15 +2267,16 @@ public struct CatalogStore: Sendable {
             var clauses: [String] = []
             var arguments: StatementArguments = []
 
-            let isTaiyakuLibraryScope = taiyakuLibraryID != nil
-            let isScopedToSource = sourceID != nil || taiyakuLibraryID != nil || opdsLibraryID != nil
+            let scope = VolumeScope(libraryID: taiyakuLibraryID, groupID: taiyakuGroupID)
+            let isTaiyakuLibraryScope = scope != nil
+            let isScopedToSource = sourceID != nil || scope != nil || opdsLibraryID != nil
             let scopedSourceKind: SourceKind? = try sourceID.flatMap { id in
                 try String.fetchOne(db, sql: "SELECT kind FROM sources WHERE id = ?", arguments: [id])
                     .flatMap(SourceKind.init(rawValue:))
             }
 
-            if let taiyakuLibraryID {
-                arguments += [taiyakuLibraryID]
+            if let scope {
+                arguments += [scope.id]
                 let opdsJoin = opdsLibraryID.map { _ in
                     "\nINNER JOIN opds_library_series ols ON ols.seriesID = s.id AND ols.libraryID = ?"
                 } ?? ""
@@ -1968,8 +2290,8 @@ public struct CatalogStore: Sendable {
                 }
 
                 if !includeEPUBOnly {
-                    let scopeA = Self.taiyakuLibraryVolumeScopePredicate(volumeAlias: "v", libraryID: taiyakuLibraryID)
-                    let scopeB = Self.taiyakuLibraryVolumeScopePredicate(volumeAlias: "v", libraryID: taiyakuLibraryID)
+                    let scopeA = Self.taiyakuVolumeScopePredicate(volumeAlias: "v", scope: scope)
+                    let scopeB = Self.taiyakuVolumeScopePredicate(volumeAlias: "v", scope: scope)
                     clauses.append("""
                     (
                         NOT EXISTS (
@@ -1990,7 +2312,7 @@ public struct CatalogStore: Sendable {
                     volumeCountCol: "ls.volumeCount",
                     unreadCountCol: "ls.unreadCount",
                     finishedCountCol: "ls.finishedCount",
-                    taiyakuLibraryID: taiyakuLibraryID
+                    scope: scope
                 )
                 if let statusClause {
                     clauses.append(statusClause.sql)
@@ -1999,6 +2321,22 @@ public struct CatalogStore: Sendable {
 
                 let whereClause = clauses.isEmpty ? "" : "WHERE " + clauses.joined(separator: " AND ")
                 let seriesAuthor = fallbackToGlobalAuthor ? "COALESCE(ls.author, s.author)" : "ls.author"
+                let membershipJoin: String
+                let bookAuthor: String
+                switch scope {
+                case .library:
+                    membershipJoin = """
+                    INNER JOIN taiyaku_library_series ls
+                        ON ls.seriesID = s.id AND ls.libraryID = ?
+                    LEFT JOIN taiyaku_library_volumes lv
+                        ON lv.volumeID = s.standaloneVolumeID AND lv.libraryID = ls.libraryID
+                    """
+                    bookAuthor = "CASE WHEN lv.hasAuthorProjection THEN lv.author ELSE \(seriesAuthor) END"
+                case .group:
+                    membershipJoin = "INNER JOIN taiyaku_group_series ls ON ls.seriesID = s.id AND ls.groupID = ?"
+                    // A group's row for a book without an author says that the book is uncredited there.
+                    bookAuthor = "ls.author"
+                }
                 let rows = try Row.fetchAll(
                     db,
                     sql: """
@@ -2013,18 +2351,14 @@ public struct CatalogStore: Sendable {
                         s.itemKind,
                         ls.editionCount AS editionCount,
                         s.standaloneVolumeID,
-                        CASE WHEN s.itemKind = 'book' AND lv.hasAuthorProjection
-                             THEN lv.author ELSE \(seriesAuthor) END AS author,
+                        CASE WHEN s.itemKind = 'book' THEN \(bookAuthor) ELSE \(seriesAuthor) END AS author,
                         ls.addedOrder AS addedOrder,
                         ls.finishedCount AS finishedCount,
                         ls.sortOrder AS librarySortOrder,
                         src.kind AS sourceKind
                     FROM series s
                     INNER JOIN sources src ON src.id = s.sourceID
-                    INNER JOIN taiyaku_library_series ls
-                        ON ls.seriesID = s.id AND ls.libraryID = ?
-                    LEFT JOIN taiyaku_library_volumes lv
-                        ON lv.volumeID = s.standaloneVolumeID AND lv.libraryID = ls.libraryID\(opdsJoin)
+                    \(membershipJoin)\(opdsJoin)
                     \(whereClause)
                     """,
                     arguments: arguments
@@ -2077,7 +2411,7 @@ public struct CatalogStore: Sendable {
                 volumeCountCol: "s.volumeCount",
                 unreadCountCol: "s.unreadCount",
                 finishedCountCol: "s.finishedCount",
-                taiyakuLibraryID: nil
+                scope: nil
             )
             if let statusClause {
                 clauses.append(statusClause.sql)
@@ -2141,22 +2475,24 @@ public struct CatalogStore: Sendable {
     public func fetchVolumeSearchMetadata(
         sourceID: String?,
         taiyakuLibraryID: String?,
+        taiyakuGroupID: String? = nil,
         opdsLibraryID: String? = nil
     ) throws -> [VolumeSearchMetadata] {
         try database.dbQueue.read { db in
-            let authorSQL = taiyakuLibraryID == nil ? "v.author" : Self.scopedVolumeAuthorSQL
+            let scope = VolumeScope(libraryID: taiyakuLibraryID, groupID: taiyakuGroupID)
+            let authorSQL = scope == nil ? "v.author" : Self.scopedVolumeAuthorSQL
             var sql = "SELECT v.seriesID, v.title, \(authorSQL) AS author FROM volumes v"
             var arguments: StatementArguments = []
-            if let taiyakuLibraryID {
+            if let scope {
                 // A cached volume with no membership may have been loaded in a wider scope.
-                sql += "\n" + Self.scopedVolumeJoinSQL
-                arguments += [taiyakuLibraryID]
+                sql += "\n" + scope.volumeJoinSQL
+                arguments += [scope.id]
             }
             if let opdsLibraryID {
                 sql += "\nINNER JOIN opds_library_series ols ON ols.seriesID = v.seriesID AND ols.libraryID = ?"
                 arguments += [opdsLibraryID]
             }
-            if taiyakuLibraryID != nil {
+            if scope != nil {
                 sql += " WHERE lv.volumeID IS NOT NULL"
             } else {
                 sql += " WHERE 1"
@@ -2171,39 +2507,41 @@ public struct CatalogStore: Sendable {
         }
     }
 
-    /// Fetches volumes for a series, optionally scoped to `taiyakuLibraryID` when library-volume
-    /// memberships exist for `(taiyakuLibraryID, seriesID)`, hydrating editions and latest progress.
+    /// Fetches volumes for a series, optionally scoped to `taiyakuLibraryID` or `taiyakuGroupID` when
+    /// library-volume memberships exist for the series there, hydrating editions and latest progress.
     public func fetchVolumes(
         seriesID: String,
         taiyakuLibraryID: String? = nil,
+        taiyakuGroupID: String? = nil,
         includeEPUB: Bool = false
     ) throws -> [Volume] {
         try database.dbQueue.read { db in
-            let authorSQL = taiyakuLibraryID == nil ? "v.author" : Self.scopedVolumeAuthorSQL
+            let scope = VolumeScope(libraryID: taiyakuLibraryID, groupID: taiyakuGroupID)
+            let authorSQL = scope == nil ? "v.author" : Self.scopedVolumeAuthorSQL
             var sql = """
             SELECT v.id, v.sourceID, v.seriesID, v.title, v.volumeNumber, v.volumeEnd, v.coverURL, v.mediaKind,
                    \(authorSQL) AS author, v.remoteWorkID, v.serverReadState, v.serverPlacePage, v.serverPlacePercent
             FROM volumes v
             """
             var arguments: StatementArguments = []
-            if let taiyakuLibraryID {
-                sql += "\n" + Self.scopedVolumeJoinSQL
-                arguments += [taiyakuLibraryID]
+            if let scope {
+                sql += "\n" + scope.volumeJoinSQL
+                arguments += [scope.id]
             }
             sql += " WHERE v.seriesID = ?"
             arguments += [seriesID]
 
-            if let taiyakuLibraryID {
+            if let scope {
                 let hasScopedMemberships = try Int.fetchOne(
                     db,
                     sql: """
                     SELECT 1
                     FROM taiyaku_library_volumes lv
                     INNER JOIN volumes v ON v.id = lv.volumeID
-                    WHERE lv.libraryID = ? AND v.seriesID = ?
+                    WHERE \(scope.holds("lv.libraryID")) AND v.seriesID = ?
                     LIMIT 1
                     """,
-                    arguments: [taiyakuLibraryID, seriesID]
+                    arguments: [scope.id, seriesID]
                 ) != nil
 
                 if hasScopedMemberships {
@@ -2213,15 +2551,15 @@ public struct CatalogStore: Sendable {
                      AND EXISTS (
                          SELECT 1
                          FROM taiyaku_library_series ls
-                         WHERE ls.libraryID = ? AND ls.seriesID = v.seriesID
+                         WHERE \(scope.holds("ls.libraryID")) AND ls.seriesID = v.seriesID
                      )
                      AND NOT EXISTS (
                          SELECT 1
                          FROM taiyaku_library_volumes lv_other
-                         WHERE lv_other.volumeID = v.id AND lv_other.libraryID != ?
+                         WHERE lv_other.volumeID = v.id AND NOT (\(scope.holds("lv_other.libraryID")))
                      )
                     """
-                    arguments += [taiyakuLibraryID, taiyakuLibraryID]
+                    arguments += [scope.id, scope.id]
                 }
             }
 
@@ -2286,11 +2624,13 @@ public struct CatalogStore: Sendable {
     }
 
     /// Fetches in-progress volumes ordered by most recent `ReadingProgress.updatedAt` descending,
-    /// optionally scoped to `sourceID`, `taiyakuLibraryID`, `opdsLibraryID`, and `statusFilter`.
+    /// optionally scoped to `sourceID`, `taiyakuLibraryID`, `taiyakuGroupID`, `opdsLibraryID`, and
+    /// `statusFilter`.
     public func fetchContinueReading(
         limit: Int = 20,
         sourceID: String? = nil,
         taiyakuLibraryID: String? = nil,
+        taiyakuGroupID: String? = nil,
         opdsLibraryID: String? = nil,
         includeEPUB: Bool = false,
         statusFilter: LibraryStatusFilter = .all
@@ -2315,10 +2655,11 @@ public struct CatalogStore: Sendable {
             ]
             var arguments: StatementArguments = []
 
-            let authorSQL = taiyakuLibraryID == nil ? "v.author" : Self.scopedVolumeAuthorSQL
-            var libraryJoin = taiyakuLibraryID == nil ? "" : Self.scopedVolumeJoinSQL
-            if let taiyakuLibraryID {
-                arguments += [taiyakuLibraryID]
+            let scope = VolumeScope(libraryID: taiyakuLibraryID, groupID: taiyakuGroupID)
+            let authorSQL = scope == nil ? "v.author" : Self.scopedVolumeAuthorSQL
+            var libraryJoin = scope?.volumeJoinSQL ?? ""
+            if let scope {
+                arguments += [scope.id]
             }
             if let opdsLibraryID {
                 libraryJoin += "\nINNER JOIN opds_library_series ols ON ols.seriesID = v.seriesID AND ols.libraryID = ?"
@@ -2330,7 +2671,7 @@ public struct CatalogStore: Sendable {
                 arguments += [sourceID]
             }
 
-            if let taiyakuLibraryID {
+            if let scope {
                 whereClauses.append("""
                 (
                     lv.volumeID IS NOT NULL
@@ -2338,23 +2679,23 @@ public struct CatalogStore: Sendable {
                         EXISTS (
                             SELECT 1
                             FROM taiyaku_library_series ls
-                            WHERE ls.libraryID = ? AND ls.seriesID = v.seriesID
+                            WHERE \(scope.holds("ls.libraryID")) AND ls.seriesID = v.seriesID
                         )
                         AND NOT EXISTS (
                             SELECT 1
                             FROM taiyaku_library_volumes lv_self
                             INNER JOIN volumes v_self ON v_self.id = lv_self.volumeID
-                            WHERE lv_self.libraryID = ? AND v_self.seriesID = v.seriesID
+                            WHERE \(scope.holds("lv_self.libraryID")) AND v_self.seriesID = v.seriesID
                         )
                         AND NOT EXISTS (
                             SELECT 1
                             FROM taiyaku_library_volumes lv_other
-                            WHERE lv_other.volumeID = v.id AND lv_other.libraryID != ?
+                            WHERE lv_other.volumeID = v.id AND NOT (\(scope.holds("lv_other.libraryID")))
                         )
                     )
                 )
                 """)
-                arguments += [taiyakuLibraryID, taiyakuLibraryID, taiyakuLibraryID]
+                arguments += [scope.id, scope.id, scope.id]
             }
 
             if !includeEPUB {
@@ -2574,9 +2915,59 @@ public struct CatalogStore: Sendable {
 
     // MARK: - Helpers
 
-    private static let scopedVolumeJoinSQL = """
-        LEFT JOIN taiyaku_library_volumes lv ON lv.volumeID = v.id AND lv.libraryID = ?
-        """
+    /// The Taiyaku libraries a read is narrowed to. Each use of its SQL binds `id` once.
+    private enum VolumeScope {
+        case library(String)
+        case group(String)
+
+        /// `nil` when neither narrows the read. A library is the narrower of the two, so it wins.
+        init?(libraryID: String?, groupID: String?) {
+            if let libraryID {
+                self = .library(libraryID)
+            } else if let groupID {
+                self = .group(groupID)
+            } else {
+                return nil
+            }
+        }
+
+        var id: String {
+            switch self {
+            case .library(let id), .group(let id):
+                return id
+            }
+        }
+
+        /// Whether the library named by `column` is in the scope.
+        func holds(_ column: String) -> String {
+            switch self {
+            case .library:
+                return "\(column) = ?"
+            case .group:
+                return "\(column) IN (SELECT id FROM taiyaku_libraries WHERE groupID = ?)"
+            }
+        }
+
+        /// Joins the membership `lv` that credits volume `v`. Two libraries of a group can hold one
+        /// volume, so the first of them that does stands for the group, and the volume has one row.
+        var volumeJoinSQL: String {
+            switch self {
+            case .library:
+                return "LEFT JOIN taiyaku_library_volumes lv ON lv.volumeID = v.id AND lv.libraryID = ?"
+            case .group:
+                return """
+                LEFT JOIN taiyaku_library_volumes lv ON lv.volumeID = v.id AND lv.libraryID = (
+                    SELECT lv_first.libraryID
+                    FROM taiyaku_library_volumes lv_first
+                    INNER JOIN taiyaku_libraries tl ON tl.id = lv_first.libraryID
+                    WHERE lv_first.volumeID = v.id AND tl.groupID = ?
+                    ORDER BY tl.sortOrder ASC, tl.id ASC
+                    LIMIT 1
+                )
+                """
+            }
+        }
+    }
 
     private static let scopedVolumeAuthorSQL = "CASE WHEN lv.hasAuthorProjection THEN lv.author ELSE v.author END"
 
@@ -2606,38 +2997,38 @@ public struct CatalogStore: Sendable {
         let librarySortOrder: Int?
     }
 
-    private static func taiyakuLibraryVolumeScopePredicate(
+    private static func taiyakuVolumeScopePredicate(
         volumeAlias: String,
-        libraryID: String
+        scope: VolumeScope
     ) -> (sql: String, arguments: StatementArguments) {
         let sql = """
         (
             EXISTS (
                 SELECT 1
                 FROM taiyaku_library_volumes lv_s
-                WHERE lv_s.libraryID = ? AND lv_s.volumeID = \(volumeAlias).id
+                WHERE \(scope.holds("lv_s.libraryID")) AND lv_s.volumeID = \(volumeAlias).id
             )
             OR (
                 EXISTS (
                     SELECT 1
                     FROM taiyaku_library_series ls_s
-                    WHERE ls_s.libraryID = ? AND ls_s.seriesID = \(volumeAlias).seriesID
+                    WHERE \(scope.holds("ls_s.libraryID")) AND ls_s.seriesID = \(volumeAlias).seriesID
                 )
                 AND NOT EXISTS (
                     SELECT 1
                     FROM taiyaku_library_volumes lv_self
                     INNER JOIN volumes v_self ON v_self.id = lv_self.volumeID
-                    WHERE lv_self.libraryID = ? AND v_self.seriesID = \(volumeAlias).seriesID
+                    WHERE \(scope.holds("lv_self.libraryID")) AND v_self.seriesID = \(volumeAlias).seriesID
                 )
                 AND NOT EXISTS (
                     SELECT 1
                     FROM taiyaku_library_volumes lv_other
-                    WHERE lv_other.volumeID = \(volumeAlias).id AND lv_other.libraryID != ?
+                    WHERE lv_other.volumeID = \(volumeAlias).id AND NOT (\(scope.holds("lv_other.libraryID")))
                 )
             )
         )
         """
-        return (sql, [libraryID, libraryID, libraryID, libraryID])
+        return (sql, [scope.id, scope.id, scope.id, scope.id])
     }
 
     private static func seriesStatusFilterClause(
@@ -2645,7 +3036,7 @@ public struct CatalogStore: Sendable {
         volumeCountCol: String,
         unreadCountCol: String,
         finishedCountCol: String,
-        taiyakuLibraryID: String?
+        scope: VolumeScope?
     ) -> (sql: String, arguments: StatementArguments)? {
         switch statusFilter {
         case .all:
@@ -2658,9 +3049,9 @@ public struct CatalogStore: Sendable {
             var arguments: StatementArguments = []
             let rpScope: String
             let srScope: String
-            if let taiyakuLibraryID {
-                let s1 = taiyakuLibraryVolumeScopePredicate(volumeAlias: "v_rp", libraryID: taiyakuLibraryID)
-                let s2 = taiyakuLibraryVolumeScopePredicate(volumeAlias: "v_sr", libraryID: taiyakuLibraryID)
+            if let scope {
+                let s1 = taiyakuVolumeScopePredicate(volumeAlias: "v_rp", scope: scope)
+                let s2 = taiyakuVolumeScopePredicate(volumeAlias: "v_sr", scope: scope)
                 rpScope = " AND \(s1.sql)"
                 arguments += s1.arguments
                 srScope = " AND \(s2.sql)"
@@ -2710,10 +3101,10 @@ public struct CatalogStore: Sendable {
         case .downloaded:
             var arguments: StatementArguments = []
             let dlScope: String
-            if let taiyakuLibraryID {
-                let scope = taiyakuLibraryVolumeScopePredicate(volumeAlias: "v_dl", libraryID: taiyakuLibraryID)
-                dlScope = " AND \(scope.sql)"
-                arguments += scope.arguments
+            if let scope {
+                let downloaded = taiyakuVolumeScopePredicate(volumeAlias: "v_dl", scope: scope)
+                dlScope = " AND \(downloaded.sql)"
+                arguments += downloaded.arguments
             } else {
                 dlScope = ""
             }
@@ -3157,6 +3548,53 @@ public struct CatalogStore: Sendable {
         return result
     }
 
+    /// This device's latest place decides whether a volume is finished. Without one, the server's state does.
+    private static func isFinished(_ progress: ReadingProgress?, serverReadState: ServerReadState?) -> Bool {
+        progress?.isCompleted ?? (serverReadState == .finished)
+    }
+
+    /// A series' volumes, the libraries claiming them, and what says whether each is finished.
+    private struct SeriesVolumeStates {
+        var volumeIDs: [String]
+        var volumeIDsByLibrary: [String: [String]]
+        var serverReadStates: [String: ServerReadState]
+        var progress: [String: ReadingProgress]
+
+        func isFinished(_ volumeID: String) -> Bool {
+            CatalogStore.isFinished(progress[volumeID], serverReadState: serverReadStates[volumeID])
+        }
+    }
+
+    private static func fetchSeriesVolumeStates(seriesID: String, db: Database) throws -> SeriesVolumeStates {
+        let rows = try Row.fetchAll(
+            db,
+            sql: """
+            SELECT v.id, v.serverReadState, lv.libraryID
+            FROM volumes v
+            LEFT JOIN taiyaku_library_volumes lv ON lv.volumeID = v.id
+            WHERE v.seriesID = ?
+            """,
+            arguments: [seriesID]
+        )
+        var volumeIDs: Set<String> = []
+        var volumeIDsByLibrary: [String: [String]] = [:]
+        var serverReadStates: [String: ServerReadState] = [:]
+        for row in rows {
+            let volumeID: String = row["id"]
+            volumeIDs.insert(volumeID)
+            serverReadStates[volumeID] = (row["serverReadState"] as String?).flatMap(ServerReadState.init(rawValue:))
+            if let libraryID: String = row["libraryID"] {
+                volumeIDsByLibrary[libraryID, default: []].append(volumeID)
+            }
+        }
+        return SeriesVolumeStates(
+            volumeIDs: Array(volumeIDs),
+            volumeIDsByLibrary: volumeIDsByLibrary,
+            serverReadStates: serverReadStates,
+            progress: try fetchLatestProgressByVolume(volumeIDs: Array(volumeIDs), db: db)
+        )
+    }
+
     private static func recalculateSeriesCounts(seriesID: String, db: Database) throws {
         guard let seriesRow = try Row.fetchOne(
             db,
@@ -3170,32 +3608,14 @@ public struct CatalogStore: Sendable {
         let standaloneVolumeID: String? = seriesRow["standaloneVolumeID"]
         let existingVolumeCount: Int = seriesRow["volumeCount"]
 
-        let volumeRows = try Row.fetchAll(
-            db,
-            sql: """
-            SELECT id, serverReadState
-            FROM volumes
-            WHERE seriesID = ?
-            """,
-            arguments: [seriesID]
-        )
-        let volumeIDs: [String] = volumeRows.map { $0["id"] }
-        var serverReadStateByVolume: [String: ServerReadState] = [:]
-        serverReadStateByVolume.reserveCapacity(volumeRows.count)
-        for row in volumeRows {
-            let id: String = row["id"]
-            if let raw: String = row["serverReadState"],
-               let parsed = ServerReadState(rawValue: raw)
-            {
-                serverReadStateByVolume[id] = parsed
-            }
-        }
+        var states = try fetchSeriesVolumeStates(seriesID: seriesID, db: db)
+        let volumeIDs = states.volumeIDs
 
         if itemKind == .book {
             let targetVolumeIDs: [String]
             if let standaloneVolumeID {
                 targetVolumeIDs = [standaloneVolumeID]
-                if serverReadStateByVolume[standaloneVolumeID] == nil,
+                if states.serverReadStates[standaloneVolumeID] == nil,
                    let raw = try String.fetchOne(
                        db,
                        sql: "SELECT serverReadState FROM volumes WHERE id = ?",
@@ -3203,21 +3623,19 @@ public struct CatalogStore: Sendable {
                    ),
                    let parsed = ServerReadState(rawValue: raw)
                 {
-                    serverReadStateByVolume[standaloneVolumeID] = parsed
+                    states.serverReadStates[standaloneVolumeID] = parsed
                 }
+                // The standalone volume need not be one of the series' own.
+                states.progress.merge(
+                    try fetchLatestProgressByVolume(volumeIDs: [standaloneVolumeID], db: db)
+                ) { _, latest in latest }
             } else if !volumeIDs.isEmpty {
                 targetVolumeIDs = volumeIDs
             } else {
                 return
             }
 
-            let progressByVolume = try fetchLatestProgressByVolume(
-                volumeIDs: targetVolumeIDs,
-                db: db
-            )
-            let isCompleted = targetVolumeIDs.contains { id in
-                progressByVolume[id]?.isCompleted ?? (serverReadStateByVolume[id] == .finished)
-            }
+            let isCompleted = targetVolumeIDs.contains { states.isFinished($0) }
             let unreadCount = isCompleted ? 0 : 1
             let finishedCount = isCompleted ? 1 : 0
             try db.execute(
@@ -3230,29 +3648,24 @@ public struct CatalogStore: Sendable {
                 """,
                 arguments: [unreadCount, finishedCount, seriesID]
             )
-            try db.execute(
-                sql: """
-                UPDATE taiyaku_library_series
-                SET volumeCount = 1,
-                    unreadCount = ?,
-                    finishedCount = CASE WHEN finishedCount IS NOT NULL THEN ? ELSE NULL END
-                WHERE seriesID = ?
-                """,
-                arguments: [unreadCount, finishedCount, seriesID]
-            )
+            for table in ["taiyaku_library_series", "taiyaku_group_series"] {
+                try db.execute(
+                    sql: """
+                    UPDATE \(table)
+                    SET volumeCount = 1,
+                        unreadCount = ?,
+                        finishedCount = CASE WHEN finishedCount IS NOT NULL THEN ? ELSE NULL END
+                    WHERE seriesID = ?
+                    """,
+                    arguments: [unreadCount, finishedCount, seriesID]
+                )
+            }
             return
         }
 
         guard !volumeIDs.isEmpty else { return }
 
-        let progressByVolume = try fetchLatestProgressByVolume(
-            volumeIDs: volumeIDs,
-            db: db
-        )
-        func isFinished(_ volumeID: String) -> Bool {
-            progressByVolume[volumeID]?.isCompleted ?? (serverReadStateByVolume[volumeID] == .finished)
-        }
-        let unreadCount = volumeIDs.filter { !isFinished($0) }.count
+        let unreadCount = volumeIDs.filter { !states.isFinished($0) }.count
         let finishedCount = volumeIDs.count - unreadCount
 
         let memberLibraryRows = try Row.fetchAll(
@@ -3279,29 +3692,13 @@ public struct CatalogStore: Sendable {
             return
         }
 
-        let hydratedLibraryRows = try Row.fetchAll(
-            db,
-            sql: """
-            SELECT lv.libraryID, lv.volumeID
-            FROM taiyaku_library_volumes lv
-            INNER JOIN volumes v ON v.id = lv.volumeID
-            WHERE v.seriesID = ?
-            """,
-            arguments: [seriesID]
-        )
-        var volumeIDsByLibrary: [String: [String]] = [:]
-        for row in hydratedLibraryRows {
-            let libraryID: String = row["libraryID"]
-            let volumeID: String = row["volumeID"]
-            volumeIDsByLibrary[libraryID, default: []].append(volumeID)
-        }
-
+        let volumeIDsByLibrary = states.volumeIDsByLibrary
         let memberLibraryIDs = Set(memberLibraryRows.map { $0["libraryID"] as String })
         let hydratedMemberLibraryIDs = Set(volumeIDsByLibrary.keys).intersection(memberLibraryIDs)
 
         for libraryID in hydratedMemberLibraryIDs {
             let libVolumeIDs = volumeIDsByLibrary[libraryID] ?? []
-            let libUnreadCount = libVolumeIDs.filter { !isFinished($0) }.count
+            let libUnreadCount = libVolumeIDs.filter { !states.isFinished($0) }.count
             let libFinishedCount = libVolumeIDs.count - libUnreadCount
             try db.execute(
                 sql: """
@@ -3330,7 +3727,7 @@ public struct CatalogStore: Sendable {
                 hydratedMemberLibraryIDs.flatMap { volumeIDsByLibrary[$0] ?? [] }
             )
             let hydratedUnreadCount = hydratedVolumeIDs.filter {
-                !isFinished($0)
+                !states.isFinished($0)
             }.count
             let unhydratedUnreadCount = memberLibraryRows.reduce(0) { partial, row in
                 let libraryID: String = row["libraryID"]
@@ -3381,6 +3778,84 @@ public struct CatalogStore: Sendable {
                     )
                 }
             }
+        }
+        try recalculateGroupCounts(seriesID: seriesID, loaded: states, db: db)
+    }
+
+    /// Counts a series' unread and finished volumes again for each group listing it, or for `groupID`
+    /// alone, a volume in two of the group's libraries once.
+    ///
+    /// The tile's volume count is written only when `claimsAreFresh`, by the store of a group load:
+    /// stored claims can be older than the tile, so otherwise a volume the tile counts and they lack
+    /// is unread.
+    ///
+    /// Until the volumes of every library of the group that holds the series are stored, the union is
+    /// not known, and the group keeps the server's counts.
+    private static func recalculateGroupCounts(
+        seriesID: String,
+        groupID: String? = nil,
+        loaded: SeriesVolumeStates? = nil,
+        claimsAreFresh: Bool = false,
+        db: Database
+    ) throws {
+        let tileRows = try Row.fetchAll(
+            db,
+            sql: """
+            SELECT groupID, volumeCount FROM taiyaku_group_series
+            WHERE seriesID = ? AND groupID = IFNULL(?, groupID)
+            """,
+            arguments: [seriesID, groupID]
+        )
+        guard !tileRows.isEmpty else { return }
+
+        let holderRows = try Row.fetchAll(
+            db,
+            sql: """
+            SELECT tl.id, tl.groupID
+            FROM taiyaku_library_series ls
+            INNER JOIN taiyaku_libraries tl ON tl.id = ls.libraryID
+            WHERE ls.seriesID = ?
+            """,
+            arguments: [seriesID]
+        )
+        var holderIDsByGroup: [String: [String]] = [:]
+        for row in holderRows {
+            if let groupID: String = row["groupID"] {
+                holderIDsByGroup[groupID, default: []].append(row["id"])
+            }
+        }
+        let states = try loaded ?? fetchSeriesVolumeStates(seriesID: seriesID, db: db)
+
+        for tileRow in tileRows {
+            let groupID: String = tileRow["groupID"]
+            guard let holderIDs = holderIDsByGroup[groupID] else { continue }
+
+            let union: Set<String>
+            if holderIDs.allSatisfy({ states.volumeIDsByLibrary[$0] != nil }) {
+                union = holderIDs.reduce(into: []) { $0.formUnion(states.volumeIDsByLibrary[$1] ?? []) }
+            } else if states.volumeIDsByLibrary.isEmpty,
+                      holderIDs.count == holderRows.count,
+                      tileRow["volumeCount"] == states.volumeIDs.count
+            {
+                // Loaded without a library, so the volumes name none, and no library outside the group has any.
+                union = Set(states.volumeIDs)
+            } else {
+                continue
+            }
+
+            let volumeCount: Int = claimsAreFresh ? union.count : tileRow["volumeCount"]
+            // Claims older than the tile can hold a finished volume that it no longer counts.
+            let finishedCount = min(union.filter { states.isFinished($0) }.count, volumeCount)
+            try db.execute(
+                sql: """
+                UPDATE taiyaku_group_series
+                SET volumeCount = ?,
+                    unreadCount = ?,
+                    finishedCount = CASE WHEN finishedCount IS NOT NULL THEN ? ELSE NULL END
+                WHERE groupID = ? AND seriesID = ?
+                """,
+                arguments: [volumeCount, volumeCount - finishedCount, finishedCount, groupID, seriesID]
+            )
         }
     }
 

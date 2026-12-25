@@ -246,7 +246,7 @@ public struct DirectionIdentity: Sendable {
 
     private func taiyakuLibraryTargets(forSeriesID seriesID: String, sourceID: String) -> Set<DirectionTarget> {
         guard !Self.isPlaceholderSeriesID(seriesID, sourceID: sourceID),
-              let ids = try? catalogStore.directionLibraryIDs(forSeriesID: seriesID, sourceID: sourceID)
+              let ids = try? catalogStore.libraryRemoteIDs(holdingSeriesID: seriesID, sourceID: sourceID)
         else {
             return []
         }

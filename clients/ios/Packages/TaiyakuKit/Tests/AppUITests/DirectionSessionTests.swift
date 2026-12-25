@@ -538,11 +538,12 @@ struct DirectionSessionTests {
             volumes: [epubVol, comicVol],
             editions: []
         )
+        let libraryScope = LibraryScope.taiyakuLibrary(sourceID: tykSource.id, libraryID: lib1.id)
         #expect(
             DirectionPresentation.singleSeriesMediaKinds(
                 seriesID: comicSeries.id,
                 loadedVolumes: [comicVol],
-                taiyakuLibraryID: nil,
+                scope: .all,
                 catalogStore: env.catalogStore
             ) == [.comic]
         )
@@ -550,7 +551,7 @@ struct DirectionSessionTests {
             DirectionPresentation.singleSeriesMediaKinds(
                 seriesID: comicSeries.id,
                 loadedVolumes: [],
-                taiyakuLibraryID: lib1.id,
+                scope: libraryScope,
                 catalogStore: env.catalogStore
             ) == [.comic]
         )
@@ -558,7 +559,7 @@ struct DirectionSessionTests {
             DirectionPresentation.singleSeriesMediaKinds(
                 seriesID: epubSeries.id,
                 loadedVolumes: [],
-                taiyakuLibraryID: lib1.id,
+                scope: libraryScope,
                 catalogStore: env.catalogStore
             ) == [.epub]
         )
@@ -566,7 +567,15 @@ struct DirectionSessionTests {
             DirectionPresentation.singleSeriesMediaKinds(
                 seriesID: comicSeries.id,
                 loadedVolumes: [],
-                taiyakuLibraryID: nil,
+                scope: .taiyakuGroup(sourceID: tykSource.id, groupID: "group"),
+                catalogStore: env.catalogStore
+            ) == [.comic]
+        )
+        #expect(
+            DirectionPresentation.singleSeriesMediaKinds(
+                seriesID: comicSeries.id,
+                loadedVolumes: [],
+                scope: .all,
                 catalogStore: env.catalogStore
             ).isEmpty
         )
