@@ -110,23 +110,48 @@ struct LibraryRefreshButton: View {
 private struct SourceReadList: View {
     let reads: [(source: Source, progress: SourceReadProgress)]
 
+    @Environment(AppEnvironment.self) private var environment
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
     var body: some View {
+        // Beside each other at the largest text sizes, the line and the button break their words.
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .trailing, spacing: 4))
+            : AnyLayout(HStackLayout(spacing: 12))
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
+            // Wider when stacked, so that a button does not seem to belong to the line under it.
+            VStack(alignment: .leading, spacing: dynamicTypeSize.isAccessibilitySize ? 28 : 14) {
                 ForEach(reads, id: \.source.id) { source, progress in
-                    VStack(alignment: .leading, spacing: 2) {
-                        SourceReadProgressLine(progress: progress, sourceName: source.name)
-                            .font(.subheadline)
-                        Text(startText(
-                            progress.startedAt,
-                            now: .now,
-                            calendar: .autoupdatingCurrent,
-                            locale: .autoupdatingCurrent
-                        ))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    layout {
+                        VStack(alignment: .leading, spacing: 2) {
+                            SourceReadProgressLine(progress: progress, sourceName: source.name)
+                                .font(.subheadline)
+                            Text(startText(
+                                progress.startedAt,
+                                now: .now,
+                                calendar: .autoupdatingCurrent,
+                                locale: .autoupdatingCurrent
+                            ))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
+                        .accessibilityElement(children: .combine)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        if environment.canCancelRefresh(of: source) {
+                            Button {
+                                environment.cancelRefresh(of: source)
+                            } label: {
+                                Text("Cancel")
+                                    .font(.subheadline)
+                                    // In the label, because only what the label covers takes a tap.
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(.rect)
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("Cancel refresh of \(source.name)")
+                        }
                     }
-                    .accessibilityElement(children: .combine)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)

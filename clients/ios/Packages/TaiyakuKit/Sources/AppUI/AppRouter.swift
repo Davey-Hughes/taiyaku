@@ -1575,6 +1575,12 @@ public final class AppEnvironment {
         let authorizationHeader: String?
     }
 
+    private struct EndingRefresh {
+        let task: Task<Void, any Error>
+        /// When the person asked. The end can come much later, because iOS can suspend the app before it.
+        let cancelledAt: Date
+    }
+
     private struct ActivePendingSync {
         let revision: Int?
         /// The `departuresInFront` of the gate when a pass that sends progress began. A flush of marks has none.
@@ -1597,6 +1603,15 @@ public final class AppEnvironment {
     @ObservationIgnored private var activeOPDSRefreshes: [String: Task<Void, any Error>] = [:] {
         didSet { updateScreenAwake() }
     }
+    /// The refreshes that a person cancelled and that have not ended yet, by source ID. A read that follows waits for
+    /// them, because an older one can still write. The screens observe this through `canCancelRefresh`.
+    private var endingOPDSRefreshes: [String: EndingRefresh] = [:]
+    /// How often a person cancelled the refresh of each OPDS source, by source ID.
+    @ObservationIgnored private var cancelsOfSources: [String: Int] = [:]
+    /// The sources that the refresh of all under way does not read any more, because a person cancelled them. Whoever
+    /// asks for all sources after the cancel has these read beside it, so nothing asked for before a cancel outlives
+    /// it.
+    @ObservationIgnored private var leftOutOfRefreshAll: Set<String> = []
     /// The refreshes of Taiyaku sources that are part of a refresh of several sources, by source ID. The refresh of one
     /// source alone is not among them.
     @ObservationIgnored private var activeTaiyakuRefreshes: [String: ActiveTaiyakuRefresh] = [:]
@@ -2868,6 +2883,7 @@ public final class AppEnvironment {
     private func endWorkOnSource(id: String, recordAfterwards record: OPDSRefreshRecord?) {
         sourceRevisions.withLock { $0[id, default: 0] += 1 }
         activeOPDSRefreshes.removeValue(forKey: id)?.cancel()
+        endingOPDSRefreshes[id] = nil
         activeTaiyakuRefreshes[id] = nil
         activeReads[id] = nil
         readsAndEdits[id, default: 0] += 1
@@ -3106,16 +3122,19 @@ public final class AppEnvironment {
     /// Whoever pulls again meanwhile waits for the same refresh, because a second one would only slow down a server
     /// that is slow already. Not after an absence, in which the refresh has probably lost its connection, nor after an
     /// edit of the source, whose old refresh saves nothing, nor after a change of the libraries' arrangement, for which
-    /// the old refresh leaves the groups and their series as they are.
+    /// the old refresh leaves the groups and their series as they are, nor after a cancel, because the old refresh does
+    /// not read that source again.
     func refreshCurrentScopeForPull() async {
         let scope = displayedLibraryScope
         let departures = foregroundGate.departuresInFront
         // An edit can leave the arrangement as it was, so each is asked for by itself.
         let revision = scope.sourceID.flatMap(sourceRevision(for:))
+        let sourceIDs = Set(sources(in: scope).map(\.id))
+        let cancels = cancelsOfSources.filter { sourceIDs.contains($0.key) }
         let refresh: Task<Void, Never>
         if let earlier = activePull,
            earlier.scope == scope, earlier.departures == departures, earlier.revision == revision,
-           earlier.arrangementIsCurrent?() != false {
+           earlier.arrangementIsCurrent?() != false, earlier.cancels == cancels {
             refresh = earlier.task
         } else {
             let id = UUID()
@@ -3127,7 +3146,7 @@ public final class AppEnvironment {
             activePull = ActivePull(
                 id: id, scope: scope, departures: departures, revision: revision,
                 arrangementIsCurrent: scope.sourceID.map(libraryArrangements.currentEpochCheck(forSourceID:)),
-                task: refresh
+                cancels: cancels, task: refresh
             )
         }
         await foregroundGate.waitUntilDeparture(orEndOf: refresh, atMost: longestPull)
@@ -3172,6 +3191,9 @@ public final class AppEnvironment {
         let revision: Int?
         /// Whether the arrangement of that source's libraries is still the one from when it began.
         let arrangementIsCurrent: (() -> Bool)?
+        /// How often the refresh of each source in the scope had been cancelled when it began, by source ID. Not the
+        /// sum, which can be the same again after a source is deleted.
+        let cancels: [String: Int]
         let task: Task<Void, Never>
     }
 
@@ -3428,10 +3450,18 @@ public final class AppEnvironment {
         }
         let refresh: ActiveRefresh
         if let existing = activeRefreshAll {
+            refresh = existing
             if reportErrors {
                 shouldReportActiveRefreshAllErrors = true
+                // One that is being read again shares that read, so that whoever asks waits for it too.
+                let cancelled = sources.filter {
+                    leftOutOfRefreshAll.contains($0.id) || endingOPDSRefreshes[$0.id] != nil
+                        || opdsRefreshRecords[$0.id]?.cancelledAt != nil
+                }
+                // Also those cancelled before it began, which it would otherwise read a second time.
+                leftOutOfRefreshAll.formUnion(cancelled.map(\.id))
+                await refreshSeparately(cancelled, now: timestamp)
             }
-            refresh = existing
         } else {
             shouldReportActiveRefreshAllErrors = reportErrors
             let task = Task { @MainActor [weak self] in
@@ -3442,8 +3472,12 @@ public final class AppEnvironment {
                     // Someone can have asked since for a source that the run had already read, or that was added after
                     // it began. The run does not read it for them, and it would count as asked for in its next refresh.
                     self.opdsRefreshesAskedFor.formIntersection(
-                        Set(self.activeOPDSRefreshes.keys).union(self.interruptedOPDSRefreshes)
+                        Set(self.activeOPDSRefreshes.keys).union(self.endingOPDSRefreshes.keys)
+                            .union(self.interruptedOPDSRefreshes)
+                            // A read beside the run may be about to begin.
+                            .union(self.leftOutOfRefreshAll)
                     )
+                    self.leftOutOfRefreshAll = []
                 }
                 await self.runRefreshAllSources(timestamp: timestamp, onlyInterrupted: onlyInterrupted)
             }
@@ -3476,21 +3510,23 @@ public final class AppEnvironment {
         var lostReads: [SourceOutcome] = []
         var succeededCount = 0
 
-        // By itself the run leaves out a source that is being read, which would hold up whoever joins it. That holds
-        // when the read has ended, too. The time of the run can be from before an absence, so what it reads again now
-        // would be noted too early and be due again at once. The pass for the interrupted sources notes a later one.
-        var readElsewhere: Set<String> = []
+        // By itself the run chooses once, and passes over a source that is being read, which would hold up whoever
+        // joins it. Later that source would seem due again: a read or a cancel meanwhile is noted with a time after
+        // that of the run, as if the clock had been set back. The pass for the interrupted sources looks at them each
+        // time.
+        var canChoose = true
 
-        // A person can ask for a refresh while one runs by itself, and then also wants the sources it left out.
+        // A person can ask for a refresh while one runs by itself, and then also wants the sources it passed over,
+        // because they were not due or were being read. Not those in `leftOutOfRefreshAll`, which are read beside the
+        // run.
         while true {
-            if !onlyInterrupted {
-                readElsewhere.formUnion(waitingSources.filter { hasReliableRead(of: $0) }.map(\.id))
-            }
             let dueSources = waitingSources.filter { source in
-                shouldReportActiveRefreshAllErrors
-                    || !readElsewhere.contains(source.id)
+                guard !leftOutOfRefreshAll.contains(source.id) else { return false }
+                return shouldReportActiveRefreshAllErrors
+                    || (onlyInterrupted || canChoose && !hasReliableRead(of: source))
                     && isDueForRefresh(source, at: timestamp, onlyInterrupted: onlyInterrupted)
             }
+            canChoose = false
             guard !dueSources.isEmpty else { break }
             waitingSources.removeAll { dueSources.contains($0) }
 
@@ -3520,7 +3556,9 @@ public final class AppEnvironment {
         if onlyInterrupted {
             return interruptedOPDSRefreshes.contains(source.id)
         }
-        return source.kind != .opds || opdsRefreshRecords[source.id]?.isDue(at: now) ?? true
+        guard source.kind == .opds else { return true }
+        // Its record does not say that it was cancelled before the read has ended.
+        return endingOPDSRefreshes[source.id] == nil && opdsRefreshRecords[source.id]?.isDue(at: now) ?? true
     }
 
     /// Returns how many reads succeeded. The others with a message go to `didFail`, each as soon as it has ended.
@@ -3833,6 +3871,24 @@ public final class AppEnvironment {
         }
     }
 
+    /// Not while a cancelled read is still ending, or a new one waits for it: `cancelRefresh` then has nothing to do.
+    func canCancelRefresh(of source: Source) -> Bool {
+        source.kind == .opds && isRefreshing(source) && endingOPDSRefreshes[source.id] == nil
+    }
+
+    /// Cancels the refresh of an OPDS source, whoever asked for it, and leaves the source alone for a day unless a
+    /// person asks. The read notes that itself as it ends, because it can have finished by now. A refresh that waits
+    /// for an earlier cancelled one goes on.
+    func cancelRefresh(of source: Source) {
+        guard let refresh = activeOPDSRefreshes.removeValue(forKey: source.id) else { return }
+        endingOPDSRefreshes[source.id] = EndingRefresh(task: refresh, cancelledAt: Date())
+        opdsRefreshesAskedFor.remove(source.id)
+        interruptedOPDSRefreshes.remove(source.id)
+        cancelsOfSources[source.id, default: 0] += 1
+        if activeRefreshAll != nil { leftOutOfRefreshAll.insert(source.id) }
+        refresh.cancel()
+    }
+
     /// Whether the catalog of a source is being read, whoever asked for that. A refresh that waits for the app counts.
     public func isRefreshing(_ source: Source) -> Bool {
         readProgress(of: source) != nil
@@ -4100,14 +4156,23 @@ public final class AppEnvironment {
             await directionCoordinator.sync(source: source)
 
         case .opds:
+            // In a loop, because another who waited can go on first, and the read they begin can be cancelled as well.
+            while let ending = endingOPDSRefreshes[source.id] {
+                _ = await ending.task.result
+                noteEnd(ofCancelled: ending.task, of: source.id)
+            }
+            try checkUnchanged(source, since: revision)
             // Looked up here, because when the crawl begins or reports, an edit can have put another in its place.
             let progress = readProgress(of: source)
             // A crawl can take thousands of requests, and one that began earlier would undo a later one.
             let refresh = activeOPDSRefreshes[source.id] ?? Task {
-                try await self.crawlAndStoreCatalog(of: source, timestamp: timestamp, progress: progress)
+                try await self.crawlAndStoreCatalog(
+                    of: source, revision: revision, timestamp: timestamp, progress: progress
+                )
             }
             activeOPDSRefreshes[source.id] = refresh
             defer {
+                noteEnd(ofCancelled: refresh, of: source.id)
                 if activeOPDSRefreshes[source.id] == refresh {
                     activeOPDSRefreshes[source.id] = nil
                     // Someone can have asked between the end of the crawl and here. A refresh that is to be done again
@@ -4121,6 +4186,13 @@ public final class AppEnvironment {
 
         case .local:
             break
+        }
+    }
+
+    /// Whoever sees the end first calls this. The entry can be that of a later read by then.
+    private func noteEnd(ofCancelled refresh: Task<Void, any Error>, of sourceID: String) {
+        if endingOPDSRefreshes[sourceID]?.task == refresh {
+            endingOPDSRefreshes[sourceID] = nil
         }
     }
 
@@ -4147,11 +4219,13 @@ public final class AppEnvironment {
         try downloadManager.updateDirectionContexts(updates)
     }
 
-    /// Runs in the source's entry of `activeOPDSRefreshes`, which is cancelled when the source changes.
+    /// Runs in the source's entry of `activeOPDSRefreshes`, which is cancelled when the source changes or a person asks
+    /// for that. `revision` is that of the source when the entry was made.
+    ///
     /// A refresh whose save failed counts as cancelled too, if the save began while the app was away or the app left
     /// during it.
     private func crawlAndStoreCatalog(
-        of source: Source, timestamp: Date, progress: SourceReadProgress?
+        of source: Source, revision: Int?, timestamp: Date, progress: SourceReadProgress?
     ) async throws {
         progress?.noteCrawl()
         let departures = foregroundGate.departures
@@ -4159,6 +4233,9 @@ public final class AppEnvironment {
         // record the marker tells: a save that was cut off can leave series and no record. A source without series has
         // the marker as well.
         let isFirstRead = opdsRefreshRecords[source.id]?.isOnFirstRead ?? unfinishedFirstReads.contains(source.id)
+        if opdsRefreshRecords[source.id]?.cancelledAt != nil {
+            opdsRefreshRecords[source.id]?.noteReadAfterCancel()
+        }
         let batches = makeFirstReadBatches(of: source)
         firstReadBatches[source.id] = batches
         defer {
@@ -4250,9 +4327,23 @@ public final class AppEnvironment {
             setRefreshRecord(record, of: source, wasAskedFor: wasAskedFor)
             interruptedOPDSRefreshes.remove(source.id)
         } catch {
-            if batches?.hasUnshownSeries == true {
+            // After an edit the entry can be that of a later read.
+            let cancel = sourceRevision(for: source.id) == revision ? endingOPDSRefreshes[source.id] : nil
+            if cancel != nil, feedCount != nil {
+                // What the save stored before it was cancelled stays. Unlike a batch it can take a series out of a
+                // library, so an open search has to run again.
+                reloadFromStore()
+            } else if batches?.hasUnshownSeries == true {
                 // Nothing else reloads Library for certain after a read that failed or was cut off.
                 reloadFromStore(preservingLibraryMembership: true)
+            }
+            if let cancel {
+                // Not through `setRefreshRecord`: an earlier notice comes back as it was, and is no news. And who asked
+                // for the source is left alone, because that can be for the refresh that waits for this one.
+                var record = opdsRefreshRecords[source.id] ?? OPDSRefreshRecord()
+                record.noteCancel(at: cancel.cancelledAt, isFirstRead: isFirstRead)
+                opdsRefreshRecords[source.id] = record
+                throw CancellationError()
             }
             guard !Self.isCancellationError(error), !Task.isCancelled else { throw CancellationError() }
             if feedCount != nil, foregroundGate.departures != departuresAtSave {

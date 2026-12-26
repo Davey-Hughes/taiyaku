@@ -66,8 +66,11 @@ struct OPDSRefreshRecord: Codable, Equatable {
     private(set) var lateInARow: Int?
     /// Whether the last refresh ran by itself and the server gave no answer.
     private(set) var lastTryGotNoAnswer: Bool?
-    /// Whether the source was on its first read when an edit took the rest of the record away.
+    /// Whether the source was on its first read when no problem says so: an edit took the rest of the record away, or
+    /// that read was cancelled.
     private var wasOnFirstReadBeforeEdit: Bool?
+    /// When the person cancelled a refresh, until the source is read again.
+    private(set) var cancelledAt: Date?
 
     /// A refresh asks for thousands of feeds in a large library, every one again each time. When it runs
     /// by itself it waits this long for each feed the last one took: about an hour for 1,000 series and 6 hours
@@ -77,6 +80,9 @@ struct OPDSRefreshRecord: Codable, Equatable {
     private static let longestWaitAfterFailures: TimeInterval = 30 * 60
     /// A server at home gives no answer whenever the person is out, and the library is hardly older for that.
     private static let longestSilence: TimeInterval = 24 * 60 * 60
+    /// Long enough that the read the person stopped does not come back the same day, and a source that they forget is
+    /// still read again.
+    private static let waitAfterCancel: TimeInterval = 24 * 60 * 60
 
     /// Whether the problem is one the person has not closed.
     var isNotice: Bool {
@@ -97,7 +103,14 @@ struct OPDSRefreshRecord: Codable, Equatable {
     }
 
     /// What the row in Sources says besides a problem.
-    var remark: String? {
+    func remark(
+        now: Date = .now, calendar: Calendar = .autoupdatingCurrent, locale: Locale = .autoupdatingCurrent
+    ) -> String? {
+        if let cancelledAt {
+            let (time, day) = cancelledAt.timeAndDay(now: now, calendar: calendar, locale: locale)
+            let when = day.map { "on \($0) at \(time)" } ?? "at \(time)"
+            return "Cancelled \(when). The app reads it again after a day, or when you refresh."
+        }
         if lastTryGotNoAnswer == true {
             return "The last try got no answer."
         }
@@ -106,6 +119,10 @@ struct OPDSRefreshRecord: Codable, Equatable {
     }
 
     func isDue(at now: Date) -> Bool {
+        if let cancelledAt {
+            // One from the future means that the clock was set back.
+            return now < cancelledAt || now.timeIntervalSince(cancelledAt) >= Self.waitAfterCancel
+        }
         guard let crawledAt else { return true }
         // A crawl from the future means that the clock was set back.
         return now < crawledAt || now.timeIntervalSince(crawledAt) >= wait
@@ -197,6 +214,20 @@ struct OPDSRefreshRecord: Codable, Equatable {
         guard let lastGoodAt else { return false }
         // One from the future means that the clock was set back, and nobody knows how old the library is.
         return lastGoodAt <= now && now.timeIntervalSince(lastGoodAt) < Self.longestSilence
+    }
+
+    mutating func noteCancel(at date: Date, isFirstRead: Bool) {
+        cancelledAt = date
+        // A problem says it itself. Without one, the next read would not show the series in batches again.
+        if isFirstRead, problem == nil {
+            wasOnFirstReadBeforeEdit = true
+        }
+    }
+
+    /// Takes the cancel away as the next read begins. If iOS closes the app during that read, the next launch does not
+    /// wait out the day.
+    mutating func noteReadAfterCancel() {
+        cancelledAt = nil
     }
 
     mutating func close() {

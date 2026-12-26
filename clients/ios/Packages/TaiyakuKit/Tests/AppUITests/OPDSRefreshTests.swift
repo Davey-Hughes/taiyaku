@@ -2005,7 +2005,7 @@ struct OPDSRefreshTests {
         #expect(afterEdit.noteMissing(["gone"], isComplete: true).isEmpty)
         #expect(!record.isDue(at: Date()))
         #expect(afterEdit.isDue(at: Date()))
-        #expect(!afterEdit.isNotice && afterEdit.remark == nil)
+        #expect(!afterEdit.isNotice && afterEdit.remark() == nil)
 
         if becomesTaiyaku {
             try await library.environment.saveSource(
@@ -2106,7 +2106,7 @@ struct OPDSRefreshTests {
     func automaticTryWithoutAnAnswer() async throws {
         let library = try await OPDSLibrary()
         let (environment, hour) = (library.environment, 3600.0)
-        var remark: String? { environment.opdsRefreshRecords[library.source.id]?.remark }
+        var remark: String? { environment.opdsRefreshRecords[library.source.id]?.remark() }
         library.serveSeries(["a", "b"])
         let start = Date()
         try await library.refresh()
@@ -2189,7 +2189,7 @@ struct OPDSRefreshTests {
     func lateThreeTimes() async throws {
         let library = try await OPDSLibrary()
         let environment = library.environment
-        var remark: String? { environment.opdsRefreshRecords[library.source.id]?.remark }
+        var remark: String? { environment.opdsRefreshRecords[library.source.id]?.remark() }
         library.serveSeries(["a", "b", "c"])
         func refresh(isLate: Bool) async throws {
             if isLate { library.server.dropRequests(for: "/series/a", count: 2) }
