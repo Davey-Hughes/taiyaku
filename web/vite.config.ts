@@ -9,6 +9,7 @@ import react from '@vitejs/plugin-react'
 import { servedImages } from './browserCommands.ts'
 import { favicons } from './favicons.ts'
 import { stripWoff } from './src/stripWoff.ts'
+import { vitestReconnect } from './vitestReconnect.ts'
 
 // taiyaku-wasm is a `link:` dependency, linked into node_modules from
 // crates/taiyaku-wasm/pkg — a directory outside `web/`. Vite's dev-server
@@ -145,6 +146,7 @@ export default defineConfig(({ isSsrBuild }) => ({
       },
       {
         extends: true,
+        plugins: [vitestReconnect()],
         test: {
           name: 'browser',
           include: ['tests/**/*.browser.test.tsx'],
