@@ -1177,6 +1177,13 @@ public final class AppEnvironment {
         searchAllLibraries ? .all : selectedLibraryScope
     }
 
+    /// The ID of the library that a refresh of this source reads first: the one chosen in Library, also while a book or
+    /// another tab is open. Nil for the order of the catalog.
+    func libraryToReadFirst(ofSourceID sourceID: String) -> String? {
+        guard case .opdsLibrary(sourceID: sourceID, libraryID: let libraryID) = displayedLibraryScope else { return nil }
+        return libraryID
+    }
+
     let librarySearch = LibrarySearch()
     var librarySearchRequest: LibrarySearch.Request {
         LibrarySearch.Request(
@@ -4254,7 +4261,9 @@ public final class AppEnvironment {
                     authHeader: authHeader(for: source),
                     awaitForeground: { [foregroundGate] in try await foregroundGate.wait() },
                     reportProgress: { progress?.report($0) },
-                    seriesFinished: seriesFinished
+                    seriesFinished: seriesFinished,
+                    // Weak, so that this closure is not what keeps the environment.
+                    libraryToReadFirst: { [weak self] in await self?.libraryToReadFirst(ofSourceID: source.id) }
                 )
             }
             progress?.noteSaving()

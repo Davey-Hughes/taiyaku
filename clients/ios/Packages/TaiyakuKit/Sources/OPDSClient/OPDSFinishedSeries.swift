@@ -6,11 +6,16 @@ public struct OPDSFinishedSeries: Sendable {
     public let volumes: [Volume]
     /// The libraries it was found in so far.
     public let libraries: [OPDSLibrary]
+    /// All libraries of the source, in the order of the server, also those that are still to be read.
+    public let sourceLibraries: [OPDSLibrary]
 
-    public init(series: Series, volumes: [Volume], libraries: [OPDSLibrary]) {
+    public init(
+        series: Series, volumes: [Volume], libraries: [OPDSLibrary], sourceLibraries: [OPDSLibrary] = []
+    ) {
         self.series = series
         self.volumes = volumes
         self.libraries = libraries
+        self.sourceLibraries = sourceLibraries
     }
 }
 
@@ -27,7 +32,7 @@ struct SeriesHandover {
     }
 
     let sourceID: String
-    let seriesFinished: @Sendable (OPDSFinishedSeries) -> Void
+    var seriesFinished: @Sendable (OPDSFinishedSeries) -> Void
     var libraries: [OPDSLibrary] = []
     private(set) var openSeries: OpenSeries?
     private var foundSeriesIDs: Set<String> = []

@@ -2973,7 +2973,7 @@ struct FirstReadTests {
     }
 
     /// Every column of every row that a save of a crawl writes, by table, without the times and the ID of the source.
-    private func rowsOfTheCrawl(in library: MovingLibrary) async throws -> [String: [String]] {
+    func rowsOfTheCrawl(in library: MovingLibrary) async throws -> [String: [String]] {
         try await library.environment.database.dbQueue.read { [sourceID = library.source.id] db in
             var rows: [String: [String]] = [:]
             for table in ["series", "volumes", "editions", "opds_libraries", "opds_library_series"] {
@@ -3450,7 +3450,9 @@ private extension CatalogServer {
             self["\(path)/series/\(name)"] = .feed(Self.feed(volumes: entries))
         }
     }
+}
 
+extension CatalogServer {
     /// Answers with a catalog of two libraries that share a series, and of a book in no series. The first series has two
     /// pages, and a book that only the list of the last one has.
     func listTwoLibraries() {
