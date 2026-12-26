@@ -26,37 +26,85 @@ impl Style {
     }
 }
 
-/// The sheets a document answers to, in the order it reads them. A clone
-/// shares the sheets rather than copying their rules, so a sheet every
-/// chapter links is held once.
+impl From<Winner> for Style {
+    fn from(winner: Winner) -> Self {
+        Self {
+            italic: winner.italic.map(|(_, on)| on),
+            bold: winner.bold.map(|(_, on)| on),
+        }
+    }
+}
+
+/// The sheets a document answers to, in the order it reads them.
 #[derive(Clone, Default, Debug)]
 pub(super) struct Styles {
     sheets: Vec<Rc<Sheet>>,
 }
 
-/// One sheet's rules, kept by the class each names, so an element is matched
-/// against the rules naming one of its classes rather than against them all.
+/// What one stylesheet's rules say, selector by selector in the order they
+/// stand: what is kept of a sheet that several documents link each beside
+/// others, since a [`Sheet`] of each would take many times its text.
 #[derive(Default, Debug)]
-struct Sheet {
-    by_class: HashMap<String, Vec<Rule>>,
+pub(super) struct Rules {
+    /// Each selector's tag, in lowercase, and class.
+    names: String,
+    /// Where each selector's tag ends in `names`, where its class does, and
+    /// what its rule says.
+    selectors: Vec<(usize, usize, Style)>,
 }
 
-/// One selector's declarations. `order` is its place in its sheet, since
-/// among rules of one weight the later one wins however the element's class
-/// attribute lists the classes.
-#[derive(Debug)]
-struct Rule {
-    tag: Option<String>,
+/// The rules of one stylesheet, or of several laid one after another, kept by
+/// the class each names and folded as they are laid: a class named by any
+/// number of rules is held once, and an element is matched by looking up each
+/// of its classes.
+///
+/// Classes and tags are numbered, so that the rules naming both are one map
+/// and not one for each class, which for a sheet of nothing but such rules
+/// would take several times the memory.
+#[derive(Default, Debug)]
+pub(super) struct Sheet {
+    classes: HashMap<String, Class>,
+    /// Each tag's number, by the tag in lowercase.
+    tags: HashMap<String, usize>,
+    /// The rules naming a class and a tag, by the numbers of the two.
+    tagged: HashMap<(usize, usize), Winner>,
+    /// How many selectors were laid.
     order: usize,
-    style: Style,
 }
 
-impl Styles {
-    /// The rules of `css`. Never fails: what cannot be read is skipped.
-    pub fn parse(css: &str) -> Self {
+#[derive(Debug)]
+struct Class {
+    number: usize,
+    /// The rules naming the class alone.
+    any: Winner,
+}
+
+/// What the last rule to set each property says, with that rule's place in its
+/// sheet, since among rules of one weight the later one wins however the
+/// element's class attribute lists the classes.
+#[derive(Clone, Copy, Default, Debug)]
+struct Winner {
+    italic: Option<(usize, bool)>,
+    bold: Option<(usize, bool)>,
+}
+
+impl Winner {
+    /// The later of the two for each property.
+    fn or_later(self, other: Self) -> Self {
+        Self {
+            italic: self.italic.max(other.italic),
+            bold: self.bold.max(other.bold),
+        }
+    }
+}
+
+impl Rules {
+    /// The rules of `css`, or `None` where they come to more than `room` to
+    /// keep ([`Self::kept`]). What cannot be read is skipped. The text is let go
+    /// here: it can hold megabytes of fonts and pictures beside a few rules.
+    pub fn of(css: String, room: usize) -> Option<Self> {
+        let mut rules = Self::default();
         let css = without_comments(css);
-        let mut sheet = Sheet::default();
-        let mut order = 0;
         let mut rest = css.as_str();
         while let Some(stop) = rest.find(['{', ';']) {
             let prelude = rest[..stop].trim();
@@ -76,20 +124,85 @@ impl Styles {
             }
             for selector in prelude.split(',') {
                 if let Some((tag, class)) = simple_selector(selector.trim()) {
-                    let rule = Rule { tag, order, style };
-                    sheet.by_class.entry(class).or_default().push(rule);
-                    order += 1;
+                    // Before each is kept, since what a file's text can name
+                    // comes to many times what may be.
+                    let more = SELECTOR_KEPT + tag.len() + class.len();
+                    if rules.kept() + more > room {
+                        return None;
+                    }
+                    let names = &mut rules.names;
+                    names.extend(tag.chars().map(|c| c.to_ascii_lowercase()));
+                    let tag_end = names.len();
+                    names.push_str(class);
+                    rules.selectors.push((tag_end, names.len(), style));
                 }
             }
         }
-        Styles {
-            sheets: vec![Rc::new(sheet)],
-        }
+        rules.names.shrink_to_fit();
+        rules.selectors.shrink_to_fit();
+        Some(rules)
     }
 
-    /// `other`'s sheets laid over these, as sheets read later are.
-    pub fn extend(&mut self, other: Styles) {
-        self.sheets.extend(other.sheets);
+    pub fn is_empty(&self) -> bool {
+        self.selectors.is_empty()
+    }
+
+    /// The bytes these are kept in.
+    pub fn kept(&self) -> usize {
+        self.names.len() + SELECTOR_KEPT * self.selectors.len()
+    }
+
+    /// What laying these over a sheet takes ([`Sheet::lay`]), as bytes that
+    /// could be read in the time: about those they are kept in, and a selector's
+    /// again for one that names a tag, which is looked up in three maps, not one.
+    pub fn bytes(&self) -> u64 {
+        let ends = self.selectors.iter().map(|&(_, end, _)| end);
+        let tagged = std::iter::once(0)
+            .chain(ends)
+            .zip(&self.selectors)
+            .filter(|&(start, &(tag_end, ..))| tag_end > start)
+            .count();
+        u64::try_from(self.kept() + SELECTOR_KEPT * tagged).unwrap_or(u64::MAX)
+    }
+}
+
+/// The bytes a selector is kept in beside its names.
+const SELECTOR_KEPT: usize = size_of::<(usize, usize, Style)>();
+
+impl Sheet {
+    /// Lay `rules` over those laid before.
+    pub fn lay(&mut self, rules: &Rules) {
+        let mut start = 0;
+        for &(tag_end, end, style) in &rules.selectors {
+            let (tag, class) = (&rules.names[start..tag_end], &rules.names[tag_end..end]);
+            start = end;
+            let number = self.classes.len();
+            let class = self.classes.entry(class.to_owned()).or_insert(Class {
+                number,
+                any: Winner::default(),
+            });
+            let winner = if tag.is_empty() {
+                &mut class.any
+            } else {
+                let number = self.tags.len();
+                let tag = *self.tags.entry(tag.to_owned()).or_insert(number);
+                self.tagged.entry((class.number, tag)).or_default()
+            };
+            *winner = winner.or_later(Winner {
+                italic: style.italic.map(|on| (self.order, on)),
+                bold: style.bold.map(|on| (self.order, on)),
+            });
+            self.order += 1;
+        }
+    }
+}
+
+impl Styles {
+    /// `sheets`, each laid over those before it.
+    pub fn new(sheets: impl IntoIterator<Item = Rc<Sheet>>) -> Self {
+        Self {
+            sheets: sheets.into_iter().collect(),
+        }
     }
 
     /// The style of an element named `tag` with the space-separated `classes`
@@ -97,28 +210,26 @@ impl Styles {
     /// naming the class alone, among equals the later in the source wins, and
     /// the attribute outranks all, as in CSS.
     pub fn of(&self, tag: &str, classes: &str, style_attr: Option<&str>) -> Style {
-        // Each matching rule weighed by whether it names the tag, then by its
-        // place in the source: its sheet's, then its own in the sheet.
-        let mut matching: Vec<((bool, usize, usize), Style)> = Vec::new();
-        for (at, sheet) in self.sheets.iter().enumerate() {
-            for class in classes.split_whitespace() {
-                for rule in sheet.by_class.get(class).into_iter().flatten() {
-                    // Case-blind, as a rule's tag is lowercased when read and
-                    // the element's may not be.
-                    if rule
-                        .tag
-                        .as_ref()
-                        .is_none_or(|t| t.eq_ignore_ascii_case(tag))
-                    {
-                        matching.push(((rule.tag.is_some(), at, rule.order), rule.style));
-                    }
+        // Case-blind, as a rule's tag is lowercased when read and the
+        // element's may not be.
+        let tag = tag.to_ascii_lowercase();
+        let (mut any, mut tagged) = (Style::default(), Style::default());
+        for sheet in &self.sheets {
+            let (mut of_any, mut of_tag) = (Winner::default(), Winner::default());
+            let tag = sheet.tags.get(&tag);
+            for class in classes
+                .split_whitespace()
+                .filter_map(|class| sheet.classes.get(class))
+            {
+                of_any = of_any.or_later(class.any);
+                if let Some(winner) = tag.and_then(|tag| sheet.tagged.get(&(class.number, *tag))) {
+                    of_tag = of_tag.or_later(*winner);
                 }
             }
+            any = any.then(of_any.into());
+            tagged = tagged.then(of_tag.into());
         }
-        matching.sort_by_key(|&(weight, _)| weight);
-        let style = matching
-            .iter()
-            .fold(Style::default(), |style, &(_, rule)| style.then(rule));
+        let style = any.then(tagged);
         match style_attr {
             Some(attr) => style.then(declarations(attr)),
             None => style,
@@ -126,18 +237,25 @@ impl Styles {
     }
 }
 
-fn without_comments(css: &str) -> String {
-    let mut out = String::with_capacity(css.len());
-    let mut rest = css;
-    while let Some(at) = rest.find("/*") {
-        out.push_str(&rest[..at]);
-        rest = match rest[at + 2..].find("*/") {
-            Some(end) => &rest[at + 2 + end + 2..],
-            None => "",
-        };
+/// `css` without its comments, taken out where it stands: it can be as long as
+/// a file's text may, and a copy would be held beside it.
+fn without_comments(css: String) -> String {
+    let mut bytes = css.into_bytes();
+    let (mut kept, mut at) = (0, 0);
+    while at < bytes.len() {
+        if bytes[at..].starts_with(b"/*") {
+            let inside = at + 2;
+            let end = bytes[inside..].windows(2).position(|pair| pair == b"*/");
+            at = end.map_or(bytes.len(), |end| inside + end + 2);
+        } else {
+            bytes[kept] = bytes[at];
+            kept += 1;
+            at += 1;
+        }
     }
-    out.push_str(rest);
-    out
+    bytes.truncate(kept);
+    // Whole characters were taken out, so what is left is UTF-8.
+    String::from_utf8(bytes).unwrap_or_default()
 }
 
 /// The text up to the `}` closing a block already opened, and what follows it.
@@ -160,9 +278,9 @@ fn block(text: &str) -> (&str, &str) {
     (text, "")
 }
 
-/// `selector` as the (tag, class) it names, when it names exactly a class or
-/// a tag with a class and nothing else.
-fn simple_selector(selector: &str) -> Option<(Option<String>, String)> {
+/// `selector` as the (tag, class) it names, when it names exactly a class, its
+/// tag then empty, or a tag with a class, and nothing else.
+fn simple_selector(selector: &str) -> Option<(&str, &str)> {
     let (tag, class) = selector.split_once('.')?;
     let ident = |s: &str| {
         s.chars()
@@ -171,8 +289,7 @@ fn simple_selector(selector: &str) -> Option<(Option<String>, String)> {
     if !ident(tag) || class.is_empty() || !ident(class) {
         return None;
     }
-    let tag = (!tag.is_empty()).then(|| tag.to_ascii_lowercase());
-    Some((tag, class.to_string()))
+    Some((tag, class))
 }
 
 /// What the `font-style` and `font-weight` declarations in `text` say, the
@@ -183,24 +300,23 @@ fn declarations(text: &str) -> Style {
         let Some((name, value)) = declaration.split_once(':') else {
             continue;
         };
-        let value = value.to_ascii_lowercase();
-        let value = value.replace("!important", "");
-        let value = value.trim();
-        match name.trim().to_ascii_lowercase().as_str() {
-            "font-style" => match value {
-                "italic" | "oblique" => style.italic = Some(true),
-                "normal" => style.italic = Some(false),
-                _ => {}
-            },
-            "font-weight" => match value {
-                "bold" | "bolder" => style.bold = Some(true),
-                "normal" | "lighter" => style.bold = Some(false),
-                number => {
-                    if let Ok(weight) = number.parse::<u32>() {
-                        style.bold = Some(weight >= 600);
-                    }
+        let is = |property: &str| name.trim().eq_ignore_ascii_case(property);
+        let (is_style, is_weight) = (is("font-style"), is("font-weight"));
+        // Before the value is copied: another's can be a whole picture.
+        if !is_style && !is_weight {
+            continue;
+        }
+        let value = value.to_ascii_lowercase().replace("!important", "");
+        match value.trim() {
+            "italic" | "oblique" if is_style => style.italic = Some(true),
+            "normal" if is_style => style.italic = Some(false),
+            "bold" | "bolder" if is_weight => style.bold = Some(true),
+            "normal" | "lighter" if is_weight => style.bold = Some(false),
+            number if is_weight => {
+                if let Ok(weight) = number.parse::<u32>() {
+                    style.bold = Some(weight >= 600);
                 }
-            },
+            }
             _ => {}
         }
     }

@@ -1110,13 +1110,14 @@ impl Reading<'_> {
         if fingerprints::stamp_of(&unit.path) != stamp {
             return None;
         }
-        // Hashing holds a file's whole bytes in memory, so one as large as a
-        // large page hashes alone, as a large page decodes alone. A folder is
-        // hashed one page at a time, and its recorded size is its directory's,
-        // which bounds none of its pages: so each of its pages as large as a
-        // large page hashes alone instead, by the size its opened file gives
-        // before any of its bytes are read, and holds the lock until they are
-        // hashed and dropped. Its other pages hash beside whatever holds it.
+        // A file as large as a large page is read and hashed alone. Its hash
+        // holds one buffer of it, so that bounds no memory. A directory is hashed
+        // one page at a time, each held whole, and its recorded size is its
+        // directory's, which bounds none of its pages: so each of its pages as
+        // large as a large page hashes alone, as a large page decodes alone,
+        // by the size its opened file gives before any of its bytes are read,
+        // and holds the lock until they are hashed and dropped. Its other
+        // pages hash beside whatever holds it.
         let hash = || {
             self.settings.hashing(&unit.path);
             let digest = if unit.folder {

@@ -1,8 +1,8 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
 use crate::LeftOut;
@@ -144,6 +144,8 @@ impl FileStamp {
 pub(crate) struct CacheStats {
     pub(crate) hits: usize,
     pub(crate) misses: usize,
+    /// How often a look waited for another's walk of its directory.
+    pub(crate) waits: usize,
 }
 
 /// An in-place listing change within one filesystem timestamp tick can go unnoticed.
@@ -196,41 +198,91 @@ enum CacheEntry {
         /// [`LeftOut::rule`] of what the listing leaves out: an edited exclude
         /// pattern moves no directory's stamp.
         rule: Option<Arc<str>>,
-        dirs: Vec<DirStamp>,
+        dirs: Arc<[DirStamp]>,
         paths: Arc<[PathBuf]>,
     },
 }
 
+/// A directory's listing as it is filed: the stamps of the directories it
+/// walked, and its pages' paths.
+type FiledDir = (Arc<[DirStamp]>, Arc<[PathBuf]>);
+
+/// What a walk is known by: its directory, and [`LeftOut::rule`] of what it
+/// leaves out, since its listing answers only a look under the same rule.
+type WalkKey = (PathBuf, Option<Arc<str>>);
+
+/// The listings filed, behind a lock of their own, taken for each look and
+/// each filing and let go between them: a listing is checked against the
+/// filesystem and built with the lock free, since every archive and directory
+/// read by any thread comes through the one shared cache, and a directory on
+/// a slow share would hold them all for the length of its walk. Looks share a
+/// directory's walk ([`ArchiveIndexCache::dir_hit_or_walk`]). An archive's
+/// listing is read from a handle its caller has open, which is cheap, so two
+/// threads that miss one each build it, and the later is filed.
 #[derive(Debug)]
 pub(crate) struct ArchiveIndexCache {
+    filed: Mutex<Filed>,
+    /// Told each time a walk ends, whatever came of it.
+    walk_ended: Condvar,
+}
+
+#[derive(Debug)]
+struct Filed {
     capacity: usize,
     clock: u64,
     entries: HashMap<PathBuf, (CacheEntry, u64)>,
     order: VecDeque<(PathBuf, u64)>,
+    /// The walks under way, each by the look that put it here.
+    walking: HashSet<WalkKey>,
     stats: CacheStats,
+}
+
+/// A walk's place in [`Filed::walking`], given up when the walk ends by any
+/// way out, an error or a panic among them: a place left behind would hold
+/// every later look at the directory for good.
+struct Walking<'a> {
+    cache: &'a ArchiveIndexCache,
+    key: WalkKey,
+}
+
+impl Drop for Walking<'_> {
+    fn drop(&mut self) {
+        self.cache.filed().walking.remove(&self.key);
+        self.cache.walk_ended.notify_all();
+    }
 }
 
 impl ArchiveIndexCache {
     pub(crate) fn with_capacity(capacity: usize) -> Self {
         Self {
-            capacity: capacity.max(1),
-            clock: 0,
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-            stats: CacheStats::default(),
+            filed: Mutex::new(Filed {
+                capacity: capacity.max(1),
+                clock: 0,
+                entries: HashMap::new(),
+                order: VecDeque::new(),
+                walking: HashSet::new(),
+                stats: CacheStats::default(),
+            }),
+            walk_ended: Condvar::new(),
         }
+    }
+
+    fn filed(&self) -> MutexGuard<'_, Filed> {
+        self.filed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     #[cfg(test)]
     pub(crate) fn stats(&self) -> CacheStats {
-        self.stats
+        self.filed().stats
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.entries.len()
+        self.filed().entries.len()
     }
+}
 
+impl Filed {
     fn next_tick(&mut self) -> u64 {
         self.clock = self.clock.wrapping_add(1);
         self.clock
@@ -272,26 +324,62 @@ impl ArchiveIndexCache {
         }
     }
 
-    /// The page listing of `zip`, the archive at `path`, filed under `stamp`.
-    /// `stamp` must come from the handle `zip` reads: another file's stamp
-    /// would file this file's entry numbers as that file's.
-    pub(crate) fn zip_entries(
-        &mut self,
-        path: &Path,
-        stamp: FileStamp,
-        zip: &zip::ZipArchive<BufReader<File>>,
-    ) -> ZipEntries {
+    /// The listing filed for the archive at `path` under `stamp`, made the
+    /// most recently used and counted a hit; a miss is counted where none is.
+    fn zip_hit(&mut self, path: &Path, stamp: FileStamp) -> Option<ZipEntries> {
         if let Some((CacheEntry::Zip { stamp: s, entries }, _)) = self.entries.get(path)
             && *s == stamp
         {
             let hit = Arc::clone(entries);
             self.stats.hits += 1;
             self.touch(path);
-            return hit;
+            return Some(hit);
         }
         self.stats.misses += 1;
-        let built: ZipEntries = crate::pages::page_entries_from(zip).into();
-        self.insert(
+        None
+    }
+
+    /// The listing filed for the directory `root` under `asked` and the stamps
+    /// of the directories it walked, for its caller to check with the lock let
+    /// go.
+    fn dir_filed(&self, root: &Path, asked: Option<&Arc<str>>) -> Option<FiledDir> {
+        match self.entries.get(root) {
+            Some((CacheEntry::Dir { rule, dirs, paths }, _))
+                if rule.as_ref() == asked && !dirs.is_empty() =>
+            {
+                Some((Arc::clone(dirs), Arc::clone(paths)))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl ArchiveIndexCache {
+    /// The page listing of `zip`, the archive at `path`, filed under `stamp`.
+    /// `stamp` must come from the handle `zip` reads: another file's stamp
+    /// would file this file's entry numbers as that file's.
+    pub(crate) fn zip_entries(
+        &self,
+        path: &Path,
+        stamp: FileStamp,
+        zip: &zip::ZipArchive<BufReader<File>>,
+    ) -> ZipEntries {
+        self.zip_entries_built(path, stamp, || crate::pages::page_entries_from(zip).into())
+    }
+
+    /// [`Self::zip_entries`], its listing built by `list` on a miss.
+    fn zip_entries_built(
+        &self,
+        path: &Path,
+        stamp: FileStamp,
+        list: impl FnOnce() -> ZipEntries,
+    ) -> ZipEntries {
+        let hit = self.filed().zip_hit(path, stamp);
+        if let Some(hit) = hit {
+            return hit;
+        }
+        let built = list();
+        self.filed().insert(
             path.to_path_buf(),
             CacheEntry::Zip {
                 stamp,
@@ -302,50 +390,98 @@ impl ArchiveIndexCache {
     }
 
     pub(crate) fn dir_paths(
-        &mut self,
+        &self,
         root: &Path,
         left_out: Option<&LeftOut>,
     ) -> Result<Arc<[PathBuf]>, String> {
-        let asked = left_out.map(LeftOut::rule);
-        let hit = match self.entries.get(root) {
-            Some((CacheEntry::Dir { rule, dirs, paths }, _))
-                if rule.as_ref() == asked
-                    && !dirs.is_empty()
-                    && dirs.iter().all(DirStamp::matches) =>
-            {
-                Some(Arc::clone(paths))
-            }
-            _ => None,
+        self.dir_paths_walked(root, left_out.map(LeftOut::rule), |root, on_dir| {
+            crate::pages::directory_page_paths_walked(root, left_out, on_dir)
+        })
+    }
+
+    /// [`Self::dir_paths`], its listing walked by `walk` on a miss and kept as
+    /// the one under `rule`. `walk` must not look for `root` under `rule` in
+    /// this cache, since that look would wait for it.
+    fn dir_paths_walked(
+        &self,
+        root: &Path,
+        rule: Option<&Arc<str>>,
+        walk: impl FnOnce(&Path, &mut dyn FnMut(&Path)) -> Result<Vec<PathBuf>, String>,
+    ) -> Result<Arc<[PathBuf]>, String> {
+        let _walking = match self.dir_hit_or_walk(root, rule) {
+            Ok(hit) => return Ok(hit),
+            Err(walking) => walking,
         };
-        if let Some(paths) = hit {
-            self.stats.hits += 1;
-            self.touch(root);
-            return Ok(paths);
-        }
-        self.stats.misses += 1;
         let mut dirs: Vec<DirStamp> = Vec::new();
         let mut unstamped = false;
-        let built: Arc<[PathBuf]> =
-            crate::pages::directory_page_paths_walked(root, left_out, &mut |dir| {
-                match DirStamp::capture(dir) {
-                    Some(stamp) => dirs.push(stamp),
-                    None => unstamped = true,
-                }
-            })?
-            .into();
+        let built: Arc<[PathBuf]> = walk(root, &mut |dir| match DirStamp::capture(dir) {
+            Some(stamp) => dirs.push(stamp),
+            None => unstamped = true,
+        })?
+        .into();
         // A directory without a stamp could change unseen, so a listing that
         // walked one is served once and not kept.
         if !unstamped {
-            self.insert(
+            // The stamps were taken before the listing was read, so where a
+            // change has made it old meanwhile the next look builds it again.
+            self.filed().insert(
                 root.to_path_buf(),
                 CacheEntry::Dir {
-                    rule: asked.cloned(),
-                    dirs,
+                    rule: rule.cloned(),
+                    dirs: dirs.into(),
                     paths: Arc::clone(&built),
                 },
             );
         }
         Ok(built)
+    }
+
+    /// The listing filed for the directory `root` under `rule`, or the right to
+    /// walk it, no other look walking it under that rule until that is dropped:
+    /// a page of covers asks for one directory many times at once, and a walk is
+    /// slow on a share. A look that meets such a walk waits for it, looks again,
+    /// and walks next if it finds no listing it can use. A good listing waits
+    /// for nothing, nor does any look for another directory's walk, or for one
+    /// under another rule.
+    fn dir_hit_or_walk(
+        &self,
+        root: &Path,
+        rule: Option<&Arc<str>>,
+    ) -> Result<Arc<[PathBuf]>, Walking<'_>> {
+        let key: WalkKey = (root.to_path_buf(), rule.cloned());
+        // The listing this look has found old, known again by its stamps'
+        // address. Held, so that no newer listing can be given the same one.
+        let mut old: Option<Arc<[DirStamp]>> = None;
+        let mut filed = self.filed();
+        loop {
+            if let Some((dirs, paths)) = filed.dir_filed(root, rule)
+                && !old.as_ref().is_some_and(|old| Arc::ptr_eq(old, &dirs))
+            {
+                // One `stat` for each directory the listing walked, the lock
+                // free.
+                drop(filed);
+                let good = dirs.iter().all(DirStamp::matches);
+                filed = self.filed();
+                if good {
+                    filed.stats.hits += 1;
+                    filed.touch(root);
+                    return Ok(paths);
+                }
+                // Looked for again before a walk, since one may have ended
+                // and filed another while the lock was free.
+                old = Some(dirs);
+            } else if filed.walking.contains(&key) {
+                filed.stats.waits += 1;
+                filed = self
+                    .walk_ended
+                    .wait_while(filed, |filed| filed.walking.contains(&key))
+                    .unwrap_or_else(PoisonError::into_inner);
+            } else {
+                filed.stats.misses += 1;
+                filed.walking.insert(key.clone());
+                return Err(Walking { cache: self, key });
+            }
+        }
     }
 }
 
@@ -391,8 +527,8 @@ impl ZipHandlePool {
     }
 }
 
-static INDEX_CACHE: LazyLock<Mutex<ArchiveIndexCache>> =
-    LazyLock::new(|| Mutex::new(ArchiveIndexCache::with_capacity(DEFAULT_INDEX_CAPACITY)));
+static INDEX_CACHE: LazyLock<ArchiveIndexCache> =
+    LazyLock::new(|| ArchiveIndexCache::with_capacity(DEFAULT_INDEX_CAPACITY));
 
 static HANDLE_POOL: LazyLock<Mutex<ZipHandlePool>> =
     LazyLock::new(|| Mutex::new(ZipHandlePool::new()));
@@ -403,20 +539,14 @@ pub(crate) fn zip_page_entries(
     stamp: FileStamp,
     zip: &zip::ZipArchive<BufReader<File>>,
 ) -> ZipEntries {
-    let mut guard = INDEX_CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.zip_entries(path, stamp, zip)
+    INDEX_CACHE.zip_entries(path, stamp, zip)
 }
 
 pub(crate) fn dir_page_paths(
     root: &Path,
     left_out: Option<&LeftOut>,
 ) -> Result<Arc<[PathBuf]>, String> {
-    let mut guard = INDEX_CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.dir_paths(root, left_out)
+    INDEX_CACHE.dir_paths(root, left_out)
 }
 
 pub(crate) type ZipEntries = Arc<[(String, usize)]>;
@@ -432,9 +562,7 @@ pub(crate) struct HeldZip {
 /// A pooled handle on the file now at `path`, when the pool holds one.
 pub(crate) fn checkout_zip(path: &Path) -> Option<HeldZip> {
     let stamp = FileStamp::of_path(path).ok()?;
-    let mut pool = HANDLE_POOL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut pool = HANDLE_POOL.lock().unwrap_or_else(PoisonError::into_inner);
     let pooled = pool.checkout(path, stamp)?;
     Some(HeldZip {
         stamp: pooled.stamp,
@@ -449,9 +577,7 @@ pub(crate) fn checkin_zip(
     zip: zip::ZipArchive<BufReader<File>>,
     entries: Option<ZipEntries>,
 ) {
-    let mut pool = HANDLE_POOL
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut pool = HANDLE_POOL.lock().unwrap_or_else(PoisonError::into_inner);
     pool.checkin(PooledZip {
         path,
         stamp,
