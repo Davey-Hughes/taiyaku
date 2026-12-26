@@ -20,6 +20,8 @@ public enum CoverImageSizing: Sendable {
     public static let defaultLongEdge: Int = 512
     /// Maximum pixel long edge kept in memory or persisted to the cover disk cache.
     public static let maxCoverPixelSize: Int = TaiyakuTheme.coverLongEdges.last ?? 768
+    /// The sizes covers are decoded at. The one below the contract's keeps the small covers of lists small in memory.
+    static let decodeLongEdges: [Int] = [128] + contractLongEdges
 
     /// Computes the drawn long edge in pixels for a SwiftUI point size and display scale.
     public static func targetPixelLongEdge(forPointSize size: CGSize, displayScale: CGFloat) -> Int? {
@@ -30,10 +32,11 @@ public enum CoverImageSizing: Sendable {
         return max(32, Int(ceil(max(size.width, size.height) * scale)))
     }
 
-    /// Maximum pixel long edge to decode a cover at: never larger than shown and never above `maxCoverPixelSize`.
+    /// Maximum pixel long edge to decode a cover at: the smallest of `decodeLongEdges` that is no less than shown, or
+    /// the largest. With the exact size, every pixel a window's width changes by would be another picture to load.
     public static func decodeMaxPixelSize(forPointSize size: CGSize, displayScale: CGFloat) -> Int? {
-        targetPixelLongEdge(forPointSize: size, displayScale: displayScale).map {
-            min($0, maxCoverPixelSize)
+        targetPixelLongEdge(forPointSize: size, displayScale: displayScale).map { pixels in
+            decodeLongEdges.first { $0 >= pixels } ?? maxCoverPixelSize
         }
     }
 
@@ -306,6 +309,8 @@ public enum CoverDisplayKeyPolicy: Sendable {
         sizedKey ?? legacyKey ?? fallbackKey
     }
 
+    /// `isOfThisCover` says whether `loadedImage` is of the cover to display, at any size. One that is not is never
+    /// displayed: `loadedKey` does not name the fallback it may have come from.
     public static func resolveImage<Image>(
         hasPrimaryURL: Bool,
         sizedKey: String?,
@@ -313,11 +318,13 @@ public enum CoverDisplayKeyPolicy: Sendable {
         fallbackKey: String?,
         loadedKey: String?,
         loadedImage: Image?,
+        isOfThisCover: Bool,
         cachedImage: (String) -> Image?
     ) -> Image? {
+        let held = isOfThisCover ? loadedImage : nil
         let effective = effectiveKey(sizedKey: sizedKey, legacyKey: legacyKey, fallbackKey: fallbackKey)
-        if let effective, loadedKey == effective, let loadedImage {
-            return loadedImage
+        if let effective, loadedKey == effective, let held {
+            return held
         }
         if let sizedKey, let cached = cachedImage(sizedKey) {
             return cached
@@ -328,7 +335,8 @@ public enum CoverDisplayKeyPolicy: Sendable {
         if !hasPrimaryURL, let fallbackKey, let cached = cachedImage(fallbackKey) {
             return cached
         }
-        return nil
+        // Until this cover is loaded at the size now shown, the picture of another size stands in for it.
+        return held
     }
 }
 
@@ -1142,6 +1150,8 @@ public struct AuthenticatedCoverImage: View {
 
     @State private var loadedImage: UIImage?
     @State private var loadedKey: String?
+    /// The cover `loadedImage` is of, as `coverIdentifier(withFallback:)` names it.
+    @State private var loadedCover: String?
     @State private var isLoading = false
 
     public init(
@@ -1168,6 +1178,23 @@ public struct AuthenticatedCoverImage: View {
 
     private var resolvedCache: CoverImageCache {
         explicitCache ?? appEnvironment?.coverCache ?? .shared
+    }
+
+    /// Which cover this is, at whatever size. It names the sign-in and the source: a picture must not outlast either.
+    private func coverIdentifier(withFallback: Bool) -> String {
+        CoverImageCacheKey.sizedTaskIdentifier(
+            url: url,
+            fallbackURL: withFallback ? fallbackURL : nil,
+            authHeader: authHeader,
+            sourceID: sourceID,
+            maxPixelSize: nil
+        )
+    }
+
+    /// Whether `loadedImage` is of this cover, at any size. One that came from `url` is, whatever the fallback is now:
+    /// a finished download brings one. One that came from a fallback is only as long as the fallback is the same.
+    private var holdsThisCover: Bool {
+        loadedCover == coverIdentifier(withFallback: false) || loadedCover == coverIdentifier(withFallback: true)
     }
 
     public var body: some View {
@@ -1218,7 +1245,13 @@ public struct AuthenticatedCoverImage: View {
                         .scaledToFill()
                         .frame(width: proxy.size.width, height: proxy.size.height)
                         .clipped()
-                        .transition(.opacity.animation(.easeOut(duration: 0.16)))
+                        // The next picture is this cover at another size, which may not fade in over the one before.
+                        .contentTransition(.identity)
+                        // A picture goes at once: when the view is used again for another cover, it is the wrong one.
+                        .transition(.asymmetric(
+                            insertion: .opacity.animation(.easeOut(duration: 0.16)),
+                            removal: .identity
+                        ))
                 } else {
                     placeholderView(width: proxy.size.width)
                 }
@@ -1253,8 +1286,15 @@ public struct AuthenticatedCoverImage: View {
             fallbackKey: fallbackKey,
             loadedKey: loadedKey,
             loadedImage: loadedImage,
+            isOfThisCover: holdsThisCover,
             cachedImage: { resolvedCache.image(forKey: $0) }
         )
+    }
+
+    private func setLoadedImage(_ image: UIImage, key: String?, fromFallback: Bool = false) {
+        loadedImage = image
+        loadedKey = key
+        loadedCover = coverIdentifier(withFallback: fromFallback)
     }
 
     private func placeholderView(width: CGFloat) -> some View {
@@ -1312,30 +1352,26 @@ public struct AuthenticatedCoverImage: View {
         guard let decodeEdge else { return }
         let effectiveKey = sizedKey ?? legacyKey ?? fallbackKey
 
+        if !holdsThisCover {
+            loadedImage = nil
+            loadedKey = nil
+            loadedCover = nil
+        }
+
         guard let url else {
             if let fallbackURL {
                 await loadFallbackCover(fallbackURL, decodeEdge: decodeEdge, displayKey: effectiveKey)
-            } else {
-                loadedImage = nil
-                loadedKey = nil
             }
             return
         }
 
-        if loadedKey != effectiveKey {
-            loadedImage = nil
-            loadedKey = nil
-        }
-
         let cache = resolvedCache
         if let sizedKey, let cached = cache.image(forKey: sizedKey) {
-            loadedImage = cached
-            loadedKey = sizedKey
+            setLoadedImage(cached, key: sizedKey)
             return
         }
         if let legacyKey, let cached = cache.image(forKey: legacyKey) {
-            loadedImage = cached
-            loadedKey = effectiveKey
+            setLoadedImage(cached, key: effectiveKey)
             return
         }
 
@@ -1347,8 +1383,7 @@ public struct AuthenticatedCoverImage: View {
             guard !Task.isCancelled else { return }
             if let decoded, let key = effectiveKey {
                 cache.store(decoded, forKey: key, sourceID: sourceID, authHeader: nil)
-                loadedImage = decoded
-                loadedKey = key
+                setLoadedImage(decoded, key: key)
                 return
             }
             if let fallbackURL {
@@ -1375,8 +1410,7 @@ public struct AuthenticatedCoverImage: View {
             guard !Task.isCancelled else { return }
             if let decoded, let key = effectiveKey {
                 cache.store(decoded, forKey: key, sourceID: source, authHeader: auth)
-                loadedImage = decoded
-                loadedKey = key
+                setLoadedImage(decoded, key: key)
                 if diskHit.isFresh {
                     return
                 }
@@ -1392,8 +1426,7 @@ public struct AuthenticatedCoverImage: View {
                    !Task.isCancelled
                 {
                     cache.store(refreshed, forKey: key, sourceID: source, authHeader: auth)
-                    loadedImage = refreshed
-                    loadedKey = key
+                    setLoadedImage(refreshed, key: key)
                 }
                 return
             }
@@ -1419,8 +1452,7 @@ public struct AuthenticatedCoverImage: View {
            let key = effectiveKey
         {
             cache.store(decoded, forKey: key, sourceID: source, authHeader: auth)
-            loadedImage = decoded
-            loadedKey = key
+            setLoadedImage(decoded, key: key)
             return
         }
 
@@ -1438,10 +1470,12 @@ public struct AuthenticatedCoverImage: View {
            !Task.isCancelled,
            let key = effectiveKey
         {
-            loadedImage = decoded
-            loadedKey = key
+            setLoadedImage(decoded, key: key)
             return
         }
+        // The decode ends all the same when the load is cancelled, and a fallback from memory would then replace what
+        // the next load has set.
+        guard !Task.isCancelled else { return }
 
         if let fallbackURL {
             await loadFallbackCover(fallbackURL, decodeEdge: decodeEdge, displayKey: effectiveKey)
@@ -1462,8 +1496,7 @@ public struct AuthenticatedCoverImage: View {
             maxPixelSize: decodeEdge
         )
         if let fallbackKey, let cached = cache.image(forKey: fallbackKey) {
-            loadedImage = cached
-            loadedKey = displayKey ?? fallbackKey
+            setLoadedImage(cached, key: displayKey ?? fallbackKey, fromFallback: true)
             return
         }
         let decoded: UIImage?
@@ -1490,8 +1523,7 @@ public struct AuthenticatedCoverImage: View {
         if let fallbackKey {
             cache.store(decoded, forKey: fallbackKey, sourceID: sourceID, authHeader: effectiveAuth)
         }
-        loadedImage = decoded
-        loadedKey = displayKey ?? fallbackKey
+        setLoadedImage(decoded, key: displayKey ?? fallbackKey, fromFallback: true)
     }
 
     private nonisolated static func decodeLocalImage(at url: URL, maxPixelSize: Int) async -> UIImage? {

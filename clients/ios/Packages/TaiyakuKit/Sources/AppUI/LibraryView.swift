@@ -429,14 +429,18 @@ public enum LibraryEmptyState: Equatable, Sendable {
     }
 
     /// It is `nil` while sources are being read, because their lines stand in its place.
-    public var message: String? {
+    public var message: String? { message(searchingGroup: nil) }
+
+    /// `group` is the one searched, where nothing else says so.
+    func message(searchingGroup group: String?) -> String? {
+        let place = group.map { " in the group “\($0)”" } ?? ""
         switch self {
         case .searchNoMatches(let query):
-            return "No items match “\(query)”."
+            return "No items\(place) match “\(query)”."
         case .searchUnavailable(let query):
-            return "No available items match “\(query)”."
+            return "No available items\(place) match “\(query)”."
         case .searchNeedsRefresh:
-            return "The server found matches that aren’t in the app’s library yet."
+            return "The server found matches\(place) that aren’t in the app’s library yet."
         case .statusFilterNoMatches:
             return "No titles match the selected filters."
         case .mediaFilterNoMatches:
@@ -595,68 +599,38 @@ enum LibrarySearchBarSync {
     }
 }
 
-/// Pure model for the compact iPhone scope chip strip, collapsing multi-library OPDS sources
-/// into a single source chip backed by a native `Menu`.
+/// Pure model for the compact iPhone scope chip strip. With two or more sources the first chip opens everything or one
+/// of them, and each source has one chip after it, with its libraries in a menu. The row is the same on every page.
+/// There is no sign of a library's group: groups beside sources and libraries are confusing, so only the sidebar opens
+/// them.
 public enum CompactScopeModel: Sendable {
     public struct MenuOption: Identifiable, Hashable, Sendable {
         public let id: String
         public let title: String
         public let scope: LibraryScope
-    }
-
-    public enum ScopeMatch: Hashable, Sendable {
-        case exact(LibraryScope)
-        case sourceOrLibrary(sourceID: String)
-        case group(sourceID: String, groupID: String, libraryIDs: Set<String>)
-    }
-
-    /// A group chip's title in the two parts that give way differently in a narrow chip.
-    public struct GroupTitle: Hashable, Sendable {
-        public let name: String
-        /// What follows the name, empty when nothing does: the open library, the server, or both.
-        public let rest: String
+        public let isChecked: Bool
     }
 
     public struct Chip: Identifiable, Hashable, Sendable {
         public let id: String
-        public let title: String
+        public let name: String
+        /// What follows the name in the title: the open library of a source, or nothing.
+        public var rest = ""
         public let systemImage: String
         public let scope: LibraryScope
-        public let menuOptions: [MenuOption]
-        public let matchesActiveScope: ScopeMatch
-        public var groupTitle: GroupTitle? = nil
-        /// What VoiceOver says for the title, where that alone does not tell the chip from another.
+        /// Whether the chip stands for the open page.
+        public let isLit: Bool
+        /// Empty for a chip that opens its page itself.
+        public var menuOptions: [MenuOption] = []
+        /// What VoiceOver says for the title, where that alone does not tell what the chip is.
         var spokenTitle: String? = nil
-        /// A page without a chip of its own that shows what this chip's page does.
-        var samePage: LibraryScope? = nil
 
-        /// A group's name can run to a hundred characters, which would leave its chip no room beside the others.
+        public var title: String { name + rest }
+
+        /// The name of a library or a source can be of any length, and would leave the chip no room beside the others.
+        /// The only source's All is not limited: in a search it is All Libraries, which a large text would cut.
         var titleWidthLimit: CGFloat? {
-            if case .group = matchesActiveScope { 220 } else { nil }
-        }
-
-        public func isSelected(for activeScope: LibraryScope) -> Bool {
-            if activeScope == samePage { return true }
-            switch matchesActiveScope {
-            case .exact(let scope):
-                return activeScope == scope
-            case .sourceOrLibrary(let sourceID):
-                switch activeScope {
-                case .source(let id), .opdsLibrary(let id, _):
-                    return id == sourceID
-                case .all, .taiyakuLibrary, .taiyakuGroup:
-                    return false
-                }
-            case .group(let sourceID, let groupID, let libraryIDs):
-                switch activeScope {
-                case .taiyakuGroup(let id, let group):
-                    return id == sourceID && group == groupID
-                case .taiyakuLibrary(let id, let library):
-                    return id == sourceID && libraryIDs.contains(library)
-                case .all, .opdsLibrary, .source:
-                    return false
-                }
-            }
+            scope == .all && menuOptions.isEmpty ? nil : 220
         }
     }
 
@@ -669,6 +643,12 @@ public enum CompactScopeModel: Sendable {
         }
     }
 
+    /// Whether choosing `scope` widens a search of the `selected` page to everything and keeps that page, which the
+    /// search's end shows again.
+    static func widensSearch(choosing scope: LibraryScope, isSearching: Bool, selected: LibraryScope) -> Bool {
+        isSearching && scope == .all && selected != .all
+    }
+
     public static func build(
         sources: [Source],
         taiyakuLibrariesBySourceID: [String: [TaiyakuLibrary]],
@@ -676,177 +656,140 @@ public enum CompactScopeModel: Sendable {
         opdsLibrariesBySourceID: [String: [OPDSLibrary]],
         activeScope: LibraryScope
     ) -> [Chip] {
-        var entriesBySourceID: [String: [TaiyakuLibraryEntry]] = [:]
-        var sourceIDsByChipName: [String: Set<String>] = [:]
-        for source in sources where source.kind == .taiyaku {
-            let entries = TaiyakuLibraryLayout.entries(
-                libraries: taiyakuLibrariesBySourceID[source.id] ?? [],
-                groups: taiyakuGroupsBySourceID[source.id] ?? [],
-                keepingEmptyGroups: false
+        func libraries(of source: Source) -> [MenuOption] {
+            switch source.kind {
+            case .taiyaku:
+                taiyakuOptions(
+                    libraries: taiyakuLibrariesBySourceID[source.id] ?? [],
+                    groups: taiyakuGroupsBySourceID[source.id] ?? [],
+                    activeScope: activeScope
+                )
+            case .opds: opdsOptions(opdsLibrariesBySourceID[source.id] ?? [], activeScope: activeScope)
+            case .local: []
+            }
+        }
+        guard sources.count > 1 else {
+            return onlySourceRow(
+                sources.first, libraries: sources.first.map(libraries(of:)) ?? [], activeScope: activeScope
             )
-            entriesBySourceID[source.id] = entries
-            for entry in entries {
-                let name = switch entry {
-                case .group(let group, _): group.name
-                case .library(let library): library.name
-                }
-                sourceIDsByChipName[name.lowercased(), default: []].insert(source.id)
-            }
         }
-        // Two servers can give their chips one name, and nothing else on a chip tells them apart.
-        func serverSuffix(_ name: String, of source: Source) -> String {
-            (sourceIDsByChipName[name.lowercased()]?.count ?? 0) > 1 ? " (\(source.name))" : ""
+        return [allChip(sources, activeScope: activeScope)] + sources.map { source in
+            sourceChip(source, libraries: libraries(of: source), activeScope: activeScope)
         }
-
-        var chips: [Chip] = [
-            Chip(
-                id: "scope:all",
-                title: "All",
-                systemImage: "square.grid.2x2",
-                scope: .all,
-                menuOptions: [],
-                matchesActiveScope: .exact(.all)
-            ),
-        ]
-
-        for source in sources {
-            if source.kind == .taiyaku {
-                let entries = entriesBySourceID[source.id] ?? []
-                if !entries.isEmpty {
-                    // The page of a server with one library is that library's, and the only source's is All.
-                    let hasOneLibrary = taiyakuLibrariesBySourceID[source.id]?.count == 1
-                    if !hasOneLibrary, sources.count > 1 {
-                        chips.append(sourceChip(source))
-                    }
-                    let samePage = hasOneLibrary ? LibraryScope.source(sourceID: source.id) : nil
-                    for entry in entries {
-                        switch entry {
-                        case .library(let library):
-                            let scope = LibraryScope.taiyakuLibrary(sourceID: source.id, libraryID: library.id)
-                            chips.append(
-                                Chip(
-                                    id: "scope:taiyaku:\(source.id):\(library.id)",
-                                    title: library.name + serverSuffix(library.name, of: source),
-                                    systemImage: "books.vertical.fill",
-                                    scope: scope,
-                                    menuOptions: [],
-                                    matchesActiveScope: .exact(scope),
-                                    samePage: samePage
-                                )
-                            )
-                        case .group(let group, let libraries):
-                            chips.append(
-                                groupChip(
-                                    group,
-                                    libraries: libraries,
-                                    activeScope: activeScope,
-                                    serverSuffix: serverSuffix(group.name, of: source),
-                                    samePage: samePage
-                                )
-                            )
-                        }
-                    }
-                    continue
-                }
-            } else if source.kind == .opds {
-                let libraries = opdsLibrariesBySourceID[source.id] ?? []
-                if libraries.count >= 2 {
-                    let selectedLibraryName: String?
-                    if case .opdsLibrary(let activeSourceID, let activeLibraryID) = activeScope,
-                       activeSourceID == source.id
-                    {
-                        selectedLibraryName = libraries.first { $0.id == activeLibraryID }?.name
-                    } else {
-                        selectedLibraryName = nil
-                    }
-                    let chipTitle = selectedLibraryName.map { "\(source.name) · \($0)" } ?? source.name
-                    let options = [
-                        MenuOption(
-                            id: "scope:opds:\(source.id):all",
-                            title: "All in \(source.name)",
-                            scope: .source(sourceID: source.id)
-                        ),
-                    ] + libraries.map { library in
-                        MenuOption(
-                            id: "scope:opds:\(source.id):\(library.id)",
-                            title: library.name,
-                            scope: .opdsLibrary(sourceID: source.id, libraryID: library.id)
-                        )
-                    }
-                    chips.append(
-                        Chip(
-                            id: "scope:opds:\(source.id)",
-                            title: chipTitle,
-                            systemImage: icon(for: .opds),
-                            scope: .source(sourceID: source.id),
-                            menuOptions: options,
-                            matchesActiveScope: .sourceOrLibrary(sourceID: source.id)
-                        )
-                    )
-                    continue
-                }
-            }
-            var chip = sourceChip(source)
-            // Of the libraries of an OPDS source one can be left, and its page still open.
-            chip.samePage = opdsLibrariesBySourceID[source.id]?.first.map {
-                .opdsLibrary(sourceID: source.id, libraryID: $0.id)
-            }
-            chips.append(chip)
-        }
-
-        return chips
     }
 
-    private static func sourceChip(_ source: Source) -> Chip {
+    /// The first chip beside those of several sources, a menu of everything and each of them.
+    private static func allChip(_ sources: [Source], activeScope: LibraryScope) -> Chip {
+        Chip(
+            id: "scope:all",
+            name: "All",
+            systemImage: "square.grid.2x2",
+            scope: .all,
+            isLit: activeScope == .all,
+            menuOptions: [
+                MenuOption(id: "scope:all:all", title: "All Libraries", scope: .all, isChecked: activeScope == .all),
+            ] + sources.map { source in
+                MenuOption(
+                    id: "scope:all:\(source.id)",
+                    title: source.name,
+                    scope: .source(sourceID: source.id),
+                    isChecked: activeScope.sourceID == source.id
+                )
+            },
+            spokenTitle: "All Libraries, source menu"
+        )
+    }
+
+    /// The chip of a source, lit on all of its pages. One library needs no menu, as the source's page has its books.
+    private static func sourceChip(_ source: Source, libraries: [MenuOption], activeScope: LibraryScope) -> Chip {
         let scope = LibraryScope.source(sourceID: source.id)
-        // A server and one of its libraries can have one name, and their chips stand side by side.
-        let isServer = source.kind == .taiyaku
-        return Chip(
+        var chip = Chip(
             id: "scope:source:\(source.id)",
-            title: source.name,
+            name: source.name,
             systemImage: icon(for: source.kind),
             scope: scope,
-            menuOptions: [],
-            matchesActiveScope: .exact(scope),
-            spokenTitle: isServer ? "\(source.name), all libraries" : nil
+            isLit: activeScope.sourceID == source.id
         )
+        guard libraries.count > 1 else {
+            // Says that a server's chip opens all of it.
+            chip.spokenTitle = source.kind == .taiyaku ? "\(source.name), all libraries" : nil
+            return chip
+        }
+        let openLibrary = libraries.first(where: \.isChecked)?.title
+        chip.rest = openLibrary.map { " · \($0)" } ?? ""
+        chip.menuOptions = [
+            MenuOption(
+                id: "scope:source:\(source.id):all",
+                title: "All in \(source.name)",
+                scope: scope,
+                isChecked: activeScope == scope
+            ),
+        ] + libraries
+        chip.spokenTitle = [source.name, openLibrary, "library menu"].compactMap { $0 }.joined(separator: ", ")
+        return chip
     }
 
-    private static func groupChip(
-        _ group: TaiyakuLibraryGroup,
-        libraries: [TaiyakuLibrary],
-        activeScope: LibraryScope,
-        serverSuffix: String,
-        samePage: LibraryScope?
-    ) -> Chip {
-        var rest = ""
-        if case .taiyakuLibrary(let sourceID, let libraryID) = activeScope, sourceID == group.sourceID,
-           let open = libraries.first(where: { $0.id == libraryID })
-        {
-            rest = " · \(open.name)"
-        }
-        rest += serverSuffix
-        let scope = LibraryScope.taiyakuGroup(sourceID: group.sourceID, groupID: group.id)
-        let options = [MenuOption(id: "scope:taiyaku-group:\(group.id):all", title: "All in \(group.name)", scope: scope)]
-            + libraries.map { library in
-                MenuOption(
-                    id: "scope:taiyaku-group:\(group.id):\(library.id)",
-                    title: library.name,
-                    scope: .taiyakuLibrary(sourceID: library.sourceID, libraryID: library.id)
+    /// The row where there is no other source to choose: All, and a chip for each library. A source without libraries
+    /// to list has its own chip.
+    private static func onlySourceRow(
+        _ source: Source?, libraries: [MenuOption], activeScope: LibraryScope
+    ) -> [Chip] {
+        let isSourcesPage = source.map { activeScope == .source(sourceID: $0.id) } ?? false
+        let chips: [Chip]
+        // The chip of an OPDS source with one library opens the same books.
+        if let source, libraries.count <= (source.kind == .taiyaku ? 0 : 1) {
+            chips = [sourceChip(source, libraries: libraries, activeScope: activeScope)]
+        } else {
+            chips = libraries.map { library in
+                Chip(
+                    id: library.id,
+                    name: library.title,
+                    systemImage: source?.kind == .opds ? "tray.full" : "books.vertical.fill",
+                    scope: library.scope,
+                    // The page of a server with one library is that library's.
+                    isLit: library.isChecked || isSourcesPage && libraries.count == 1
                 )
             }
-        return Chip(
-            id: "scope:taiyaku-group:\(group.id)",
-            title: group.name + rest,
-            systemImage: "rectangle.stack.fill",
-            scope: scope,
-            menuOptions: options,
-            matchesActiveScope: .group(
-                sourceID: group.sourceID, groupID: group.id, libraryIDs: Set(libraries.map(\.id))
-            ),
-            groupTitle: GroupTitle(name: group.name, rest: rest),
-            samePage: samePage
-        )
+        }
+        // Not on a group's page: a search of the group would be under a lit All.
+        let isAllLit = activeScope == .all || isSourcesPage && !chips.contains(where: \.isLit)
+        return [
+            Chip(id: "scope:all", name: "All", systemImage: "square.grid.2x2", scope: .all, isLit: isAllLit),
+        ] + chips
+    }
+
+    /// A server's libraries in the order of its arrangement, those of a group at the group's place.
+    private static func taiyakuOptions(
+        libraries: [TaiyakuLibrary], groups: [TaiyakuLibraryGroup], activeScope: LibraryScope
+    ) -> [MenuOption] {
+        TaiyakuLibraryLayout.entries(libraries: libraries, groups: groups, keepingEmptyGroups: false)
+            .flatMap { entry in
+                switch entry {
+                case .group(_, let libraries): libraries
+                case .library(let library): [library]
+                }
+            }
+            .map { library in
+                let scope = LibraryScope.taiyakuLibrary(sourceID: library.sourceID, libraryID: library.id)
+                return MenuOption(
+                    id: "scope:taiyaku:\(library.sourceID):\(library.id)",
+                    title: library.name,
+                    scope: scope,
+                    isChecked: activeScope == scope
+                )
+            }
+    }
+
+    private static func opdsOptions(_ libraries: [OPDSLibrary], activeScope: LibraryScope) -> [MenuOption] {
+        libraries.map { library in
+            let scope = LibraryScope.opdsLibrary(sourceID: library.sourceID, libraryID: library.id)
+            return MenuOption(
+                id: "scope:opds:\(library.sourceID):\(library.id)",
+                title: library.name,
+                scope: scope,
+                isChecked: activeScope == scope
+            )
+        }
     }
 }
 
@@ -1313,6 +1256,7 @@ public struct LibraryView: View {
     @ViewBuilder
     private func searchResults(for request: LibrarySearch.Request) -> some View {
         let result = environment.librarySearch.presentation(for: request)
+        let group = environment.searchedGroupName(in: request.scope, besidePicker: usesPadLayout)
         if result.isSearching {
             if result.items.isEmpty {
                 ProgressView("Searching Library…")
@@ -1352,10 +1296,14 @@ public struct LibraryView: View {
                 }
                 .id(request.query)
             } else {
-                seriesGridSection(items: result.items, heading: "Search Results", isSelecting: false)
+                seriesGridSection(
+                    items: result.items,
+                    heading: LibrarySearch.resultsHeading(inGroup: group),
+                    isSelecting: false
+                )
             }
         } else if let state = result.emptyState(query: request.query) {
-            emptyView(state)
+            emptyView(state, searchedGroup: group)
         }
     }
 
@@ -1798,14 +1746,14 @@ public struct LibraryView: View {
         .background(TaiyakuTheme.surfaceGrouped.ignoresSafeArea())
     }
 
-    private func emptyView(_ state: LibraryEmptyState) -> some View {
+    private func emptyView(_ state: LibraryEmptyState, searchedGroup: String? = nil) -> some View {
         // Asked here and not for the snapshot, so that a library with series is not drawn again for each read.
         let sourcesBeingRead = environment.sourcesBeingRead(in: activeScope)
         let state = state.whileReading(sourcesBeingRead.map(\.name))
         return ContentUnavailableView {
             Label(state.title, systemImage: state.systemImage)
         } description: {
-            if let message = state.message {
+            if let message = state.message(searchingGroup: searchedGroup) {
                 Text(message)
             } else {
                 VStack(spacing: 4) {
@@ -2052,15 +2000,17 @@ private struct ScopeChipStrip: View {
     let searching: Bool
 
     @Environment(AppEnvironment.self) private var environment
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var choice = 0
 
     private var activeScope: LibraryScope {
         environment.displayedLibraryScope
     }
 
-    /// Whether All widens a search of the open page instead of leaving it.
-    private var expandsSearch: Bool {
-        searching && environment.selectedLibraryScope != .all
+    private func widensSearch(choosing scope: LibraryScope) -> Bool {
+        CompactScopeModel.widensSearch(
+            choosing: scope, isSearching: searching, selected: environment.selectedLibraryScope
+        )
     }
 
     var body: some View {
@@ -2073,17 +2023,20 @@ private struct ScopeChipStrip: View {
         )
         ChipStrip(
             chips: chips,
-            litChipID: chips.first { $0.isSelected(for: activeScope) }?.id,
+            litChipID: chips.first(where: \.isLit)?.id,
             page: activeScope,
             choice: choice,
-            namesAllLibraries: expandsSearch
+            // The first chip keeps its title in a search where All Libraries is in its menu.
+            namesAllLibraries: widensSearch(choosing: .all) && chips[0].menuOptions.isEmpty
         ) { chip in
-            chipButton(chip)
+            ScopeChip(chip: chip, widensSearch: widensSearch(choosing: chip.scope), open: open)
         }
     }
 
-    private func open(_ scope: LibraryScope, searchingAll: Bool = false) {
-        withAnimation(.easeInOut(duration: 0.15)) {
+    private func open(_ scope: LibraryScope) {
+        let searchingAll = widensSearch(choosing: scope)
+        // The covers move up and down with the chips as Continue Reading goes and comes.
+        withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) {
             choice += 1
             environment.searchAllLibraries = searchingAll
             if !searchingAll {
@@ -2091,54 +2044,61 @@ private struct ScopeChipStrip: View {
             }
         }
     }
+}
 
-    @ViewBuilder
-    private func chipButton(_ chip: CompactScopeModel.Chip) -> some View {
-        let isSelected = chip.isSelected(for: activeScope)
+/// A chip of the strip: a menu if it has options, and a button for its page otherwise.
+@MainActor
+struct ScopeChip: View {
+    let chip: CompactScopeModel.Chip
+    /// Whether opening its page widens a search instead, for which the only source's All has a longer name.
+    let widensSearch: Bool
+    let open: (LibraryScope) -> Void
+
+    var body: some View {
         if !chip.menuOptions.isEmpty {
             Menu {
                 ForEach(chip.menuOptions) { option in
-                    Button {
-                        open(option.scope)
-                    } label: {
-                        if activeScope == option.scope {
-                            Label(option.title, systemImage: "checkmark")
-                        } else {
-                            Text(option.title)
-                        }
-                    }
+                    // The system marks the chosen one at every text size. A checkmark in a label is a picture, which it
+                    // leaves out at the accessibility sizes. A picker would not tell of the chosen one's being chosen
+                    // again, which opens the whole source from one of its libraries.
+                    Toggle(option.title, isOn: Binding(
+                        get: { option.isChecked },
+                        set: { _ in open(option.scope) }
+                    ))
                 }
             } label: {
                 FilterChipLabel(
-                    title: chip.title,
+                    title: chip.name,
+                    rest: chip.rest,
                     systemImage: chip.systemImage,
-                    isSelected: isSelected,
+                    isSelected: chip.isLit,
                     showsDisclosureChevron: true,
                     maxTitleWidth: chip.titleWidthLimit,
-                    groupTitle: chip.groupTitle
+                    spokenTitle: chip.spokenTitle
                 )
             }
             .buttonStyle(.plain)
-            .accessibilityAddTraits(isSelected ? .isSelected : [])
+            .accessibilityAddTraits(chip.isLit ? .isSelected : [])
         } else {
-            let expandsSearch = expandsSearch && chip.scope == .all
             FilterChip(
-                title: expandsSearch ? "All Libraries" : chip.title,
+                title: widensSearch ? "All Libraries" : chip.title,
                 systemImage: chip.systemImage,
-                isSelected: isSelected,
+                isSelected: chip.isLit,
+                maxTitleWidth: chip.titleWidthLimit,
                 spokenTitle: chip.spokenTitle
             ) {
-                open(chip.scope, searchingAll: expandsSearch)
+                open(chip.scope)
             }
         }
     }
 }
 
 @MainActor
-private struct FilterChip: View {
+struct FilterChip: View {
     let title: String
     let systemImage: String
     let isSelected: Bool
+    var maxTitleWidth: CGFloat?
     var spokenTitle: String?
     let action: () -> Void
 
@@ -2147,7 +2107,8 @@ private struct FilterChip: View {
             FilterChipLabel(
                 title: title,
                 systemImage: systemImage,
-                isSelected: isSelected
+                isSelected: isSelected,
+                maxTitleWidth: maxTitleWidth
             )
         }
         .buttonStyle(.plain)
@@ -2157,37 +2118,24 @@ private struct FilterChip: View {
 }
 
 @MainActor
-private struct FilterChipLabel: View {
+struct FilterChipLabel: View {
     let title: String
+    /// What follows the title: the open library in the chip of its source.
+    var rest = ""
     let systemImage: String
     let isSelected: Bool
     var showsDisclosureChevron = false
     var maxTitleWidth: CGFloat?
-    var groupTitle: CompactScopeModel.GroupTitle?
+    var spokenTitle: String?
 
     var body: some View {
         let content = HStack(spacing: 5) {
             Label {
-                if let groupTitle, let maxTitleWidth, !groupTitle.rest.isEmpty {
-                    NameGivesWayFirst(limit: maxTitleWidth) {
-                        Text(groupTitle.name)
-                            .lineLimit(1)
-                        Text(groupTitle.rest)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        // Measured only: the least width that the name is offered, or half the limit if that is less.
-                        Text(groupTitle.name.prefix(3) + "…")
-                            .lineLimit(1)
-                            .hidden()
-                    }
+                ChipTitle(name: title, rest: rest, maxWidth: maxTitleWidth ?? .infinity)
                     .accessibilityElement(children: .ignore)
-                    .accessibilityLabel(title)
-                } else {
-                    CappedWidth(limit: maxTitleWidth ?? .infinity) {
-                        Text(title)
-                            .lineLimit(1)
-                    }
-                }
+                    .accessibilityLabel(spokenTitle ?? title + rest)
+                    // Voice Control takes what is seen.
+                    .accessibilityInputLabels([title + rest])
             } icon: {
                 Image(systemName: systemImage)
             }
@@ -2221,6 +2169,35 @@ private struct FilterChipLabel: View {
                             .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
                     }
                 }
+        }
+    }
+}
+
+/// A chip's title on one line. The name gives way first, as only the rest says which library is open. A rest that is
+/// too long all the same loses its middle, as the names of libraries can differ at either end.
+struct ChipTitle: View {
+    let name: String
+    let rest: String
+    let maxWidth: CGFloat
+
+    var body: some View {
+        if rest.isEmpty {
+            CappedWidth(limit: maxWidth) {
+                Text(name)
+                    .lineLimit(1)
+            }
+        } else {
+            NameGivesWayFirst(limit: maxWidth) {
+                Text(name)
+                    .lineLimit(1)
+                Text(rest)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                // Measured only: the least width that the name is offered, or half the limit if that is less.
+                Text(name.prefix(3) + "…")
+                    .lineLimit(1)
+                    .hidden()
+            }
         }
     }
 }
@@ -2316,7 +2293,7 @@ struct NameGivesWayFirst: Layout {
             let proposal = subviews[index].lineProposal(within: limit)
             return (subviews[index].dimensions(in: proposal), proposal)
         }
-        // A few characters of a large text size can be most of the line, and the rest is what tells chips apart.
+        // A few characters of a large text size can be most of the line, and the rest says which library is open.
         let floor = min(width(0), width(2), limit / 2)
         let restWidth = min(width(1), limit - floor)
         let name = part(0, within: limit - restWidth)

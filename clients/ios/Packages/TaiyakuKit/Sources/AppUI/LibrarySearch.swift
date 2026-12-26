@@ -500,6 +500,11 @@ final class LibrarySearch {
         }
     }
 
+    /// Stands over the results. `group` is the one searched, where nothing else says so.
+    nonisolated static func resultsHeading(inGroup group: String?) -> String {
+        group.map { "Search Results in \($0)" } ?? "Search Results"
+    }
+
     struct SourceRow: Identifiable {
         let source: Source
         let items: [Series]

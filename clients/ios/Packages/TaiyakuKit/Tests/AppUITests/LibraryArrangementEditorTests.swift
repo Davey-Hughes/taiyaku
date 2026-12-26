@@ -54,6 +54,8 @@ private final class ArrangementServer: Sendable {
         var lastGroupID = 8
         /// The libraries the account sees.
         var visible: Set<Int> = [volumes, raw, literature, lightNovels, comics]
+        /// Names in place of the contract's.
+        var renamed: [Int: String] = [:]
         /// Requests of these kinds are worked out as they come, and answered at the next release.
         var held: Set<Kind> = []
         var releases: [Kind: Int] = [:]
@@ -117,7 +119,7 @@ private final class ArrangementServer: Sendable {
                 kind = .status
                 state.modify {
                     $0.statuses += 1
-                    answer = (200, Self.status($0, names: names))
+                    answer = (200, Self.status($0, names: names.merging($0.renamed) { $1 }))
                 }
             case ("/api/library/series", _):
                 kind = .grid
@@ -1994,15 +1996,333 @@ struct ArrangeLibrariesListTests {
         let screen = try await Screen()
         defer { screen.close() }
         let traits = UITraitCollection(userInterfaceStyle: style)
+        try await screen.setStyle(style)
 
         try screen.lift("Manga")
         try await Screen.settle()
 
-        let held = try #require(screen.list.visibleCells.first { $0.accessibilityLabel == "Manga" })
-        let ground = held.backgroundConfiguration?.resolvedBackgroundColor(for: held.tintColor)
         let expected = UIColor.secondarySystemGroupedBackground.resolvedColor(with: traits)
-        #expect(ground?.resolvedColor(with: traits) == expected)
+        #expect(try #require(screen.card).shape.fillColor == expected.cgColor)
         screen.list.cancelInteractiveMovement()
+    }
+
+    /// UIKit gives a held row the corners of the place its gap is at, and they jump as it leaves the first one.
+    @Test(arguments: ["Manga", "comics"])
+    func aHeldRowsCornersAreRoundWhereverItsGapIs(of row: String) async throws {
+        let screen = try await Screen()
+        defer { screen.close() }
+        let other = row == "Manga" ? "comics" : "Manga"
+        let isGroup = row == "Manga"
+        let first = try screen.frame("Manga")
+
+        try screen.lift(row)
+        let card = try #require(screen.card)
+        #expect(card.shape.animation(forKey: "path") != nil, "the corners change in one frame at the lift")
+        #expect(card.shape.shadowOpacity == 0.2, "the held row has no shadow")
+        for name in [other, "Ebooks", "Manga", "comics"] where name != row {
+            try await screen.hold(over: name)
+            #expect(screen.card === card)
+            #expect(card.corners == .allCorners)
+            #expect(isNear(card.frame.minY, try screen.frame(row).minY))
+            #expect(try screen.ground(of: row) == .clear, "the row has a ground of its own, with UIKit's corners")
+            if isGroup { #expect(try screen.ground(of: "Volumes") == .clear) }
+        }
+        try await screen.hold(at: CGPoint(x: first.midX, y: first.minY - 10))
+        screen.list.endInteractiveMovement()
+
+        let corners = card.corners
+        #expect(corners == [.topLeft, .topRight], "the corners \(corners.rawValue) are not those of the first place")
+        #expect(card.shape.animation(forKey: "path") != nil, "the corners change in one frame at the drop")
+        #expect(card.shape.shadowOpacity == 0, "the shadow does not go on the way down")
+        #expect(card.shape.animation(forKey: "shadowOpacity") != nil, "the shadow goes in one frame")
+        let held = try screen.cell(row)
+        #expect(held.layer.zPosition > card.layer.zPosition, "the card covers the row on its way")
+        try await eventually("The card is still there") { screen.card == nil }
+        #expect(screen.names.first == row)
+        #expect(try screen.ground(of: row) != .clear, "the row has no ground")
+        #expect(try screen.ground(of: "Volumes") != .clear, "a carried row has no ground")
+    }
+
+    @Test(arguments: ["Manga", "comics"])
+    func aRowThatCountsAsHeldOnlyAfterTheLiftHasItsCardFromThenOn(of row: String) async throws {
+        let screen = try await Screen()
+        defer { screen.close() }
+        let list = screen.list
+        let place = try screen.frame(row)
+
+        let own: AnyClass = try #require(object_setClass(list, ListWithoutHeldRow.self))
+        try screen.lift(row)
+        try await Screen.settle()
+        #expect(screen.card == nil)
+        #expect(try screen.ground(of: row) != .clear, "the row has neither a card nor a ground")
+        object_setClass(list, own)
+        for step in 1...3 {
+            try await screen.hold(at: CGPoint(x: place.midX, y: place.midY + CGFloat(step) * 10))
+            #expect(list.subviews.count { $0 is HeldCard } == 1)
+        }
+
+        let card = try #require(screen.card)
+        #expect(card.corners == .allCorners)
+        #expect(isNear(card.frame.minY, try screen.frame(row).minY))
+        #expect(try screen.ground(of: row) == .clear, "the row has a ground of its own, with UIKit's corners")
+        list.endInteractiveMovement()
+        #expect(screen.card === card, "the card does not go along")
+        try await eventually("The card is still there") { screen.card == nil }
+        #expect(try screen.ground(of: row) != .clear, "the row has no ground")
+    }
+
+    /// UIKit may count a row as held for a moment after it was let go, too.
+    @Test(arguments: [false, true])
+    func aRowThatWasLetGoGetsNoCard(afterOneInHand hadCard: Bool) async throws {
+        let screen = try await Screen()
+        defer { screen.close() }
+        let list = screen.list
+        let place = try screen.frame("comics")
+
+        let own: AnyClass = try #require(object_getClass(list))
+        if !hadCard { object_setClass(list, ListWithoutHeldRow.self) }
+        try screen.lift("comics")
+        try await screen.hold(at: CGPoint(x: place.midX, y: place.midY + 20))
+        #expect((screen.card != nil) == hadCard)
+        list.endInteractiveMovement()
+        try await eventually("The card is still there") { screen.card == nil }
+        object_setClass(list, ListWithHeldRow.self)
+        list.setNeedsLayout()
+        list.layoutIfNeeded()
+        #expect(screen.card == nil)
+        object_setClass(list, own)
+        try await Screen.settle()
+
+        #expect(try screen.ground(of: "comics") != .clear, "the row has no ground")
+        #expect(screen.isClosed)
+    }
+
+    /// A drag that is called off ends at the row's old place, with that one's corners. comics has rows on both sides.
+    @Test func aLibraryThatIsCalledOffTakesItsCardToItsOldPlace() async throws {
+        let screen = try await Screen()
+        defer { screen.close() }
+        let place = try screen.shown("comics")
+
+        try screen.lift("comics")
+        let card = try #require(screen.card)
+        try await screen.hold(over: "Manga")
+        #expect(try screen.shown("comics").minY < place.minY - 50, "the library was not dragged")
+        screen.list.cancelInteractiveMovement()
+
+        #expect(card.corners == [], "the corners \(card.corners.rawValue) are not those of the old place")
+        var tops: Set<Int> = []
+        let deadline = ContinuousClock.now + .seconds(10)
+        while screen.card === card {
+            try #require(ContinuousClock.now < deadline, "The card is still there")
+            let (row, ground) = (try screen.shown("comics"), screen.shown(card))
+            #expect(abs(ground.minY - row.minY) < 2, "the card is \(ground.minY - row.minY) from the library")
+            tops.insert(Int(row.minY))
+            try await Task.sleep(for: .milliseconds(8))
+        }
+        #expect(tops.count > 3, "the card does not go along")
+        let left = try screen.shown("comics").minY - place.minY
+        #expect(isNear(left, 0), "the card leaves the library \(left) from its place")
+    }
+
+    /// UIKit slides the other rows as the gap moves, and draws the held one at once where the finger is. The
+    /// surrounding animation is the worst that the list can be laid out in.
+    @Test(arguments: ["Manga", "comics"])
+    func theCardDoesNotTrailItsRowAsTheGapMoves(of row: String) async throws {
+        let screen = try await Screen()
+        defer { screen.close() }
+        let list = screen.list
+        let (top, bottom) = (try screen.frame("Manga").midY, try screen.frame("Light Novels").midY)
+
+        try screen.lift(row)
+        let card = try #require(screen.card)
+        try await Screen.settle()
+        // The lift's own, which are over by now.
+        card.layer.removeAllAnimations()
+        for step in [0, 1, 2, 3, 4, 5, 0, 5, 1] as [CGFloat] {
+            let place = top + (bottom - top) * step / 5
+            UIView.animate(withDuration: 0.3) {
+                list.updateInteractiveMovementTargetPosition(CGPoint(x: list.bounds.midX, y: place))
+                list.layoutIfNeeded()
+            }
+            #expect(card.layer.animationKeys() ?? [] == [], "the card is animated at \(place)")
+            try await Task.sleep(for: .milliseconds(50))
+            let (ground, held) = (screen.shown(card).minY, try screen.shown(row).minY)
+            #expect(isNear(ground, held), "the card is \(ground - held) from its row at \(place)")
+        }
+        list.cancelInteractiveMovement()
+    }
+
+    /// Such a row has no way to go, and its corners and its shadow still have to change.
+    @Test(arguments: ["Manga", "comics"])
+    func aRowLetGoWhereItWasLiftedKeepsItsCardWhileItsCornersChange(of row: String) async throws {
+        let screen = try await Screen()
+        defer { screen.close() }
+
+        try screen.lift(row)
+        try await Screen.settle()
+        #expect(screen.card != nil)
+        let start = CACurrentMediaTime()
+        screen.list.endInteractiveMovement()
+        try await eventually("The card is still there") { screen.card == nil }
+
+        let time = CACurrentMediaTime() - start
+        #expect(time > 0.2, "the card was there for \(time) s")
+    }
+
+    /// The card still goes along with its row, which UIKit moves with Reduce Motion too.
+    @Test func withReduceMotionTheCornersChangeAtOnce() async throws {
+        let screen = try await Screen()
+        defer { screen.close() }
+        let list = try #require(screen.list as? ArrangeLibrariesCollectionView)
+        list.reducesMotion = { true }
+        let place = try screen.frame("Manga")
+        let travel = try screen.frame("comics").height + 10
+
+        try screen.lift("Manga")
+        let card = try #require(screen.card)
+        #expect(card.corners == .allCorners)
+        #expect(card.shape.shadowOpacity == 0.2)
+        #expect(card.shape.animationKeys() ?? [] == [], "the lift is animated")
+        try await screen.hold(at: CGPoint(x: place.midX, y: place.midY + travel))
+        list.endInteractiveMovement()
+
+        #expect(card.corners != .allCorners)
+        #expect(card.shape.shadowOpacity == 0)
+        // What takes the card along with its row.
+        #expect(card.shape.animationKeys() == ["transform"])
+        try await eventually("The card is still there") { screen.card == nil }
+        let end = try screen.shown("Manga").minY
+        try await Screen.settle()
+        let left = try end - screen.shown("Manga").minY
+        #expect(isNear(left, 0), "the card leaves the group \(left) from its place")
+    }
+
+    /// Nothing is animated then, so nothing says later that the card can go.
+    @Test(arguments: ["Manga", "comics"])
+    func withReduceMotionARowLetGoWhereItWasLiftedHasItsGroundBack(of row: String) async throws {
+        let screen = try await Screen()
+        defer { screen.close() }
+        let list = try #require(screen.list as? ArrangeLibrariesCollectionView)
+        list.reducesMotion = { true }
+        let names = screen.names
+
+        try screen.lift(row)
+        try await Screen.settle()
+        #expect(try screen.ground(of: row) == .clear)
+        list.endInteractiveMovement()
+
+        try await eventually("The card is still there") { screen.card == nil }
+        for name in names {
+            #expect(try screen.ground(of: name) != .clear, "\(name) has no ground")
+        }
+        try await eventually("The row is still drawn over the others") { screen.levels.count == 1 }
+        #expect(screen.names == names)
+        #expect(screen.isClosed)
+    }
+
+    enum FarPlace: CaseIterable {
+        case above, below, groupsNameAbove, inView, ofALibrary
+    }
+
+    enum LettingGo: CaseIterable {
+        case drop, dropWithReduceMotion, cancel, serverGone
+    }
+
+    private nonisolated static let landings: [(FarPlace, LettingGo)] = FarPlace.allCases.flatMap { far in
+        // The list scrolls as such a drag is called off, and its old place is not in view then.
+        LettingGo.allCases.filter { far != .inView || $0 == .drop || $0 == .dropWithReduceMotion }.map { (far, $0) }
+    }
+
+    /// UIKit takes the rows whose place is out of view away as soon as they are let go. A drop ends at the gap, and a
+    /// drag that is called off at the old place.
+    @Test(arguments: landings)
+    func theCardKeepsItsRowsOnTheWayToAPlaceOutOfView(_ far: FarPlace, after ending: LettingGo) async throws {
+        let (short, long) = ([manga, library(comics)], (901...930).map(library))
+        let isBelow = far == .below
+        let screen = try await Screen(showing: isBelow ? long : short, and: isBelow ? short : long)
+        defer { screen.close() }
+        let list = try #require(screen.list as? ArrangeLibrariesCollectionView)
+        list.reducesMotion = { ending == .dropWithReduceMotion }
+        if isBelow {
+            for _ in 0..<2 {
+                list.scrollToItem(at: [1, 0], at: .centeredVertically, animated: false)
+                try await Screen.settle()
+            }
+        }
+        let names = far == .ofALibrary ? ["comics"] : ["Manga", "Volumes", "Raw"]
+
+        try screen.lift(names[0])
+        let card = try #require(screen.card)
+        list.contentOffset.y = switch far {
+        case .below: 0
+        case .groupsNameAbove: 150
+        case .inView: 80
+        case .above, .ofALibrary: 900
+        }
+        try await screen.hold(at: CGPoint(x: list.bounds.midX, y: list.bounds.minY + 400))
+        let start = screen.shown(card).minY
+        // As tall as every row but a group's end.
+        let held = try screen.shown(names[0])
+        // Where the rows are on the card.
+        let rows = try names.map { try screen.shown($0).minY - start }
+        switch ending {
+        case .drop, .dropWithReduceMotion:
+            list.endInteractiveMovement()
+        case .cancel:
+            list.cancelInteractiveMovement()
+        case .serverGone:
+            let server = try #require(isBelow ? screen.otherServer : screen.app.server)
+            let editor = try #require(isBelow ? screen.other : screen.editor)
+            server.state.modify { $0.readFailure = 0 }
+            // The way is watched meanwhile.
+            Task { await editor.load() }
+        }
+
+        // The list can scroll by about a row under the card at first, in an animation of UIKit's: what is out of view is
+        // measured anew, and New Group goes with its server.
+        let slack = 1.2 * held.height
+        var steps: [CGFloat] = []
+        let deadline = ContinuousClock.now + .seconds(10)
+        while screen.card === card {
+            try #require(ContinuousClock.now < deadline, "The card is still there")
+            // First, as nothing of the way is drawn yet.
+            try await Task.sleep(for: .milliseconds(16))
+            guard screen.card === card else { break }
+            let top = screen.shown(card).minY
+            steps.append(top)
+            #expect(!card.isHidden, "the card is not drawn at \(top)")
+            // UIKit can use such a view for another row, which would be drawn over the card.
+            #expect(card.raised.allSatisfy { !$0.isHidden }, "a row that was taken away is raised")
+            for (name, place) in zip(names, rows) {
+                let row = screen.visibleCell(name).map { screen.shown($0).minY - top }
+                let isOnCard = row.map { abs($0 - place) < (ending == .serverGone ? 4 : 2) } ?? false
+                    || card.subviews.contains { isNear($0.frame.minY, place) && $0.frame.height > 40 }
+                #expect(isOnCard, "\(name) is at \(String(describing: row)) on the card, not \(place), with that at \(top)")
+            }
+        }
+        #expect(Set(steps.map { Int($0) }).count > 3, "the card was not seen on its way: \(steps)")
+        #expect(zip(steps, steps.dropFirst()).allSatisfy { isBelow ? $0 <= $1 + 1 : $0 >= $1 - 1 }, "\(steps)")
+        #expect(steps.allSatisfy { isBelow ? $0 >= start - 1 : $0 <= start + slack }, "\(steps), from \(start)")
+        // By their places alone, as the window of a package's tests cannot be drawn into an image.
+        let taken = zip(names, rows).filter { screen.visibleCell($0.0) == nil }.map(\.1)
+        let pictures = card.subviews.map(\.frame).filter { $0.height > 40 }.map(\.minY).sorted()
+        #expect(taken.isEmpty == (far == .inView))
+        #expect(pictures.count == taken.count, "\(pictures) for \(taken)")
+        #expect(zip(pictures, taken).allSatisfy(isNear), "\(pictures) for \(taken)")
+        // Its lower part would be empty where rows had no picture.
+        if far != .inView, far != .groupsNameAbove {
+            #expect(isNear(card.bounds.height, card.subviews.map(\.frame.maxY).max() ?? 0))
+        }
+
+        try await Screen.settle()
+        for _ in 0..<2 {
+            list.scrollToItem(at: [isBelow ? 1 : 0, 0], at: .centeredVertically, animated: false)
+            try await Screen.settle()
+        }
+        for name in ["Manga", "Volumes", "Raw", "comics"] {
+            #expect(try screen.ground(of: name) != .clear, "\(name) has no ground")
+        }
+        #expect(screen.levels.count == 1)
     }
 
     /// The header is out of view, and its height is an estimate again once the layout is redrawn. At the largest
@@ -2028,7 +2348,7 @@ struct ArrangeLibrariesListTests {
     }
 
     /// The heights of rows out of view are estimates, and the group is lifted before its last ones are measured.
-    @Test func aHeldGroupsShadowFitsOnceItsRowsAreMeasured() async throws {
+    @Test func aHeldGroupsCardFitsOnceItsRowsAreMeasured() async throws {
         let tall = group(7, "Manga", [volumes, raw] + Array(921...923))
         let screen = try await Screen(showing: (901...920).map(library) + [tall, library(comics)])
         defer { screen.close() }
@@ -2044,10 +2364,10 @@ struct ArrangeLibrariesListTests {
         try screen.lift("Manga")
         try await screen.hold(at: CGPoint(x: list.bounds.midX, y: list.bounds.minY + 200))
 
-        let held = try #require(list.visibleCells.first { $0.accessibilityLabel == "Manga" })
-        let shadow = try #require(held.layer.shadowPath).boundingBox
+        let held = try screen.cell("Manga")
+        let card = try #require(screen.card?.shape.path).boundingBox
         let height = try #require(list.cellForItem(at: end)).frame.maxY - held.frame.minY
-        #expect(isNear(shadow.height, height), "the shadow is \(shadow.height) tall, not \(height)")
+        #expect(isNear(card.height, height), "the card is \(card.height) tall, not \(height)")
         list.cancelInteractiveMovement()
     }
 
@@ -2295,6 +2615,25 @@ struct ArrangeLibrariesListTests {
         #expect(screen.names == names)
         #expect(screen.isClosed)
         try await eventually("The group is still drawn over the others") { screen.levels.count == 1 }
+        #expect(screen.card == nil, "the card is still there")
+        for cell in screen.list.visibleCells {
+            #expect(cell.backgroundConfiguration?.resolvedBackgroundColor(for: cell.tintColor) != .clear)
+        }
+    }
+
+    /// The card would go to the group's old place, and the group be drawn without a ground.
+    @Test func aHeldGroupLeavesItsCardForItsPlaceAmongNewRows() async throws {
+        let screen = try await Screen()
+        defer { screen.close() }
+        let place = try screen.frame("Manga")
+
+        try screen.lift("Manga")
+        try await screen.hold(at: CGPoint(x: place.midX, y: place.midY + screen.frame("comics").height))
+        screen.app.server.storeFromElsewhere([library(comics), ebooks, library(lightNovels), manga])
+        await screen.editor.load()
+
+        try await eventually("The new rows are not drawn") { screen.names.last == "Raw" }
+        #expect(screen.card == nil)
     }
 
     /// A drop ends at the gap, and a drag that is called off at the group's old place.
@@ -2319,14 +2658,104 @@ struct ArrangeLibrariesListTests {
         }
 
         var steps: Set<Int> = []
+        var stepsOnCard = 0
         for _ in 0..<40 {
             let group = try screen.shown("Manga")
             steps.insert(Int(group.minY - held))
             let gap = try screen.shown("Volumes").minY - group.maxY
             #expect(abs(gap) < 2, "the libraries are \(gap) from the group, \(group.minY - held) on its way")
+            if let card = screen.card {
+                let gap = screen.shown(card).minY - group.minY
+                #expect(abs(gap) < 2, "the card is \(gap) from the group, \(group.minY - held) on its way")
+                stepsOnCard += 1
+            }
             try await Task.sleep(for: .milliseconds(16))
         }
         #expect(steps.count > 3, "the group was not seen on its way")
+        #expect(stepsOnCard > 3, "the card does not go along")
+    }
+
+    /// Only the indent says to the eye which group a library is in.
+    @Test func aLibraryIsSpokenWithItsGroupWhereverItMoves() async throws {
+        let automation = try AccessibilityAutomation()
+        defer { automation.end() }
+        let screen = try await Screen()
+        defer { screen.close() }
+        let editor = screen.editor
+        func expect(_ names: [String], after change: String) async throws {
+            try await Screen.settle()
+            let spoken = names.flatMap { [$0, "Actions for \($0)"] } + ["New Group"]
+            #expect(screen.elements.compactMap(\.accessibilityLabel) == spoken, "after \(change)")
+            #expect(screen.handles == names, "the handles after \(change)")
+        }
+        func edit(_ change: String, _ next: (LibraryArrangementDraft) throws -> LibraryArrangementDraft?) throws {
+            let draft = try #require(try next(editor.draft), "\(change) changes nothing")
+            editor.apply(draft, madeFrom: editor.version)
+        }
+
+        try await expect([
+            "Manga", "Volumes, in Manga", "Raw, in Manga", "comics", "Ebooks", "Literature, in Ebooks", "Light Novels",
+        ], after: "opening")
+        #expect(screen.elements.filter { $0.accessibilityTraits.contains(.header) }.compactMap(\.accessibilityLabel)
+            == ["Manga", "Ebooks"])
+        for name in ["Volumes, in Manga", "comics"] {
+            let row = try #require(screen.elements.first { $0.accessibilityLabel == name })
+            #expect(row.accessibilityTraits == .staticText, "\(name)")
+        }
+        // Voice Control is told what is seen.
+        for (spoken, drawn) in [("Volumes, in Manga", "Volumes"), ("comics", "comics"), ("Manga", "Manga")] {
+            for (label, input) in [(spoken, drawn), ("Actions for \(spoken)", "Actions for \(drawn)")] {
+                let element = try #require(screen.elements.first { $0.accessibilityLabel == label })
+                #expect(element.accessibilityUserInputLabels == [input], "\(label)")
+            }
+        }
+
+        try screen.lift("comics")
+        try await screen.hold(over: "Raw")
+        try await screen.drop()
+        try await expect([
+            "Manga", "Volumes, in Manga", "comics, in Manga", "Raw, in Manga", "Ebooks", "Literature, in Ebooks",
+            "Light Novels",
+        ], after: "a drag into a group")
+
+        try screen.lift("Volumes")
+        try await screen.hold(over: "Light Novels")
+        try await screen.drop()
+        try await expect([
+            "Manga", "comics, in Manga", "Raw, in Manga", "Ebooks", "Literature, in Ebooks", "Light Novels", "Volumes",
+        ], after: "a drag out of a group")
+
+        // What the menus and the sheet do.
+        try edit("a move between groups") { $0.moving(library: comics, toGroup: try $0.key("Ebooks")) }
+        try await expect([
+            "Manga", "Raw, in Manga", "Ebooks", "Literature, in Ebooks", "comics, in Ebooks", "Light Novels", "Volumes",
+        ], after: "a move between groups")
+        try edit("a move out of a group") { $0.moving(library: raw, toGroup: nil) }
+        try await expect([
+            "Manga", "Raw", "Ebooks", "Literature, in Ebooks", "comics, in Ebooks", "Light Novels", "Volumes",
+        ], after: "a move out of a group")
+        try edit("a rename") { $0.renamingGroup(try $0.key("Ebooks"), to: "Books") }
+        try await expect([
+            "Manga", "Raw", "Books", "Literature, in Books", "comics, in Books", "Light Novels", "Volumes",
+        ], after: "a rename")
+        try edit("a deletion") { $0.deletingGroup(try $0.key("Books")) }
+        try await expect([
+            "Manga", "Raw", "Literature", "comics", "Light Novels", "Volumes",
+        ], after: "a deletion")
+    }
+
+    @Test func aLibrarysOwnNameCanReadLikeOneInAGroup() async throws {
+        let screen = try await Screen()
+        defer { screen.close() }
+        screen.app.server.state.modify { $0.renamed = [volumes: "Volumes, in Colour", comics: "comics, in Colour"] }
+        try await screen.app.env.refreshSource(screen.app.source)
+
+        let names = ["Manga", "Volumes, in Colour", "Raw", "comics, in Colour", "Ebooks", "Literature", "Light Novels"]
+        try await eventually("The rows are \(screen.names)") { screen.names == names }
+        #expect(screen.handles == [
+            "Manga", "Volumes, in Colour, in Manga", "Raw, in Manga", "comics, in Colour", "Ebooks",
+            "Literature, in Ebooks", "Light Novels",
+        ])
     }
 
     /// The thin end of a group with libraries would cut the round corners of the card it ends.
@@ -2402,6 +2831,16 @@ struct ArrangeLibrariesListTests {
         override func cancelInteractiveMovement() {}
     }
 
+    /// A list that counts no row as held, as UIKit may not yet when one is taken.
+    private final class ListWithoutHeldRow: ArrangeLibrariesCollectionView {
+        override var heldCell: UICollectionViewCell? { nil }
+    }
+
+    /// A list that counts a row as held though none is.
+    private final class ListWithHeldRow: ArrangeLibrariesCollectionView {
+        override var heldCell: UICollectionViewCell? { visibleCells.first }
+    }
+
     /// Arrange Libraries in a window, for an account that has read its arrangement.
     @MainActor
     private final class Screen {
@@ -2411,7 +2850,7 @@ struct ArrangeLibrariesListTests {
         /// The editor of the second server, when there is one.
         let other: LibraryArrangementEditor?
         /// Answers only as long as it is kept.
-        private let otherServer: ArrangementServer?
+        let otherServer: ArrangementServer?
         /// Where UIKit has the held row.
         private var position = CGPoint.zero
         private let window: UIWindow
@@ -2424,6 +2863,8 @@ struct ArrangeLibrariesListTests {
             if let items {
                 app.server.state.modify { $0.visible = Set(items.flatMap(\.libraries)) }
                 app.server.storeFromElsewhere(items)
+                // The app shows what it has stored once the server is gone.
+                try await app.env.refreshSource(app.source)
             }
             editor = await app.editor()
             let second = others.map { items in
@@ -2443,7 +2884,7 @@ struct ArrangeLibrariesListTests {
             try await eventually("The list is not drawn") {
                 window.layoutIfNeeded()
                 list = Self.collectionView(in: window)
-                return list.map { !Self.names(in: $0).isEmpty } ?? false
+                return list?.visibleCells.contains { $0.accessibilityLabel != nil } ?? false
             }
             self.app = app
             self.list = try #require(list)
@@ -2460,33 +2901,51 @@ struct ArrangeLibrariesListTests {
             try await Self.settle()
         }
 
+        func setStyle(_ style: UIUserInterfaceStyle) async throws {
+            window.overrideUserInterfaceStyle = style
+            try await Self.settle()
+        }
+
         /// The libraries and groups in the order they are drawn.
         var names: [String] {
             window.layoutIfNeeded()
-            return Self.names(in: list)
+            return drawnNames.compactMap(\.self)
         }
 
         /// Every row in that order, a group's end and New Group as "".
         var rows: [String] {
             window.layoutIfNeeded()
-            return Self.places(in: list).map { Self.name(at: $0, in: list) ?? "" }
+            return drawnNames.map { $0 ?? "" }
+        }
+
+        private var drawnNames: [String?] {
+            Self.places(in: list).map { list.cellForItem(at: $0).flatMap(name(of:)) }
         }
 
         /// Where a row is drawn.
         func frame(_ name: String) throws -> CGRect {
             window.layoutIfNeeded()
-            return try #require(list.visibleCells.first { $0.accessibilityLabel == name }, "no row \(name)").frame
+            return try cell(name).frame
         }
 
         /// Where a row is seen in the list's bounds at this moment, without a layout that could mend it.
         func shown(_ name: String) throws -> CGRect {
-            shown(try #require(list.visibleCells.first { $0.accessibilityLabel == name }, "no row \(name)"))
+            shown(try cell(name))
         }
 
         func shown(_ view: UIView) -> CGRect {
             let bounds = list.layer.presentation()?.bounds ?? list.bounds
             return (view.layer.presentation()?.frame ?? view.frame).offsetBy(dx: 0, dy: -bounds.minY)
         }
+
+        /// The ground a row draws itself, which is clear on a card.
+        func ground(of name: String) throws -> UIColor? {
+            let cell = try cell(name)
+            return cell.backgroundConfiguration?.resolvedBackgroundColor(for: cell.tintColor)
+        }
+
+        /// The ground of the rows in hand, or let go and not yet at rest.
+        var card: HeldCard? { list.subviews.lazy.compactMap { $0 as? HeldCard }.first }
 
         /// The tops of the rows in view, in the list's bounds.
         var placesInView: [IndexPath: CGFloat] {
@@ -2554,16 +3013,13 @@ struct ArrangeLibrariesListTests {
 
         private func place(of name: String) throws -> IndexPath {
             window.layoutIfNeeded()
-            return try #require(Self.places(in: list).first { Self.name(at: $0, in: list) == name }, "no row \(name)")
+            let index = try #require(drawnNames.firstIndex(of: name), "no row \(name)")
+            return Self.places(in: list)[index]
         }
 
         /// Long enough for the rows to have moved, and for a drop to have had its effect.
         static func settle() async throws {
             try await Task.sleep(for: .milliseconds(600))
-        }
-
-        private static func names(in list: UICollectionView) -> [String] {
-            places(in: list).compactMap { name(at: $0, in: list) }
         }
 
         private static func places(in list: UICollectionView) -> [IndexPath] {
@@ -2572,9 +3028,39 @@ struct ArrangeLibrariesListTests {
             }
         }
 
-        /// The name its handle is spoken with. A group's end and New Group have none.
-        private static func name(at place: IndexPath, in list: UICollectionView) -> String? {
-            list.cellForItem(at: place)?.accessibilityLabel
+        /// The name its handle is spoken with, without the group. A group's end and New Group have none.
+        ///
+        /// Looked up among the libraries, as a name can hold ", in " itself.
+        private func name(of cell: UICollectionViewCell) -> String? {
+            guard let spoken = cell.accessibilityLabel else { return nil }
+            for server in app.screen {
+                for case .library(let id, let key?) in server.draft.rows {
+                    let group = server.draft.groups(besides: nil).first { $0.key == key }
+                    if let name = server.libraryNames[id], let group, spoken == "\(name), in \(group.name)" { return name }
+                }
+            }
+            return spoken
+        }
+
+        func cell(_ name: String) throws -> UICollectionViewCell {
+            try #require(visibleCell(name), "no row \(name)")
+        }
+
+        func visibleCell(_ name: String) -> UICollectionViewCell? {
+            list.visibleCells.first { self.name(of: $0) == name }
+        }
+
+        /// What the handles are spoken with, in the order of the rows.
+        var handles: [String] {
+            window.layoutIfNeeded()
+            return Self.places(in: list).compactMap { list.cellForItem(at: $0)?.accessibilityLabel }
+        }
+
+        /// What VoiceOver can reach in the rows and has a name, in their order.
+        var elements: [NSObject] {
+            window.layoutIfNeeded()
+            return Self.places(in: list).compactMap { list.cellForItem(at: $0) }
+                .flatMap(AccessibilityAutomation.elements).filter { $0.accessibilityLabel != nil }
         }
 
         private static func collectionView(in view: UIView) -> UICollectionView? {

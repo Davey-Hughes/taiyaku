@@ -231,243 +231,252 @@ struct OPDSLibraryNavigationTests {
         #expect(environment.isSidebarSectionExpanded(for: source.id) == true)
     }
 
-    @Test func compactScopeChipsCollapseMultiLibraryOPDSIntoOneMenuChip() {
-        let komga = Source(id: "komga", kind: .opds, name: "Example Komga")
-        let single = Source(id: "stump", kind: .opds, name: "Stump")
-        let flat = Source(id: "calibre", kind: .opds, name: "Calibre")
-        let komgaLibraries = (0..<13).map { index in
-            CoreModels.OPDSLibrary(
-                sourceID: komga.id,
-                remoteKey: "lib-\(index)",
-                name: index == 0 ? "Comics" : "Library \(index)",
-                sortOrder: index
-            )
-        }
-        let stumpOnly = CoreModels.OPDSLibrary(sourceID: single.id, remoteKey: "only", name: "Main", sortOrder: 0)
-        let comics = komgaLibraries[0]
-
-        let allChips = CompactScopeModel.build(
-            sources: [komga, single, flat],
-            taiyakuLibrariesBySourceID: [:],
-            taiyakuGroupsBySourceID: [:],
-            opdsLibrariesBySourceID: [
-                komga.id: komgaLibraries,
-                single.id: [stumpOnly],
-            ],
-            activeScope: .all
-        )
-
-        #expect(allChips.map(\.id) == ["scope:all", "scope:opds:komga", "scope:source:stump", "scope:source:calibre"])
-        let komgaChip = allChips[1]
-        #expect(komgaChip.title == "Example Komga")
-        #expect(komgaChip.menuOptions.count == 14)
-        #expect(komgaChip.menuOptions[0].title == "All in Example Komga")
-        #expect(komgaChip.menuOptions[0].scope == .source(sourceID: komga.id))
-        #expect(komgaChip.menuOptions[1].title == "Comics")
-        #expect(komgaChip.menuOptions[1].scope == .opdsLibrary(sourceID: komga.id, libraryID: comics.id))
-        #expect(komgaChip.isSelected(for: .all) == false)
-        #expect(komgaChip.isSelected(for: .source(sourceID: komga.id)) == true)
-        #expect(komgaChip.isSelected(for: .opdsLibrary(sourceID: komga.id, libraryID: comics.id)) == true)
-
-        #expect(allChips[2].menuOptions.isEmpty)
-        #expect(allChips[3].menuOptions.isEmpty)
-
-        let selectedChips = CompactScopeModel.build(
-            sources: [komga, single, flat],
-            taiyakuLibrariesBySourceID: [:],
-            taiyakuGroupsBySourceID: [:],
-            opdsLibrariesBySourceID: [
-                komga.id: komgaLibraries,
-                single.id: [stumpOnly],
-            ],
-            activeScope: .opdsLibrary(sourceID: komga.id, libraryID: comics.id)
-        )
-        #expect(selectedChips[1].title == "Example Komga · Comics")
-        #expect(selectedChips[1].isSelected(for: .opdsLibrary(sourceID: komga.id, libraryID: comics.id)) == true)
-    }
-
     @Test func chipsFollowTheArrangement() {
         let home = Source(id: "home", kind: .taiyaku, name: "Home")
+        let local = Source(id: "local", kind: .local, name: "On Device")
+        // Raw before Volumes, so that neither the names nor the ids give the order.
         let server = Self.arranged(home.id, [
-            .group(LibraryArrangementGroup(id: 7, name: "Manga", libraries: [11, 12])),
+            .library(16),
+            .group(LibraryArrangementGroup(id: 7, name: "Manga", libraries: [12, 11])),
             .group(LibraryArrangementGroup(id: 9, name: "Later", libraries: [])),
             .library(15),
-            .group(LibraryArrangementGroup(id: 8, name: "Ebooks", libraries: [13])),
-            .library(14),
-            .library(16),
+            .group(LibraryArrangementGroup(id: 8, name: "Ebooks", libraries: [14, 13])),
         ])
-
-        let chips = Self.chips([home], [server])
-
-        #expect(chips.map(\.title) == ["All", "Manga", "comics", "Ebooks", "Light Novels", "Poetry"])
-        #expect(chips[1].systemImage == "rectangle.stack.fill")
-        #expect(chips[1].scope == .taiyakuGroup(sourceID: home.id, groupID: "home:group:7"))
-        #expect(chips[1].menuOptions.map(\.title) == ["All in Manga", "Volumes", "Raw"])
-        #expect(chips[1].menuOptions.map(\.scope) == [
-            .taiyakuGroup(sourceID: home.id, groupID: "home:group:7"),
-            .taiyakuLibrary(sourceID: home.id, libraryID: "home:library:11"),
-            .taiyakuLibrary(sourceID: home.id, libraryID: "home:library:12"),
-        ])
-        #expect(chips[2].menuOptions.isEmpty)
-        #expect(chips[3].menuOptions.map(\.title) == ["All in Ebooks", "Literature"])
-    }
-
-    @Test func everyLibraryAndGroupIsReachable() {
-        let home = Source(id: "home", kind: .taiyaku, name: "Home")
-        let away = Source(id: "away", kind: .taiyaku, name: "Away")
-        let servers = [home, away].map { source in
-            Self.arranged(source.id, [
-                .group(LibraryArrangementGroup(id: 7, name: "Manga", libraries: [11, 12])),
-                .library(15),
-                .group(LibraryArrangementGroup(id: 8, name: "Ebooks", libraries: [13])),
-                .library(14),
-                .library(16),
-            ])
+        let names = ["Poetry", "Raw", "Volumes", "comics", "Light Novels", "Literature"]
+        let pages = [16, 12, 11, 15, 14, 13].map {
+            LibraryScope.taiyakuLibrary(sourceID: home.id, libraryID: "home:library:\($0)")
         }
 
-        // A menu chip is reached through its options, any other by its own scope.
-        let reachable = Self.chips([home, away], servers).flatMap { chip in
-            chip.menuOptions.isEmpty ? [chip.scope] : chip.menuOptions.map(\.scope)
+        let alone = Self.chips([home], [server])
+        #expect(alone.map(\.title) == ["All"] + names)
+        #expect(alone.dropFirst().map(\.scope) == pages)
+        // Nothing on a chip says that its library is in a group.
+        #expect(Set(alone.dropFirst().map(\.systemImage)).count == 1)
+
+        let menu = Self.chips([home, local], [server])[1].menuOptions
+        #expect(menu.map(\.title) == ["All in Home"] + names)
+        #expect(menu.map(\.scope) == [.source(sourceID: home.id)] + pages)
+    }
+
+    @Test func theRowIsTheSameOnEveryPageButForTheLitTitle() {
+        let row = SeveralSources()
+        let names = row.sources.map(\.name)
+        for (page, lit, title) in [
+            (.all, 0, "All"),
+            (.source(sourceID: "home"), 1, "Home"),
+            // The sidebar opens a group, and the row has no sign of it.
+            (.taiyakuGroup(sourceID: "home", groupID: "home:group:7"), 1, "Home"),
+            (.taiyakuLibrary(sourceID: "home", libraryID: "home:library:12"), 1, "Home · Raw"),
+            (.taiyakuLibrary(sourceID: "home", libraryID: "home:library:15"), 1, "Home · comics"),
+            (.source(sourceID: "feed"), 2, "Comics Feed"),
+            (row.feedLibrary(1), 2, "Comics Feed · Zines"),
+            (.source(sourceID: "small"), 3, "Small"),
+            (.taiyakuLibrary(sourceID: "small", libraryID: "small:library:16"), 3, "Small"),
+            (.source(sourceID: "shelf"), 4, "Shelf"),
+            (row.shelfLibrary, 4, "Shelf"),
+            (.source(sourceID: "new"), 5, "New"),
+            (.source(sourceID: "local"), 6, "On Device"),
+        ] as [(LibraryScope, Int, String)] {
+            let chips = row.chips(on: page)
+            var titles = ["All"] + names
+            titles[lit] = title
+            #expect(chips.map(\.title) == titles, "\(page)")
+            #expect(chips.indices.filter { chips[$0].isLit } == [lit], "\(page)")
+            // Each stays one view as its title changes.
+            #expect(chips.map(\.id) == row.chips(on: .all).map(\.id), "\(page)")
         }
-
-        var expected: [LibraryScope] = [.all, .source(sourceID: home.id), .source(sourceID: away.id)]
-        for server in servers {
-            expected += server.groups.map { .taiyakuGroup(sourceID: $0.sourceID, groupID: $0.id) }
-            expected += server.libraries.map { .taiyakuLibrary(sourceID: $0.sourceID, libraryID: $0.id) }
-        }
-        #expect(reachable.count == expected.count)
-        #expect(Set(reachable) == Set(expected))
-    }
-
-    @Test func aServerBesideOtherSourcesHasAChipForAllOfIt() {
-        let home = Source(id: "home", kind: .taiyaku, name: "Home")
-        let away = Source(id: "away", kind: .taiyaku, name: "Away")
-        let local = Source(id: "local", kind: .local, name: "On Device")
-        let homeServer = Self.arranged(home.id, [
-            .group(LibraryArrangementGroup(id: 7, name: "Manga", libraries: [11, 12])),
-            .library(15),
-        ])
-        // All of a server with one library is that library.
-        let awayServer = Self.arranged(away.id, [.library(16)])
-
-        let chips = Self.chips([home, away, local], [homeServer, awayServer])
-        #expect(chips.map(\.title) == ["All", "Home", "Manga", "comics", "Poetry", "On Device"])
-        #expect(chips[1].scope == .source(sourceID: home.id))
-        #expect(chips[1].menuOptions.isEmpty)
-
-        // All of the only source is All.
-        #expect(Self.chips([home], [homeServer]).map(\.title) == ["All", "Manga", "comics"])
-    }
-
-    @Test func aServersChipHasTheIconOfItsSearchResults() {
-        let home = Source(id: "home", kind: .taiyaku, name: "Home")
-        let local = Source(id: "local", kind: .local, name: "On Device")
-        let server = Self.arranged(home.id, [.library(15), .library(16)])
-
-        let chips = Self.chips([home, local], [server])
-
-        #expect(chips.map(\.title) == ["All", "Home", "comics", "Poetry", "On Device"])
-        #expect(chips[1].systemImage == CompactScopeModel.icon(for: .taiyaku))
-        #expect(chips[4].systemImage == CompactScopeModel.icon(for: .local))
-    }
-
-    @Test func aServersChipDiffersFromItsLibrarysOfTheSameName() {
-        let comics = Source(id: "comics", kind: .taiyaku, name: "comics")
-        let local = Source(id: "local", kind: .local, name: "On Device")
-        let server = Self.arranged(comics.id, [.library(15), .library(16)])
-
-        let chips = Self.chips([comics, local], [server])
-
-        #expect(chips.map(\.title) == ["All", "comics", "comics", "Poetry", "On Device"])
-        #expect(chips[1].systemImage != chips[2].systemImage)
-        #expect(chips.map { $0.spokenTitle ?? $0.title } == ["All", "comics, all libraries", "comics", "Poetry", "On Device"])
+        #expect(row.chips(on: .all).map(\.systemImage) == ["square.grid.2x2"] + row.sources.map {
+            CompactScopeModel.icon(for: $0.kind)
+        })
     }
 
     @Test func everyPageLightsOneChip() {
-        let home = Source(id: "home", kind: .taiyaku, name: "Home")
-        let small = Source(id: "small", kind: .taiyaku, name: "Small")
-        let grouped = Source(id: "grouped", kind: .taiyaku, name: "Grouped")
-        let new = Source(id: "new", kind: .taiyaku, name: "New")
-        let feed = Source(id: "feed", kind: .opds, name: "Comics Feed")
-        let shelf = Source(id: "shelf", kind: .opds, name: "Shelf")
-        let local = Source(id: "local", kind: .local, name: "On Device")
-        let sources = [home, small, grouped, new, feed, shelf, local]
-        let servers = [
-            Self.arranged(home.id, [
-                .group(LibraryArrangementGroup(id: 7, name: "Manga", libraries: [11, 12])),
-                .library(15),
-            ]),
-            Self.arranged(small.id, [.library(16)]),
-            Self.arranged(grouped.id, [.group(LibraryArrangementGroup(id: 7, name: "Ebooks", libraries: [13]))]),
-        ]
-        let opdsLibraries = [(feed, "comics"), (feed, "zines"), (shelf, "main")].map { source, key in
-            CoreModels.OPDSLibrary(sourceID: source.id, remoteKey: key, name: key.capitalized, sortOrder: 0)
+        let row = SeveralSources()
+        for page in row.pages + row.groups {
+            let chips = row.chips(on: page)
+            #expect(chips.filter(\.isLit).count == 1, "\(page): \(chips.filter(\.isLit).map(\.title))")
+            #expect(chips.allSatisfy { $0.titleWidthLimit == 220 }, "\(page)")
         }
 
-        var pages: [LibraryScope] = [.all]
-        pages += sources.map { .source(sourceID: $0.id) }
-        pages += servers.flatMap(\.groups).map { .taiyakuGroup(sourceID: $0.sourceID, groupID: $0.id) }
-        pages += servers.flatMap(\.libraries).map { .taiyakuLibrary(sourceID: $0.sourceID, libraryID: $0.id) }
-        pages += opdsLibraries.map { .opdsLibrary(sourceID: $0.sourceID, libraryID: $0.id) }
-
-        for page in pages {
-            let lit = Self.chips(sources, servers, opdsLibraries: opdsLibraries, active: page)
-                .filter { $0.isSelected(for: page) }
-            #expect(lit.count == 1, "\(page): \(lit.map(\.title))")
+        for source in row.sources {
+            func lit(on page: LibraryScope) -> [String] {
+                row.chips(on: page, of: source).filter(\.isLit).map(\.title)
+            }
+            for page in row.pages where page == .all || page.sourceID == source.id {
+                #expect(lit(on: page).count == 1, "\(page) alone: \(lit(on: page))")
+            }
+            // All would be wrong in a search of the group.
+            for page in row.groups where page.sourceID == source.id {
+                #expect(lit(on: page).isEmpty, "\(page) alone: \(lit(on: page))")
+            }
         }
     }
 
-    @Test func aGroupsChipNamesItsOpenLibrary() {
+    @Test func everyLibraryIsReachableFromEveryPage() {
+        let row = SeveralSources()
+        for page in row.pages + row.groups {
+            let chips = row.chips(on: page)
+            let everySource = row.sources.map { LibraryScope.source(sourceID: $0.id) }
+            #expect(chips[0].menuOptions.map(\.scope) == [.all] + everySource, "\(page)")
+            // A plain chip opens its source, which has the books of its only library.
+            let reached = chips.flatMap { $0.menuOptions.isEmpty ? [$0.scope] : $0.menuOptions.map(\.scope) }
+            let only: Set<LibraryScope> = [
+                .taiyakuLibrary(sourceID: "small", libraryID: "small:library:16"), row.shelfLibrary,
+            ]
+            #expect(Set(reached) == Set(row.pages).subtracting(only), "\(page)")
+        }
+    }
+
+    @Test func aSourceOfSeveralLibrariesIsAMenuOfThem() {
+        let row = SeveralSources()
+        for page in row.pages + row.groups {
+            let chips = row.chips(on: page)
+            #expect(chips.map { $0.menuOptions.map(\.title) } == [
+                ["All Libraries", "Home", "Comics Feed", "Small", "Shelf", "New", "On Device"],
+                ["All in Home", "Volumes", "Raw", "comics"],
+                ["All in Comics Feed", "Comics", "Zines"],
+                [], [], [], [],
+            ], "\(page)")
+            #expect(chips.map(\.scope) == [.all] + row.sources.map { .source(sourceID: $0.id) }, "\(page)")
+        }
+    }
+
+    @Test func aMenusCheckmarkIsAtTheOpenPage() {
+        let row = SeveralSources()
+        for (page, first, own) in [
+            (.all, "All Libraries", []),
+            (.source(sourceID: "home"), "Home", ["All in Home"]),
+            (.taiyakuLibrary(sourceID: "home", libraryID: "home:library:12"), "Home", ["Raw"]),
+            // No option stands for a group.
+            (.taiyakuGroup(sourceID: "home", groupID: "home:group:7"), "Home", []),
+            (.source(sourceID: "feed"), "Comics Feed", ["All in Comics Feed"]),
+            (row.feedLibrary(1), "Comics Feed", ["Zines"]),
+            (row.shelfLibrary, "Shelf", []),
+            (.source(sourceID: "local"), "On Device", []),
+        ] as [(LibraryScope, String, [String])] {
+            let checked = row.chips(on: page).map { $0.menuOptions.filter(\.isChecked).map(\.title) }
+            #expect(checked[0] == [first], "\(page)")
+            #expect(checked.dropFirst().flatMap { $0 } == own, "\(page)")
+        }
+    }
+
+    @Test func voiceOverIsToldOfTheMenusAndTheOpenLibrary() {
+        let row = SeveralSources()
+        func spoken(_ page: LibraryScope) -> [String?] {
+            row.chips(on: page).map(\.spokenTitle)
+        }
+
+        #expect(spoken(.all) == [
+            "All Libraries, source menu", "Home, library menu", "Comics Feed, library menu", "Small, all libraries",
+            nil, "New, all libraries", nil,
+        ])
+        #expect(spoken(.taiyakuLibrary(sourceID: "home", libraryID: "home:library:12"))[1] == "Home, Raw, library menu")
+        #expect(spoken(row.feedLibrary(1))[2] == "Comics Feed, Zines, library menu")
+    }
+
+    @Test func oneSourceHasNoMenu() {
         let home = Source(id: "home", kind: .taiyaku, name: "Home")
+        let feed = Source(id: "feed", kind: .opds, name: "Comics Feed")
         let server = Self.arranged(home.id, [
             .group(LibraryArrangementGroup(id: 7, name: "Manga", libraries: [11, 12])),
             .library(15),
-            .group(LibraryArrangementGroup(id: 8, name: "Ebooks", libraries: [13])),
         ])
         let raw = LibraryScope.taiyakuLibrary(sourceID: home.id, libraryID: "home:library:12")
-        let manga = LibraryScope.taiyakuGroup(sourceID: home.id, groupID: "home:group:7")
-        let comics = LibraryScope.taiyakuLibrary(sourceID: home.id, libraryID: "home:library:15")
+        let feedLibraries = Self.opdsLibraries(of: feed, ["Comics", "Zines"])
+        let zines = LibraryScope.opdsLibrary(sourceID: feed.id, libraryID: feedLibraries[1].id)
+        let all = LibraryScope.source(sourceID: home.id)
+        let small = Self.arranged(home.id, [.library(16)])
 
-        let inRaw = Self.chips([home], [server], active: raw)
-        #expect(inRaw.map(\.title) == ["All", "Manga · Raw", "comics", "Ebooks"])
-        #expect(inRaw.map { $0.isSelected(for: raw) } == [false, true, false, false])
-
-        // The parts of a title, so that a narrow chip can cut the group's name before what follows it.
-        #expect(inRaw[1].groupTitle == CompactScopeModel.GroupTitle(name: "Manga", rest: " · Raw"))
-        #expect(inRaw.map { $0.groupTitle != nil } == [false, true, false, true])
-
-        let inManga = Self.chips([home], [server], active: manga)
-        #expect(inManga[1].groupTitle == CompactScopeModel.GroupTitle(name: "Manga", rest: ""))
-        #expect(inManga.map(\.title) == ["All", "Manga", "comics", "Ebooks"])
-        #expect(inManga.map { $0.isSelected(for: manga) } == [false, true, false, false])
-
-        let inComics = Self.chips([home], [server], active: comics)
-        #expect(inComics.map { $0.isSelected(for: comics) } == [false, false, true, false])
+        for (chips, titles, lit) in [
+            (Self.chips([home], [server]), ["All", "Volumes", "Raw", "comics"], "All"),
+            (Self.chips([home], [server], active: raw), ["All", "Volumes", "Raw", "comics"], "Raw"),
+            (Self.chips([home], [server], active: all), ["All", "Volumes", "Raw", "comics"], "All"),
+            (Self.chips([home], []), ["All", "Home"], "All"),
+            // All of a server with one library is that library.
+            (Self.chips([home], [small], active: all), ["All", "Poetry"], "Poetry"),
+            (Self.chips([feed], [], opdsLibraries: feedLibraries), ["All", "Comics", "Zines"], "All"),
+            (Self.chips([feed], [], opdsLibraries: feedLibraries, active: zines), ["All", "Comics", "Zines"], "Zines"),
+            // One library can be left, with its page still open.
+            (Self.chips([feed], [], opdsLibraries: [feedLibraries[1]], active: zines), ["All", "Comics Feed"],
+             "Comics Feed"),
+            (Self.chips([feed], []), ["All", "Comics Feed"], "All"),
+        ] as [([CompactScopeModel.Chip], [String], String)] {
+            #expect(chips.map(\.title) == titles)
+            #expect(chips.filter(\.isLit).map(\.title) == [lit], "\(titles)")
+            #expect(chips.allSatisfy { $0.menuOptions.isEmpty }, "\(titles)")
+            #expect(chips[0].spokenTitle == nil, "\(titles)")
+            // All Libraries, its name in a search, is never cut.
+            #expect(chips.map(\.titleWidthLimit) == [nil] + titles.dropFirst().map { _ in 220 }, "\(titles)")
+        }
+        #expect(Self.chips([home], [])[1].spokenTitle == "Home, all libraries")
     }
 
-    @Test func sharedGroupNamesSayTheirServer() {
-        let home = Source(id: "home", kind: .taiyaku, name: "Home")
-        let away = Source(id: "away", kind: .taiyaku, name: "Away")
-        let homeServer = Self.arranged(home.id, [
-            .group(LibraryArrangementGroup(id: 7, name: "Manga", libraries: [11, 12])),
-            .group(LibraryArrangementGroup(id: 8, name: "Poetry", libraries: [13])),
-            .group(LibraryArrangementGroup(id: 9, name: "Ebooks", libraries: [14])),
-        ])
-        let awayServer = Self.arranged(away.id, [
-            .group(LibraryArrangementGroup(id: 7, name: "manga", libraries: [11])),
-            .library(16),
-        ])
-        let raw = LibraryScope.taiyakuLibrary(sourceID: home.id, libraryID: "home:library:12")
+    @Test func onlyAllLibrariesWidensASearch() {
+        let row = SeveralSources()
+        let raw = LibraryScope.taiyakuLibrary(sourceID: "home", libraryID: "home:library:12")
+        /// The choices in the row that widen a search of `page`. The others leave the page.
+        func widening(on page: LibraryScope, isSearching: Bool = true) -> [String] {
+            row.chips(on: page).flatMap(\.menuOptions).filter {
+                CompactScopeModel.widensSearch(choosing: $0.scope, isSearching: isSearching, selected: page)
+            }.map(\.title)
+        }
 
-        let chips = Self.chips([home, away], [homeServer, awayServer], active: raw)
+        #expect(widening(on: raw) == ["All Libraries"])
+        #expect(widening(on: .source(sourceID: "home")) == ["All Libraries"])
+        // Nothing is wider than everything, and without a search All Libraries is a page to open.
+        #expect(widening(on: .all).isEmpty)
+        #expect(widening(on: raw, isSearching: false).isEmpty)
+    }
 
-        #expect(chips.map(\.title) == [
-            "All", "Home", "Manga · Raw (Home)", "Poetry (Home)", "Ebooks", "Away", "manga (Away)", "Poetry (Away)",
-        ])
-        #expect(chips[2].groupTitle == CompactScopeModel.GroupTitle(name: "Manga", rest: " · Raw (Home)"))
-        #expect(chips[6].groupTitle == CompactScopeModel.GroupTitle(name: "manga", rest: " (Away)"))
-        // The menu is already under its chip's server.
-        #expect(chips[2].menuOptions.map(\.title) == ["All in Manga", "Volumes", "Raw"])
+    /// A source of each kind of chip: a server with a group, a feed of two libraries, a server and a feed of one, a
+    /// server with none yet, and the imports.
+    @MainActor
+    private struct SeveralSources {
+        let sources = [
+            Source(id: "home", kind: .taiyaku, name: "Home"),
+            Source(id: "feed", kind: .opds, name: "Comics Feed"),
+            Source(id: "small", kind: .taiyaku, name: "Small"),
+            Source(id: "shelf", kind: .opds, name: "Shelf"),
+            Source(id: "new", kind: .taiyaku, name: "New"),
+            Source(id: "local", kind: .local, name: "On Device"),
+        ]
+        let servers = [
+            arranged("home", [
+                .group(LibraryArrangementGroup(id: 7, name: "Manga", libraries: [11, 12])),
+                .library(15),
+            ]),
+            arranged("small", [.group(LibraryArrangementGroup(id: 7, name: "Ebooks", libraries: [16]))]),
+        ]
+        let opdsLibraries: [CoreModels.OPDSLibrary]
+
+        init() {
+            opdsLibraries = OPDSLibraryNavigationTests.opdsLibraries(of: sources[1], ["Comics", "Zines"])
+                + OPDSLibraryNavigationTests.opdsLibraries(of: sources[3], ["Main"])
+        }
+
+        /// Every page but the groups'.
+        var pages: [LibraryScope] {
+            [.all] + sources.map { .source(sourceID: $0.id) }
+                + servers.flatMap(\.libraries).map { .taiyakuLibrary(sourceID: $0.sourceID, libraryID: $0.id) }
+                + opdsLibraries.map { .opdsLibrary(sourceID: $0.sourceID, libraryID: $0.id) }
+        }
+
+        var groups: [LibraryScope] {
+            servers.flatMap(\.groups).map { .taiyakuGroup(sourceID: $0.sourceID, groupID: $0.id) }
+        }
+
+        var shelfLibrary: LibraryScope { feedLibrary(2) }
+
+        func feedLibrary(_ index: Int) -> LibraryScope {
+            .opdsLibrary(sourceID: opdsLibraries[index].sourceID, libraryID: opdsLibraries[index].id)
+        }
+
+        /// The row with all of the sources, or with `source` alone.
+        func chips(on page: LibraryScope, of source: Source? = nil) -> [CompactScopeModel.Chip] {
+            OPDSLibraryNavigationTests.chips(
+                source.map { [$0] } ?? sources, servers, opdsLibraries: opdsLibraries, active: page
+            )
+        }
     }
 
     private struct ArrangedLibraries {
@@ -490,6 +499,12 @@ struct OPDSLibraryNavigationTests {
             )
         }
         return ArrangedLibraries(libraries: libraries, groups: rows.groups)
+    }
+
+    private static func opdsLibraries(of source: Source, _ names: [String]) -> [CoreModels.OPDSLibrary] {
+        names.enumerated().map { index, name in
+            CoreModels.OPDSLibrary(sourceID: source.id, remoteKey: name.lowercased(), name: name, sortOrder: index)
+        }
     }
 
     private static func chips(
