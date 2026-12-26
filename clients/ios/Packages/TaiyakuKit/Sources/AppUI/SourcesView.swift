@@ -334,7 +334,7 @@ public struct SourcesView: View {
             result: environment.sourceResults[source.id]?
                 .text(now: .now, calendar: .autoupdatingCurrent, locale: .autoupdatingCurrent),
             problem: environment.refreshProblem(of: source),
-            remark: environment.opdsRefreshRecords[source.id]?.remark
+            remark: environment.opdsRefreshRecords[source.id]?.remark()
         )
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
@@ -450,6 +450,14 @@ public struct SourcesView: View {
                     Task { await environment.refreshForRow(of: source) }
                 } label: {
                     Label("Refresh Catalog", systemImage: "arrow.clockwise")
+                }
+
+                if environment.canCancelRefresh(of: source) {
+                    Button {
+                        environment.cancelRefresh(of: source)
+                    } label: {
+                        Label("Cancel Refresh", systemImage: "xmark.circle")
+                    }
                 }
 
                 Button {

@@ -3429,7 +3429,7 @@ struct FirstReadTests {
     }
 }
 
-private extension CatalogServer {
+extension CatalogServer {
     /// Answers with a catalog whose series a crawl counts, because they are in a list of its own that says so.
     func countOPDSSeries(_ names: [String]) {
         listOPDSSeries(names)
