@@ -421,6 +421,8 @@ final class Stage {
 
     struct Element {
         let label: String
+        /// What Voice Control takes for it. Empty when that is the label.
+        let inputLabels: [String]
         let traits: UIAccessibilityTraits
         /// In the screen's coordinates.
         let frame: CGRect
@@ -607,7 +609,10 @@ final class Stage {
         let window = show(view, height: 874)
         defer { window.isHidden = true }
         return AccessibilityAutomation.elements(in: window).map {
-            Element(label: $0.accessibilityLabel ?? "", traits: $0.accessibilityTraits, frame: $0.accessibilityFrame)
+            Element(
+                label: $0.accessibilityLabel ?? "", inputLabels: $0.accessibilityUserInputLabels ?? [],
+                traits: $0.accessibilityTraits, frame: $0.accessibilityFrame
+            )
         }
     }
 

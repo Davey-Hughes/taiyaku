@@ -168,6 +168,7 @@ When an OPDS library is deleted (on source deletion or complete crawl), `AppEnvi
 - **Our call for compact OPDS libraries:**
   - When an OPDS source has `libraries.count >= 2`, it appears in the top horizontal scope strip as **one source chip** (e.g. `Example Komga`, or `Example Komga · Comics ▾` highlighted when one of its libraries is active).
   - A **native `Menu` on that OPDS source chip** (listing `All in <Source>` + all discovered libraries in server order with a checkmark on the active one) keeps the iPhone UI single-row, zero-clutter, and 1–2 taps away even for servers with many libraries. *(When `libraries.count <= 1`, the chip stays a plain button selecting `.source(sourceID:)`.)*
+  - *Changed 2026-12-25: this holds beside other sources. The only source has a plain chip for each library (the library groups design of 2026-12-18, "iOS").*
 
 #### Library Search (`LibrarySearch.swift`)
 - Handle `.opdsLibrary(sourceID: id, libraryID: libraryID)` in `LibrarySearch.Snapshot`:

@@ -100,8 +100,8 @@ final class ArrangeLibrariesLayout: UICollectionViewCompositionalLayout {
         )
     }
 
-    // Above everything else in the list. The group's own row has the shadow of the whole group and stands under
-    // the others.
+    // Above everything else in the list. The group's own row stands under the others, so that a card right under it
+    // is under them all.
     private static let groupLevel = 1000
     private static let carriedLevel = groupLevel + 1
     private static let lineLevel = carriedLevel + 1
@@ -287,15 +287,28 @@ final class ArrangeLibrariesLayout: UICollectionViewCompositionalLayout {
 class ArrangeLibrariesCollectionView: UICollectionView {
     var didTakeRow: () -> Void = {}
     var didLetGo: () -> Void = {}
-    /// The rows of a group that was let go stand still.
+    /// The rows that were let go stand still.
     var didSettle: () -> Void = {}
+    var didRaiseCard: () -> Void = {}
+    var didPutCardAway: () -> Void = {}
+    /// Where the data source has the held row, or the one just let go.
+    var pathOfHeldRow: () -> IndexPath? = { nil }
+    /// Asked at each lift and landing, as the setting can change while the list is open.
+    var reducesMotion: () -> Bool = { UIAccessibility.isReduceMotionEnabled }
+    /// The ground of the rows in hand, or let go and not yet at rest.
+    private var card: HeldCard?
+    /// Whether a row is in hand and has no card yet.
+    private var needsCard = false
 
     private var layout: ArrangeLibrariesLayout? { collectionViewLayout as? ArrangeLibrariesLayout }
 
     override func beginInteractiveMovementForItem(at indexPath: IndexPath) -> Bool {
         let isMoving = super.beginInteractiveMovementForItem(at: indexPath)
         if isMoving {
+            putCardAway()
             didTakeRow()
+            needsCard = true
+            raiseCard()
             layout?.heldPlace = layoutAttributesForItem(at: indexPath).map { $0.center.y - bounds.minY }
         }
         return isMoving
@@ -326,54 +339,253 @@ class ArrangeLibrariesCollectionView: UICollectionView {
     }
 
     private func letGo(by end: () -> Void) {
+        needsCard = false
         let isGroup = layout?.heldTop != nil
         // None when the app leaves the screen, where UIKit has moved the held row out of view.
         let held = heldCell
-        func place() -> CGFloat { held.map { $0.frame.minY - bounds.minY } ?? 0 }
-        let start = place()
+        let start = held.map { $0.frame.minY - bounds.minY } ?? 0
+        let pictures = picturesOfHeldRows()
         end()
         layout?.letGo()
         didLetGo()
-        guard isGroup else { return }
+        // A drop is drawn by a cancel too, while the card is on its way.
+        guard card?.landing == nil else { return }
+        if held == nil { putCardAway() }
+        guard isGroup || held != nil else { return }
         // Not in the animation. UIKit measures the rows anew, and those of a neighbour would slide to their heights.
-        UIView.performWithoutAnimation { layoutIfNeeded() }
+        if isGroup { UIView.performWithoutAnimation { layoutIfNeeded() } }
+        // Not that of the cell, which UIKit takes away when the place is out of view, and can use for another row.
+        let place = pathOfHeldRow().flatMap(layoutAttributesForItem)?.frame ?? held?.frame ?? .zero
+        let isInView = bounds.intersects(place)
         // In the view, as the list may have scrolled by what the rows above it were measured anew. A drag that is
         // called off ends at the group's old place and not at the gap.
-        let distance = start - place()
-        let carried = held.map(rowsAtRest(under:)) ?? []
+        let distance = start - (place.minY - bounds.minY)
+        var carried: [UIView] = isGroup ? rowsAtRest(under: isInView ? held : nil, at: place) : []
+        // Of all the animations begun until the commit. A row let go where it was lifted has no way to go, and the
+        // card would leave before its corners and its shadow have changed.
+        CATransaction.begin()
+        CATransaction.setCompletionBlock { [weak self, weak card] in
+            guard let self else { return }
+            // Another row can be in hand by now, on a card of its own.
+            if card === self.card { self.putCardAway() }
+            self.didSettle()
+        }
+        if let held, let card {
+            let height = isGroup ? layout?.carriedHeight ?? 0 : 0
+            card.landing = (isInView ? held : nil, height)
+            // Hidden when UIKit took the held row away as the movement ended.
+            card.isHidden = false
+            UIView.performWithoutAnimation {
+                card.fit(place, height)
+                let origin = card.frame.origin
+                card.keep(pictures.filter { !bounds.intersects($0.frame.offsetBy(dx: origin.x, dy: origin.y)) })
+                if !bounds.intersects(card.frame) {
+                    // Rows past the edge of the view have no picture, and the card would show the lack on its way.
+                    card.fit(place, (pictures.map(\.frame.maxY).max() ?? 0) - place.height)
+                }
+                card.layoutIfNeeded()
+            }
+            card.round(freeCorners(of: card.frame), isLifted: false, isAnimated: !reducesMotion())
+            // UIKit puts a row that was let go back among the others, and takes no view between them.
+            card.raised = isInView ? carried + [held] : carried
+            carried.append(card)
+        }
         carried.forEach { $0.transform = CGAffineTransform(translationX: 0, y: distance) }
         // With the spring UIKit puts the group's own row down with, so that the others stay under it.
         UIView.animate(springDuration: 0.3, bounce: 0) {
             carried.forEach { $0.transform = .identity }
-        } completion: { [weak self] _ in
-            self?.didSettle()
+        }
+        CATransaction.commit()
+    }
+
+    // MARK: - The held card
+
+    /// Does nothing until UIKit counts the row as held. When it does so is not documented, so each layout asks again,
+    /// and each step of the finger brings one.
+    private func raiseCard() {
+        guard needsCard, let held = heldCell else { return }
+        needsCard = false
+        didRaiseCard()
+        let card = HeldCard()
+        self.card = card
+        insertSubview(card, belowSubview: held)
+        UIView.performWithoutAnimation { fitCard() }
+        // From those its rows had in the list.
+        card.corners = freeCorners(of: card.frame)
+        card.round(.allCorners, isLifted: true, isAnimated: !reducesMotion())
+    }
+
+    func putCardAway() {
+        guard let card else { return }
+        self.card = nil
+        card.raised = []
+        didPutCardAway()
+        card.removeFromSuperview()
+    }
+
+    private func fitCard() {
+        guard let card else { return }
+        if let landing = card.landing {
+            if let row = landing.row { card.fit(row.frame, landing.height) }
+            return
+        }
+        // None when the app leaves the screen.
+        card.isHidden = heldCell == nil
+        guard let held = heldCell else { return }
+        card.fit(held.frame, layout?.carriedHeight ?? 0)
+        // Only when UIKit has put another view between them, as each insertion asks for another layout.
+        if subviews.drop(while: { $0 !== card }).dropFirst().first !== held {
+            insertSubview(card, belowSubview: held)
         }
     }
 
-    /// The rows of a group that was let go, with their lines. A layout can put another server's header over the
-    /// group's own row too.
-    private func rowsAtRest(under held: UICollectionViewCell) -> [UICollectionReusableView] {
-        var group = held.frame.insetBy(dx: 0, dy: -1)
+    /// The rows on the card as they are drawn, in its bounds. UIKit takes those whose place is out of view away as soon
+    /// as they are let go, and the card would be on its way without them.
+    private func picturesOfHeldRows() -> [UIView] {
+        guard let card, card.landing == nil, let held = heldCell else { return [] }
+        let carried = layout?.heldTop == nil ? [] : rows(over: held)
+        return ([held] + carried).filter { !$0.isHidden && bounds.intersects($0.frame) }.compactMap { row in
+            let picture = row.snapshotView(afterScreenUpdates: false)
+            picture?.frame = row.frame.offsetBy(dx: -card.frame.minX, dy: -card.frame.minY)
+            return picture
+        }
+    }
+
+    /// Those of `place` that no row of the list joins, which are round when the rows are at rest.
+    private func freeCorners(of place: CGRect) -> UIRectCorner {
+        // Not `allCorners`, which is more than these four and would equal none of the sets made from it.
+        var corners: UIRectCorner = [.topLeft, .topRight, .bottomLeft, .bottomRight]
+        for row in visibleCells.map(\.frame) {
+            if abs(row.maxY - place.minY) < 1 { corners.subtract([.topLeft, .topRight]) }
+            if abs(row.minY - place.maxY) < 1 { corners.subtract([.bottomLeft, .bottomRight]) }
+        }
+        return corners
+    }
+
+    /// The rows of a group that was let go whose places are in view, with their lines. UIKit can keep the others for a
+    /// moment, and the card has their pictures. A layout can put another server's header over the group's own row too.
+    /// `held` is `nil` when that row is out of view.
+    private func rowsAtRest(under held: UICollectionViewCell?, at place: CGRect) -> [UICollectionReusableView] {
+        var group = place.insetBy(dx: 0, dy: -1)
         group.size.height += layout?.carriedHeight ?? 0
-        return rows(over: held).filter { !$0.isHidden && group.contains($0.frame) }
+        let rows = held.map(rows(over:)) ?? subviews.compactMap { $0 as? UICollectionReusableView }
+        return rows.filter { !$0.isHidden && group.contains($0.frame) && bounds.intersects($0.frame) }
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        raiseCard()
+        // At every layout, as the heights of rows out of view are estimates until they come into it.
+        if card?.landing == nil {
+            // UIKit moves the held row at once even while it lays out in an animation, and the card would trail behind.
+            UIView.performWithoutAnimation {
+                fitCard()
+                card?.layoutIfNeeded()
+            }
+        } else {
+            fitCard()
+        }
         // UIKit slides every row but the held one to its next place, and the carried ones would trail behind.
         guard let layout, layout.heldTop != nil, let held = heldCell else { return }
         rows(over: held).forEach { $0.layer.removeAllAnimations() }
-        // At every layout, as the heights of rows out of view are estimates until they come into it.
-        var group = held.bounds
-        group.size.height += layout.carriedHeight
-        held.layer.shadowPath = CGPath(rect: group, transform: nil)
     }
 
-    private var heldCell: UICollectionViewCell? { visibleCells.first(where: \.configurationState.isReordering) }
+    var heldCell: UICollectionViewCell? { visibleCells.first(where: \.configurationState.isReordering) }
 
     /// The rows a held group carries, with their lines: the only ones drawn over the group's own while it is held.
     private func rows(over held: UICollectionViewCell) -> [UICollectionReusableView] {
         subviews.drop { $0 !== held }.dropFirst().compactMap { $0 as? UICollectionReusableView }
+    }
+}
+
+/// The ground and the shadow of a held row and the rows it carries, with corners that change in an animation.
+final class HeldCard: UIView {
+    /// The row that was let go, `nil` when its place is out of view, and the height of those under it.
+    var landing: (row: UICollectionViewCell?, height: CGFloat)?
+    var corners: UIRectCorner = [] { didSet { draw() } }
+    /// The rows on the card, over the others with it by more than their order in the list.
+    var raised: [UIView] = [] {
+        didSet {
+            oldValue.forEach { $0.layer.zPosition = 0 }
+            raised.forEach { $0.layer.zPosition = 2 }
+            layer.zPosition = 1
+        }
+    }
+
+    /// Takes along the pictures of rows that UIKit has taken away.
+    func keep(_ pictures: [UIView]) {
+        pictures.forEach(addSubview)
+    }
+
+    /// Stands behind the row at `row` and the `height` under it.
+    func fit(_ row: CGRect, _ height: CGFloat) {
+        // Not `frame`, which has no meaning under the transform of a card on its way.
+        bounds.size = CGSize(width: row.width, height: row.height + height)
+        center = CGPoint(x: row.midX, y: row.midY + height / 2)
+    }
+
+    /// That of a card in UIKit's inset grouped list, which has no name for it.
+    static let radius: CGFloat = if #available(iOS 26, *) { 26 } else { 10 }
+
+    override class var layerClass: AnyClass { CAShapeLayer.self }
+    var shape: CAShapeLayer { layer as! CAShapeLayer }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+        layer.shadowRadius = 16
+        layer.shadowOffset = CGSize(width: 0, height: 2)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        draw()
+    }
+
+    func round(_ corners: UIRectCorner, isLifted: Bool, isAnimated: Bool) {
+        let old = (path: shape.presentation()?.path ?? shape.path, shadow: (shape.presentation() ?? shape).shadowOpacity)
+        self.corners = corners
+        shape.shadowOpacity = isLifted ? 0.2 : 0
+        guard isAnimated else { return }
+        for (key, value) in [("path", old.path as Any), ("shadowOpacity", old.shadow)] {
+            let animation = CABasicAnimation(keyPath: key)
+            animation.fromValue = value
+            animation.duration = 0.25
+            animation.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            shape.add(animation, forKey: key)
+        }
+    }
+
+    private func draw() {
+        shape.fillColor = UIColor.secondarySystemGroupedBackground.resolvedColor(with: traitCollection).cgColor
+        shape.path = path()
+    }
+
+    /// Of the same parts for any corners, or one path could not turn into another.
+    private func path() -> CGPath {
+        let path = CGMutablePath()
+        let rect = bounds
+        func turn(_ corner: UIRectCorner, at point: CGPoint, from: CGVector, to: CGVector) {
+            let radius = corners.contains(corner) ? min(Self.radius, rect.height / 2) : 0
+            func along(_ way: CGVector, _ part: CGFloat) -> CGPoint {
+                CGPoint(x: point.x + way.dx * radius * part, y: point.y + way.dy * radius * part)
+            }
+            let start = along(from, 1)
+            if path.isEmpty { path.move(to: start) } else { path.addLine(to: start) }
+            // The share of the radius that makes a curve a quarter of a circle.
+            path.addCurve(to: along(to, 1), control1: along(from, 0.4477), control2: along(to, 0.4477))
+        }
+        let (left, right) = (CGVector(dx: -1, dy: 0), CGVector(dx: 1, dy: 0))
+        let (up, down) = (CGVector(dx: 0, dy: -1), CGVector(dx: 0, dy: 1))
+        turn(.topLeft, at: CGPoint(x: rect.minX, y: rect.minY), from: down, to: right)
+        turn(.topRight, at: CGPoint(x: rect.maxX, y: rect.minY), from: left, to: down)
+        turn(.bottomRight, at: CGPoint(x: rect.maxX, y: rect.maxY), from: up, to: left)
+        turn(.bottomLeft, at: CGPoint(x: rect.minX, y: rect.maxY), from: right, to: up)
+        path.closeSubpath()
+        return path
     }
 }
 #endif

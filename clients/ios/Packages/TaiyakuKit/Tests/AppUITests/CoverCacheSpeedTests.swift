@@ -90,7 +90,7 @@ struct CoverCacheSpeedTests {
     // MARK: - Contract sizing
 
     @Test("Contract rung selection matches cover-geometry.json rungs")
-    func testContractRungSelection() {
+    func testContractRungSelection() throws {
         #expect(CoverImageSizing.contractLongEdges == [256, 512, 768])
         #expect(CoverImageSizing.contractRung(forPixelLongEdge: 120) == 256)
         #expect(CoverImageSizing.contractRung(forPixelLongEdge: 256) == 256)
@@ -99,9 +99,24 @@ struct CoverCacheSpeedTests {
         #expect(CoverImageSizing.contractRung(forPixelLongEdge: 513) == 768)
         #expect(CoverImageSizing.contractRung(forPixelLongEdge: 1200) == 768)
 
-        #expect(CoverImageSizing.decodeMaxPixelSize(forPointSize: CGSize(width: 40, height: 60), displayScale: 3) == 180)
-        #expect(CoverImageSizing.decodeMaxPixelSize(forPointSize: CGSize(width: 150, height: 225), displayScale: 2) == 450)
-        #expect(CoverImageSizing.decodeMaxPixelSize(forPointSize: CGSize(width: 172, height: 258), displayScale: 3) == 768)
+        // A cover decoded at 128 is still asked for at the contract's smallest.
+        let url = try #require(URL(string: "https://taiyaku.example/api/works/w1/raw/pages/0/thumb"))
+        #expect(CoverImageSizing.requestURL(for: url, targetPixelLongEdge: 120).query == "w=256")
+    }
+
+    @Test(
+        "A cover is decoded at the next of four sizes, none below the one it is drawn at up to the largest",
+        arguments: [
+            (33, 128), (126, 128), (129, 256), (255, 256), (258, 512), (510, 512), (513, 768), (768, 768), (1200, 768),
+        ]
+    )
+    func testDecodedSizes(drawn: Int, decoded: Int) {
+        let size = CGSize(width: CGFloat(drawn) / 3, height: CGFloat(drawn) / 2)
+        #expect(CoverImageSizing.decodeMaxPixelSize(forPointSize: size, displayScale: 2) == decoded)
+    }
+
+    @Test("A cover without a size is not decoded")
+    func testNoDecodedSizeWithoutASize() {
         #expect(CoverImageSizing.decodeMaxPixelSize(forPointSize: .zero, displayScale: 3) == nil)
     }
 
@@ -813,6 +828,7 @@ struct CoverCacheSpeedTests {
             fallbackKey: "fallback-key",
             loadedKey: "fallback-key",
             loadedImage: "fallback-img",
+            isOfThisCover: true,
             cachedImage: { _ in nil }
         )
         #expect(resolvedLoaded == "fallback-img")
@@ -824,6 +840,7 @@ struct CoverCacheSpeedTests {
             fallbackKey: "fallback-key",
             loadedKey: nil,
             loadedImage: nil as String?,
+            isOfThisCover: false,
             cachedImage: { $0 == "fallback-key" ? "cached-fallback" : nil }
         )
         #expect(resolvedCached == "cached-fallback")
@@ -836,15 +853,39 @@ struct CoverCacheSpeedTests {
             fallbackKey: "fallback-key",
             loadedKey: nil,
             loadedImage: nil as String?,
+            isOfThisCover: false,
             cachedImage: { $0 == "fallback-key" ? "cached-fallback" : nil }
         )
         #expect(primaryPresent == nil)
     }
 
+    /// The view's load mends its state so early that a window seldom shows a wrong choice made here.
+    @Test("A loaded picture stands in for its own cover at another size, and never for another cover")
+    func testLoadedPictureOfAnotherSizeOrCover() {
+        func shown(loadedKey: String, isOfThisCover: Bool, inMemory: [String: String] = [:]) -> String? {
+            CoverDisplayKeyPolicy.resolveImage(
+                hasPrimaryURL: true,
+                sizedKey: "cover|512",
+                legacyKey: "cover",
+                fallbackKey: "fallback|512",
+                loadedKey: loadedKey,
+                loadedImage: "loaded",
+                isOfThisCover: isOfThisCover,
+                cachedImage: { inMemory[$0] }
+            )
+        }
+        #expect(shown(loadedKey: "cover|512", isOfThisCover: true) == "loaded")
+        #expect(shown(loadedKey: "cover|256", isOfThisCover: true) == "loaded")
+        #expect(shown(loadedKey: "cover|256", isOfThisCover: true, inMemory: ["cover|512": "sharper"]) == "sharper")
+        #expect(shown(loadedKey: "other|512", isOfThisCover: false) == nil)
+        // The same address with another fallback, whose picture it was.
+        #expect(shown(loadedKey: "cover|512", isOfThisCover: false) == nil)
+    }
+
     #if canImport(UIKit)
     @MainActor
-    @Test("Local cover is decoded no larger than shown size")
-    func testLocalCoverDecodedNoLargerThanShown() async throws {
+    @Test("Local cover is decoded no larger than the next size above the one shown")
+    func testLocalCoverDecodedNoLargerThanNextSize() async throws {
         let tempDir = try makeTempDirectory("cover-local-decode")
         defer { try? FileManager.default.removeItem(at: tempDir) }
         let fileURL = tempDir.appendingPathComponent("large-cover.png")
@@ -861,7 +902,7 @@ struct CoverCacheSpeedTests {
         host.view.layoutIfNeeded()
 
         let key = try #require(
-            CoverImageCacheKey.sizedCacheKey(url: fileURL, authHeader: nil, sourceID: "local", maxPixelSize: 450)
+            CoverImageCacheKey.sizedCacheKey(url: fileURL, authHeader: nil, sourceID: "local", maxPixelSize: 512)
         )
         var loaded: UIImage?
         for _ in 0..<200 {
@@ -877,7 +918,7 @@ struct CoverCacheSpeedTests {
         let img = try #require(loaded)
         let pxW = img.cgImage?.width ?? Int(img.size.width * img.scale)
         let pxH = img.cgImage?.height ?? Int(img.size.height * img.scale)
-        #expect(max(pxW, pxH) <= 450)
+        #expect(max(pxW, pxH) == 512)
     }
 
     @MainActor
@@ -906,7 +947,7 @@ struct CoverCacheSpeedTests {
         host.view.layoutIfNeeded()
 
         let fallbackKey = try #require(
-            CoverImageCacheKey.sizedCacheKey(url: localThumb, authHeader: nil, sourceID: "src-1", maxPixelSize: 450)
+            CoverImageCacheKey.sizedCacheKey(url: localThumb, authHeader: nil, sourceID: "src-1", maxPixelSize: 512)
         )
         var fallbackLoaded: UIImage?
         for _ in 0..<200 {
@@ -959,10 +1000,10 @@ struct CoverCacheSpeedTests {
         host.view.layoutIfNeeded()
 
         let authKey = try #require(
-            CoverImageCacheKey.sizedCacheKey(url: remoteFallback, authHeader: authA, sourceID: "src-a", maxPixelSize: 450)
+            CoverImageCacheKey.sizedCacheKey(url: remoteFallback, authHeader: authA, sourceID: "src-a", maxPixelSize: 512)
         )
         let unauthKey = try #require(
-            CoverImageCacheKey.sizedCacheKey(url: remoteFallback, authHeader: nil, sourceID: "src-a", maxPixelSize: 450)
+            CoverImageCacheKey.sizedCacheKey(url: remoteFallback, authHeader: nil, sourceID: "src-a", maxPixelSize: 512)
         )
 
         var hitAuth: UIImage?
@@ -1011,7 +1052,7 @@ struct CoverCacheSpeedTests {
         host.view.layoutIfNeeded()
 
         let fallbackKey = try #require(
-            CoverImageCacheKey.sizedCacheKey(url: localThumb, authHeader: nil, sourceID: "src-c", maxPixelSize: 450)
+            CoverImageCacheKey.sizedCacheKey(url: localThumb, authHeader: nil, sourceID: "src-c", maxPixelSize: 512)
         )
         var fallbackLoaded: UIImage?
         for _ in 0..<150 {
@@ -1082,7 +1123,7 @@ struct CoverCacheSpeedTests {
         host.view.layoutIfNeeded()
 
         let fallbackKey = try #require(
-            CoverImageCacheKey.sizedCacheKey(url: greenThumb, authHeader: nil, sourceID: "src-nil", maxPixelSize: 450)
+            CoverImageCacheKey.sizedCacheKey(url: greenThumb, authHeader: nil, sourceID: "src-nil", maxPixelSize: 512)
         )
         for _ in 0..<150 {
             if cache.image(forKey: fallbackKey) != nil { break }

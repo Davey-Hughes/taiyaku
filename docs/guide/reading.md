@@ -339,15 +339,26 @@ a server's name is while you have everything on it open. An OPDS source with
 more than one library is a section of the same kind, with a row of its own for
 everything in it.
 
-On a narrow screen such as an iPhone's, each group is one chip above the
-covers. Tap it and choose **All in** the group or one of its libraries.
-Libraries in no group have their own chip. If you have added other sources too,
-a server with more than one library also has a chip with its name, for
-everything on it. The row scrolls to the chip of what you have open.
+On a narrow screen such as an iPhone's, each library is a chip above the
+covers, in the order of the sidebar. Groups have no chip there, as they made the
+row hard to follow: you open a whole group in the sidebar of a wide screen. A
+group you have open stays open when you make the window narrow. The row scrolls
+to the chip of what you have open.
 
-A group with no library in it is left out of the sidebar and the chips. A
-search started in a group stays in it until you tap **All Libraries**. A series
-opened from a group lists the volumes of that group's libraries.
+If you have added other sources too, the row has a chip for each source instead,
+after a first chip named **All**. Tap a source's chip and choose **All in** that
+source, or one of its libraries, whose name then follows the source's on the
+chip. A source with a single library, or with none to list, such as
+**Local Imports**, has no menu: its chip opens everything in it. The first chip
+is a menu too, of **All Libraries**, which goes back to everything, and of each
+source.
+
+A group with no library in it is left out of the sidebar. A search started in a
+group stays in it until you choose **All Libraries**: above the results on a
+wide screen, and on a narrow one the first chip, or its menu if you have more
+than one source. On a narrow screen the heading over what the search finds names
+the group, and so does the message if it finds nothing. A series opened from a
+group lists the volumes of that group's libraries.
 
 To arrange them, open **Settings** and tap **Arrange Libraries** in the
 **Library** section. Each server has its own list.
@@ -368,8 +379,9 @@ says what became of it. With more than one server it begins with the server's
 name. A change that was not saved stays in the bar until your next change on
 that server, or until a later one on another server is not saved either.
 Without a connection to the server, or on a server too old to hold an
-arrangement, the list can be read but not changed. Offline, the sidebar and
-chips keep the groups the app last read from the server.
+arrangement, the list can be read but not changed. Offline, the sidebar keeps
+the groups, and the chips and their menus the order, that the app last read from
+the server.
 
 If the group you have open is deleted or left without a library, the app goes
 back to everything: **All Libraries** in the sidebar, or the **All** chip on a

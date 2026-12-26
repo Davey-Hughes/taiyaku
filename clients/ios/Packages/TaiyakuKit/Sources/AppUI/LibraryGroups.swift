@@ -39,6 +39,13 @@ extension LibraryScope {
     }
 }
 
+extension LibraryGroupName {
+    /// What VoiceOver calls a library. Only an indent says to the eye that it is in `group`.
+    static func spoken(library: String, in group: String?) -> String {
+        group.map { "\(library), in \($0)" } ?? library
+    }
+}
+
 /// Which library groups are collapsed on this device. Every account's group ids start at 1, so they
 /// are kept under the source and the account they belong to.
 @MainActor
@@ -213,6 +220,14 @@ extension AppEnvironment {
 
     public func taiyakuLibraryGroup(id: String) -> TaiyakuLibraryGroup? {
         taiyakuLibraryGroups.first { $0.id == id }
+    }
+
+    /// The group that a search of `scope` covers alone, to be named with what it finds. `nil` beside the picker of a
+    /// wide window, which says This Group. A narrow window has no chip for a group, and that of its source, which is
+    /// lit, would pass for what is searched.
+    func searchedGroupName(in scope: LibraryScope, besidePicker: Bool) -> String? {
+        guard !besidePicker, case .taiyakuGroup(_, let groupID) = scope else { return nil }
+        return taiyakuLibraryGroup(id: groupID)?.name
     }
 
     /// The group `id` of a source, or `nil` when there is nothing to open: the group is gone, or it
@@ -517,19 +532,19 @@ struct TaiyakuLibraryRows: View {
         ForEach(entries) { entry in
             switch entry {
             case .library(let library):
-                libraryRow(library, indent: 0)
+                libraryRow(library, in: nil)
             case .group(let group, let libraries):
                 groupRow(group)
                 if !environment.isLibraryGroupCollapsed(group) {
                     ForEach(libraries) { library in
-                        libraryRow(library, indent: Self.indent)
+                        libraryRow(library, in: group)
                     }
                 }
             }
         }
     }
 
-    private func libraryRow(_ library: TaiyakuLibrary, indent: CGFloat) -> some View {
+    private func libraryRow(_ library: TaiyakuLibrary, in group: TaiyakuLibraryGroup?) -> some View {
         NavigationLink(
             value: SidebarDestination.library(
                 .taiyakuLibrary(sourceID: library.sourceID, libraryID: library.id)
@@ -538,8 +553,11 @@ struct TaiyakuLibraryRows: View {
             Label(library.name, systemImage: "tray.full")
                 .lineLimit(1)
                 .truncationMode(.tail)
-                .padding(.leading, indent)
+                .padding(.leading, group == nil ? 0 : Self.indent)
         }
+        .accessibilityLabel(LibraryGroupName.spoken(library: library.name, in: group?.name))
+        // Voice Control takes what is seen.
+        .accessibilityInputLabels([library.name])
     }
 
     private func groupRow(_ group: TaiyakuLibraryGroup) -> some View {

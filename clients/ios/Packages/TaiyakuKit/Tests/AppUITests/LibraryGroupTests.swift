@@ -1071,6 +1071,56 @@ struct LibraryGroupTests {
         #expect(search.presentation(for: request).items.map(\.title) == ["Shared"])
     }
 
+    /// Its source's chip is lit in a narrow window, or none with one source, as here.
+    @Test @MainActor func aSearchNamesItsGroupWhereNothingElseDoes() async throws {
+        let fixture = try await MangaFixture()
+        let env = fixture.env
+        env.selectedLibraryScope = fixture.scope
+        env.librarySearchText = "shared"
+        func name(besidePicker: Bool = false) -> String? {
+            env.searchedGroupName(in: env.librarySearchRequest.scope, besidePicker: besidePicker)
+        }
+
+        #expect(name() == "Manga")
+        // This Group is over the results of a wide window.
+        #expect(name(besidePicker: true) == nil)
+
+        env.searchAllLibraries = true
+        #expect(name() == nil)
+        env.searchAllLibraries = false
+        #expect(name() == "Manga")
+
+        // The lit chip is right for these.
+        for scope in [
+            .source(sourceID: fixture.source.id),
+            .taiyakuLibrary(sourceID: fixture.source.id, libraryID: fixture.libraryID(11)),
+        ] as [LibraryScope] {
+            env.selectedLibraryScope = scope
+            #expect(name() == nil, "\(scope)")
+        }
+    }
+
+    @Test func aSearchSaysWhichGroupItCovers() {
+        #expect(LibrarySearch.resultsHeading(inGroup: "Manga") == "Search Results in Manga")
+        #expect(LibrarySearch.resultsHeading(inGroup: nil) == "Search Results")
+
+        for (state, inGroup, elsewhere) in [
+            (.searchNoMatches(query: "owl"), "No items in the group “Manga” match “owl”.", "No items match “owl”."),
+            (
+                .searchUnavailable(query: "owl"), "No available items in the group “Manga” match “owl”.",
+                "No available items match “owl”."
+            ),
+            (
+                .searchNeedsRefresh,
+                "The server found matches in the group “Manga” that aren’t in the app’s library yet.",
+                "The server found matches that aren’t in the app’s library yet."
+            ),
+        ] as [(LibraryEmptyState, String, String)] {
+            #expect(state.message(searchingGroup: "Manga") == inGroup)
+            #expect(state.message == elsewhere)
+        }
+    }
+
     @Test @MainActor func aGroupMatchesItsOwnVolumesAlone() async throws {
         let fixture = try await MangaFixture()
         try await fixture.load(library: 13)
@@ -1461,7 +1511,7 @@ struct LibraryGroupChipTests {
         // The least that the name is offered: a few characters of a large text size can be most of the line.
         let floor = min(wholeName.width, try Self.ink(Text(start).lineLimit(1), textSize: textSize).width, limit / 2)
         for rest in [
-            " · Poetry", " · Poetry (127.0.0.1)", " · Poetry for long winter evenings by the fire (127.0.0.1)",
+            " · Poetry", " · Poetry and Dramas", " · Poetry for long winter evenings by the fire and the window",
         ] {
             let wholeRest = try Self.ink(Text(rest).lineLimit(1), textSize: textSize)
             // Each part is drawn alone, where the title has it.
@@ -1486,6 +1536,22 @@ struct LibraryGroupChipTests {
                 #expect(try #require(drawnName.runs.last).upperBound <= floor + 1, "\(rest)")
             }
         }
+    }
+
+    /// The chip of a source with a long name, on the page of one of its libraries.
+    @Test func aCutTitleStillTellsWhichLibraryIsOpen() throws {
+        func runs(_ rest: String, _ textSize: DynamicTypeSize) throws -> [Range<CGFloat>] {
+            try Self.ink(ChipTitle(name: Self.names[2], rest: rest, maxWidth: 220), textSize: textSize).runs
+        }
+
+        let library = try Self.ink(Text(" · Poetry").lineLimit(1), textSize: .large).runs
+        #expect(Self.pixels(try runs(" · Poetry", .large).suffix(library.count)) == Self.pixels(library))
+        // Neither of two names fits. These end alike. Larger text leaves too little room to tell them apart, and then
+        // it is the heading over the library's books that names it.
+        #expect(try runs(" · Light Novels", .accessibility3) != runs(" · Graphic Novels", .accessibility3))
+        // These begin alike.
+        let evenings = " · Everything for long winter evenings by the fire"
+        #expect(try runs("\(evenings), Volumes", .large) != runs("\(evenings), Raw", .large))
     }
 
     /// The room left for a name beside a long rest can be a rounding error less than the name's own width.
@@ -1514,7 +1580,7 @@ struct LibraryGroupChipTests {
     }
 
     /// How wide each run is, wherever it is drawn.
-    private static func pixels(_ runs: [Range<CGFloat>]) -> [Int] {
+    private static func pixels(_ runs: some Sequence<Range<CGFloat>>) -> [Int] {
         runs.map { Int((($0.upperBound - $0.lowerBound) * 3).rounded()) }
     }
 
@@ -1659,6 +1725,40 @@ struct LibraryGroupRowTests {
         try await sidebar.settle(rows: 3)
         group = try await sidebar.element(manga.name) { _ in true }
         #expect(!group.accessibilityTraits.contains(.selected))
+    }
+
+    /// Only the indent says to the eye which group a library is in.
+    @Test func aLibraryIsSpokenWithItsGroup() async throws {
+        let automation = try AccessibilityAutomation()
+        defer { automation.end() }
+        let sidebar = try await Sidebar()
+        defer { sidebar.close() }
+        try await sidebar.settle(rows: 5)
+        func expect(_ rows: [String]) {
+            let spoken = sidebar.elements.compactMap(\.accessibilityLabel)
+            #expect(spoken == ["All Libraries"] + rows + ["Libraries"])
+        }
+
+        expect(["Manga", "Manga libraries", "Volumes, in Manga", "Raw, in Manga", "Literature"])
+        // A link like that of a library in no group.
+        for name in ["Volumes, in Manga", "Literature"] {
+            let row = try #require(sidebar.elements.first { $0.accessibilityLabel == name })
+            #expect(row.accessibilityTraits == .button, "\(name)")
+            // Voice Control is told what is seen.
+            #expect(row.accessibilityUserInputLabels == [name.replacingOccurrences(of: ", in Manga", with: "")])
+        }
+
+        let environment = sidebar.environment
+        _ = try environment.catalogStore.storeLibraryArrangement(
+            [.group(LibraryArrangementGroup(id: 7, name: "Comics", libraries: [12, 13])), .library(11)],
+            sourceID: sidebar.manga.sourceID
+        )
+        environment.reloadFromStore()
+        try await eventually("The rows are not those of the new arrangement") {
+            sidebar.elements.contains { $0.accessibilityLabel == "Comics" }
+        }
+        try await sidebar.settle(rows: 5)
+        expect(["Comics", "Comics libraries", "Raw, in Comics", "Literature, in Comics", "Volumes"])
     }
 
     @Test func aSourcesNameOpensItAndItsChevronCollapsesIt() async throws {
@@ -1828,6 +1928,13 @@ struct LibraryGroupRowTests {
             window.layoutIfNeeded()
             guard let list = Self.list(in: window) else { return [] }
             return list.indexPathsForVisibleItems.sorted().compactMap(list.cellForItem)
+        }
+
+        /// What VoiceOver can reach in the sidebar's list and has a name, in its order.
+        var elements: [NSObject] {
+            window.layoutIfNeeded()
+            return Self.list(in: window).map(AccessibilityAutomation.elements)?
+                .filter { $0.accessibilityLabel != nil } ?? []
         }
 
         /// The element that VoiceOver calls `label`, once it is as `isReady` says.

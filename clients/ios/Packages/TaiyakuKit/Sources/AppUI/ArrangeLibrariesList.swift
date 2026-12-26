@@ -1,4 +1,5 @@
 #if canImport(UIKit)
+import CoreModels
 import SwiftUI
 import TaiyakuDesign
 
@@ -31,6 +32,8 @@ struct ArrangeLibrariesList: UIViewRepresentable {
         private var drag: Drag?
         /// The group in hand, or let go and not yet at rest.
         private var carry: Carry?
+        /// The rows whose ground is the held card.
+        private var rowsOnCard: [Item] = []
 
         /// Those of a row in SwiftUI's list.
         private static let rowMargin: CGFloat = 15
@@ -56,7 +59,8 @@ struct ArrangeLibrariesList: UIViewRepresentable {
                 snapshot.indexOfItem($0) != nil
                     && Self.isEmptyGroupEnd($0, in: next.servers) != Self.isEmptyGroupEnd($0, in: list.servers)
             }
-            let endsDrag = !next.servers.elementsEqual(list.servers) { $0.hasRows(of: $1) }
+            let replacesRows = !next.servers.elementsEqual(list.servers) { $0.hasRows(of: $1) }
+            let endsDrag = replacesRows
                 || snapshot.sectionIdentifiers != shown.sectionIdentifiers
                 || snapshot.itemIdentifiers != shown.itemIdentifiers
                 // The group's end gets another height, and the rows under it jump unless the data source
@@ -66,6 +70,8 @@ struct ArrangeLibrariesList: UIViewRepresentable {
                 || zip(next.servers, list.servers).contains { !$0.isEditable && $1.isEditable }
             if endsDrag {
                 collectionView.cancelInteractiveMovement()
+                // The held row can go to any place among the new ones, and the card is on its way to the old one.
+                if replacesRows { collectionView.putCardAway() }
                 // The lines may still stand as they did around a held row.
                 collectionView.collectionViewLayout.invalidateLayout()
             }
@@ -90,6 +96,7 @@ struct ArrangeLibrariesList: UIViewRepresentable {
                 // tells the list that the reload ends it.
                 carry = nil
                 layout.letGo()
+                collectionView.putCardAway()
                 dataSource.applySnapshotUsingReloadData(snapshot)
             } else {
                 snapshot.reconfigureItems(resizedEnds)
@@ -143,28 +150,31 @@ struct ArrangeLibrariesList: UIViewRepresentable {
                 .minSize(height: content.isThin ? 0 : Self.minRowHeight)
             // The handle is spoken as "Reorder" with the cell's label. Without one it takes a text it finds
             // in the row, which can be the menu's.
-            cell.accessibilityLabel = content.name
-            drawLift(of: item, in: cell)
+            cell.accessibilityLabel = content.spokenName
+            drawGround(of: item, in: cell)
             // Only when it changes, as a new handle would take the place of the one being dragged.
             if content.hasHandle == cell.accessories.isEmpty {
                 cell.accessories = content.hasHandle ? [.reorder(displayed: .always)] : []
             }
         }
 
-        /// Lifts a held group with the rows under it. The system's shadow is that of its own row.
-        private func drawLift(of item: Item, in cell: UICollectionViewListCell) {
-            let isLifted = cell.configurationState.isReordering && carry?.group == item
-            guard isLifted || !cell.automaticallyUpdatesBackgroundConfiguration else { return }
-            cell.automaticallyUpdatesBackgroundConfiguration = !isLifted
-            var background = cell.defaultBackgroundConfiguration()
-            // The default one is black in dark mode, and its libraries' are not.
-            if isLifted { background.backgroundColor = .secondarySystemGroupedBackground }
-            cell.backgroundConfiguration = background
-            cell.layer.shadowOpacity = isLifted ? 0.2 : 0
-            cell.layer.shadowRadius = 16
-            cell.layer.shadowOffset = CGSize(width: 0, height: 2)
-            // The collection view draws that of a held group, whose rows can be measured later than this.
-            if !isLifted { cell.layer.shadowPath = nil }
+        /// UIKit gives a held row the corners of its gap's place, so its ground is the card's, which keeps its own.
+        private func drawGround(of item: Item, in cell: UICollectionViewListCell) {
+            let isOnCard = rowsOnCard.contains(item)
+            guard isOnCard == cell.automaticallyUpdatesBackgroundConfiguration else { return }
+            cell.automaticallyUpdatesBackgroundConfiguration = !isOnCard
+            cell.backgroundConfiguration = isOnCard ? .clear() : cell.defaultBackgroundConfiguration()
+        }
+
+        private func putRows(onCard rows: [Item]) {
+            rowsOnCard = rows
+            // At once, or the rows would be without a ground, or on two, for a frame.
+            UIView.performWithoutAnimation {
+                for cell in collectionView.visibleCells {
+                    cell.setNeedsUpdateConfiguration()
+                    cell.layoutIfNeeded()
+                }
+            }
         }
 
         private func drawHeader(of id: String, in header: UICollectionViewCell) {
@@ -289,7 +299,7 @@ struct ArrangeLibrariesList: UIViewRepresentable {
 
         // MARK: - The collection view
 
-        private func makeCollectionView() -> UICollectionView {
+        private func makeCollectionView() -> ArrangeLibrariesCollectionView {
             var configuration = UICollectionLayoutListConfiguration(appearance: .insetGrouped)
             configuration.headerMode = .supplementary
             // A group's end draws the line under the group, and none over itself.
@@ -314,6 +324,15 @@ struct ArrangeLibrariesList: UIViewRepresentable {
             view.didTakeRow = { [weak self] in self?.take() }
             view.didLetGo = { [weak self] in self?.carry?.isHeld = false }
             view.didSettle = { [weak self] in self?.putDown() }
+            view.didRaiseCard = { [weak self] in
+                guard let self else { return }
+                self.putRows(onCard: self.drag.map { [$0.item] + (self.carry?.rows ?? []) } ?? [])
+            }
+            view.didPutCardAway = { [weak self] in self?.putRows(onCard: []) }
+            view.pathOfHeldRow = { [weak self] in
+                guard let self, let row = self.rowsOnCard.first else { return nil }
+                return self.dataSource.indexPath(for: row)
+            }
             view.delegate = self
             view.allowsSelection = false
             // A row prepared before it is in view would miss what `show` draws in those that are.
@@ -519,12 +538,19 @@ private struct ItemView: View {
     private static let unnamedLibrary = "New library"
 
     /// `nil` for a group's end and New Group.
-    var name: String? {
+    var spokenName: String? {
         switch row {
         case .group(_, _, let name): name
-        case .library(let id, _): server.libraryNames[id] ?? Self.unnamedLibrary
+        case .library(let id, let groupKey):
+            LibraryGroupName.spoken(
+                library: server.libraryNames[id] ?? Self.unnamedLibrary, in: group(groupKey)?.name
+            )
         case .groupEnd, nil: nil
         }
+    }
+
+    private func group(_ key: Int?) -> LibraryArrangementDraft.GroupName? {
+        server.draft.groups(besides: nil).first { $0.key == key }
     }
 
     var hasHandle: Bool {
@@ -570,6 +596,7 @@ private struct ItemView: View {
                 name: name ?? Self.unnamedLibrary,
                 nameStyle: name == nil ? .secondary : .primary,
                 systemImage: "tray.full",
+                spokenName: spokenName,
                 isInGroup: groupKey != nil,
                 isEditable: server.isEditable,
                 version: server.version
@@ -623,7 +650,7 @@ private struct ItemView: View {
                     server.edit { $0.moving(library: id, toGroup: group.key) }
                 }
             }
-            if let own = server.draft.groups(besides: nil).first(where: { $0.key == groupKey }) {
+            if let own = group(groupKey) {
                 Button("Move Out of \(own.name)", systemImage: "tray.and.arrow.up") {
                     server.edit { $0.moving(library: id, toGroup: nil) }
                 }
@@ -638,6 +665,8 @@ private struct NamedRow<Actions: View>: View {
     var nameStyle: HierarchicalShapeStyle = .primary
     let systemImage: String
     var isHeading = false
+    /// What VoiceOver says for the name, where that alone does not tell what the eye sees.
+    var spokenName: String?
     var isInGroup = false
     let isEditable: Bool
     /// That of the rows this one is among.
@@ -669,7 +698,9 @@ private struct NamedRow<Actions: View>: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             // The icon would be spoken by its symbol's name.
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(name)
+            .accessibilityLabel(spokenName ?? name)
+            // Voice Control takes what is seen, for the menu too.
+            .accessibilityInputLabels([name])
             .accessibilityAddTraits(isHeading ? [.isStaticText, .isHeader] : .isStaticText)
             if isEditable {
                 Menu {
@@ -683,7 +714,8 @@ private struct NamedRow<Actions: View>: View {
                 .foregroundStyle(.secondary)
                 // The target would otherwise make the row taller than one without a menu.
                 .padding(.vertical, -Self.menuTarget / 2)
-                .accessibilityLabel("Actions for \(name)")
+                .accessibilityLabel("Actions for \(spokenName ?? name)")
+                .accessibilityInputLabels(["Actions for \(name)"])
                 // Another one when the rows are replaced, so that a menu opened on the old rows closes
                 // and does not act on the new ones.
                 .id(version)

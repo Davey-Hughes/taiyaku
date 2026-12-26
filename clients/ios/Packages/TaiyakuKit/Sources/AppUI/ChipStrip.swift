@@ -4,12 +4,13 @@ import TaiyakuDesign
 
 /// Chips in a row that scrolls sideways, one of them lit for the open page. The row scrolls to the lit chip when it
 /// appears, when another page is opened, and when its width or the text size changes. If the lit chip is in view, it
-/// stays so as a search makes the chip All longer or shorter. Otherwise the row stays where the person left it.
+/// stays so as a search makes the chip All longer or shorter. Otherwise the row stays where the person left it. Only a
+/// chip that the person chose makes it slide.
 @MainActor
 struct ChipStrip<Chip: Identifiable, Label: View>: View {
     let chips: [Chip]
     let litChipID: Chip.ID?
-    /// One chip can be lit for several pages, and gets as wide as the open one's name makes it.
+    /// A source's chip is lit for each of its pages, and gets as wide as the open library's name makes it.
     let page: LibraryScope
     /// Counts the times the person chose a chip. Choosing the open page again counts too, as its chip can be cut off.
     let choice: Int
@@ -66,10 +67,16 @@ struct ChipStrip<Chip: Identifiable, Label: View>: View {
                                 }
                         }
                     }
+                    // The glass group offers the row the width it asked for. The row would share that out evenly, and
+                    // cut a chip that needs more than its share beside one that does not give way.
+                    .fixedSize(horizontal: true, vertical: false)
                 }
                 .padding(.horizontal, LitChip.margin)
                 .padding(.vertical, 4)
             }
+            // The strip scrolls no further than the row reaches at that moment. A row that got longer in an animation
+            // would stop it short of the lit chip.
+            .animation(nil, value: page)
             .onAppear {
                 // On the way back from a series, where the strip comes back as it was.
                 if let lit {
