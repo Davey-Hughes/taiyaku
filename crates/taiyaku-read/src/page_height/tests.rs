@@ -95,6 +95,21 @@ fn the_median_of_the_page_heights() {
     );
 }
 
+/// Pages left out of a directory's book do not decide its height, though there
+/// are more of them than of its own (O987).
+#[test]
+fn what_is_left_out_of_a_directory_is_not_measured() {
+    let dir = TempDir::new("height-left-out");
+    let book = folder(&dir, "v01", &[png(1600), png(1600)]);
+    folder(&book, "extras", &[png(2400), png(2400), png(2400)]);
+    let extras = crate::LeftOut::new("extras", |path, _| path.ends_with("extras"));
+
+    assert_eq!(
+        median_page_height(MemberAt::new(&book, Some(&extras)), Format::Dir),
+        Ok(Some(1600))
+    );
+}
+
 /// Of two middle heights, the higher, so the answer is a height a page has:
 /// 1200 and 1600 are 1600, where the lower middle is 1200 and their mean 1400.
 #[test]

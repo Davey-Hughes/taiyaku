@@ -65,6 +65,7 @@ use std::path::PathBuf;
 
 use rusqlite::{Connection, OptionalExtension};
 use taiyaku_core::{Edition, Member, Sidecar, Work};
+use taiyaku_read::MemberAt;
 
 use crate::chapter_entry::{self, Place};
 use crate::follow::{Carried, Onto, follow_rekeyed, rows_weighed};
@@ -1634,7 +1635,7 @@ fn read_input<'r>(
                     if is_folder(&admitted.entry) {
                         watch.reading(conn, Some(root.id));
                     }
-                    bytes_to_hash(root, &admitted.entry)
+                    bytes_to_hash(conn, root, &admitted.entry)
                 })
             } else {
                 None
@@ -1713,7 +1714,18 @@ fn measure_files<'c>(
         // kills the process at every start pauses that directory (O456).
         watch.reading(conn, Some(file.root_id));
         let path = std::path::Path::new(&file.path);
-        match taiyaku_read::median_page_height(path, file.format) {
+        let left_out = if file.format == taiyaku_read::Format::Dir {
+            match crate::left_out::of_member(conn, path, &file.sha256)? {
+                crate::left_out::Taken::By(left_out) => left_out,
+                // Another process walked it since it was hashed; the next
+                // derive hashes and measures what is there then.
+                crate::left_out::Taken::Replaced => continue,
+            }
+        } else {
+            None
+        };
+        let member = MemberAt::new(path, left_out.as_ref());
+        match taiyaku_read::median_page_height(member, file.format) {
             Ok(height) => crate::copies::put_height(conn, &file.sha256, height)?,
             Err(_) if matches!(path.try_exists(), Ok(false)) => {
                 let gone = &mut report.unreadable.vanished;
@@ -2834,13 +2846,17 @@ fn is_folder(entry: &Entry) -> bool {
 /// the sizes of the page files `taiyaku_read::member_page_sizes` lists count:
 /// it lists them as `member_digest` does, so the two cannot disagree. A folder
 /// that cannot be listed counts 0, since its digest cannot read it either.
-fn bytes_to_hash(root: &Root, entry: &Entry) -> u64 {
+fn bytes_to_hash(conn: &Connection, root: &Root, entry: &Entry) -> u64 {
     if !is_folder(entry) {
         return entry.size;
     }
     #[cfg(test)]
     FOLDER_SIZINGS.with_borrow_mut(|sizings| sizings.push(entry.rel_path.clone()));
-    taiyaku_read::member_page_sizes(&root.path.join(&entry.rel_path))
+    let path = root.path.join(&entry.rel_path);
+    crate::left_out::of_entry(conn, root.id, &entry.rel_path)
+        .and_then(|left_out| {
+            taiyaku_read::member_page_sizes(MemberAt::new(&path, left_out.as_ref()))
+        })
         .map_or(0, |sizes| sizes.iter().sum())
 }
 
@@ -3311,14 +3327,12 @@ fn digest(conn: &Connection, root: &Root, entry: &Entry) -> Result<Option<String
     }
     #[cfg(test)]
     DIGEST_OPENS.with_borrow_mut(|opens| opens.push(entry.rel_path.clone()));
-    let Ok(hash) = taiyaku_read::member_digest(&root.path.join(&entry.rel_path)) else {
+    let Some(hash) = hash_and_keep(conn, root, entry, |member| {
+        taiyaku_read::member_digest(member).ok()
+    })?
+    else {
         return Ok(None);
     };
-    conn.execute(
-        "UPDATE scan_entry SET sha256 = ?1 WHERE root_id = ?2 AND rel_path = ?3",
-        rusqlite::params![hash, root.id, entry.rel_path],
-    )
-    .map_err(|e| format!("recording the digest of {}: {e}", entry.rel_path))?;
     // Bytes equal to the held reading's make it the current one, so it goes
     // here, safely even if this derive is then cancelled: [`drop_held`] runs
     // only where the entry's work is written, which an unchanged reading
@@ -3332,6 +3346,66 @@ fn digest(conn: &Connection, root: &Root, entry: &Entry) -> Result<Option<String
     )
     .map_err(|e| format!("dropping the held reading of {}: {e}", entry.rel_path))?;
     Ok(Some(hash))
+}
+
+/// `entry`'s digest as `hash` takes it, written on its row unless that is gone;
+/// `None` where `hash` could not read the file.
+///
+/// Taken again where another process walked a directory by other patterns
+/// meanwhile: a work written under a digest no row holds would be read by a rule
+/// it was not hashed by.
+fn hash_and_keep(
+    conn: &Connection,
+    root: &Root,
+    entry: &Entry,
+    mut hash: impl FnMut(MemberAt<'_>) -> Option<String>,
+) -> Result<Option<String>, String> {
+    let rule = || {
+        if is_folder(entry) {
+            crate::left_out::of_entry(conn, root.id, &entry.rel_path)
+        } else {
+            Ok(None)
+        }
+    };
+    let path = root.path.join(&entry.rel_path);
+    let mut left_out = rule()?;
+    loop {
+        let Some(digest) = hash(MemberAt::new(&path, left_out.as_ref())) else {
+            return Ok(None);
+        };
+        if keep_digest(conn, root.id, entry, left_out.as_ref(), &digest)? {
+            return Ok(Some(digest));
+        }
+        let now = rule()?;
+        if now == left_out {
+            return Ok(Some(digest));
+        }
+        left_out = now;
+    }
+}
+
+/// Write `hash` on `entry`'s row and say whether it was written: a directory's is
+/// not where a walk has replaced `left_out`, the rule it was hashed by, as the
+/// count and the rule there are of other pages.
+fn keep_digest(
+    conn: &Connection,
+    root_id: i64,
+    entry: &Entry,
+    left_out: Option<&taiyaku_read::LeftOut>,
+    hash: &str,
+) -> Result<bool, String> {
+    conn.execute(
+        "UPDATE scan_entry SET sha256 = ?1 WHERE root_id = ?2 AND rel_path = ?3
+            AND (kind = 'file' OR layout IS ?4)",
+        rusqlite::params![
+            hash,
+            root_id,
+            entry.rel_path,
+            left_out.map(|left_out| &**left_out.rule())
+        ],
+    )
+    .map(|written| written > 0)
+    .map_err(|e| format!("recording the digest of {}: {e}", entry.rel_path))
 }
 
 /// The `rel_path` of the directory holding `rel_path`, or `""` for something
@@ -6584,14 +6658,16 @@ fn write_roots(
 /// a later frozen derive would otherwise read the work by a reading it no
 /// longer holds. Per work, so a cancel between two works keeps the readings
 /// of the one not written. An entry whose directory this derive reads frozen
-/// keeps its own.
+/// keeps its own, and so does one another process's scan read again meanwhile:
+/// what its row holds may be the very reading the work was written from.
 fn drop_held(conn: &Connection, group: &Group) -> Result<(), String> {
     let mut stmt = conn
         .prepare_cached(
             "UPDATE scan_entry
                 SET held_sha256 = NULL, held_format = NULL, held_pages = NULL, held_title = NULL,
                     held_layout = NULL, held_cover_entry = NULL, held_author = NULL
-              WHERE root_id = ?1 AND rel_path = ?2 AND held_sha256 IS NOT NULL",
+              WHERE root_id = ?1 AND rel_path = ?2 AND held_sha256 IS NOT NULL
+                AND sha256 = ?3",
         )
         .map_err(|e| format!("dropping the held readings of `{}`: {e}", group.named()))?;
     let files = group
@@ -6609,7 +6685,7 @@ fn drop_held(conn: &Connection, group: &Group) -> Result<(), String> {
             if frozen {
                 continue;
             }
-            stmt.execute(rusqlite::params![root_id, rel_path])
+            stmt.execute(rusqlite::params![root_id, rel_path, candidate.sha256])
                 .map_err(|e| format!("dropping the held reading of {rel_path}: {e}"))?;
         }
     }

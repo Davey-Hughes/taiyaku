@@ -984,25 +984,61 @@ fn page_long_edge(width: Option<u32>) -> Option<u32> {
     fit_long_edge(width).map(crate::cover::page_rung)
 }
 
+/// `answer`, and once more where it found nothing and the registry was read
+/// again meanwhile: the first may have been refused for a digest a derive had
+/// replaced (`ServeState::left_out`), and a client keeps a missing cover's
+/// placeholder.
+async fn again_if_read_again<F: Future<Output = Response>>(
+    state: &ServeState,
+    answer: impl Fn() -> F,
+) -> Response {
+    let seen = state.works.snapshot();
+    let first = answer().await;
+    if first.status() == StatusCode::NOT_FOUND && !Arc::ptr_eq(&seen, &state.works.snapshot()) {
+        return answer().await;
+    }
+    first
+}
+
 async fn get_page(
     State(state): State<Arc<ServeState>>,
     // `String` rather than `u32`, so a malformed index is refused by
     // `page_index` in this server's own words rather than by axum's `Path`
     // rejection in terms of a Rust type — O5.
-    AxPath((id, edition, raw)): AxPath<(String, String, String)>,
+    AxPath(at): AxPath<(String, String, String)>,
     Query(query): Query<PageQuery>,
     headers: HeaderMap,
     request_extensions: axum::http::Extensions,
 ) -> Response {
     state.fingerprints.reader_seen();
-    let view = match crate::view::of_edition(&state, &request_extensions, &id, &edition).await {
+    again_if_read_again(&state, || {
+        page_at(
+            Arc::clone(&state),
+            &at,
+            &query,
+            &headers,
+            &request_extensions,
+        )
+    })
+    .await
+}
+
+/// [`get_page`]'s answer from the registry as it stands.
+async fn page_at(
+    state: Arc<ServeState>,
+    (id, edition, raw): &(String, String, String),
+    query: &PageQuery,
+    headers: &HeaderMap,
+    request_extensions: &axum::http::Extensions,
+) -> Response {
+    let view = match crate::view::of_edition(&state, request_extensions, id, edition).await {
         Ok(view) => view,
         Err(refusal) => return refusal,
     };
-    if let Some(refusal) = refuse_if_cannot_stream(&request_extensions) {
+    if let Some(refusal) = refuse_if_cannot_stream(request_extensions) {
         return refusal;
     }
-    let index = match page_index(&raw, &edition) {
+    let index = match page_index(raw, edition) {
         Ok(index) => index,
         Err(refusal) => return refusal.into_response(),
     };
@@ -1026,8 +1062,8 @@ async fn get_page(
             .is_none_or(|w| long_edge.is_none_or(|edge| edge == w))
     });
 
-    let variant = page_variant(&headers);
-    let priority = crate::limit::request_priority(&headers, crate::limit::Priority::Active);
+    let variant = page_variant(headers);
+    let priority = crate::limit::request_priority(headers, crate::limit::Priority::Active);
     vary_on_accept(
         serve_page(
             state,
@@ -1039,7 +1075,7 @@ async fn get_page(
                 variant,
                 priority,
             },
-            &headers,
+            headers,
             false,
         )
         .await,
@@ -1330,22 +1366,42 @@ fn tile_edge(w: Option<&str>) -> Option<u32> {
 /// is kept for good only where its `w` names the size sent as well.
 async fn get_thumb(
     State(state): State<Arc<ServeState>>,
-    AxPath((id, edition, raw)): AxPath<(String, String, String)>,
+    AxPath(at): AxPath<(String, String, String)>,
     Query(query): Query<Vec<(String, String)>>,
     headers: HeaderMap,
     request_extensions: axum::http::Extensions,
 ) -> Response {
     state.fingerprints.reader_seen();
-    let view = match crate::view::of_edition(&state, &request_extensions, &id, &edition).await {
+    again_if_read_again(&state, || {
+        thumb_at(
+            Arc::clone(&state),
+            &at,
+            &query,
+            &headers,
+            &request_extensions,
+        )
+    })
+    .await
+}
+
+/// [`get_thumb`]'s answer from the registry as it stands.
+async fn thumb_at(
+    state: Arc<ServeState>,
+    (id, edition, raw): &(String, String, String),
+    query: &[(String, String)],
+    headers: &HeaderMap,
+    request_extensions: &axum::http::Extensions,
+) -> Response {
+    let view = match crate::view::of_edition(&state, request_extensions, id, edition).await {
         Ok(view) => view,
         Err(refusal) => return refusal,
     };
-    let index = match page_index(&raw, &edition) {
+    let index = match page_index(raw, edition) {
         Ok(index) => index,
         Err(refusal) => return refusal.into_response(),
     };
-    if let Some(edge) = cover_edge(index, first_query_value(&query, "w")) {
-        let version = first_query_value(&query, "v");
+    if let Some(edge) = cover_edge(index, first_query_value(query, "w")) {
+        let version = first_query_value(query, "v");
         // The JPEG variant whatever the request accepts, and no `Vary`: the
         // address is kept for good (`COVER_CACHE_CONTROL`), so what it names
         // cannot depend on who asks.
@@ -1359,7 +1415,7 @@ async fn get_thumb(
                 variant: PageVariant::JxlAsJpeg,
                 priority: crate::limit::Priority::Background,
             },
-            &headers,
+            headers,
             true,
         )
         .await;
@@ -1370,9 +1426,9 @@ async fn get_thumb(
     // from `refuse_if_cannot_stream` (see `get_thumb`'s doc) from becoming a
     // way to read pages: an account without it is served the 160 px tile, the
     // same fallback an unrecognised `w` gets.
-    let asked = tile_edge(first_query_value(&query, "w"));
+    let asked = tile_edge(first_query_value(query, "w"));
     let edge = asked
-        .filter(|_| can_stream(&request_extensions))
+        .filter(|_| can_stream(request_extensions))
         .unwrap_or(crate::cover::THUMB_LONG_EDGE);
     let is_cover = index == 0;
     let requested_page = index;
@@ -1402,10 +1458,10 @@ async fn get_thumb(
     // asked with no rung would be kept over whatever `THUMB_LONG_EDGE` later
     // names.
     let named = asked == Some(edge)
-        && first_query_value(&query, "v")
+        && first_query_value(query, "v")
             .is_some_and(|v| v == crate::cover::tile_version(&sha, offset, render_tag));
     let freshness = image_cache_control(named);
-    if if_none_match_hits(&headers, &tag) {
+    if if_none_match_hits(headers, &tag) {
         return not_modified(&tag, Some(freshness));
     }
     let what = page_named(&view, requested_page);
@@ -1551,9 +1607,10 @@ pub(crate) async fn get_copy_thumb(
         render_tag_ref,
         crate::limit::Priority::Background,
         move || {
+            let left_out = reading.left_out(std::path::Path::new(&member.path), &member.sha256)?;
             reading
                 .source
-                .cover(std::path::Path::new("/"), &member)
+                .cover(std::path::Path::new("/"), &member, left_out.as_ref())
                 .map(|opt| opt.map(|page| page.bytes))
         },
     )
@@ -1649,9 +1706,11 @@ async fn get_copy_page(
             },
             &headers,
             move || {
+                let left_out =
+                    reading.left_out(std::path::Path::new(&member.path), &member.sha256)?;
                 reading
                     .source
-                    .page(std::path::Path::new("/"), &member, page)
+                    .page(std::path::Path::new("/"), &member, left_out.as_ref(), page)
                     .map(Some)
             },
         )

@@ -2,13 +2,12 @@
 
 use std::fmt::Write as _;
 use std::ops::Range;
-use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread::{self, ThreadId};
 
 use sha2::{Digest, Sha256};
 use taiyaku_library::fingerprints::{self, Outcome, Row, Unit};
-use taiyaku_read::Page;
+use taiyaku_read::{MemberAt, Page};
 
 use crate::fingerprint::{self, Border, PagePrint};
 
@@ -79,7 +78,8 @@ pub(crate) fn read_unit(
     large: &LargePages,
     between: &mut dyn FnMut(Phase, usize) -> bool,
 ) -> Read {
-    let path = unit.path.as_path();
+    let member = unit.member();
+    let path = member.path;
     let stamp = Some((unit.size, unit.mtime));
     if fingerprints::stamp_of(path) != stamp {
         return Read::Gone;
@@ -93,7 +93,7 @@ pub(crate) fn read_unit(
             .map(|hasher| hex(&hasher.finalize()))
             .filter(|hashed| hashed != digest)
     };
-    let (prints, outcome, reason, not_its) = match listing(path) {
+    let (prints, outcome, reason, not_its) = match listing(member) {
         Err(e) => {
             let not_its = not_digest(running).map(|_| NotIts::Ended(e.clone()));
             (Vec::new(), Outcome::Unreadable, Some(e), not_its)
@@ -110,10 +110,10 @@ pub(crate) fn read_unit(
         Ok((names, unread)) => {
             let count = names.len();
             let sampled = fingerprint::border_sample(count).map(|entry| (entry, entry..entry + 1));
-            let Some(border) = sample(path, sampled, &[], Phase::Sample, large, between) else {
+            let Some(border) = sample(member, sampled, &[], Phase::Sample, large, between) else {
                 return Read::Stopped;
             };
-            let Some(walk) = walk(path, count, border, large, between, running.as_mut()) else {
+            let Some(walk) = walk(member, count, border, large, between, running.as_mut()) else {
                 return Read::Stopped;
             };
             let outcome = outcome(&walk.prints, &unread);
@@ -132,7 +132,7 @@ pub(crate) fn read_unit(
                 walk.prints
             } else {
                 match joined(
-                    path,
+                    member,
                     &walk,
                     &runs,
                     unit.folder.then_some(digest),
@@ -171,15 +171,15 @@ pub(crate) fn read_unit(
     })
 }
 
-/// `path`'s page names and the entries it holds that the reader does not read.
-fn listing(path: &Path) -> Result<(Vec<String>, Vec<String>), String> {
+/// `member`'s page names and the entries it holds that the reader does not read.
+fn listing(member: MemberAt<'_>) -> Result<(Vec<String>, Vec<String>), String> {
     Ok((
-        taiyaku_read::member_page_names(path)?,
-        taiyaku_read::member_unread_entries(path)?,
+        taiyaku_read::member_page_names(member)?,
+        taiyaku_read::member_unread_entries(member)?,
     ))
 }
 
-/// The border `path`'s sampled `pages` agree on, each an index and the
+/// The border `member`'s sampled `pages` agree on, each an index and the
 /// entries it spans, joined where they are more than one: a run under a hold
 /// on `large` by what it decodes to ([`fingerprint::strip_run_bytes`]) as the
 /// first walk's `sizes` give it, taken before its first part decodes; a
@@ -187,7 +187,7 @@ fn listing(path: &Path) -> Result<(Vec<String>, Vec<String>), String> {
 /// `phase` before each, and `None` is its stop. A page with an entry that
 /// cannot be read or decoded is left out, as `common_border` leaves one.
 fn sample(
-    path: &Path,
+    member: MemberAt<'_>,
     pages: impl Iterator<Item = (usize, Range<usize>)>,
     sizes: &[(u32, u32)],
     phase: Phase,
@@ -200,7 +200,7 @@ fn sample(
             return None;
         }
         let measured = if entries.len() == 1 {
-            entry_of(path, entries.start).and_then(|page| {
+            entry_of(member, entries.start).and_then(|page| {
                 large.run(page.bytes.len(), || {
                     let raw = fingerprint::decode_luma(&page.bytes).ok()?;
                     Some(fingerprint::flat_border(&raw))
@@ -211,7 +211,7 @@ fn sample(
             large.run(decoded, || {
                 let mut largest = 0;
                 (entries.map(|entry| {
-                    let page = entry_of(path, entry)?;
+                    let page = entry_of(member, entry)?;
                     largest = largest.max(page.bytes.len());
                     large.run(page.bytes.len(), || {
                         fingerprint::decode_luma(&page.bytes).ok()
@@ -226,10 +226,10 @@ fn sample(
     Some(fingerprint::median_border(&seen))
 }
 
-/// Entry `index` of `path`, or `None` when it cannot be read.
-fn entry_of(path: &Path, index: usize) -> Option<Page> {
+/// Entry `index` of `member`, or `None` when it cannot be read.
+fn entry_of(member: MemberAt<'_>, index: usize) -> Option<Page> {
     let index = u32::try_from(index).ok()?;
-    taiyaku_read::member_page(path, index).ok()
+    taiyaku_read::member_page(member, index).ok()
 }
 
 /// What a walk took from a unit's pages.
@@ -270,11 +270,11 @@ impl Walk {
     }
 }
 
-/// Every page of `path`'s `count` in reading order, less `border`, its bytes
+/// Every page of `member`'s `count` in reading order, less `border`, its bytes
 /// fed to `running` when there is one; `None` when `between` stops it. A read
 /// error ends the walk, and that page and every one after it are not hashed.
 fn walk(
-    path: &Path,
+    member: MemberAt<'_>,
     count: usize,
     border: Border,
     large: &LargePages,
@@ -290,10 +290,10 @@ fn walk(
     let mut stopped = false;
     let mut read_all = false;
     let mut newest = None;
-    let walked = taiyaku_read::for_each_member_page(path, &mut |entry, bytes| {
+    let walked = taiyaku_read::for_each_member_page(member, &mut |entry, bytes| {
         if let Some(hasher) = running.as_deref_mut() {
             hasher.update(bytes);
-            let page = fingerprints::stamp_of(&path.join(&entry.name));
+            let page = fingerprints::stamp_of(&member.path.join(&entry.name));
             newest = newest.max(page.map(|(_, mtime)| mtime));
         }
         let described = large.run(bytes.len(), || {
@@ -359,7 +359,7 @@ const UNSIZED: (u32, u32) = (0, 0);
 /// Read twice rather than held: the runs are known only once every entry's
 /// size is, and holding each decoded entry until then would hold the file.
 fn joined(
-    path: &Path,
+    member: MemberAt<'_>,
     first: &Walk,
     runs: &[Range<usize>],
     digest: Option<&str>,
@@ -371,8 +371,8 @@ fn joined(
     let sampled = (fingerprint::sampled_pages(count, runs).into_iter())
         .map(|page| (page, units[page].clone()));
     let border =
-        sample(path, sampled, &first.sizes, Phase::Join, large, between).ok_or(Read::Stopped)?;
-    walk_joined(path, first, &units, border, digest, large, between)
+        sample(member, sampled, &first.sizes, Phase::Join, large, between).ok_or(Read::Stopped)?;
+    walk_joined(member, first, &units, border, digest, large, between)
 }
 
 /// A page per unit of `units`, each less `border`: an entry alone as it
@@ -385,7 +385,7 @@ fn joined(
 /// another size or is not read, or the bytes do not hash to `digest`, given
 /// for a folder: the file changed between the walks.
 fn walk_joined(
-    path: &Path,
+    member: MemberAt<'_>,
     first: &Walk,
     units: &[Range<usize>],
     border: Border,
@@ -409,7 +409,7 @@ fn walk_joined(
     let mut read_all = false;
     // The reader's own error ends the walk short of `first.read`, which is all
     // that matters of it: `read_all` stays false.
-    let _ = taiyaku_read::for_each_member_page(path, &mut |_, bytes| {
+    let _ = taiyaku_read::for_each_member_page(member, &mut |_, bytes| {
         if let Some((_, hasher)) = running.as_mut() {
             hasher.update(bytes);
         }

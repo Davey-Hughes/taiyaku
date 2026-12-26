@@ -13,6 +13,7 @@
 use std::path::Path;
 
 use taiyaku_core::Member;
+use taiyaku_read::{LeftOut, MemberAt};
 
 /// One page, with the content type a client needs to render it.
 ///
@@ -48,7 +49,9 @@ pub trait PageSource: Send + Sync + std::fmt::Debug {
     /// One page of one member, by its offset within that member.
     ///
     /// `root` is the directory the sidecar sits in; a member's `path` is
-    /// relative to it — `docs/sidecar.md`.
+    /// relative to it — `docs/sidecar.md`. `left_out` is what the member's
+    /// library directory leaves out of it, where it is a directory of images
+    /// ([`taiyaku_library::left_out::of_member`]).
     ///
     /// # Errors
     ///
@@ -65,7 +68,13 @@ pub trait PageSource: Send + Sync + std::fmt::Debug {
     /// surfaced to the caller. So for such a member this method fails only
     /// when the local fallback itself does, once Stump has already been
     /// tried and given up on.
-    fn page(&self, root: &Path, member: &Member, within: u32) -> Result<ServedPage, String>;
+    fn page(
+        &self,
+        root: &Path,
+        member: &Member,
+        left_out: Option<&LeftOut>,
+        within: u32,
+    ) -> Result<ServedPage, String>;
 
     /// The cover image of `member`, if it has one.
     ///
@@ -77,8 +86,13 @@ pub trait PageSource: Send + Sync + std::fmt::Debug {
     ///
     /// Returns an error if `member` cannot be sniffed or read, or if a
     /// non-EPUB member has no page 0.
-    fn cover(&self, root: &Path, member: &Member) -> Result<Option<ServedPage>, String> {
-        self.page(root, member, 0).map(Some)
+    fn cover(
+        &self,
+        root: &Path,
+        member: &Member,
+        left_out: Option<&LeftOut>,
+    ) -> Result<Option<ServedPage>, String> {
+        self.page(root, member, left_out, 0).map(Some)
     }
 }
 
@@ -190,16 +204,28 @@ fn into_served_page(page: taiyaku_read::Page) -> ServedPage {
 pub struct LocalLibrary;
 
 impl PageSource for LocalLibrary {
-    fn page(&self, root: &Path, member: &Member, within: u32) -> Result<ServedPage, String> {
+    fn page(
+        &self,
+        root: &Path,
+        member: &Member,
+        left_out: Option<&LeftOut>,
+        within: u32,
+    ) -> Result<ServedPage, String> {
         let path = root.join(&member.path);
-        let page =
-            taiyaku_read::member_page(&path, within).map_err(|e| local_error(&path, member, e))?;
+        let page = taiyaku_read::member_page(MemberAt::new(&path, left_out), within)
+            .map_err(|e| local_error(&path, member, e))?;
         Ok(into_served_page(page))
     }
 
-    fn cover(&self, root: &Path, member: &Member) -> Result<Option<ServedPage>, String> {
+    fn cover(
+        &self,
+        root: &Path,
+        member: &Member,
+        left_out: Option<&LeftOut>,
+    ) -> Result<Option<ServedPage>, String> {
         let path = root.join(&member.path);
-        let page = taiyaku_read::member_cover(&path).map_err(|e| local_error(&path, member, e))?;
+        let page = taiyaku_read::member_cover(MemberAt::new(&path, left_out))
+            .map_err(|e| local_error(&path, member, e))?;
         Ok(page.map(into_served_page))
     }
 }

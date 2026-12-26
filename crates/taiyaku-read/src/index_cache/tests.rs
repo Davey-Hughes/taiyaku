@@ -81,11 +81,11 @@ fn dir_index_cache_invalidates_when_nested_subdirectory_changes() {
     fs::write(sub.join("01.jpg"), b"p1").expect("write p1");
 
     let mut cache = ArchiveIndexCache::with_capacity(8);
-    let first = cache.dir_paths(&dir).expect("first dir lookup");
+    let first = cache.dir_paths(&dir, None).expect("first dir lookup");
     assert_eq!(first.len(), 1);
     assert_eq!(cache.stats().misses, 1);
 
-    let second = cache.dir_paths(&dir).expect("second dir lookup");
+    let second = cache.dir_paths(&dir, None).expect("second dir lookup");
     assert_eq!(cache.stats().hits, 1);
     assert!(Arc::ptr_eq(&first, &second));
 
@@ -97,9 +97,43 @@ fn dir_index_cache_invalidates_when_nested_subdirectory_changes() {
     let sub_handle = File::open(&sub).expect("open sub");
     sub_handle.set_modified(bumped).expect("bump sub mtime");
 
-    let third = cache.dir_paths(&dir).expect("third dir lookup");
+    let third = cache.dir_paths(&dir, None).expect("third dir lookup");
     assert_eq!(third.len(), 2);
     assert_eq!(cache.stats().misses, 2);
+}
+
+/// Editing a pattern moves no directory's stamp, so the rule a listing was
+/// taken under is part of what it answers for.
+#[test]
+fn a_directory_listing_answers_only_for_the_rule_it_was_taken_under() {
+    let dir = TempDir::new("dir_index_cache_rule");
+    fs::write(dir.join("01.jpg"), b"p1").expect("write p1");
+    fs::write(dir.join("02.jpg"), b"p2").expect("write p2");
+    let without = |name: &'static str| {
+        LeftOut::new(name, move |path: &Path, _| {
+            path.file_name().is_some_and(|last| last == name)
+        })
+    };
+    let (first, second) = (without("01.jpg"), without("02.jpg"));
+    let mut cache = ArchiveIndexCache::with_capacity(8);
+    let mut listed = |rule: Option<&LeftOut>| {
+        let paths = cache.dir_paths(&dir, rule).expect("lists the directory");
+        let names = paths.iter().map(|path| {
+            let name = path.file_name().expect("a page file");
+            name.to_string_lossy().into_owned()
+        });
+        (names.collect::<Vec<_>>(), cache.stats().hits)
+    };
+
+    assert_eq!(listed(None).0, ["01.jpg", "02.jpg"]);
+    assert_eq!(listed(Some(&first)).0, ["02.jpg"]);
+    assert_eq!(listed(Some(&second)).0, ["01.jpg"]);
+    assert_eq!(
+        listed(Some(&without("02.jpg"))),
+        (vec!["01.jpg".to_string()], 1),
+        "the same rule made anew is a hit"
+    );
+    assert_eq!(listed(None).0, ["01.jpg", "02.jpg"]);
 }
 
 #[test]

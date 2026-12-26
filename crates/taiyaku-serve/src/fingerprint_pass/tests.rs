@@ -4400,8 +4400,8 @@ fn a_row_of_this_build_numbering_fewer_pages_than_the_re_count_is_read_again() {
     assert_eq!(row.pages, 3, "the page the re-count took in");
 }
 
-/// Every outcome a read can store, and a folder whose walk leaves out a page its
-/// read takes in: one pass settles them all, so the next has nothing to read.
+/// Every outcome a read can store, and a directory whose recorded count is short of
+/// the pages its read takes in: one pass settles them all, so the next has nothing to read.
 #[test]
 fn no_row_a_pass_stores_is_due_for_the_next() {
     crate::jxl::register();
@@ -4429,19 +4429,14 @@ fn no_row_a_pass_stores_is_due_for_the_next() {
     let library = test_support::library();
     let root = {
         let conn = library.conn();
-        let added = scan::add_root(&conn, &top).expect("adds the directory");
-        conn.execute(
-            "UPDATE root SET exclude_globs = 'credit.jpg' WHERE id = ?1",
-            [added.id],
-        )
-        .expect("excludes a page from the walk");
-        let root = scan::roots(&conn)
-            .expect("lists the directories")
-            .into_iter()
-            .find(|root| root.id == added.id)
-            .expect("the directory just added");
+        let root = scan::add_root(&conn, &top).expect("adds the directory");
         scan::scan_root(&conn, &root).expect("walks it");
         derive::derive(&conn).expect("derives");
+        conn.execute(
+            "UPDATE scan_entry SET pages = 2 WHERE root_id = ?1 AND rel_path = ?2",
+            rusqlite::params![root.id, FOLDER],
+        )
+        .expect("a count short of a page");
         root
     };
     let state = state_of(Arc::clone(&library), &fixture, PassSettings::default());
@@ -4467,7 +4462,7 @@ fn no_row_a_pass_stores_is_due_for_the_next() {
     assert_eq!(
         row_of(&library, &root, FOLDER).map(|row| row.pages),
         Some(3),
-        "the fixture: the read takes in the page the walk's total of 2 leaves out"
+        "the fixture: the read takes in the page the recorded count of 2 leaves out"
     );
     assert_eq!(
         still_listed(&library),
@@ -4480,6 +4475,36 @@ fn no_row_a_pass_stores_is_due_for_the_next() {
         next.fingerprints.job().is_none(),
         "the next pass reads nothing"
     );
+}
+
+/// A page an exclude pattern covers is no part of the directory's fingerprint, as
+/// it is none of its digest (O987).
+#[test]
+fn a_directorys_fingerprint_leaves_out_what_its_patterns_cover() {
+    let (fixture, library, root) = scanned_folder("pass-excluded");
+    let book = root.path.join(VOLUME_FOLDER);
+    std::fs::write(book.join("credit.png"), folder_page(9)).expect("writes the page");
+    dated_from_its_folder(&book.join("credit.png"), -3600);
+    {
+        let conn = library.conn();
+        conn.execute(
+            "UPDATE root SET exclude_globs = 'credit.png' WHERE id = ?1",
+            [root.id],
+        )
+        .expect("excludes it");
+        let root = scan::Root {
+            exclude_globs: Some("credit.png".to_string()),
+            ..root.clone()
+        };
+        scan::scan_root(&conn, &root).expect("walks it");
+        derive::derive(&conn).expect("derives");
+    }
+    let state = state_of(Arc::clone(&library), &fixture, PassSettings::default());
+
+    kicked(&state);
+
+    let row = row_of(&library, &root, VOLUME_FOLDER).expect("the directory's row");
+    assert_eq!((row.outcome, row.pages), (Outcome::Whole, 3));
 }
 
 /// A state over `library` whose fingerprint pass runs as `settings` say and

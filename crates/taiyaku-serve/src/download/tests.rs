@@ -900,7 +900,7 @@ fn generated_detects_a_member_that_lost_pages_before_the_trailer() {
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     let result = super::generated(
         &plan,
-        std::slice::from_ref(&path),
+        &[(path.clone(), None)],
         &comic_info,
         0,
         plan.len(),
@@ -3030,4 +3030,141 @@ mod spares {
             )
         );
     }
+}
+
+/// Six pages of a book, beside a directory of six that the library directory's
+/// patterns exclude and whose name sorts first. Every route that answers with
+/// the book's pages answers with its own six, in their order: a page by its
+/// number, the cover, a copy's page and cover, and the download (O987). The
+/// excluded files are no images, so a cover drawn from one would fail.
+#[tokio::test]
+async fn an_excluded_directory_in_a_book_is_in_none_of_its_answers() {
+    let fixture = crate::test_support::Fixture::new("excluded-in-a-book");
+    let tree = fixture.path().join("lib");
+    let book = tree.join("S/S - v01");
+    std::fs::create_dir_all(&book).unwrap();
+    let own: Vec<Vec<u8>> = (0..6)
+        .map(|seed| taiyaku_read::test_support::print_page(96, 128, [6, 3, 2, 5], seed))
+        .collect();
+    for (page, bytes) in own.iter().enumerate() {
+        std::fs::write(book.join(format!("{page:03}.png")), bytes).unwrap();
+    }
+    crate::test_support::write_pages(&book.join("000 extras"), 6);
+    let (router, state) = crate::test_support::router_over_scanned_tree_excluding(
+        &fixture,
+        &tree,
+        Some("000 extras/"),
+    );
+    let (slug, sha256): (String, String) = state
+        .library
+        .conn()
+        .query_row(
+            "SELECT w.slug, m.sha256 FROM work w JOIN edition e ON e.work_id = w.id
+               JOIN member m ON m.edition_id = e.id",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("the one work, of one member");
+    let fetched = async |path: String| {
+        let response = crate::test_support::get(&router, &path).await;
+        let status = response.status();
+        (status.as_u16(), all_of(response).await)
+    };
+
+    for (page, bytes) in own.iter().enumerate() {
+        for path in [
+            format!("/api/works/{slug}/raw/pages/{page}"),
+            format!("/api/library/copies/{sha256}/pages/{page}"),
+        ] {
+            let (status, answered) = fetched(path.clone()).await;
+            assert_eq!(status, 200, "{path}");
+            assert!(answered == *bytes, "{path} is the book's own page");
+        }
+    }
+    assert_eq!(
+        fetched(format!("/api/works/{slug}/raw/pages/6")).await.0,
+        404
+    );
+    // Two sizes, as both routes keep their tiles under the digest and the size,
+    // and one's tile would answer for the other.
+    for cover in [
+        format!("/api/works/{slug}/raw/pages/0/thumb?w=320"),
+        format!("/api/library/copies/{sha256}/thumb"),
+    ] {
+        let (status, _) = fetched(cover.clone()).await;
+        assert_eq!(status, 200, "{cover} is drawn from the book's own page");
+    }
+
+    let download = format!("/api/works/{slug}/raw/download");
+    let (status, archive) = fetched(download.clone()).await;
+    assert_eq!(status, 200);
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive)).expect("a zip");
+    let mut downloaded = Vec::new();
+    for index in 0..zip.len() {
+        let mut entry = zip.by_index(index).expect("an entry");
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut bytes).expect("reads it");
+        let name = entry.name().expect("a name").into_owned();
+        if !name.ends_with(".xml") {
+            downloaded.push(bytes);
+        }
+    }
+    assert!(downloaded == own, "the download holds the book's own pages");
+
+    // An edited pattern is not walked by yet. The page count, the digest and
+    // every page kept under it are the last scan's, so the pages must be too.
+    let tagged = async || {
+        let response = crate::test_support::get(&router, &download).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        tag_of(&response)
+    };
+    let scanned = tagged().await;
+    state
+        .library
+        .conn()
+        .execute("UPDATE root SET exclude_globs = NULL", [])
+        .expect("drops the patterns");
+    let (_, first) = fetched(format!("/api/works/{slug}/raw/pages/0")).await;
+    assert!(first == own[0], "the book's own first page still");
+    assert_eq!(tagged().await, scanned, "and the same file");
+
+    // The store has the book under its new digest, and the registry still under
+    // the old one. A page read by either rule would be kept under the old, so
+    // the route takes up the new one first.
+    let first = format!("/api/works/{slug}/raw/pages/0");
+    let before = tag_of(&crate::test_support::get(&router, &first).await);
+    assert!(
+        before.contains(&sha256),
+        "the fixture: a tag names the digest"
+    );
+    {
+        let conn = state.library.conn();
+        for root in taiyaku_library::scan::roots(&conn).expect("lists") {
+            taiyaku_library::scan::scan_root(&conn, &root).expect("walks it");
+        }
+        taiyaku_library::derive::derive(&conn).expect("derives");
+    }
+    let answered = crate::test_support::get(&router, &first).await;
+    assert_eq!(answered.status(), axum::http::StatusCode::OK);
+    let tag = tag_of(&answered);
+    assert!(!tag.contains(&sha256), "{tag} names the digest replaced");
+    assert!(all_of(answered).await != own[0], "the first of the twelve");
+    assert!(
+        state.left_out(&book, &sha256).is_err(),
+        "and nothing is read for the old digest"
+    );
+
+    // The same of a cover, which a client asks for once: the patterns are back,
+    // and the registry's first page is still an excluded file, no image.
+    {
+        let conn = state.library.conn();
+        conn.execute("UPDATE root SET exclude_globs = '000 extras/'", [])
+            .expect("puts the patterns back");
+        for root in taiyaku_library::scan::roots(&conn).expect("lists") {
+            taiyaku_library::scan::scan_root(&conn, &root).expect("walks it");
+        }
+        taiyaku_library::derive::derive(&conn).expect("derives");
+    }
+    let cover = format!("/api/works/{slug}/raw/pages/0/thumb?w=320");
+    assert_eq!(fetched(cover).await.0, 200, "the book's own cover");
 }

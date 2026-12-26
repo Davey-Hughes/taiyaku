@@ -1,6 +1,7 @@
 //! A member's layout as the store keeps it: a PDF's and an archive's. It is
 //! read at the scan with the member's count (spec §8), so no derive opens a
-//! file to learn it.
+//! file to learn it. A directory has none, and its row keeps what the scan left
+//! out of it in the same column (`crate::left_out`).
 
 use serde::{Deserialize, Serialize};
 use taiyaku_core::Direction;
