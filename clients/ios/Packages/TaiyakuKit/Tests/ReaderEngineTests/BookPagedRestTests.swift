@@ -122,6 +122,17 @@ struct BookPagedRestTests {
         }
     }
 
+    @Test("A page next to the reader's is left alone, and one further off is not", arguments: [0, 1, 40, 99])
+    func astray(_ currentPage: Int) {
+        for page in 0..<100 {
+            #expect(
+                BookPagedRest.isAstray(page: page, currentPage: currentPage)
+                    == !(currentPage - 1...currentPage + 1).contains(page),
+                "page \(page)"
+            )
+        }
+    }
+
     @Test("A pull or a flick past the start asks for the previous volume")
     func pullPastTheStart() {
         #expect(pull(offsetX: -104) == false)

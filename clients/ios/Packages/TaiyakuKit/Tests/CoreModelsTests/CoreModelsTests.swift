@@ -389,6 +389,33 @@ import Testing
     #expect(legacy.theme == .sepia)
 }
 
+@Test func bookReaderPreferencesReadingLineAndPairedViewMode() throws {
+    let legacyJSON = #"{"theme":"sepia","editionViewMode":"interlinear"}"#
+    let legacy = try JSONDecoder().decode(BookReaderPreferences.self, from: Data(legacyJSON.utf8))
+    #expect(legacy.showsReadingLine)
+    #expect(legacy.pairedViewMode == .interlinear)
+
+    let oneEditionJSON = #"{"editionViewMode":"oneEdition"}"#
+    let oneEdition = try JSONDecoder().decode(BookReaderPreferences.self, from: Data(oneEditionJSON.utf8))
+    #expect(oneEdition.pairedViewMode == .compare)
+
+    #expect(BookReaderPreferences(editionViewMode: .interlinear).pairedViewMode == .interlinear)
+
+    var prefs = BookReaderPreferences()
+    #expect(prefs.showsReadingLine)
+    #expect(prefs.pairedViewMode == .compare)
+    prefs.editionViewMode = .interlinear
+    prefs.editionViewMode = .oneEdition
+    #expect(prefs.pairedViewMode == .interlinear)
+    prefs.pairedViewMode = .oneEdition
+    #expect(prefs.pairedViewMode == .interlinear)
+
+    prefs.showsReadingLine = false
+    let decoded = try JSONDecoder().decode(BookReaderPreferences.self, from: JSONEncoder().encode(prefs))
+    #expect(decoded.pairedViewMode == .interlinear)
+    #expect(!decoded.showsReadingLine)
+}
+
 @Test func testSeriesDefaultsAndStandaloneBookFields() throws {
     let defaultSeries = Series(id: "s1", sourceID: "src", title: "Yotsuba")
     #expect(defaultSeries.itemKind == .series)

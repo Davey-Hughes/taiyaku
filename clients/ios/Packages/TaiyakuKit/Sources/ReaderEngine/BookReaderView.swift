@@ -11,7 +11,13 @@ import UIKit
 private final class BookReaderBridge {
     weak var controller: BookReaderViewController?
     var snapshot: BookReaderSnapshot
-    var showHUD = false
+    var showHUD = false {
+        didSet {
+            if oldValue, !showHUD { showAppearanceSheet = false }
+        }
+    }
+    /// Beside the menu's state, so that whatever closes the menu closes the text settings in the same animation.
+    var showAppearanceSheet = false
     var noticeMessage: String?
     var isScrubbing = false
     var scrubProgress: Double
@@ -227,7 +233,6 @@ public struct BookReaderView: View {
     @State private var topHUDHeight: CGFloat = 56
     @State private var bottomHUDHeight: CGFloat = 108
     @State private var offerRoom = ServerPositionOfferRoom()
-    @State private var showAppearanceSheet = false
     @State private var showTOCSheet = false
     @State private var showEditionSheet = false
     @State private var showSearchPanel = false
@@ -241,10 +246,14 @@ public struct BookReaderView: View {
         )
     }
 
+    private var showAppearanceSheet: Bool {
+        get { bridge.showAppearanceSheet }
+        nonmutating set { bridge.showAppearanceSheet = newValue }
+    }
+
     private var showSearchStepperPill: Bool {
         !bridge.showHUD
             && !showSearchPanel
-            && !showAppearanceSheet
             && !endOfVolume.isVisible
             && searchController.hasActiveHighlight
     }
@@ -278,6 +287,7 @@ public struct BookReaderView: View {
     }
 
     private var showSystemChrome: Bool {
+        // The text settings close with the menu. Asking for them shows if they ever do not, and a test reads it.
         bridge.showHUD || showSearchPanel || showAppearanceSheet || showTOCSheet || showEditionSheet
     }
 
@@ -363,11 +373,6 @@ public struct BookReaderView: View {
 
     private var themeBackgroundColor: Color {
         let rgb = preferences.theme.backgroundRGB
-        return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
-    }
-
-    private var themeMutedColor: Color {
-        let rgb = preferences.theme.mutedTextRGB
         return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
     }
 
@@ -592,15 +597,9 @@ public struct BookReaderView: View {
                 onFirstContentReady: onFirstContentReady
             )
             .ignoresSafeArea()
-
-            // Minimal always-visible reading footer (sits cleanly inside reserved bottom margin).
-            if !bridge.showHUD && !showSearchStepperPill && !endOfVolume.isVisible {
-                VStack {
-                    Spacer()
-                    minimalFooter
-                }
-                .allowsHitTesting(false)
-            }
+            // SwiftUI draws a layer that is leaving under its equals, and the page is opaque: at the
+            // same index the menu would be gone at once instead of fading out.
+            .zIndex(-1)
 
             // Full HUD overlays toggled by tapping center of screen.
             if bridge.showHUD {
@@ -632,6 +631,17 @@ public struct BookReaderView: View {
                 .frame(minWidth: 0, maxWidth: .infinity)
                 .ignoresSafeArea(edges: .bottom)
                 .transition(.opacity)
+            }
+
+            // Above the bars and mounted apart from them, so that opening the menu leaves it alone.
+            if TaiyakuBookPolicy.showsReadingLine(
+                isEnabled: preferences.showsReadingLine,
+                isMenuOpen: bridge.showHUD,
+                showsSearchStepper: showSearchStepperPill,
+                showsEndOfVolume: endOfVolume.isVisible
+            ) {
+                readingLine
+                    .transition(.opacity)
             }
 
             // Compact floating match stepper when reading with an active search highlight.
@@ -731,8 +741,9 @@ public struct BookReaderView: View {
                     )
                     .shadow(color: Color.black.opacity(0.24), radius: 24, x: 0, y: 10)
                     .padding(.trailing, TaiyakuChromeMetrics.horizontalFloatMargin)
-                    .padding(.top, bridge.showHUD ? 68 : 20)
-                    .padding(.bottom, bridge.showHUD ? 116 : 24)
+                    // The settings are open only while the menu is.
+                    .padding(.top, topHUDHeight + 12)
+                    .padding(.bottom, 116)
                 }
                 .transition(.move(edge: .trailing).combined(with: .opacity))
             }
@@ -901,36 +912,16 @@ public struct BookReaderView: View {
         }
     }
 
-    // MARK: - Minimal Reading Footer
+    // MARK: - Reading Line
 
-    private var minimalFooter: some View {
-        HStack(spacing: 12) {
-            Text(bridge.snapshot.chapterTitle ?? bridge.snapshot.bookTitle)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .contentTransition(.identity)
-            Spacer(minLength: 8)
-            Text(footerProgressText)
-                .monospacedDigit()
-                .contentTransition(.identity)
-                .fixedSize(horizontal: true, vertical: false)
-                .layoutPriority(1)
-        }
-        .font(.system(size: 11, weight: .regular))
-        .foregroundStyle(themeMutedColor.opacity(0.85))
-        .padding(.horizontal, 22)
-        .padding(.bottom, 6)
-        .transaction { $0.animation = nil }
-    }
-
-    private var footerProgressText: String {
-        let raw = bridge.snapshot.bookProgress
-        let clamped = raw.isFinite ? min(max(raw, 0.0), 1.0) : 0.0
-        let pct = Int((clamped * 100.0).rounded())
-        if preferences.layoutMode == .paged && bridge.snapshot.pagesInChapter > 1 {
-            return "\(bridge.snapshot.pageInChapter + 1) / \(bridge.snapshot.pagesInChapter)  •  \(pct)%"
-        }
-        return "\(pct)%"
+    private var readingLine: some View {
+        StandingReadingLine(
+            title: scrubChapterLabel,
+            readout: scrubPositionReadout,
+            isRegularWidth: usesSidePanel,
+            isMenuOpen: bridge.showHUD,
+            theme: preferences.theme
+        )
     }
 
     // MARK: - Top HUD Bar
@@ -1075,42 +1066,30 @@ public struct BookReaderView: View {
     }
 
     private var titleCapsule: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(bridge.snapshot.bookTitle)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-            if let chapterTitle = bridge.snapshot.chapterTitle, !chapterTitle.isEmpty {
-                Text(chapterTitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-        }
-        .padding(.horizontal, horizontalSizeClass == .compact ? 12 : 14)
-        .padding(.vertical, 7)
-        .taiyakuGlassSurface(in: Capsule(), role: .regularChrome)
+        ReaderTitleCapsule(
+            title: bridge.snapshot.bookTitle,
+            chapterTitle: bridge.snapshot.chapterTitle,
+            // An archive without a table of contents gets one entry per file, so every book has chapters.
+            keepsChapterRoom: true,
+            isCompact: horizontalSizeClass == .compact
+        )
     }
 
     // MARK: - Bottom HUD Bar
 
     private var bottomHUD: some View {
         let isPadLayout = usesSidePanel
-        let bottomFloat = TaiyakuChromeMetrics.bottomFloatMargin(isRegularWidth: isPadLayout)
-        return VStack(spacing: 8) {
+        return ReaderBottomBar(
+            title: scrubChapterLabel,
+            readout: scrubPositionReadout,
+            isRegularWidth: isPadLayout
+        ) {
             HStack(spacing: 10) {
-                Button {
+                ReaderChapterButton(direction: .previous, isEnabled: bridge.snapshot.chapterIndex > 0) {
                     searchController.clearActiveMatch()
                     bridge.controller?.beginTurn()
                     bridge.controller?.turnToPreviousChapter(landAtEnd: false)
-                } label: {
-                    Image(systemName: "chevron.backward.to.line")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(width: 32, height: 32)
-                        .contentShape(Circle())
                 }
-                .disabled(bridge.snapshot.chapterIndex <= 0)
-                .accessibilityLabel("Previous Chapter")
 
                 Slider(
                     value: Binding(
@@ -1144,48 +1123,18 @@ public struct BookReaderView: View {
                     }
                 )
                 .tint(TaiyakuTheme.accent)
+                .accessibilityLabel("Book Progress")
+                .takesTaps()
 
-                Button {
+                ReaderChapterButton(direction: .next, isEnabled: bridge.snapshot.chapterIndex < max(0, bridge.snapshot.chapterCount - 1)) {
                     searchController.clearActiveMatch()
                     bridge.controller?.beginTurn()
                     bridge.controller?.turnToNextChapter()
-                } label: {
-                    Image(systemName: "chevron.forward.to.line")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(width: 32, height: 32)
-                        .contentShape(Circle())
                 }
-                .disabled(bridge.snapshot.chapterIndex >= max(0, bridge.snapshot.chapterCount - 1))
-                .accessibilityLabel("Next Chapter")
             }
             .foregroundStyle(.primary)
             .environment(\.layoutDirection, bridge.snapshot.isRTL ? .rightToLeft : .leftToRight)
-
-            HStack {
-                Text(scrubChapterLabel)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .contentTransition(.identity)
-                Spacer()
-                Text(scrubPositionReadout)
-                    .font(.caption.weight(.medium).monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .contentTransition(.identity)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .layoutPriority(1)
-            }
-            .transaction { $0.animation = nil }
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 10)
-        .padding(.bottom, 12)
-        .taiyakuGlassSurface(
-            in: RoundedRectangle(cornerRadius: TaiyakuChromeMetrics.hudCornerRadius, style: .continuous),
-            role: .regularChrome
-        )
-        .padding(.horizontal, TaiyakuChromeMetrics.horizontalFloatMargin)
-        .padding(.bottom, bottomFloat)
     }
 
     private var displayedHUDProgress: Double {
@@ -1418,6 +1367,8 @@ private struct BookAppearanceSheet: View {
                         .disabled(preferences.layoutMode == .scroll)
 
                     Toggle("Override Publisher Colors", isOn: $preferences.overridePublisherColors)
+
+                    Toggle("Show Chapter and Progress", isOn: $preferences.showsReadingLine)
                 } header: {
                     Text("Page Turns & Layout")
                 } footer: {
@@ -1432,7 +1383,7 @@ private struct BookAppearanceSheet: View {
 
                 Section {
                     Button("Reset Appearance to Defaults", role: .destructive) {
-                        preferences = .default
+                        preferences = TaiyakuBookPolicy.preferencesAfterReset(preferences)
                     }
                 }
             }

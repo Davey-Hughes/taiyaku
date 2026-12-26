@@ -91,6 +91,57 @@ struct BookPlaceOnScreenTests {
         return seen[0]...seen[1]
     }
 
+    @Test("Hiding the reading line in an EPUB gives its space to the text and keeps the place")
+    @MainActor
+    func hidingTheReadingLine() async throws {
+        let layout = Layout(mode: .paged)
+        let book = try await Self.open(layout, at: 0.5)
+        defer { book.close() }
+        let before = try await Self.sentences(in: book)
+        let padding = "parseFloat(window.getComputedStyle(document.body).paddingBottom)"
+        let shown = try #require(try await book.open?.evaluateJavaScript(padding) as? Double)
+        let styleUpdates = book.controller.liveStyleUpdateCount
+
+        var preferences = layout.preferences
+        preferences.showsReadingLine = false
+        book.controller.applyPreferences(preferences)
+        // Read before any layout pass is asked for, which would restyle the page by itself.
+        let now = try await Self.sentences(in: book)
+        let hidden = try #require(try await book.open?.evaluateJavaScript(padding) as? Double)
+        #expect(hidden < shown, "shown=\(shown) hidden=\(hidden)")
+        #expect(now.overlaps(before), "\(before) to \(now)")
+
+        // A layout pass after the style pass must find nothing left to change.
+        book.controller.view.setNeedsLayout()
+        book.controller.view.layoutIfNeeded()
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(book.controller.liveStyleUpdateCount == styleUpdates + 1)
+    }
+
+    @Test("A size given to an EPUB's page outside a window reaches it when it enters one at that size")
+    @MainActor
+    func sizeChangedOutsideAWindow() async throws {
+        let book = try await Self.open(Layout(mode: .paged), at: 0.5)
+        defer { book.close() }
+        // Clear of the screen's edges, so the window gives the view no safe area.
+        book.window.frame.origin = CGPoint(x: 100, y: 100)
+        let before = try await Self.sentences(in: book)
+        let width = "parseFloat(window.getComputedStyle(document.body).width)"
+        #expect(try await book.open?.evaluateJavaScript(width) as? Double == 400)
+
+        book.window.rootViewController = UIViewController()
+        try #require(try await BookContentPolicyTests.wait { book.controller.view.window == nil })
+        let size = CGSize(width: 500, height: 600)
+        book.controller.view.frame = CGRect(origin: .zero, size: size)
+        book.controller.view.layoutIfNeeded()
+
+        book.window.frame.size = size
+        book.window.rootViewController = book.controller
+        let after = try await Self.sentences(in: book)
+        #expect(try await book.open?.evaluateJavaScript(width) as? Double == 500)
+        #expect(after.overlaps(before), "\(before) to \(after)")
+    }
+
     @Test("A theme leaves the text where it is, however often it changes", arguments: Layout.all, [0.2, 0.5, 0.97])
     @MainActor
     func theme(layout: Layout, progress: Double) async throws {

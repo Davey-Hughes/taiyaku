@@ -247,7 +247,8 @@ extension ReaderOnScreenTests {
         // MARK: - Books
 
         /// A book of two long chapters.
-        static func archive() throws -> EPUBArchive {
+        /// `contents` names chapters, 1 or 2, in a table of contents. Without one the reader numbers them.
+        static func archive(title: String = "Book", contents: [Int: String] = [:]) throws -> EPUBArchive {
             let directory = FileManager.default.temporaryDirectory
                 .appendingPathComponent("taiyaku-turn-epub-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -259,7 +260,18 @@ extension ReaderOnScreenTests {
                 <html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Chapter \(number)</h1>\(paragraphs)</body></html>
                 """.utf8))
             }
-            let entries = [
+            let links = contents.sorted { $0.key < $1.key }
+                .map { "<li><a href=\"ch\($0.key).xhtml\">\($0.value)</a></li>" }.joined()
+            let nav = ("OEBPS/nav.xhtml", Data("""
+            <?xml version="1.0" encoding="UTF-8"?>
+            <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+              <body><nav epub:type="toc"><ol>\(links)</ol></nav></body>
+            </html>
+            """.utf8))
+            let navItem = contents.isEmpty
+                ? ""
+                : #"<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>"#
+            let entries: [(String, Data)] = [
                 ("META-INF/container.xml", Data("""
                 <?xml version="1.0" encoding="UTF-8"?>
                 <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
@@ -270,18 +282,19 @@ extension ReaderOnScreenTests {
                 <?xml version="1.0" encoding="UTF-8"?>
                 <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
                   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
-                    <dc:title>Book</dc:title><dc:identifier id="uid">urn:uuid:turn-test</dc:identifier>
+                    <dc:title>\(title)</dc:title><dc:identifier id="uid">urn:uuid:turn-test</dc:identifier>
                   </metadata>
                   <manifest>
                     <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
                     <item id="ch2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+                    \(navItem)
                   </manifest>
                   <spine><itemref idref="ch1"/><itemref idref="ch2"/></spine>
                 </package>
                 """.utf8)),
                 chapter(1),
                 chapter(2),
-            ]
+            ] + (contents.isEmpty ? [] : [nav])
             let zip = try Archive(url: url, accessMode: .create)
             for (path, data) in entries {
                 try zip.addEntry(with: path, type: .file, uncompressedSize: Int64(data.count)) { position, size in

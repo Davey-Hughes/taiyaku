@@ -475,6 +475,10 @@ public final class BookReaderViewController: UIViewController {
         super.viewDidLoad()
         view.clipsToBounds = true
         applyThemeChrome()
+        // The reading line grows with the text size, and a new size alone lays nothing out.
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (controller: Self, _) in
+            controller.view.setNeedsLayout()
+        }
 
         let initialMetrics = currentViewportMetrics()
         schemeHandler = EPUBURLSchemeHandler(
@@ -573,7 +577,9 @@ public final class BookReaderViewController: UIViewController {
         if isActiveSession {
             becomeFirstResponder()
         }
-        if !hasLoadedInitialChapter && view.window != nil {
+        // Entering a window at the size the view already has runs no layout pass, and the one before it ran
+        // outside a window, where it neither loads a chapter nor restyles one.
+        if view.window != nil {
             view.setNeedsLayout()
             view.layoutIfNeeded()
         }
@@ -1274,6 +1280,11 @@ public final class BookReaderViewController: UIViewController {
             height: Double(view.bounds.height),
             safeAreaTop: Double(safe.top),
             safeAreaBottom: Double(safe.bottom),
+            readingLineReserve: BookViewportMetrics.readingLineReserve(
+                shown: preferences.showsReadingLine,
+                traits: view.traitCollection
+            ),
+            windowFillsScreen: BookViewportMetrics.windowFillsScreen(view),
             previous: resizeDebounceState.lastAppliedMetrics
         )
     }

@@ -46564,19 +46564,21 @@ repeats). Made ready one paint later, those two, `A page turn is not lost
 while the last one is still moving` and `A turn keeps the old page up until
 WebKit has painted the new one` passed all 120 cases of 10 repeats.
 
-One paint is a guess at when the scroll view has moved, and the wait for it
-gives up after 180 ms. So a paged reader now looks at the scroll view after
-each of WebKit's commits and is ready when it stands at the page that the web
-page scrolled to, or after a second. `The reader waits for a scroll view that
-is slow to follow` keeps the web page busy for 500 ms after it has scrolled,
-and fails when ready comes with the first paint or its timeout. A jump asked
+One paint is a guess at when the scroll view has moved. So a paged reader now
+looks at the scroll view after each of WebKit's commits and is ready when it
+stands at the page that the web page scrolled to, or after a second. The first
+paint is waited for as long as that, and each later one for 180 ms ("iOS /book
+reader: a swap that ended at the cover (2026-12-25)"). `The reader waits for a
+scroll view that is slow to follow` keeps the web page busy for 500 ms after it
+has scrolled, answers the first paint in that time, and fails when the reader
+is ready with it. A jump asked
 for during that wait used to be dropped, as it was during the shorter wait
 before; the document now opens at it. With both, the reader's on-screen suite
-passed 8 repeats. A document that opens at a search hit is ready without any
-of this, and `navigateToBlock` on an open document does not wait for the
-scroll view either. A turn asked for before the web page has answered turns
-nothing, and one made within a frame or two of the answer can still be undone
-(O982 in `docs/status.md` has the figures).
+passed 8 repeats. A document that opens at a search hit waits the same way;
+`navigateToBlock` on an open document does not wait for the scroll view. A
+turn asked for before the web page has answered turns nothing, and one made
+within a frame or two of the answer can still be undone (O982 in
+`docs/status.md` has the figures).
 
 ## iOS /book reader: the scroll view pages a paged book (2026-12-24)
 
@@ -46897,6 +46899,64 @@ the size it ends at, to the point`).
   to within a point of the size laid out, by a last step of a point or less, is
   no longer flushed, and the place noted at its start is not put back. By
   reading, not run.
+
+## iOS /book reader: the place in scroll layout (2026-12-24)
+
+A scrolling `/book` moved a little with every turn of the device and every
+change of text size, font or theme, though the reader had not scrolled. Each
+change read the place anew from what stood at the top, and the change before
+had left 24 points of the text before the place there. Now only a scroll or a
+jump sets the place, and a change goes back to the last one. A scroll counts
+whether or not a finger made it, as with VoiceOver, a hardware key, or WebKit
+bringing a double-tapped paragraph to the middle. WebKit moves the scroll view
+after a jump and after each change too. That is told apart by where it ends: at
+the offset where the web page has just put the place.
+
+Measured in the package's test host at 402 by 874 points, turned to 874 by 402
+and back three times, or with the change made and taken back three times, from a
+paragraph's start:
+
+| Change | First paragraph on screen after each return, before | Now |
+|---|---|---|
+| Turn, English | 10, 9, 8 (from 12) | 11 each time |
+| Turn, horizontal Japanese | 11, 10, 9 (from 12) | 11 each time |
+| Text size, font or theme, both | 2 earlier each time | 1 earlier, once |
+
+Vertical Japanese is still to be measured: the test book's Japanese edition
+named no page progression, and without one the reader sets it horizontally.
+
+What is left is the first change's shift by those 24 points: the end of the
+paragraph before comes into view, and the place then stands 24 points from the
+edge after every change. From a line cut by the edge, 6 to 7 points into view,
+it was 18. Before, the turned English book showed paragraph 22 for 12, as the
+place was read once the text had its new lines but not yet its new offset.
+
+The place of a scroll is read 0.12 s after its last move, so during a long
+glide it is the place before the flick. A change that comes first has it read
+at once, before the view takes a new size and before the page is laid out anew
+or replaced, as when the editions are swapped or a new copy of the book
+arrives. It is read at the scroll view's own offset, since the web page can
+still have the one before. The progress saved with it is counted from the same
+offset, or a flick to the end could miss that the book is finished.
+
+Closing the reader is a case left (O1008 in `docs/status.md`): a scroll not
+read by then is not saved, and a slow web page adds to the 0.12 s. The web page
+answers a moment later, and by then the progress session has closed and takes
+no report. The close button would have to wait for that answer before it tells
+the app to close, with a limit for a page that gives none. By reading, not run.
+
+A jump on its way when a new copy of the book arrives is shown, but not saved
+until the next move; the reader did so before this change too, by reading.
+
+A drag at the very start of a book can be missed as well: when a jump whose
+place is the start is still on its way, and the drag ends without a glide
+before the web page answers. The text stays where the finger left it, but the
+next change of size or text goes back to the start. Away from the start the
+jump itself moves the book, so nothing is left behind. By reading, not run.
+
+Back after a jump that overtakes a scroll not read yet goes to the place
+before that scroll, as the jump notes the place for Back first. By reading,
+not run.
 
 ## iOS: the first read of an OPDS source on an iPad, with batches (2026-12-24)
 
@@ -47858,3 +47918,101 @@ take a chapter derive kept apart for the pages its copy has in another volume.
   page cache in an optimised build, took 69 to 84 ms each through the buffer and
   104 to 137 ms read whole (medians of 5), with the same digest. Not measured
   over a network share.
+
+## iOS /book reader: a swap that ended at the cover (2026-12-25)
+
+On an iPad a swap of editions ended at the book's cover, though the place saved
+was the right one (O1027 in `docs/status.md`). It was looked into on the iPad
+simulator, 1376 by 1032 points and turned, with Release builds of main and of
+the branch that already refused an old document's "ready", and with one real
+book open in its middle. No finger was used: the harness called the reader's
+own functions.
+
+| | Main | The branch |
+|---|---|---|
+| All swaps, without a page set by the harness | 39 right, 3 at the cover, 1 undecided | 91 right of 91 |
+| Of these, a second swap during the load, or on the branch twice just after it | 1 right of 5 | 12 right of 12 |
+| Page set to the start after a swap | 5 of 5 stayed there | 5 of 5 stayed there |
+
+- **Main: the wrong "ready".** All four bad swaps were a second one asked for
+  while a document was still loading. The old document's "ready" was taken for
+  the new one's, so the old one was opened and the new one never prepared.
+  Loading takes about 4.5 s there, so a second tap is easily made. On the
+  branch the reader refused eight such messages.
+- **Both: nothing brought the page back.** With the scroll view set to offset 0
+  after a swap, the reader kept the right block and page, and left the scroll
+  view alone, because 0 is a page's place. The rule must allow that in general:
+  a jump inside a document moves the scroll view by itself.
+- **WebKit sets the offset to 0 late.** The move's stack is
+  `-[WKWebView _didCommitLayerTree:]`. In swaps with nothing else going on, some
+  with the web process held back, it came up to 110 ms before the web page had
+  answered the reader's scroll, and once, on main, 8 ms after; that swap ended
+  right all the same. Until then the scroll view stands at the old document's
+  offset, which in a swap is about the right page, so the reader could take it
+  for the new one's.
+
+**Not known**: what set the page to the start on the iPad. That the reader was
+ready on the old offset, and WebKit's reset came after, is a guess. That order
+was not seen in the swaps with nothing else going on, held back or not: there
+the check that passed came 49 ms or more after the reset.
+
+**What the reader does now**, in paged layout. After each load, until the
+reader first moves the book, a scroll view that comes to rest at another page
+goes back to the reader's page, three times at most (`bringBackToTheLanding`).
+A drag, a turn, a jump, a search result, the slider and Back end this at once.
+Three other moves come without a finger and without the reader being told:
+
+- A key. The web page hears of it before WebKit scrolls, as it could prevent
+  that, and tells the reader. The test sends the page a made-up key; a real
+  keyboard was not tried.
+- VoiceOver and Switch Control, which can go to any page. While one of them
+  runs, nothing is brought back.
+- Voice Control and Full Keyboard Access, which an app cannot ask about. A move
+  to the page before or after is therefore always left alone, and so a book
+  open at its second page stays at the cover if it is set there.
+
+And a paged document counts as open only once it has been painted, or after a
+second. Before, a first paint slower than 180 ms was not waited for. On the
+simulator, with the same book, the wait cost 5 ms from the tap to a ready
+reader (4,482 against 4,477 ms, medians of ten swaps each), which is within the
+spread. That was in paged layout and Compare; scroll layout was not measured.
+
+A slider let go during a load is now taken like a jump, so the document opens
+at its place and is held there too. Before, that place waited until the reader
+was ready. It then ended the hold, and it won over a jump, a search result or
+Back asked for after it, and was saved. By reading, it wins over them on main
+too. The place under a slider still held gives way to them as well.
+
+How VoiceOver and keys move a paged book was read, not run (O1002). That the
+paint comes after WebKit's reset is inferred from the stack above.
+
+**In scroll layout** a reset would do more harm, because the reader notes a
+scroll without a finger as its own ("iOS /book reader: the place in scroll
+layout (2026-12-24)"): it would save the start of the book, or in a vertical
+book its end, and that as finished. Main ignores such scrolls. WebKit was not
+seen to do this once the reader was ready. So a scrolling book waits for the
+first paint as well, and after each load, until the reader first moves it, a
+step to offset 0 from more than a screen away goes back to the place, three
+times at most (`bringBackToThePlace`). After that the book stays at 0, and
+still nothing is saved. Any other move ends this, also one without a finger, so
+a scroll that passes other offsets on its way to 0 is the reader's. A book that
+stands at 0 when the reader gets ready goes to its place from any distance.
+
+What is left in scroll layout, by reading:
+
+- A step to 0 from within a screen counts as the reader's, since a key or an
+  assistive technology can make it. In a vertical book it finishes the book.
+- While VoiceOver or Switch Control runs, a reset from any distance after the
+  reader is ready is saved, in a vertical book as finished.
+- After a load the scroll view can still be on its way to the place. A stop
+  elsewhere on that way ends the hold. Its place is not saved once the scroll
+  view arrives, but a reset after that would be.
+- No reset was seen in a vertical book: those on record are from Compare, which
+  is never vertical. The reader knows only offset 0, which is a vertical book's
+  end. A reset to its start, at the right, would be saved.
+- A longer move to 0 in one step by Voice Control or Full Keyboard Access,
+  before any other, would be undone, up to three times. So would the status
+  bar's scroll to the top, if it came in one step. None of them was tried.
+- A drag that has ended at exactly 0 before the reader is ready is undone, and
+  so is a move to 0 by an assistive technology before then. No saved place is
+  lost by it, as the reader notes no move before it is ready.

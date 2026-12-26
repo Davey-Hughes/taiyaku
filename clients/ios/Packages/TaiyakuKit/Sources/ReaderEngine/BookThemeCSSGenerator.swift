@@ -1,6 +1,11 @@
 import CoreGraphics
 import Foundation
 import CoreModels
+#if canImport(UIKit)
+import SwiftUI
+import TaiyakuDesign
+import UIKit
+#endif
 
 /// Viewport geometry fed into CSS pagination and safe-area padding generation.
 public struct BookViewportMetrics: Sendable, Equatable, Hashable {
@@ -8,52 +13,106 @@ public struct BookViewportMetrics: Sendable, Equatable, Hashable {
     public let height: Double
     public let topInset: Double
     public let bottomInset: Double
+    /// From the bottom edge of the screen to the top of the reading line; 0 when the line is hidden.
+    public let readingLineReserve: Double
+    public let windowFillsScreen: Bool
 
     public init(
         width: Double,
         height: Double,
         topInset: Double = 52,
-        bottomInset: Double = 44
+        bottomInset: Double = 44,
+        readingLineReserve: Double = 0,
+        windowFillsScreen: Bool = true
     ) {
         self.width = width.isFinite ? max(width, 200) : 200
         self.height = height.isFinite ? max(height, 200) : 200
         self.topInset = topInset.isFinite ? max(topInset, 16) : 52
-        self.bottomInset = bottomInset.isFinite ? max(bottomInset, 24) : 44
+        self.bottomInset = bottomInset.isFinite ? max(bottomInset, 16) : 44
+        self.readingLineReserve = readingLineReserve.isFinite ? max(readingLineReserve, 0) : 0
+        self.windowFillsScreen = windowFillsScreen
     }
 
     /// Resolves CSS pagination metrics from the current viewport bounds and safe-area insets.
-    /// When `previous` has the same viewport height (within 1pt), preserves `previous`'s top and
-    /// bottom reading insets so toggling the HUD, status bar, home indicator, or a horizontal side
-    /// panel never shifts or reflows the reading text.
+    /// While the viewport height stays within 1pt of `previous`, its top inset is kept unless the
+    /// window started or stopped filling its screen, and its bottom inset unless the reading line
+    /// changed, so toggling the HUD, status bar, home indicator, or a horizontal side panel never
+    /// shifts or reflows the reading text.
     public static func resolve(
         width: Double,
         height: Double,
         safeAreaTop: Double,
         safeAreaBottom: Double,
+        readingLineReserve: Double,
+        windowFillsScreen: Bool,
         previous: BookViewportMetrics?
     ) -> BookViewportMetrics {
         let sanitizedWidth = width.isFinite ? max(width, 200) : 200
         let sanitizedHeight = height.isFinite ? max(height, 200) : 200
-        if let previous, abs(previous.height - sanitizedHeight) <= 1.0 {
-            return BookViewportMetrics(
-                width: sanitizedWidth,
-                height: sanitizedHeight,
-                topInset: previous.topInset,
-                bottomInset: previous.bottomInset
-            )
-        }
         let sanitizedTop = safeAreaTop.isFinite ? max(safeAreaTop, 0) : 0
         let sanitizedBottom = safeAreaBottom.isFinite ? max(safeAreaBottom, 0) : 0
-        let topPad = max(sanitizedTop + 14.0, 40.0)
-        let bottomPad = max(sanitizedBottom + 34.0, 44.0)
+        let reserve = readingLineReserve.isFinite ? max(readingLineReserve, 0) : 0
+        // Only a camera cutout is taller than 40pt, so the status bar that comes with the menu
+        // cannot move the top of the page.
+        // iPadOS draws window controls in the top left corner of a window smaller than its screen.
+        var topPad = sanitizedTop > 40 ? sanitizedTop + 4 : (windowFillsScreen ? 16 : 40)
+        // A safe area over 30pt is a phone in portrait, whose rounded corners need the room.
+        var bottomPad = reserve > 0 ? reserve + 10 : (sanitizedBottom > 30 ? sanitizedBottom : 16)
+        if let previous, abs(previous.height - sanitizedHeight) <= 1.0 {
+            if previous.windowFillsScreen == windowFillsScreen {
+                topPad = previous.topInset
+            }
+            if previous.readingLineReserve == reserve {
+                bottomPad = previous.bottomInset
+            }
+        }
         return BookViewportMetrics(
             width: sanitizedWidth,
             height: sanitizedHeight,
             topInset: topPad,
-            bottomInset: bottomPad
+            bottomInset: bottomPad,
+            readingLineReserve: reserve,
+            windowFillsScreen: windowFillsScreen
         )
     }
 }
+
+#if canImport(UIKit)
+extension BookViewportMetrics {
+    /// Whether the window holding `view` covers its screen, in either orientation. The window is
+    /// what counts: a docked side panel narrows the view alone. An iPhone's window always does.
+    @MainActor
+    static func windowFillsScreen(_ view: UIView) -> Bool {
+        guard view.traitCollection.userInterfaceIdiom == .pad, let window = view.window else { return true }
+        let size = window.bounds.size
+        let screen = window.screen.bounds.size
+        let matches = { (width: CGFloat, height: CGFloat) in
+            abs(size.width - width) <= 1 && abs(size.height - height) <= 1
+        }
+        return matches(screen.width, screen.height) || matches(screen.height, screen.width)
+    }
+
+    /// The room the reading line takes at the bottom of a view with these traits.
+    @MainActor
+    static func readingLineReserve(shown: Bool, traits: UITraitCollection) -> Double {
+        guard shown else { return 0 }
+        let isPadLayout = TaiyakuChromeMetrics.usesPadLayout(
+            isRegularWidth: traits.horizontalSizeClass == .regular,
+            isRegularHeight: traits.verticalSizeClass == .regular
+        )
+        let textSize = min(traits.preferredContentSizeCategory, UIContentSizeCategory(ReadingLine.largestTypeSize))
+        let lineHeight = UIFont.preferredFont(
+            forTextStyle: .caption1,
+            compatibleWith: UITraitCollection(preferredContentSizeCategory: textSize)
+        ).lineHeight
+        return Double(
+            TaiyakuChromeMetrics.bottomFloatMargin(isRegularWidth: isPadLayout)
+                + TaiyakuChromeMetrics.hudBottomPadding
+                + lineHeight.rounded(.up)
+        )
+    }
+}
+#endif
 
 /// Pure-Swift stylesheet, bridge script, and zero-FOUC HTML injector for the EPUB reader.
 public enum BookThemeCSSGenerator {
@@ -95,6 +154,7 @@ public enum BookThemeCSSGenerator {
             && lhs.overridePublisherColors == rhs.overridePublisherColors
             && lhs.writingDirection == rhs.writingDirection
             && lhs.showFurigana == rhs.showFurigana
+            && lhs.showsReadingLine == rhs.showsReadingLine
     }
 
     /// Generates the complete CSS stylesheet for the active reader preferences and viewport geometry.

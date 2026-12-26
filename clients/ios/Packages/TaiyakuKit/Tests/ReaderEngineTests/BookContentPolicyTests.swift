@@ -367,7 +367,7 @@ struct BookContentPolicyTests {
             EPUBURLSchemeHandler(
                 archive: try Self.makeArchive(in: directory, chapters: [page(listener.base)]),
                 preferences: BookReaderPreferences(),
-                metrics: BookViewportMetrics.resolve(width: 400, height: 600, safeAreaTop: 0, safeAreaBottom: 0, previous: nil)
+                metrics: BookViewportMetrics.resolve(width: 400, height: 600, safeAreaTop: 0, safeAreaBottom: 0, readingLineReserve: 0, windowFillsScreen: true, previous: nil)
             ),
             forURLScheme: BookContentPolicy.scheme
         )
@@ -777,7 +777,7 @@ struct BookContentPolicyTests {
         let handler = EPUBURLSchemeHandler(
             archive: try Self.makeArchive(in: directory, chapters: [Self.page(body: "<p>x</p>")]),
             preferences: BookReaderPreferences(),
-            metrics: BookViewportMetrics.resolve(width: 400, height: 600, safeAreaTop: 0, safeAreaBottom: 0, previous: nil)
+            metrics: BookViewportMetrics.resolve(width: 400, height: 600, safeAreaTop: 0, safeAreaBottom: 0, readingLineReserve: 0, windowFillsScreen: true, previous: nil)
         )
         let configuration = BookWebView.makeConfiguration(schemeHandler: handler, messageHandler: MessageRecorder())
         let webView = BookWebView(frame: .zero, configuration: configuration)

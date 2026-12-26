@@ -8,6 +8,7 @@ import TaiyakuAPI
 
 #if canImport(UIKit)
 import SwiftUI
+import TestSupport
 import UIKit
 #endif
 

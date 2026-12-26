@@ -582,8 +582,11 @@ struct BookSearchStepperPill: View {
     let onNext: () -> Void
     let onClear: () -> Void
 
+    /// The least that a finger needs, both ways. The buttons meet at the dividers, and the glass is as high as they are.
+    private static let side: CGFloat = 44
+
     var body: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 0) {
             if canGoBack {
                 Button(action: onBack) {
                     Image(systemName: "arrow.uturn.backward")
@@ -591,10 +594,10 @@ struct BookSearchStepperPill: View {
                         .foregroundStyle(.white)
                         .frame(width: 30, height: 30)
                         .background(TaiyakuTheme.accent, in: Circle())
-                        .contentShape(Circle())
+                        .modifier(TouchRoom())
                 }
                 .buttonStyle(.plain)
-                .padding(.trailing, 2)
+                .takesTaps()
                 .accessibilityLabel("Return to Previous Location")
             }
 
@@ -602,24 +605,23 @@ struct BookSearchStepperPill: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(.primary)
-                    .frame(width: 32, height: 34)
-                    .contentShape(Circle())
+                    .modifier(TouchRoom())
             }
             .buttonStyle(.plain)
+            .takesTaps()
             .accessibilityLabel("Search Book")
 
             Divider()
                 .frame(height: 16)
-                .padding(.horizontal, 2)
 
             Button(action: onPrevious) {
                 Image(systemName: "chevron.up")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(.primary)
-                    .frame(width: 32, height: 34)
-                    .contentShape(Circle())
+                    .modifier(TouchRoom())
             }
             .buttonStyle(.plain)
+            .takesTaps()
             .disabled(totalMatches == 0)
             .accessibilityLabel("Previous Match")
 
@@ -628,36 +630,48 @@ struct BookSearchStepperPill: View {
                 .foregroundStyle(.primary)
                 .lineLimit(1)
                 .fixedSize()
-                .padding(.horizontal, 4)
+                .padding(4)
 
             Button(action: onNext) {
                 Image(systemName: "chevron.down")
                     .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(.primary)
-                    .frame(width: 32, height: 34)
-                    .contentShape(Circle())
+                    .modifier(TouchRoom())
             }
             .buttonStyle(.plain)
+            .takesTaps()
             .disabled(totalMatches == 0)
             .accessibilityLabel("Next Match")
 
             Divider()
                 .frame(height: 16)
-                .padding(.horizontal, 2)
 
             Button(action: onClear) {
                 Image(systemName: "xmark")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.secondary)
-                    .frame(width: 30, height: 34)
-                    .contentShape(Circle())
+                    .modifier(TouchRoom())
             }
             .buttonStyle(.plain)
+            .takesTaps()
             .accessibilityLabel("Clear Search")
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 4)
         .taiyakuGlassSurface(in: Capsule(), role: .regularChrome, interactive: true)
+        .keepsTaps(in: Capsule())
+    }
+
+    private struct TouchRoom: ViewModifier {
+        func body(content: Content) -> some View {
+            content
+                // Narrower only where a long count and a narrow window leave no room for all.
+                .frame(
+                    minWidth: 32,
+                    idealWidth: BookSearchStepperPill.side,
+                    maxWidth: BookSearchStepperPill.side,
+                    minHeight: BookSearchStepperPill.side
+                )
+                .contentShape(Rectangle())
+        }
     }
 }
 #endif

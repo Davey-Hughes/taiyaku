@@ -1674,25 +1674,44 @@ struct BookThemeCSSGeneratorTests {
         #expect(exceptionMessage == nil)
     }
 
-    @Test("BookViewportMetrics.resolve computes initial safe-area insets with minimum reading floors")
+    @Test("BookViewportMetrics.resolve starts text near the edges and above the reading line")
     func viewportMetricsResolveInitial() {
-        let ipadHiddenChrome = BookViewportMetrics.resolve(
-            width: 1032,
-            height: 1376,
-            safeAreaTop: 0,
-            safeAreaBottom: 0,
-            previous: nil
-        )
-        #expect(ipadHiddenChrome == BookViewportMetrics(width: 1032, height: 1376, topInset: 40, bottomInset: 44))
+        for safeAreaTop in [0.0, 24, 32] {
+            let ipad = BookViewportMetrics.resolve(
+                width: 1032,
+                height: 1376,
+                safeAreaTop: safeAreaTop,
+                safeAreaBottom: 20,
+                readingLineReserve: 40,
+                windowFillsScreen: true,
+                previous: nil
+            )
+            #expect(ipad.topInset == 16, "safeAreaTop=\(safeAreaTop)")
+            #expect(ipad.bottomInset == 50)
+        }
 
-        let iphoneDynamicIsland = BookViewportMetrics.resolve(
+        let iphone = BookViewportMetrics.resolve(
             width: 440,
             height: 956,
             safeAreaTop: 59,
             safeAreaBottom: 34,
+            readingLineReserve: 48,
+            windowFillsScreen: true,
             previous: nil
         )
-        #expect(iphoneDynamicIsland == BookViewportMetrics(width: 440, height: 956, topInset: 73, bottomInset: 68))
+        #expect(iphone.topInset == 63)
+        #expect(iphone.bottomInset == 58)
+
+        let iphoneWithoutLine = BookViewportMetrics.resolve(
+            width: 440,
+            height: 956,
+            safeAreaTop: 59,
+            safeAreaBottom: 34,
+            readingLineReserve: 0,
+            windowFillsScreen: true,
+            previous: nil
+        )
+        #expect(iphoneWithoutLine.bottomInset == 34)
     }
 
     @Test("BookViewportMetrics.resolve keeps insets invariant when HUD toggles safe area at unchanged size")
@@ -1702,6 +1721,8 @@ struct BookThemeCSSGeneratorTests {
             height: 1376,
             safeAreaTop: 0,
             safeAreaBottom: 0,
+            readingLineReserve: 40,
+            windowFillsScreen: true,
             previous: nil
         )
 
@@ -1711,6 +1732,8 @@ struct BookThemeCSSGeneratorTests {
             height: 1376,
             safeAreaTop: 32,
             safeAreaBottom: 20,
+            readingLineReserve: 40,
+            windowFillsScreen: true,
             previous: reading
         )
         #expect(hudOpen == reading)
@@ -1721,9 +1744,35 @@ struct BookThemeCSSGeneratorTests {
             height: 1376,
             safeAreaTop: 0,
             safeAreaBottom: 0,
+            readingLineReserve: 40,
+            windowFillsScreen: true,
             previous: hudOpen
         )
         #expect(hudClosed == reading)
+    }
+
+    @Test("BookViewportMetrics.resolve recomputes only the bottom when the reading line changes")
+    func viewportMetricsResolveFollowsReadingLineAtUnchangedSize() {
+        let shown = BookViewportMetrics.resolve(
+            width: 1032,
+            height: 1376,
+            safeAreaTop: 0,
+            safeAreaBottom: 0,
+            readingLineReserve: 40,
+            windowFillsScreen: true,
+            previous: nil
+        )
+        let hidden = BookViewportMetrics.resolve(
+            width: 1032,
+            height: 1376,
+            safeAreaTop: 50,
+            safeAreaBottom: 20,
+            readingLineReserve: 0,
+            windowFillsScreen: true,
+            previous: shown
+        )
+        #expect(hidden.topInset == shown.topInset)
+        #expect(hidden.bottomInset == 16)
     }
 
     @Test("BookViewportMetrics.resolve preserves vertical insets across width-only resize and recomputes on height change")
@@ -1733,6 +1782,8 @@ struct BookThemeCSSGeneratorTests {
             height: 1376,
             safeAreaTop: 0,
             safeAreaBottom: 0,
+            readingLineReserve: 40,
+            windowFillsScreen: true,
             previous: nil
         )
 
@@ -1740,8 +1791,10 @@ struct BookThemeCSSGeneratorTests {
         let withSearchPanel = BookViewportMetrics.resolve(
             width: 692,
             height: 1376,
-            safeAreaTop: 32,
-            safeAreaBottom: 20,
+            safeAreaTop: 50,
+            safeAreaBottom: 40,
+            readingLineReserve: 40,
+            windowFillsScreen: true,
             previous: initial
         )
         #expect(withSearchPanel.width == 692)
@@ -1755,6 +1808,8 @@ struct BookThemeCSSGeneratorTests {
             height: 956,
             safeAreaTop: 59,
             safeAreaBottom: 34,
+            readingLineReserve: 48,
+            windowFillsScreen: true,
             previous: nil
         )
         let iphoneLandscape = BookViewportMetrics.resolve(
@@ -1762,9 +1817,53 @@ struct BookThemeCSSGeneratorTests {
             height: 440,
             safeAreaTop: 0,
             safeAreaBottom: 21,
+            readingLineReserve: 0,
+            windowFillsScreen: true,
             previous: iphonePortrait
         )
-        #expect(iphoneLandscape == BookViewportMetrics(width: 956, height: 440, topInset: 40, bottomInset: 55))
+        #expect(iphoneLandscape.topInset == 16)
+        #expect(iphoneLandscape.bottomInset == 16)
+    }
+
+    @Test("A window smaller than its screen keeps the text below the window controls")
+    func viewportMetricsResolveClearsWindowControls() {
+        func resolve(
+            safeAreaTop: Double = 0,
+            fills: Bool,
+            previous: BookViewportMetrics? = nil
+        ) -> BookViewportMetrics {
+            BookViewportMetrics.resolve(
+                width: 700,
+                height: 1032,
+                safeAreaTop: safeAreaTop,
+                safeAreaBottom: 20,
+                readingLineReserve: 40,
+                windowFillsScreen: fills,
+                previous: previous
+            )
+        }
+
+        let full = resolve(fills: true)
+        #expect(full.topInset == 16)
+        #expect(resolve(fills: false).topInset == 40)
+
+        // Tiling a window can change its width and not its height.
+        let tiled = resolve(fills: false, previous: full)
+        #expect(tiled.topInset == 40)
+        #expect(resolve(fills: true, previous: tiled).topInset == 16)
+
+        let cutout = resolve(safeAreaTop: 59, fills: true)
+        #expect(cutout.topInset == 63)
+        #expect(resolve(safeAreaTop: 59, fills: false).topInset == 63)
+        #expect(resolve(safeAreaTop: 59, fills: false, previous: cutout).topInset == 63)
+    }
+
+    @Test("Showing or hiding the reading line is a layout change")
+    func readingLinePreferenceIsALayoutChange() {
+        let shown = BookReaderPreferences()
+        var hidden = shown
+        hidden.showsReadingLine = false
+        #expect(!BookThemeCSSGenerator.hasMatchingLayoutPreferences(shown, hidden))
     }
 
     @Test("BookBoundarySwipeMath.shouldTriggerVolumeBoundary respects overscroll threshold and rejects backward cancel flicks")

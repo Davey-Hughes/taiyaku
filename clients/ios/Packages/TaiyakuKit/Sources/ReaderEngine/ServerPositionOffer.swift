@@ -25,7 +25,7 @@ public struct ServerPositionOffer {
     }
 
     /// A book's pages depend on the screen and type size, so its offer names the share read, as its
-    /// footer does. Cross-edition non-finish offers append the trimmed edition label when non-empty.
+    /// reading line does. Cross-edition non-finish offers append the trimmed edition label when non-empty.
     static func title(for position: ReadingProgress, editionLabel: String? = nil) -> String {
         // A finished volume has nothing left to continue.
         guard !position.isCompleted else {
@@ -169,6 +169,7 @@ struct ServerPositionOfferPill: View {
             }
             .accessibilityLabel(offer.title)
             .accessibilityHint("Goes to the place last read on another device.")
+            .takesTaps()
 
             Button(action: offer.onDismiss) {
                 Image(systemName: "xmark")
@@ -177,6 +178,7 @@ struct ServerPositionOfferPill: View {
                     .contentShape(Rectangle())
             }
             .accessibilityLabel("Stay on This Page")
+            .takesTaps()
         }
         // In a bar lower than the text, the surface would be cut to the bar and the text run out of it.
         .fixedSize(horizontal: false, vertical: true)
@@ -190,6 +192,9 @@ struct ServerPositionOfferPill: View {
             role: isOverMedia ? .mediaOverlay() : .regularChrome,
             interactive: true
         )
+        // A longer offer has two lines, and its glass then goes past the close button above and below,
+        // where a tap can go to the page. Over a comic it still may (O1033).
+        .keepsTaps(in: RoundedRectangle(cornerRadius: 22, style: .continuous), isOn: !isOverMedia)
         .accessibilityElement(children: .contain)
         .accessibilitySortPriority(1)
         .task(id: offer.drawnIdentity) {

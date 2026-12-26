@@ -34,7 +34,13 @@ private struct TaiyakuBookExternalURLTarget: Identifiable, Equatable {
 private final class TaiyakuBookReaderBridge {
     weak var controller: TaiyakuBookReaderViewController?
     var snapshot: TaiyakuBookSnapshot
-    var showHUD = false
+    var showHUD = false {
+        didSet {
+            if oldValue, !showHUD { showAppearanceSheet = false }
+        }
+    }
+    /// Beside the menu's state, so that whatever closes the menu closes the text settings in the same animation.
+    var showAppearanceSheet = false
     var noticeMessage: String?
     var isScrubbing = false
     var scrubProgress: Double
@@ -259,6 +265,8 @@ private struct TaiyakuBookReaderRepresentable: UIViewControllerRepresentable {
 public struct TaiyakuBookReaderView: View {
     private let volume: Volume
     private let book: TaiyakuBookDocument
+    /// Whether any edition has a heading, not only the one on screen.
+    private let hasChapters: Bool
     private let editions: [Edition]
     private let activeEditionKey: String
     private let initialCompanionEditionKey: String?
@@ -294,7 +302,6 @@ public struct TaiyakuBookReaderView: View {
     @State private var topHUDHeight: CGFloat = 56
     @State private var bottomHUDHeight: CGFloat = 108
     @State private var offerRoom = ServerPositionOfferRoom()
-    @State private var showAppearanceSheet = false
     @State private var showTOCSheet = false
     @State private var showSearchPanel = false
     @State private var shouldFocusSearchOnOpen = false
@@ -330,6 +337,7 @@ public struct TaiyakuBookReaderView: View {
     ) {
         self.volume = volume
         self.book = book
+        self.hasChapters = book.editions.values.contains { $0.blocks.contains(where: \.heading) }
         self.editions = editions
         self.activeEditionKey = activeEditionKey
         self.initialCompanionEditionKey = initialCompanionEditionKey
@@ -442,10 +450,14 @@ public struct TaiyakuBookReaderView: View {
         )
     }
 
+    private var showAppearanceSheet: Bool {
+        get { bridge.showAppearanceSheet }
+        nonmutating set { bridge.showAppearanceSheet = newValue }
+    }
+
     private var showSearchStepperPill: Bool {
         !bridge.showHUD
             && !showSearchPanel
-            && !showAppearanceSheet
             && !endOfVolume.isVisible
             && searchController.hasActiveHighlight
     }
@@ -453,6 +465,7 @@ public struct TaiyakuBookReaderView: View {
     private var showSystemChrome: Bool {
         bridge.showHUD
             || showSearchPanel
+            // The text settings close with the menu. This shows if they ever do not, and a test reads it.
             || showAppearanceSheet
             || showTOCSheet
             || bridge.activeFootnote != nil
@@ -515,11 +528,6 @@ public struct TaiyakuBookReaderView: View {
 
     private var themeBackgroundColor: Color {
         let rgb = preferences.theme.backgroundRGB
-        return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
-    }
-
-    private var themeMutedColor: Color {
-        let rgb = preferences.theme.mutedTextRGB
         return Color(red: rgb.r, green: rgb.g, blue: rgb.b)
     }
 
@@ -769,32 +777,22 @@ public struct TaiyakuBookReaderView: View {
                 onFirstContentReady: onFirstContentReady
             )
             .ignoresSafeArea()
-
-            if !bridge.showHUD && !showSearchStepperPill && !endOfVolume.isVisible {
-                VStack {
-                    Spacer()
-                    minimalFooter
-                }
-                .allowsHitTesting(false)
-            }
+            // SwiftUI draws a layer that is leaving under its equals, and the page is opaque: at the
+            // same index the menu would be gone at once instead of fading out.
+            .zIndex(-1)
 
             if bridge.showHUD {
                 VStack(spacing: 0) {
-                    VStack(spacing: 8) {
-                        topHUD
-                        if bridge.snapshot.effectiveViewMode == .compare {
-                            compareHeaderBar
+                    topHUD
+                        .background {
+                            GeometryReader { proxy in
+                                Color.clear
+                                    .onAppear { topHUDHeight = proxy.size.height }
+                                    .onChange(of: proxy.size.height) { _, newHeight in
+                                        topHUDHeight = newHeight
+                                    }
+                            }
                         }
-                    }
-                    .background {
-                        GeometryReader { proxy in
-                            Color.clear
-                                .onAppear { topHUDHeight = proxy.size.height }
-                                .onChange(of: proxy.size.height) { _, newHeight in
-                                    topHUDHeight = newHeight
-                                }
-                        }
-                    }
 
                     Spacer()
 
@@ -812,6 +810,17 @@ public struct TaiyakuBookReaderView: View {
                 .frame(minWidth: 0, maxWidth: .infinity)
                 .ignoresSafeArea(edges: .bottom)
                 .transition(.opacity)
+            }
+
+            // Above the bars and mounted apart from them, so that opening the menu leaves it alone.
+            if TaiyakuBookPolicy.showsReadingLine(
+                isEnabled: preferences.showsReadingLine,
+                isMenuOpen: bridge.showHUD,
+                showsSearchStepper: showSearchStepperPill,
+                showsEndOfVolume: endOfVolume.isVisible
+            ) {
+                readingLine
+                    .transition(.opacity)
             }
 
             if showSearchStepperPill, let stepperLabel = searchController.stepperLabel {
@@ -909,8 +918,9 @@ public struct TaiyakuBookReaderView: View {
                     )
                     .shadow(color: Color.black.opacity(0.24), radius: 24, x: 0, y: 10)
                     .padding(.trailing, TaiyakuChromeMetrics.horizontalFloatMargin)
-                    .padding(.top, bridge.showHUD ? topHUDHeight + 12 : 20)
-                    .padding(.bottom, bridge.showHUD ? 116 : 24)
+                    // The settings are open only while the menu is.
+                    .padding(.top, topHUDHeight + 12)
+                    .padding(.bottom, 116)
                 }
                 .transition(.move(edge: .trailing).combined(with: .opacity))
             }
@@ -1086,39 +1096,19 @@ public struct TaiyakuBookReaderView: View {
         }
     }
 
-    // MARK: - Minimal Reading Footer
+    // MARK: - Reading Line
 
-    private var minimalFooter: some View {
-        HStack(spacing: 12) {
-            Text(bridge.snapshot.chapterTitle ?? bridge.snapshot.bookTitle)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .contentTransition(.identity)
-            Spacer(minLength: 8)
-            Text(footerProgressText)
-                .monospacedDigit()
-                .contentTransition(.identity)
-                .fixedSize(horizontal: true, vertical: false)
-                .layoutPriority(1)
-        }
-        .font(.system(size: 11, weight: .regular))
-        .foregroundStyle(themeMutedColor.opacity(0.85))
-        .padding(.horizontal, 22)
-        .padding(.bottom, 6)
-        .transaction { $0.animation = nil }
+    private var readingLine: some View {
+        StandingReadingLine(
+            title: scrubChapterLabel,
+            readout: scrubPositionReadout,
+            isRegularWidth: usesSidePanel,
+            isMenuOpen: bridge.showHUD,
+            theme: preferences.theme
+        )
     }
 
-    private var footerProgressText: String {
-        let raw = bridge.snapshot.bookProgress
-        let clamped = raw.isFinite ? min(max(raw, 0.0), 1.0) : 0.0
-        let pct = Int((clamped * 100.0).rounded())
-        if preferences.layoutMode == .paged && bridge.snapshot.pageCount > 1 {
-            return "\(bridge.snapshot.pageIndex + 1) / \(bridge.snapshot.pageCount)  •  \(pct)%"
-        }
-        return "\(pct)%"
-    }
-
-    // MARK: - Top HUD & Compare Column Header
+    // MARK: - Top HUD & Edition Pair
 
     private var offerIsInTopBar: Bool {
         bridge.showHUD && !offerRoom.fitsBetweenBars(top: topHUDHeight, bottom: bottomHUDHeight)
@@ -1154,7 +1144,10 @@ public struct TaiyakuBookReaderView: View {
         let isSearchHighlighted = showSearchPanel || searchController.hasActiveHighlight
 
         return TaiyakuGlassGroup(spacing: controlSpacing) {
-            HStack(spacing: controlSpacing) {
+            ReaderTopBar(
+                spacing: controlSpacing,
+                openRoom: offerIsInTopBar && serverPositionOffer != nil ? nil : (isCompact ? 4 : 8)
+            ) {
                 Button {
                     if let onDismiss {
                         onDismiss()
@@ -1176,9 +1169,12 @@ public struct TaiyakuBookReaderView: View {
                         .replaced(by: serverPositionOffer, isOverMedia: false)
                 } else {
                     titleCapsule
-                    Spacer(minLength: isCompact ? 4 : 8)
                 }
-
+            } centre: {
+                if bridge.snapshot.effectiveViewMode == .compare {
+                    editionPairPill
+                }
+            } trailing: {
                 if bridge.snapshot.canGoBack {
                     Button {
                         bridge.controller?.navigateBack()
@@ -1276,7 +1272,6 @@ public struct TaiyakuBookReaderView: View {
         let effectiveMode = bridge.snapshot.effectiveViewMode
         let canCompare = selectable.count >= 2
         let isRestricted = unavailableModeMessage
-        let showCompanionPicker = canCompare && (selectable.count >= 3 || effectiveMode == .interlinear)
 
         return Menu {
             Section("View Mode") {
@@ -1341,14 +1336,14 @@ public struct TaiyakuBookReaderView: View {
                 }
             }
 
-            if showCompanionPicker {
+            if canCompare {
                 Section("Companion Edition") {
                     ForEach(selectable) { edition in
                         if edition.key != bridge.snapshot.activeEditionKey {
                             Button {
-                                bridge.controller?.selectCompanionEdition(edition.key)
+                                pickCompanion(edition.key, from: effectiveMode)
                             } label: {
-                                if edition.key == bridge.snapshot.companionEditionKey {
+                                if effectiveMode != .oneEdition && edition.key == bridge.snapshot.companionEditionKey {
                                     Label(edition.label, systemImage: "checkmark")
                                 } else {
                                     Text(edition.label)
@@ -1384,13 +1379,31 @@ public struct TaiyakuBookReaderView: View {
         .accessibilityLabel("Editions and View Mode")
     }
 
-    private var compareHeaderBar: some View {
+    private func pickCompanion(_ editionKey: String, from current: BookEditionViewMode) {
+        bridge.controller?.selectCompanionEdition(editionKey)
+        let mode = TaiyakuBookPolicy.viewModeAfterPickingCompanion(
+            current: current,
+            paired: preferences.pairedViewMode
+        )
+        guard mode != current else { return }
+        preferences.editionViewMode = mode
+        bridge.controller?.setEditionViewMode(mode)
+    }
+
+    private var editionPairPill: some View {
         let selectable = bridge.snapshot.selectableEditions
         let activeKey = bridge.snapshot.activeEditionKey
         let companionKey = bridge.snapshot.companionEditionKey
 
-        return HStack(spacing: 8) {
-            Menu {
+        return EditionPairPill(
+            leadingTitle: bridge.snapshot.activeEditionLabel,
+            trailingTitle: bridge.snapshot.companionEditionLabel ?? "Companion",
+            leadingLabel: "Primary Column Edition",
+            trailingLabel: "Companion Column Edition",
+            role: .regularChrome,
+            canSwap: companionKey != nil,
+            onSwap: { bridge.controller?.swapEditions() },
+            leadingMenu: {
                 ForEach(selectable) { edition in
                     Button {
                         bridge.controller?.selectActiveEdition(edition.key)
@@ -1402,37 +1415,8 @@ public struct TaiyakuBookReaderView: View {
                         }
                     }
                 }
-            } label: {
-                HStack(spacing: 4) {
-                    Text(bridge.snapshot.activeEditionLabel)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Image(systemName: "chevron.down")
-                        .font(.caption2.weight(.semibold))
-                }
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.primary)
-                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, 4)
-                .contentShape(Rectangle())
-            }
-            .accessibilityLabel("Primary Column Edition")
-
-            Button {
-                bridge.controller?.swapEditions()
-            } label: {
-                Image(systemName: "arrow.left.arrow.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(TaiyakuPalette.text)
-                    .frame(width: 30, height: 28)
-                    .taiyakuEmbeddedControlPill(active: false)
-                    .contentShape(Capsule())
-            }
-            .buttonStyle(.plain)
-            .disabled(companionKey == nil)
-            .accessibilityLabel("Swap Editions")
-
-            Menu {
+            },
+            trailingMenu: {
                 ForEach(selectable) { edition in
                     if edition.key != activeKey {
                         Button {
@@ -1446,59 +1430,33 @@ public struct TaiyakuBookReaderView: View {
                         }
                     }
                 }
-            } label: {
-                HStack(spacing: 4) {
-                    Spacer(minLength: 0)
-                    Text(bridge.snapshot.companionEditionLabel ?? "Companion")
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Image(systemName: "chevron.down")
-                        .font(.caption2.weight(.semibold))
-                }
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.primary)
-                .frame(minWidth: 0, maxWidth: .infinity, alignment: .trailing)
-                .padding(.vertical, 4)
-                .contentShape(Rectangle())
             }
-            .disabled(selectable.count < 2)
-            .accessibilityLabel("Companion Column Edition")
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .taiyakuGlassSurface(in: Capsule(), role: .regularChrome)
-        .padding(.horizontal, TaiyakuChromeMetrics.horizontalFloatMargin)
+        )
     }
 
     private var titleCapsule: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(bridge.snapshot.bookTitle)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-            if let chapterTitle = bridge.snapshot.chapterTitle, !chapterTitle.isEmpty {
-                Text(chapterTitle)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-        }
-        .padding(.horizontal, horizontalSizeClass == .compact ? 12 : 14)
-        .padding(.vertical, 7)
-        .taiyakuGlassSurface(in: Capsule(), role: .regularChrome)
+        ReaderTitleCapsule(
+            title: bridge.snapshot.bookTitle,
+            chapterTitle: bridge.snapshot.chapterTitle,
+            keepsChapterRoom: hasChapters,
+            isCompact: horizontalSizeClass == .compact
+        )
     }
 
     // MARK: - Bottom HUD Bar
 
     private var bottomHUD: some View {
         let isPadLayout = usesSidePanel
-        let bottomFloat = TaiyakuChromeMetrics.bottomFloatMargin(isRegularWidth: isPadLayout)
         let entries = activeTOCEntries
         let currentEntryIndex = TaiyakuBookEngine.entryIndex(in: entries, at: bridge.snapshot.blockIndex)
 
-        return VStack(spacing: 8) {
+        return ReaderBottomBar(
+            title: scrubChapterLabel,
+            readout: scrubPositionReadout,
+            isRegularWidth: isPadLayout
+        ) {
             HStack(spacing: 10) {
-                Button {
+                ReaderChapterButton(direction: .previous, isEnabled: bridge.snapshot.blockIndex > 0) {
                     searchController.clearActiveHit()
                     let targetBlock: Int
                     if let currentEntryIndex, currentEntryIndex > 0 {
@@ -1512,14 +1470,7 @@ public struct TaiyakuBookReaderView: View {
                         recordBackStack: false,
                         highlight: false
                     )
-                } label: {
-                    Image(systemName: "chevron.backward.to.line")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(width: 32, height: 32)
-                        .contentShape(Circle())
                 }
-                .disabled(bridge.snapshot.blockIndex <= 0)
-                .accessibilityLabel("Previous Chapter")
 
                 Slider(
                     value: Binding(
@@ -1553,8 +1504,10 @@ public struct TaiyakuBookReaderView: View {
                     }
                 )
                 .tint(TaiyakuTheme.accent)
+                .accessibilityLabel("Book Progress")
+                .takesTaps()
 
-                Button {
+                ReaderChapterButton(direction: .next, isEnabled: bridge.snapshot.blockIndex < max(0, bridge.snapshot.blockCount - 1)) {
                     searchController.clearActiveHit()
                     let targetBlock: Int
                     if let currentEntryIndex, currentEntryIndex + 1 < entries.count {
@@ -1570,43 +1523,11 @@ public struct TaiyakuBookReaderView: View {
                         recordBackStack: false,
                         highlight: false
                     )
-                } label: {
-                    Image(systemName: "chevron.forward.to.line")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(width: 32, height: 32)
-                        .contentShape(Circle())
                 }
-                .disabled(bridge.snapshot.blockIndex >= max(0, bridge.snapshot.blockCount - 1))
-                .accessibilityLabel("Next Chapter")
             }
             .foregroundStyle(.primary)
             .environment(\.layoutDirection, bridge.snapshot.isRTL ? .rightToLeft : .leftToRight)
-
-            HStack {
-                Text(scrubChapterLabel(entries: entries))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .contentTransition(.identity)
-                Spacer()
-                Text(scrubPositionReadout)
-                    .font(.caption.weight(.medium).monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .contentTransition(.identity)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .layoutPriority(1)
-            }
-            .transaction { $0.animation = nil }
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 10)
-        .padding(.bottom, 12)
-        .taiyakuGlassSurface(
-            in: RoundedRectangle(cornerRadius: TaiyakuChromeMetrics.hudCornerRadius, style: .continuous),
-            role: .regularChrome
-        )
-        .padding(.horizontal, TaiyakuChromeMetrics.horizontalFloatMargin)
-        .padding(.bottom, bottomFloat)
     }
 
     private var displayedHUDProgress: Double {
@@ -1622,8 +1543,9 @@ public struct TaiyakuBookReaderView: View {
         bridge.isScrubbing || bridge.pendingScrubCommitProgress != nil
     }
 
-    private func scrubChapterLabel(entries: [TaiyakuBookTOCEntry]) -> String {
+    private var scrubChapterLabel: String {
         if isScrubbingOrPendingCommit {
+            let entries = activeTOCEntries
             let block = TaiyakuBookEngine.blockIndex(starts: activeCharStarts, progress: displayedHUDProgress)
             if let entryIndex = TaiyakuBookEngine.entryIndex(in: entries, at: block) {
                 return entries[entryIndex].title
@@ -2099,6 +2021,8 @@ private struct TaiyakuBookAppearanceSheet: View {
 
                     Toggle("Two Columns on Wide Screens", isOn: $preferences.twoColumnOnWideScreens)
                         .disabled(twoColumnDisabled)
+
+                    Toggle("Show Chapter and Progress", isOn: $preferences.showsReadingLine)
                 } header: {
                     Text("Page Turns & Layout")
                 } footer: {
