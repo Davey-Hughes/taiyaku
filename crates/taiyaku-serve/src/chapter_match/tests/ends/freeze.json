@@ -1,0 +1,42 @@
+{
+  "rule": "C over the chapter's slots less its unpaired slots before the first accepted run and after the last, when there are 1 to end_slots of them and at least paired slots pair; otherwise C as it is",
+  "end_slots": 4,
+  "paired": 10,
+  "bar": 0.9,
+  "chosen_on": "PR 5a's dev pairs, from 2, 3 or 4 end slots and 10 or 12 paired",
+  "dev": {
+    "judged": 229072,
+    "highest_wrong": 0.75,
+    "chapters_before": 618,
+    "chapters_after": 819,
+    "lost": 0
+  },
+  "second_reading": "PR 5a's held-out pairs, seen before by three matching measurements",
+  "held_out": {
+    "chapters": 323,
+    "in_a_volume": 312,
+    "newer_than_any_volume": 11,
+    "volumes": {
+      "o776": 196,
+      "used": 882,
+      "unused": 1163
+    },
+    "pairs": 723843,
+    "note": "The chapters are the print test's (O776), which scored them under C as it was; never under this rule. Its chapters no longer in the library are left out."
+  },
+  "pass": [
+    "no wrong pair at the bar",
+    "no chapter at the bar today falls under it",
+    "no chapter at the bar today has a wrong volume as its best"
+  ],
+  "judged": "each reading apart; a wrong pair at the bar fails the reading whatever its pages show, until the owner rules on it; the held-out pairs are scored once",
+  "sha256": {
+    "dev figures": "b27863cc30adab7a120e6ba85b7b56bd4eb2fcf9f172c088a67859959b5c4011",
+    "second pairs": "4528ec2de23cd2aba9d5cc5b31c403e36c3afa0cf60f91d55971245f7a785b6d",
+    "second prints": "25bf457b6137e3dbb2ea1a07bcaa23840457bd7a807f3f6a78a2bdc21a48ca93",
+    "held-out members": "b685f360ec97e4246f597fe679a8ed77809e0a5bb1c03cb8e2ddf6f1b2452814",
+    "held-out pairs": "b20e877514a9ffdabdc5b0f28604e16162c315230848635b588db6fba43cfae5",
+    "held-out prints": "2962b0ba6aeddecbc95bbab18039ed64b84803f9f57826991cd54772aa3a4b82",
+    "judge": "57fc81e81239d9101513869ceb97b92efa1abb8e89242898276bca732b71560b"
+  }
+}

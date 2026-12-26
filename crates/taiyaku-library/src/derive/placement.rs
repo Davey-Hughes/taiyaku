@@ -1748,7 +1748,10 @@ fn best_pair_into(
         if volume.group != target || !shares_matching(chapter, volume.file, reach) {
             continue;
         }
-        match best.first().map(|first| pair.c.total_cmp(&first.new.c)) {
+        match best
+            .first()
+            .map(|first| pair.whole_c().total_cmp(&first.new.whole_c()))
+        {
             Some(Ordering::Less) => {}
             Some(Ordering::Equal) => best.push(stored),
             None | Some(Ordering::Greater) => best = vec![stored],
@@ -1824,14 +1827,14 @@ fn hand_placements(
     moves
 }
 
-/// Each loose chapter's anchor, by its digest: the best of its pairs that
+/// Each loose chapter's anchor, by its digest: the best (`whole_c`) of its pairs that
 /// [`chapter_matches::anchors`] accepts whose volume file a group with a
 /// volume, no range end and no entry holds as a member or spare that is no
 /// chapter by its own reading, so no chapter is placed through another, and
 /// that one library with matching on reaches with the chapter ([`matching`]).
 /// A held chapter anchors only in a group standing in its series ([`held_in`],
 /// [`stands_in`]); a chapter of an entry an admin gave a series has none
-/// ([`kept_by_hand`]), nor one tied at the best C whose name reads neither volume.
+/// ([`kept_by_hand`]), nor one tied at the best whose name reads neither volume.
 fn anchors(
     groups: &BTreeMap<GroupKey, Group>,
     volumes: &VolumeFiles<'_>,
@@ -1860,11 +1863,13 @@ fn anchors(
             }
         }
     }
-    // Each chapter's anchors at the best C read so far.
+    // Each chapter's anchors at the best rank read so far.
     let mut best: BTreeMap<&str, Vec<Anchor>> = BTreeMap::new();
+    // The rank and volume of each chapter's pairs under the bar.
+    let mut under: HashMap<&str, Vec<(f64, &GroupKey)>> = HashMap::new();
     for stored in pairs {
         let pair = &stored.new;
-        if !chapter_matches::anchors(pair) {
+        if !chapter_matches::sits_in(pair) {
             continue;
         }
         let (Some(&(entry, key, chapter)), Some(volume)) = (
@@ -1881,7 +1886,7 @@ fn anchors(
         if !shares_matching(chapter, volume, reach) {
             continue;
         }
-        // Before the best C is read, so a held chapter takes its best pair
+        // Before the best is read, so a held chapter takes its best pair
         // inside its series however much better one outside it scores.
         if held_outside(
             chapter,
@@ -1890,6 +1895,11 @@ fn anchors(
             hands,
             stands.get(group).copied().flatten(),
         ) {
+            continue;
+        }
+        if !chapter_matches::anchors(pair) {
+            let of_chapter = under.entry(pair.chapter.as_str()).or_default();
+            of_chapter.push((pair.whole_c(), group));
             continue;
         }
         let anchor = Anchor {
@@ -1902,10 +1912,13 @@ fn anchors(
             pair: stored.clone(),
         };
         let at_best = best.entry(pair.chapter.as_str()).or_default();
-        match at_best
-            .first()
-            .map(|first| anchor.pair.new.c.total_cmp(&first.pair.new.c))
-        {
+        match at_best.first().map(|first| {
+            anchor
+                .pair
+                .new
+                .whole_c()
+                .total_cmp(&first.pair.new.whole_c())
+        }) {
             Some(Ordering::Less) => {}
             Some(Ordering::Equal) => at_best.push(anchor),
             None | Some(Ordering::Greater) => *at_best = vec![anchor],
@@ -1914,11 +1927,11 @@ fn anchors(
     best.into_iter()
         .filter_map(|(chapter, tied)| {
             // Copies of one volume name one group, so they are no tie. Two
-            // volume works at the best C are a tie the pages leave open,
+            // volume works at the best are a tie the pages leave open,
             // which the chapter's name breaks only where it reads the volume
             // of one of them; no other number may (O765), so a name reading
             // neither leaves the chapter waiting in its entry. A name never
-            // weighs against a higher C: only anchors at the best reach here.
+            // weighs against a better pair: only anchors at the best reach here.
             let tied = if one_group(tied.iter().map(|anchor| &anchor.movement.group)).is_some() {
                 tied
             } else {
@@ -1939,8 +1952,19 @@ fn anchors(
             // Among copies of one volume, prefer a copy its edition shows,
             // then the smallest digest, so every derive agrees and aligns from
             // the shown copy.
-            tied.into_iter()
-                .min_by(|a, b| prefer_volume_copy(&a.pair, &b.pair, volumes))
+            let anchor = tied
+                .into_iter()
+                .min_by(|a, b| prefer_volume_copy(&a.pair, &b.pair, volumes))?;
+            // C leaves out a few slots at the chapter's ends, so a volume with
+            // part of the chapter can reach the bar where another with more of
+            // it does not. Which one prints it is then open, and a chapter
+            // waiting is seen where one in the wrong volume is not.
+            let rank = anchor.pair.new.whole_c();
+            let more_elsewhere = under.get(chapter).is_some_and(|pairs| {
+                (pairs.iter())
+                    .any(|&(whole, group)| whole > rank && *group != anchor.movement.group)
+            });
+            (!more_elsewhere).then_some(anchor)
         })
         .collect()
 }

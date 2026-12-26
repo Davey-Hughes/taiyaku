@@ -15,7 +15,7 @@ use std::sync::atomic::Ordering;
 use rusqlite::Connection;
 use taiyaku_core::{Direction, Slot};
 use taiyaku_library::chapter_matches::{
-    self, Chapter, ChapterMark, FLOOR, IN_VOLUME_BAR, Kind, MIN_SLOTS, NewChapterPair,
+    self, Chapter, ChapterMark, FLOOR, Kind, MIN_SLOTS, NewChapterPair,
 };
 use taiyaku_read::{ChapterName, same_chapter_number};
 
@@ -31,8 +31,8 @@ pub(super) struct Read {
     taking_part: Vec<Chapter>,
     marks: HashMap<String, ChapterMark>,
     scored: HashSet<(String, String)>,
-    /// The volume files each chapter, by digest, is inside at
-    /// [`IN_VOLUME_BAR`] in a pair scored under this build's versions.
+    /// The volume files each chapter, by digest, is whole in
+    /// ([`chapter_matches::whole_in`]) under this build's versions.
     inside: HashMap<String, Vec<String>>,
     /// The volume files each chapter, by digest, is paired with in a pair
     /// scored under other versions.
@@ -45,15 +45,6 @@ pub(super) struct Read {
 /// can score such a pair again, a volume's lookup never seeing a chapter.
 pub(super) fn read(conn: &Connection) -> Result<Read, String> {
     let current = chapter_matches::current(conn, fingerprint::VERSION, CHAPTER_SCORER_VERSION)?;
-    let mut inside: HashMap<String, Vec<String>> = HashMap::new();
-    for (kind, chapter, other, c) in &current {
-        if *kind == Kind::Volume && *c >= IN_VOLUME_BAR {
-            inside
-                .entry(chapter.clone())
-                .or_default()
-                .push(other.clone());
-        }
-    }
     let mut stale: HashMap<String, Vec<String>> = HashMap::new();
     for (kind, chapter, other, _) in
         chapter_matches::stale(conn, fingerprint::VERSION, CHAPTER_SCORER_VERSION)?
@@ -68,7 +59,7 @@ pub(super) fn read(conn: &Connection) -> Result<Read, String> {
         scored: (current.into_iter())
             .map(|(_, chapter, other, _)| named(chapter, other))
             .collect(),
-        inside,
+        inside: chapter_matches::whole_in(conn, fingerprint::VERSION, CHAPTER_SCORER_VERSION)?,
         stale,
     })
 }
@@ -326,7 +317,7 @@ impl Looking<'_> {
                 },
             ),
         );
-        let chapter_scored = chapter_match::score_chapter(&scored, kind);
+        let chapter_scored = chapter_match::score_chapter(&scored, kind, slots);
         if chapter_scored.c < FLOOR {
             return None;
         }

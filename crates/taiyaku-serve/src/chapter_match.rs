@@ -11,16 +11,16 @@ use std::fmt::Write as _;
 
 use sha2::{Digest, Sha256};
 use taiyaku_core::{PageHash, PageRange, Run, Slot};
-use taiyaku_library::chapter_matches::Kind;
+use taiyaku_library::chapter_matches::{Kind, containment_score};
 
-use crate::volume_match::{Entry, LONG_RUN, Scored, containment_score, page_entries, same, votes};
+use crate::volume_match::{Entry, LONG_RUN, Scored, hamming, page_entries, same, votes};
 
 /// Recorded in each chapter's mark, so a chapter looked up under another C,
 /// chapter vote, [`CHAPTER_LEADERS`], number check or
 /// [`FLOOR`](taiyaku_library::chapter_matches::FLOOR) is looked up again: a
 /// pair under the floor is never stored, so a floor lowered alone would leave
 /// a marked chapter's pairs between the two floors unstored.
-pub const CHAPTER_SCORER_VERSION: u32 = 3;
+pub const CHAPTER_SCORER_VERSION: u32 = 4;
 
 /// Greatest unmatched gap on the shorter side when bridging a short run onto
 /// an accepted run in a volume–chapter pair.
@@ -29,6 +29,18 @@ pub const MAX_BRIDGE_GAP_A: u32 = 1;
 /// Greatest unmatched gap on the longer side when bridging a short run onto
 /// an accepted run in a volume–chapter pair.
 pub const MAX_BRIDGE_GAP_B: u32 = 4;
+
+/// The most unpaired slots at a chapter's two ends, counted together, that C
+/// leaves out. A translator's credits spread is two. This and
+/// `MIN_PAIRED_FOR_ENDS` are measured, not free to raise (O942).
+const MAX_LEFT_OUT_ENDS: u32 = 4;
+
+/// The fewest paired slots that vouch for leaving a chapter's ends out.
+const MIN_PAIRED_FOR_ENDS: u32 = 10;
+
+/// Two of a volume's slots at most this many bits apart are copies of one
+/// page, as its blank pages are.
+const COPY_BITS: u32 = 26;
 
 /// Chapter-only scoring output built from the solver's paired runs.
 #[derive(Debug, Clone, PartialEq)]
@@ -69,6 +81,40 @@ fn seed_bounds(paired: &[(PageRange, PageRange)], accepted: &[bool]) -> Option<(
     any.then_some((long_paired, first_b, last_b))
 }
 
+/// The chapter slots C counts: all of them, less a few unpaired ones before
+/// the first of the accepted `runs` and after the last. A chapter carries
+/// pages its volume does not print, credits or colour pages, and they say
+/// nothing about which volume holds the rest.
+fn counted_slots(a_slots: u32, long_paired: u32, runs: &[Run], volume: &[PageHash]) -> u32 {
+    let (Some(first), Some(last)) = (runs.first(), runs.last()) else {
+        return a_slots;
+    };
+    let ends = first.a.start + (a_slots - 1 - last.a.end);
+    if ends > MAX_LEFT_OUT_ENDS || long_paired < MIN_PAIRED_FOR_ENDS {
+        return a_slots;
+    }
+    // Blank pages pair with any volume's blank pages, so a stretch of copies
+    // vouches for nothing. Only the paired slots are searched for them, as a
+    // pack may hold a volume twice.
+    let at = |slot: u32| usize::try_from(slot).expect("a slot index fits usize");
+    let paired: Vec<PageHash> = (runs.iter())
+        .filter_map(|run| run.b)
+        .flat_map(|b| &volume[at(b.start)..=at(b.end)])
+        .copied()
+        .collect();
+    let copies = (paired.iter().enumerate())
+        .filter(|&(x, &page)| {
+            (paired.iter().enumerate())
+                .any(|(y, &other)| x != y && hamming(page, other) <= COPY_BITS)
+        })
+        .count();
+    if copies * 4 > paired.len() {
+        a_slots
+    } else {
+        a_slots - ends
+    }
+}
+
 /// Score a chapter pair from [`Scored`] without modifying volume scoring.
 ///
 /// Seeds with paired runs of at least [`LONG_RUN`]. For [`Kind::Volume`],
@@ -76,8 +122,15 @@ fn seed_bounds(paired: &[(PageRange, PageRange)], accepted: &[bool]) -> Option<(
 /// to fixpoint while keeping `C >= base_c`, recovering split front matter; for
 /// [`Kind::SameNumber`], omits short runs without bridging so interior noise
 /// cannot inflate copy scores. Unaccepted stray runs are omitted from `runs`.
+///
+/// For [`Kind::Volume`], C then leaves out a few unpaired slots at the
+/// chapter's ends (`counted_slots`). `other` is the other file's slots.
+///
+/// # Panics
+///
+/// Panics if a run of `scored` lies outside `other`.
 #[must_use]
-pub fn score_chapter(scored: &Scored, kind: Kind) -> ChapterScored {
+pub fn score_chapter(scored: &Scored, kind: Kind, other: &[PageHash]) -> ChapterScored {
     let paired: Vec<(PageRange, PageRange)> = scored
         .runs
         .iter()
@@ -96,7 +149,8 @@ pub fn score_chapter(scored: &Scored, kind: Kind) -> ChapterScored {
 
     // Guard against the unbridged seed C rather than intermediate C so a
     // chained outer run (such as a chapter's opening page after a bridged
-    // 3-page section) is kept while loose boundary noise cannot drag C below seed.
+    // 3-page section) is kept while loose boundary noise cannot drag C, counted
+    // over the whole chapter, below seed.
     let base_c = containment_score(long_paired, scored.a_slots, last_b - first_b + 1);
 
     if kind == Kind::Volume {
@@ -134,13 +188,22 @@ pub fn score_chapter(scored: &Scored, kind: Kind) -> ChapterScored {
     }
 
     let span_b = last_b - first_b + 1;
-    let c = containment_score(long_paired, scored.a_slots, span_b);
-    let runs = paired
+    let runs: Vec<Run> = paired
         .into_iter()
         .zip(accepted)
         .filter(|&(_, ok)| ok)
         .map(|((a, b), _)| Run::paired(a, b))
         .collect();
+    // A volume shorter than its chapter goes first in `scored`, so the ends
+    // its runs leave are its own. At equal lengths the digests say which goes
+    // first, and the score must not turn on them.
+    let longer = !scored.swapped && scored.b_slots > scored.a_slots;
+    let counted = if kind == Kind::Volume && longer {
+        counted_slots(scored.a_slots, long_paired, &runs, other)
+    } else {
+        scored.a_slots
+    };
+    let c = containment_score(long_paired, counted, span_b);
     ChapterScored {
         c,
         long_paired,

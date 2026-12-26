@@ -1795,7 +1795,7 @@ fn splits_for_collects_copy_set_anchors_into_one_split_group() {
 /// A run from a chapter's first and last page to the other file's.
 type Run = ((u32, u32), (u32, u32));
 
-/// A `volume` pair at C 0.95 of a 10-slot, 3-page chapter into the 14-page
+/// A `volume` pair at C 0.95 of a 20-slot, 3-page chapter into the 14-page
 /// file `other`, with `runs` from the chapter's pages to the file's.
 fn on_pages(chapter: &str, other: &str, runs: &[Run]) -> NewChapterPair {
     NewChapterPair {
@@ -1803,9 +1803,9 @@ fn on_pages(chapter: &str, other: &str, runs: &[Run]) -> NewChapterPair {
         chapter: chapter.to_owned(),
         other: other.to_owned(),
         c: 0.95,
-        long_paired: 10,
-        span: 10,
-        chapter_slots: 10,
+        long_paired: 19,
+        span: 19,
+        chapter_slots: 20,
         other_slots: 30,
         chapter_pages: 3,
         other_pages: 14,
@@ -1815,6 +1815,22 @@ fn on_pages(chapter: &str, other: &str, runs: &[Run]) -> NewChapterPair {
             .map(|&((cs, ce), (os, oe))| (range(cs, ce), range(os, oe)))
             .collect(),
         volume_pages: None,
+    }
+}
+
+/// The rank counts every slot of the shorter side, whatever C leaves out, and
+/// says the same whichever file is named first.
+#[test]
+fn the_whole_score_counts_every_slot_of_the_shorter_side() {
+    let part = NewChapterPair {
+        c: 1.0,
+        long_paired: 16,
+        span: 16,
+        ..on_pages("c-a", "v", &[])
+    };
+    for pair in [part.turned(), part] {
+        let whole = pair.whole_c();
+        assert!((whole - 0.8).abs() < 1e-9, "16 of 20 slots, not {whole}");
     }
 }
 
@@ -2184,7 +2200,12 @@ fn splits_for_links_by_pages_only_through_the_pair_that_places_each() {
         .expect("places c-stale by hand in a volume the library lacks");
     let mark = a_mark(VERSION, 3);
     let on_4_to_6 = [((0, 2), (4, 6))];
-    let best = |pair: NewChapterPair| NewChapterPair { c: 0.97, ..pair };
+    let best = |pair: NewChapterPair| NewChapterPair {
+        c: 1.0,
+        long_paired: 20,
+        span: 20,
+        ..pair
+    };
     for (chapter, lookup) in [
         (
             "c-14",

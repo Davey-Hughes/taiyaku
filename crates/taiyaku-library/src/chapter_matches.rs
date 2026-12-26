@@ -166,6 +166,17 @@ impl Kind {
     }
 }
 
+/// C: how much of A long runs cover, times how tightly they sit in B. A
+/// chapter scattered across a whole volume covers itself but not tightly.
+#[must_use]
+pub fn containment_score(long_paired: u32, a: u32, span_b: u32) -> f64 {
+    if a == 0 || span_b == 0 {
+        return 0.0;
+    }
+    let lp = f64::from(long_paired);
+    (lp / f64::from(a)) * (lp / f64::from(span_b))
+}
+
 /// A chapter pair as the match pass hands it to [`store`]: `chapter` names
 /// the chapter, or either of two chapters of one number, and every figure
 /// named for a side is that side's.
@@ -194,6 +205,17 @@ pub struct NewChapterPair {
 }
 
 impl NewChapterPair {
+    /// C over all of the shorter side's slots. [`Self::c`] leaves out a few a
+    /// chapter's volume may not print, which says whether the pair is a match
+    /// but not which of two volumes holds more of the chapter: one with 16 of
+    /// its 20 slots can reach 1.0 where the one with all 20 does not. So pairs
+    /// are held to the bars by [`Self::c`] and ranked by this.
+    #[must_use]
+    pub fn whole_c(&self) -> f64 {
+        let shorter = self.chapter_slots.min(self.other_slots);
+        containment_score(self.long_paired, shorter, self.span)
+    }
+
     /// The same pair named `other` first. C, the long paired slots and the
     /// span belong to neither side, so they stay.
     pub(crate) fn turned(&self) -> Self {
@@ -448,6 +470,37 @@ pub fn stale(
     scorer_version: u32,
 ) -> Result<Vec<(Kind, String, String, f64)>, String> {
     under_versions(conn, (fingerprint_version, scorer_version), false)
+}
+
+/// The volume files each chapter, by digest, anchors in ([`anchors`]) at the bar
+/// over all its slots too ([`NewChapterPair::whole_c`]), by its pairs under these
+/// versions. A chapter at the bar only without its end pages has none here: a
+/// volume to come may hold more of it.
+///
+/// # Errors
+///
+/// As [`pairs`].
+pub fn whole_in(
+    conn: &Connection,
+    fingerprint_version: u32,
+    scorer_version: u32,
+) -> Result<HashMap<String, Vec<String>>, String> {
+    let scored = read_pairs(
+        conn,
+        &format!(
+            "SELECT {PAIR_COLUMNS} FROM chapter_match p
+              WHERE p.kind = ?1 AND p.fingerprint_version = ?2 AND p.scorer_version = ?3
+              ORDER BY p.id"
+        ),
+        rusqlite::params![Kind::Volume.as_str(), fingerprint_version, scorer_version],
+    )?;
+    let mut volumes: HashMap<String, Vec<String>> = HashMap::new();
+    for pair in scored.into_iter().map(|pair| pair.new) {
+        if anchors(&pair) && pair.whole_c() >= IN_VOLUME_BAR {
+            volumes.entry(pair.chapter).or_default().push(pair.other);
+        }
+    }
+    Ok(volumes)
 }
 
 /// The chapter pairs stored under `versions` where `under` holds, or under
@@ -1054,8 +1107,13 @@ pub fn kept_apart_for_work(
 /// volume's file sits is derive's to check.
 #[must_use]
 pub fn anchors(pair: &NewChapterPair) -> bool {
+    sits_in(pair) && pair.c >= IN_VOLUME_BAR
+}
+
+/// Whether `pair` is of a chapter long enough to match and a volume no shorter
+/// than it, whatever it scores: [`anchors`] without the bar.
+pub(crate) fn sits_in(pair: &NewChapterPair) -> bool {
     pair.kind == Kind::Volume
-        && pair.c >= IN_VOLUME_BAR
         && pair.chapter_slots >= MIN_SLOTS
         && pair.chapter_slots <= pair.other_slots
 }

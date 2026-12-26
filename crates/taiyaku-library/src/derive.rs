@@ -2046,7 +2046,7 @@ struct Candidate {
     held_by_rule: bool,
     /// The volume a loose chapter's name reads, `None` off a loose chapter.
     /// It never places the chapter, which its pages do, and breaks only a
-    /// tie of them: two volumes its pages pair with at one best C
+    /// tie of them: two volumes its pages pair with equally well
     /// ([`placement`]; names break ties, §4 of the chapters design).
     volume_hint: Option<f64>,
     /// The stored pair that brought this entry into another group's work
@@ -7545,7 +7545,8 @@ mod chapter_tests;
 pub(crate) use chapter_tests::{matching_off, shelved_in};
 #[cfg(test)]
 pub(crate) use placement::tests::{
-    beside_its_volume, copies_in_entry, copy_anchored, copy_pair, two_copies_of_v01, volume_pair,
+    beside_its_volume, copies_in_entry, copy_anchored, copy_pair, partly_paired, two_copies_of_v01,
+    volume_pair,
 };
 #[cfg(test)]
 mod rekey_tests;

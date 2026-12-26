@@ -480,9 +480,7 @@ impl WorkReach {
     }
 
     fn cmp_anchor_pairs(a: &(&ChapterPair, bool), b: &(&ChapterPair, bool)) -> Ordering {
-        a.0.new
-            .c
-            .total_cmp(&b.0.new.c)
+        (a.0.new.whole_c().total_cmp(&b.0.new.whole_c()))
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| b.0.new.other.cmp(&a.0.new.other))
             .then_with(|| b.0.id.cmp(&a.0.id))
@@ -535,13 +533,13 @@ impl WorkReach {
                 (!own.is_disjoint(other_libs)).then_some((is_volume, pair, other, *other_shown))
             })
             // An anchor explains the placement even if a copy scores higher.
-            // Within each kind, an equal C prefers a copy its edition shows,
+            // Within each kind, an equal rank prefers a copy its edition shows,
             // then the smallest other digest, matching placement.
             .max_by(
                 |(a_volume, a, a_other, a_shown), (b_volume, b, b_other, b_shown)| {
                     a_volume
                         .cmp(b_volume)
-                        .then_with(|| a.new.c.total_cmp(&b.new.c))
+                        .then_with(|| a.new.whole_c().total_cmp(&b.new.whole_c()))
                         .then_with(|| a_shown.cmp(b_shown))
                         .then_with(|| b_other.cmp(a_other))
                 },

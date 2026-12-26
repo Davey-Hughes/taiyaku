@@ -9,6 +9,8 @@ use super::{
 };
 use crate::volume_match::{Entry, Scored};
 
+mod ends;
+
 /// `n` hashes fixed by `seed`, by xorshift, so two fixtures share a page
 /// only where a test puts the same hash in both.
 fn hashes(seed: u64, n: usize) -> Vec<PageHash> {
@@ -191,6 +193,138 @@ fn scored_with(a_slots: u32, runs: Vec<Run>) -> Scored {
     }
 }
 
+/// The slots of [`scored_with`]'s volume, no two of them near each other.
+fn plain_volume() -> Vec<PageHash> {
+    hashes(31, 190)
+}
+
+/// `hash` with its lowest `bits` bits flipped, at most 64.
+fn apart(hash: PageHash, bits: u32) -> PageHash {
+    let mut words = hash.0;
+    words[0] ^= u64::MAX >> (64 - bits);
+    PageHash(words)
+}
+
+/// C of a chapter pairing `paired` slots in one run from volume slot 40, with
+/// `head` slots before it and `tail` after, against `volume`.
+fn c_with_ends(kind: Kind, volume: &[PageHash], (head, run, tail): (u32, u32, u32)) -> f64 {
+    let runs = vec![paired((head, head + run - 1), (40, 39 + run))];
+    score_chapter(&scored_with(head + run + tail, runs), kind, volume).c
+}
+
+fn assert_c(got: f64, long_paired: u32, counted: u32) {
+    let expected = f64::from(long_paired) / f64::from(counted);
+    assert!((got - expected).abs() < 1e-12, "C {got}, not {expected}");
+}
+
+/// A 20-slot chapter closing on a two-slot credits spread its volume does not
+/// print, or opening on two pages it does not, is scored over its other 18.
+#[test]
+fn pages_added_at_a_chapters_end_are_left_out_of_its_count() {
+    let volume = plain_volume();
+    assert_c(c_with_ends(Kind::Volume, &volume, (0, 18, 2)), 18, 18);
+    assert_c(c_with_ends(Kind::Volume, &volume, (2, 18, 0)), 18, 18);
+}
+
+/// The two ends count together: four slots are left out however they are
+/// split, and a fifth puts all five back in the count.
+#[test]
+fn more_than_four_unpaired_end_slots_all_count() {
+    let volume = plain_volume();
+    assert_c(c_with_ends(Kind::Volume, &volume, (1, 20, 3)), 20, 20);
+    assert_c(c_with_ends(Kind::Volume, &volume, (0, 20, 5)), 20, 25);
+    assert_c(c_with_ends(Kind::Volume, &volume, (3, 20, 2)), 20, 25);
+}
+
+/// Ten paired slots are enough to leave an end out, nine are not.
+#[test]
+fn a_chapter_pairing_under_ten_slots_keeps_its_ends_in_the_count() {
+    let volume = plain_volume();
+    assert_c(c_with_ends(Kind::Volume, &volume, (0, 10, 2)), 10, 10);
+    assert_c(c_with_ends(Kind::Volume, &volume, (0, 9, 2)), 9, 11);
+}
+
+/// Slots left unpaired between two runs stay in the count and in the span
+/// while the end slots leave it.
+#[test]
+fn an_unpaired_slot_inside_a_chapter_still_counts() {
+    let runs = vec![paired((1, 10), (40, 49)), paired((13, 22), (52, 61))];
+    let got = score_chapter(&scored_with(24, runs), Kind::Volume, &plain_volume());
+    assert_eq!((got.long_paired, got.span_b), (20, 22));
+    let expected = (20.0 / 22.0) * (20.0 / 22.0);
+    assert!((got.c - expected).abs() < 1e-12, "C {}", got.c);
+}
+
+/// A volume's run of blank pages pairs any chapter's blank pages, so twelve
+/// near-identical slots do not vouch for the pages left out beside them.
+#[test]
+fn a_paired_run_of_near_identical_pages_keeps_the_ends_in_the_count() {
+    let mut volume = plain_volume();
+    let blank = volume[40];
+    volume[40..52].fill(blank);
+    assert_c(c_with_ends(Kind::Volume, &volume, (0, 12, 3)), 12, 15);
+}
+
+/// Of twelve paired slots, three alike are a quarter and leave the ends out;
+/// four are more. Copies 26 bits apart are alike and 27 are not.
+#[test]
+fn up_to_a_quarter_of_the_paired_pages_may_be_alike() {
+    let alike = |count: usize, bits: u32| {
+        let mut volume = plain_volume();
+        let page = volume[40];
+        volume[41..40 + count].fill(apart(page, bits));
+        volume
+    };
+    assert_c(c_with_ends(Kind::Volume, &alike(3, 26), (0, 12, 3)), 12, 12);
+    assert_c(c_with_ends(Kind::Volume, &alike(4, 26), (0, 12, 3)), 12, 15);
+    // Two pairs of copies, one at the distance under test: four alike at 26
+    // bits, two at 27.
+    let mut two_pairs = plain_volume();
+    two_pairs[41] = apart(two_pairs[40], 26);
+    two_pairs[43] = two_pairs[42];
+    assert_c(c_with_ends(Kind::Volume, &two_pairs, (0, 12, 3)), 12, 15);
+    two_pairs[41] = apart(two_pairs[40], 27);
+    assert_c(c_with_ends(Kind::Volume, &two_pairs, (0, 12, 3)), 12, 12);
+}
+
+/// A pack holding the volume twice repeats every paired page outside the
+/// stretch the chapter pairs, which says nothing against the pairing.
+#[test]
+fn a_pack_holding_the_volume_twice_still_leaves_the_ends_out() {
+    let mut pack = plain_volume();
+    pack.extend(plain_volume());
+    assert_c(c_with_ends(Kind::Volume, &pack, (0, 18, 2)), 18, 18);
+}
+
+/// Two copies of a chapter are scored over every slot, and so is a volume
+/// shorter than the chapter, whose own ends are the ones the runs leave.
+#[test]
+fn only_a_chapter_inside_a_volume_leaves_its_ends_out() {
+    let volume = plain_volume();
+    assert_c(c_with_ends(Kind::SameNumber, &volume, (0, 18, 2)), 18, 20);
+    let swapped = Scored {
+        swapped: true,
+        ..scored_with(20, vec![paired((0, 17), (40, 57))])
+    };
+    assert_c(score_chapter(&swapped, Kind::Volume, &volume).c, 18, 20);
+}
+
+/// Which of two files as long as each other goes first is their digests' to
+/// say, so neither order leaves the ends out.
+#[test]
+fn a_volume_as_long_as_its_chapter_scores_the_same_in_either_order() {
+    let runs = vec![paired((0, 17), (2, 19))];
+    for swapped in [false, true] {
+        let scored = Scored {
+            b_slots: 20,
+            swapped,
+            ..scored_with(20, runs.clone())
+        };
+        let got = score_chapter(&scored, Kind::Volume, &hashes(32, 20));
+        assert_c(got.c, 18, 20);
+    }
+}
+
 /// A 38-slot chapter split `1 + 3 + 34` by two inserted volume pages and one
 /// inserted volume page bridges outward across both gaps (`gap_b = 1` then
 /// `gap_b = 2`), keeping `c >= IN_VOLUME_BAR` and accepting all three runs.
@@ -202,7 +336,7 @@ fn score_chapter_bridges_tight_front_matter_runs_like_frieren_c001() {
         paired((4, 37), (7, 40)),
     ];
     let scored = scored_with(38, runs.clone());
-    let got = score_chapter(&scored, Kind::Volume);
+    let got = score_chapter(&scored, Kind::Volume, &plain_volume());
     let expected_c = (38.0_f64 / 38.0) * (38.0_f64 / 41.0);
     assert_eq!(got.long_paired, 38);
     assert_eq!(got.span_b, 41);
@@ -221,7 +355,7 @@ fn score_chapter_drops_isolated_length_one_stray_runs() {
         20,
         vec![story.clone(), Run::gap(PageRange::new(18, 18)), stray],
     );
-    let got = score_chapter(&scored, Kind::Volume);
+    let got = score_chapter(&scored, Kind::Volume, &plain_volume());
     assert_eq!(got.long_paired, 18);
     assert_eq!(got.span_b, 18);
     assert_eq!(got.runs, vec![story]);
@@ -242,6 +376,7 @@ fn score_chapter_refuses_short_run_past_gap_bound() {
     let interior = score_chapter(
         &scored_with(22, vec![left.clone(), mid, right.clone()]),
         Kind::Volume,
+        &plain_volume(),
     );
     assert_eq!(interior.long_paired, 20);
     assert_eq!(interior.runs, vec![left, right]);
@@ -255,6 +390,7 @@ fn score_chapter_refuses_short_run_past_gap_bound() {
     let outer_scored = score_chapter(
         &scored_with(16, vec![seed_a.clone(), seed_b.clone(), outer]),
         Kind::Volume,
+        &plain_volume(),
     );
     assert_eq!(outer_scored.long_paired, 10);
     assert_eq!(outer_scored.span_b, 30);
@@ -268,6 +404,7 @@ fn score_chapter_refuses_short_run_past_gap_bound() {
     let gap_a_scored = score_chapter(
         &scored_with(17, vec![seed_a, seed_b, gap_a_run]),
         Kind::Volume,
+        &plain_volume(),
     );
     assert_eq!(gap_a_scored.long_paired, 10);
     assert_eq!(gap_a_scored.span_b, 30);
@@ -284,10 +421,15 @@ fn score_chapter_refuses_outer_short_run_that_lowers_c() {
         (18, 18),
         (17 + MAX_BRIDGE_GAP_B + 1, 17 + MAX_BRIDGE_GAP_B + 1),
     );
-    let got = score_chapter(&scored_with(20, vec![main.clone(), outer]), Kind::Volume);
+    let got = score_chapter(
+        &scored_with(20, vec![main.clone(), outer]),
+        Kind::Volume,
+        &plain_volume(),
+    );
     assert_eq!(got.long_paired, 18);
     assert_eq!(got.span_b, 18);
-    assert_eq!(got.c.to_bits(), (18.0_f64 / 20.0).to_bits());
+    // The two slots the refused run leaves at the end are not counted.
+    assert_c(got.c, 18, 18);
     assert_eq!(got.runs, vec![main]);
 
     // Seed at volume pages 20..=29 (base_c = (10/12)*(10/10) = 0.8333) plus a
@@ -298,6 +440,7 @@ fn score_chapter_refuses_outer_short_run_that_lowers_c() {
     let offset_got = score_chapter(
         &scored_with(12, vec![offset_seed.clone(), near_tie]),
         Kind::Volume,
+        &plain_volume(),
     );
     assert_eq!(offset_got.long_paired, 10);
     assert_eq!(offset_got.span_b, 10);
@@ -313,6 +456,7 @@ fn score_chapter_bridges_trailing_short_run_after_seed() {
     let got = score_chapter(
         &scored_with(10, vec![seed.clone(), trailing.clone()]),
         Kind::Volume,
+        &plain_volume(),
     );
     let expected_c = (10.0_f64 / 10.0) * (10.0_f64 / 11.0);
     assert_eq!(got.long_paired, 10);
@@ -338,8 +482,11 @@ fn score_chapter_returns_zero_without_a_long_run() {
         span_b: 0,
         runs: Vec::new(),
     };
-    assert_eq!(score_chapter(&scored, Kind::Volume), empty);
-    assert_eq!(score_chapter(&scored, Kind::SameNumber), empty);
+    assert_eq!(score_chapter(&scored, Kind::Volume, &plain_volume()), empty);
+    assert_eq!(
+        score_chapter(&scored, Kind::SameNumber, &plain_volume()),
+        empty
+    );
 }
 
 /// Same-number chapter pairs never bridge short runs (so noisy interior
@@ -358,7 +505,7 @@ fn score_chapter_does_not_bridge_same_number_pairs_while_omitting_short_runs() {
         tail.clone(),
         paired((18, 19), (20, 21)),
     ];
-    let got = score_chapter(&scored_with(20, runs), Kind::SameNumber);
+    let got = score_chapter(&scored_with(20, runs), Kind::SameNumber, &plain_volume());
     let expected_c = (9.0_f64 / 20.0) * (9.0_f64 / 20.0);
     assert_eq!(got.long_paired, 9);
     assert_eq!(got.span_b, 20);

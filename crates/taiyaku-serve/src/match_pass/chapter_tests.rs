@@ -14,7 +14,7 @@ use taiyaku_library::chapter_matches::{
 };
 use taiyaku_library::matches::{self, BAR, NewPair};
 use taiyaku_library::progress::{Outcome, Step, Unwatched};
-use taiyaku_library::{Library, scan};
+use taiyaku_library::{Library, derive, scan};
 
 use super::tests::{
     a_second_derive_writes_nothing, changes, hash, kicked, noting_digests, noting_pairs, nudged,
@@ -837,15 +837,16 @@ fn chapter_figures(library: &Library) -> Vec<(String, String, Kind, f64, u32, u3
         .collect()
 }
 
-/// Chapter 12's 20 pages hold 16 of volume 2's, so its pair is stored at
-/// C 0.8, between `COPY_BAR` and `IN_VOLUME_BAR`: it places nothing, so
-/// the pass lists once and derives nothing.
+/// Chapter 12's 20 pages hold 15 of volume 2's, and the 5 at its end are more
+/// than C leaves out, so its pair is stored at C 0.75, between `COPY_BAR` and
+/// `IN_VOLUME_BAR`: it places nothing, so the pass lists once and derives
+/// nothing.
 #[test]
 fn a_volume_pair_between_the_bars_starts_no_derive() {
     let fixture = Fixture::new("match-pass-chapter-between-the-bars");
-    let art = pool(150_000)[..16].to_vec();
+    let art = pool(150_000)[..15].to_vec();
     let v02 = [&pool(151_000)[..20], &art[..], &pool(152_000)[..20]].concat();
-    let chapter = [&art[..], &pool(153_000)[..4]].concat();
+    let chapter = [&art[..], &pool(153_000)[..5]].concat();
     let (library, paths) = scanned_with_prints(
         &fixture,
         &[
@@ -866,18 +867,181 @@ fn a_volume_pair_between_the_bars_starts_no_derive() {
 
     let (orchard, volume) = (&paths[ORCHARD_C012], &paths[VOLUME_V02]);
     assert!(
-        (COPY_BAR..IN_VOLUME_BAR).contains(&0.8),
-        "the fixture: 0.8 is between the bars"
+        (COPY_BAR..IN_VOLUME_BAR).contains(&0.75),
+        "the fixture: 0.75 is between the bars"
     );
     assert_eq!(
         chapter_figures(&library),
-        [(orchard.clone(), volume.clone(), Kind::Volume, 0.8, 20, 56)],
-        "the fixture: the chapter's one pair, at C 0.8 on 20 slots"
+        [(orchard.clone(), volume.clone(), Kind::Volume, 0.75, 20, 55)],
+        "the fixture: the chapter's one pair, at C 0.75 on 20 slots"
     );
     assert_eq!(
         *events.lock().expect("the events"),
         ["listing"],
         "the pass derives nothing"
+    );
+}
+
+/// Chapter 12 opens on a page volume 2 does not print and closes on two more,
+/// and its 15 others are volume 2's: C leaves the three out, so the chapter is
+/// placed in volume 2, and its pair keeps all 18 of its slots.
+#[test]
+fn a_chapter_with_pages_added_at_its_ends_is_placed_in_its_volume() {
+    let fixture = Fixture::new("match-pass-chapter-added-ends");
+    let art = pool(150_000)[..15].to_vec();
+    let v02 = [&pool(151_000)[..20], &art[..], &pool(152_000)[..20]].concat();
+    let added = pool(153_000);
+    let chapter = [&added[..1], &art[..], &added[1..3]].concat();
+    let (library, paths) = scanned_with_prints(
+        &fixture,
+        &[
+            ("Volumes", ("en", "official"), VOLUME_V02, pages(&v02)),
+            (
+                "Orchard",
+                ("en", "official"),
+                ORCHARD_C012,
+                pages(&chapter),
+            ),
+        ],
+    );
+    let state = test_support::with_a_match_pass(Arc::clone(&library), &fixture, polling());
+
+    kicked(&state);
+
+    let (orchard, volume) = (&paths[ORCHARD_C012], &paths[VOLUME_V02]);
+    assert_eq!(
+        chapter_figures(&library),
+        [(orchard.clone(), volume.clone(), Kind::Volume, 1.0, 18, 55)],
+        "the chapter's one pair, over its 15 slots between the ends"
+    );
+    assert_eq!(
+        held(&library),
+        [
+            in_volume(2.0, "en", "member", volume),
+            in_volume(2.0, "en", "spare", orchard),
+        ],
+        "the chapter is placed in volume 2"
+    );
+}
+
+/// Volume 2 prints all 20 of chapter 12's pages with one of its own in between,
+/// and volume 3 the first 16 alone. C leaves the other 4 out against volume 3
+/// and is higher there, yet the chapter is placed in volume 2, which its name
+/// does not say.
+#[test]
+fn a_chapter_goes_to_the_volume_holding_all_of_it_over_a_higher_c() {
+    let fixture = Fixture::new("match-pass-chapter-whole-over-part");
+    let art = pool(150_000)[..20].to_vec();
+    let own = pool(151_000);
+    let v02 = [
+        &own[..20],
+        &art[..10],
+        &own[20..21],
+        &art[10..],
+        &own[21..30],
+    ]
+    .concat();
+    let v03 = [&pool(152_000)[..20], &art[..16], &pool(153_000)[..20]].concat();
+    let (library, paths) = scanned_with_prints(
+        &fixture,
+        &[
+            ("Volumes", ("en", "official"), VOLUME_V02, pages(&v02)),
+            ("Volumes", ("en", "official"), VOLUME_V03, pages(&v03)),
+            ("Orchard", ("en", "official"), ORCHARD_C012, pages(&art)),
+        ],
+    );
+    let state = test_support::with_a_match_pass(Arc::clone(&library), &fixture, polling());
+
+    kicked(&state);
+
+    let chapter = &paths[ORCHARD_C012];
+    let c = |volume: &str| chapter_pairs(&library)[&(chapter.clone(), paths[volume].clone())].c;
+    assert!(
+        IN_VOLUME_BAR <= c(VOLUME_V02) && c(VOLUME_V02) < c(VOLUME_V03),
+        "the fixture: both at the bar, volume 3 higher"
+    );
+    assert_eq!(
+        held(&library),
+        [
+            in_volume(2.0, "en", "member", &paths[VOLUME_V02]),
+            in_volume(2.0, "en", "spare", chapter),
+            in_volume(3.0, "en", "member", &paths[VOLUME_V03]),
+        ],
+        "the chapter is placed in volume 2"
+    );
+}
+
+/// Volume 3 prints the first 16 of chapter 12's pages, and volume 2 all 20
+/// around three pages of its own, under the bar: the chapter waits. It is looked
+/// up again when a volume arrives that holds all 20 in a row: volume 5, and,
+/// once that file is another library's and the chapter waits again, another
+/// edition's volume 2, volume 5's stored pair standing in for neither.
+#[test]
+fn a_waiting_chapter_is_looked_up_again_once_a_volume_arrives() {
+    let fixture = Fixture::new("match-pass-chapter-waits");
+    let art = pool(160_000)[..20].to_vec();
+    let near = nudged(&art, 0xF);
+    let own = pool(161_000);
+    let v02 = [
+        &own[..20],
+        &near[..10],
+        &own[20..23],
+        &near[10..],
+        &own[23..30],
+    ]
+    .concat();
+    let v03 = [&pool(162_000)[..20], &near[..16], &pool(163_000)[..20]].concat();
+    let whole_in = |from: u64| pages(&[&pool(from)[..20], &art, &pool(from + 100)[..10]].concat());
+    let (v05, clean) = (whole_in(164_000), whole_in(165_000));
+    let (gone, again) = ("Spy/Spy v05.cbz", "Spy/Spy v02 [again].cbz");
+    let (library, paths) = scanned_with_prints(
+        &fixture,
+        &[
+            ("Volumes", ("en", "official"), VOLUME_V02, pages(&v02)),
+            ("Volumes", ("en", "official"), VOLUME_V03, pages(&v03)),
+            ("Gone", ("gone", "official"), gone, v05.clone()),
+            ("Again", ("again", "official"), again, clean.clone()),
+            ("Orchard", ("en", "official"), ORCHARD_C012, pages(&art)),
+        ],
+    );
+    held_back(&library, &paths[gone]);
+    held_back(&library, &paths[again]);
+    let state = test_support::with_a_match_pass(Arc::clone(&library), &fixture, polling());
+    let chapter = &paths[ORCHARD_C012];
+    let stands = || {
+        (held(&library).into_iter())
+            .find(|file| file.4 == *chapter)
+            .map(|file| (file.0, file.1))
+            .expect("a work holds the chapter")
+    };
+
+    kicked(&state);
+
+    let c = |volume: &str| chapter_pairs(&library)[&(chapter.clone(), paths[volume].clone())].c;
+    assert!(
+        c(VOLUME_V02) < IN_VOLUME_BAR && IN_VOLUME_BAR <= c(VOLUME_V03),
+        "the fixture: volume 2 under the bar, volume 3 at it"
+    );
+    assert_eq!(stands(), (None, true), "the chapter waits in the entry");
+
+    plant_prints(&library.conn(), &paths[gone], &v05);
+    kicked(&state);
+
+    assert_eq!(stands(), (Some(5.0), false), "volume 5 places it");
+
+    created(&library, "Third", true);
+    linked(&library, "Gone", "Third");
+    unlinked(&library, "Gone", "Manga");
+    derive::derive(&library.conn()).expect("derives without volume 5");
+    assert_eq!(stands(), (None, true), "without volume 5 it waits again");
+
+    plant_prints(&library.conn(), &paths[again], &clean);
+    kicked(&state);
+
+    assert_eq!(
+        stands(),
+        (Some(2.0), false),
+        "volume 2's new file places it"
     );
 }
 

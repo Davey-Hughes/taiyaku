@@ -83,7 +83,7 @@ pub(crate) fn volume_pair(
 /// A `(start, end)` page span in a test fixture's paired runs.
 pub(crate) type PageSpan = (u32, u32);
 
-/// A `volume` pair (10 slots against 30) from `chapter` to `volume` at `c`,
+/// A `volume` pair (100 slots against 300) from `chapter` to `volume` at `c`,
 /// with `runs` (chapter pages to volume pages) and the page counts given,
 /// stored with the chapter's lookup at [`VERSION`].
 fn volume_pair_runs(
@@ -103,10 +103,10 @@ fn volume_pair_runs(
             chapter: chapter.clone(),
             other: volume.clone(),
             c,
-            long_paired: 10,
-            span: 10,
-            chapter_slots: 10,
-            other_slots: 30,
+            long_paired: 100,
+            span: span_at(100, c),
+            chapter_slots: 100,
+            other_slots: 300,
             chapter_pages,
             other_pages,
             floor: None,
@@ -177,9 +177,18 @@ pub(crate) fn digest_named(conn: &Connection, name: &str) -> String {
     found.into_iter().next().expect("one file")
 }
 
-/// [`volume_pair`] at 10 slots against 30.
+/// [`volume_pair`] at 100 slots against 300.
 fn paired(conn: &Connection, chapter: &str, volume: &str, c: f64) {
-    volume_pair(conn, chapter, volume, c, 10, 30);
+    volume_pair(conn, chapter, volume, c, 100, 300);
+}
+
+/// The span of a volume over which a chapter paired whole scores `c`, so a
+/// fixture's counts rank it as its C does. Under 100 slots, Cs a hundredth
+/// apart can round to one span.
+fn span_at(chapter_slots: u32, c: f64) -> u32 {
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let span = (f64::from(chapter_slots) / c).round() as u32;
+    span
 }
 
 /// A `volume` pair from the digest `chapter` to the digest `volume`, stored
@@ -200,7 +209,7 @@ fn store_pair(
             other: volume.to_owned(),
             c,
             long_paired: chapter_slots,
-            span: chapter_slots,
+            span: span_at(chapter_slots, c),
             chapter_slots,
             other_slots,
             chapter_pages: 3,
@@ -1972,6 +1981,296 @@ fn the_highest_c_wins() {
             "c001 in v02's work, v02 stored first: {v02_first}"
         );
     }
+}
+
+/// A `volume` pair of a 20-slot chapter at `c`, pairing `long_paired` of its
+/// slots over `span` of the volume's, and its pages from the volume's `from`.
+pub(crate) fn partly_paired(
+    conn: &Connection,
+    chapter: &str,
+    volume: &str,
+    c: f64,
+    (long_paired, span): (u32, u32),
+    from: u32,
+) {
+    let (chapter, volume) = (digest_named(conn, chapter), digest_named(conn, volume));
+    let pair = NewChapterPair {
+        kind: Kind::Volume,
+        chapter: chapter.clone(),
+        other: volume.clone(),
+        c,
+        long_paired,
+        span,
+        chapter_slots: 20,
+        other_slots: 190,
+        chapter_pages: 3,
+        other_pages: 30,
+        floor: None,
+        runs: vec![(PageRange::new(0, 2), PageRange::new(from, from + 2))],
+        volume_pages: None,
+    };
+    chapter_matches::store(conn, &chapter, &[pair], &[&volume], &mark(VERSION))
+        .expect("stores the pair");
+}
+
+/// v02 holds all 20 of c001's slots and v03 the first 16, whose C leaves the
+/// other four out: c001 goes into v02, though v03's C ties it, and though it
+/// beats it where v02 prints a page of its own in between.
+#[test]
+fn the_volume_holding_more_of_a_chapter_wins_over_a_higher_c() {
+    for (v02_c, v02_span) in [(1.0, 20), (20.0 / 21.0, 21)] {
+        for v02_first in [true, false] {
+            let (_tree, library) = shelf(
+                "placement-whole-chapter",
+                &["raw/S/S v02.cbz", "raw/S/S v03.cbz", "fan/S/S - c001.cbz"],
+            );
+            let conn = library.conn();
+            let mut pairs = [
+                ("S v02.cbz", v02_c, (20, v02_span)),
+                ("S v03.cbz", 1.0, (16, 16)),
+            ];
+            if !v02_first {
+                pairs.reverse();
+            }
+            for (volume, c, counts) in pairs {
+                partly_paired(&conn, "S - c001.cbz", volume, c, counts, 0);
+            }
+
+            derive::derive(&conn).expect("derives");
+
+            assert_eq!(
+                held(&conn),
+                [
+                    in_volume(2.0, "fan", "S - c001.cbz"),
+                    in_volume(2.0, "raw", "S v02.cbz"),
+                    in_volume(3.0, "raw", "S v03.cbz"),
+                ],
+                "c001 in v02's work at C {v02_c}, v02 stored first: {v02_first}"
+            );
+        }
+    }
+}
+
+/// v03 holds the first 16 of c001's 20 slots, at the bar, and another file under
+/// it pairs c001 too. c001 waits in the entry where that file is another
+/// volume's and holds more of it, as v02 does with all 20 around three pages of
+/// its own. It goes into v03 where the file is another copy of v03, or holds no
+/// more over all the slots, whatever its C.
+#[test]
+fn a_chapter_waits_where_a_volume_under_the_bar_holds_more_of_it() {
+    let all = (20.0 / 23.0, (20, 23));
+    for (other, (c, counts), waits) in [
+        ("S v02.cbz", all, true),
+        ("S v03 [alt].cbz", all, false),
+        ("S v02.cbz", (0.75, (15, 15)), false),
+        ("S v02.cbz", (0.8, (16, 16)), false),
+        ("S v02.cbz", (0.85, (17, 20)), false),
+    ] {
+        for other_first in [true, false] {
+            let other_path = format!("raw/S/{other}");
+            let files = ["raw/S/S v03.cbz", &other_path, "fan/S/S - c001.cbz"];
+            let (_tree, library) = shelf("placement-held-by-more", &files);
+            let conn = library.conn();
+            let mut pairs = [(other, c, counts), ("S v03.cbz", 1.0, (16, 16))];
+            if !other_first {
+                pairs.reverse();
+            }
+            for (volume, c, counts) in pairs {
+                partly_paired(&conn, "S - c001.cbz", volume, c, counts, 0);
+            }
+
+            derive::derive(&conn).expect("derives");
+
+            let expected = if waits { None } else { Some(3.0) };
+            assert_eq!(
+                stands(&conn, "S - c001.cbz"),
+                ("S".to_owned(), expected, waits),
+                "{other} at C {c}, stored first: {other_first}"
+            );
+        }
+    }
+}
+
+/// The series, volume and chapter entry flag of the work holding `name`, as a
+/// member or a spare.
+fn stands(conn: &Connection, name: &str) -> (String, Option<f64>, bool) {
+    conn.query_row(
+        "SELECT s.sort_title, w.volume, w.chapter_entry FROM work w
+           JOIN series s ON s.id = w.series_id JOIN edition e ON e.work_id = w.id
+          WHERE e.id IN (SELECT edition_id FROM member WHERE sha256 = ?1
+                         UNION SELECT edition_id FROM spare WHERE sha256 = ?1)",
+        [digest_named(conn, name)],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .unwrap_or_else(|e| panic!("where {name} stands: {e}"))
+}
+
+/// `chapter`'s pairs with a volume holding part of it at the bar, and one
+/// holding all of it under the bar: it waits.
+fn part_and_more(conn: &Connection, chapter: &str, part: &str, more: &str) {
+    partly_paired(conn, chapter, part, 1.0, (16, 16), 0);
+    partly_paired(conn, chapter, more, 20.0 / 23.0, (20, 23), 0);
+}
+
+/// A pair that could not place c001 whatever it scored holds nothing back: one
+/// with a volume shorter than c001, one no library with matching on reaches
+/// with it, and one outside the series a rule gives it.
+#[test]
+fn a_pair_that_could_not_place_a_chapter_holds_none_back() {
+    for why in ["shorter", "unreached", "another series"] {
+        let tree = crate::tests::tempdir("placement-held-by-none");
+        let other = if why == "another series" {
+            "T v02.cbz"
+        } else {
+            "S v02.cbz"
+        };
+        for file in ["raw/S/S v03.cbz", "fan/S/S - c001.cbz"] {
+            archives(tree.path(), &[file], 3);
+        }
+        archives(tree.path(), &[&format!("alt/{}/{other}", &other[..1])], 3);
+        let (tree, library) = walked(tree);
+        let conn = library.conn();
+        shelved_in(&conn, tree.path(), "alt", &["Alt"], Some("alt"));
+        if why != "unreached" {
+            conn.execute(
+                "INSERT INTO library_root (library_id, root_id)
+                 SELECT library.id, root.id FROM library, root
+                  WHERE library.name = 'Manga' AND root.path LIKE '%/alt'",
+                [],
+            )
+            .expect("puts alt in Manga");
+        }
+        conn.execute(
+            "INSERT INTO rule (ordinal, root_id, kind, pattern, match_on, set_series)
+             SELECT 10, id, 'prefix', 'S/S - c001.cbz', 'path', 'S'
+               FROM root WHERE path LIKE '%/fan'",
+            [],
+        )
+        .expect("a rule's literal series on c001");
+        derive::derive(&conn).expect("derives with alt");
+        part_and_more(&conn, "S - c001.cbz", "S v03.cbz", other);
+        if why == "shorter" {
+            conn.execute(
+                "UPDATE chapter_match SET other_slots = 19, long_paired = 18, span = 20
+                  WHERE other = ?1",
+                [digest_named(&conn, other)],
+            )
+            .expect("a volume of 19 slots");
+        }
+
+        derive::derive(&conn).expect("derives");
+
+        assert_eq!(
+            stands(&conn, "S - c001.cbz"),
+            ("S".to_owned(), Some(3.0), false),
+            "{other}, {why}"
+        );
+    }
+}
+
+/// Waiting is what a chapter with no volume at the bar does: every file stands
+/// where it would were the waiting chapters' best pairs under the bar too. Of
+/// the four waiting here, c005's second copy follows its placed one, c010.5 is
+/// listed after c010's volume, U's c002 goes with its directory, and c020 stays.
+#[test]
+fn a_waiting_chapter_is_any_chapter_no_volume_anchors() {
+    let shelved = |part: f64| {
+        let tree = crate::tests::tempdir("placement-waiting-as-unplaced");
+        for file in [
+            "raw/S/S v01.cbz",
+            "raw/S/S v02.cbz",
+            "raw/S/S v03.cbz",
+            "raw/T/T v01.cbz",
+            "raw/T/T v02.cbz",
+            "fan/S/S - c010.cbz",
+            "fan/S/S - c010.5.cbz",
+            "fan/S/S - c020.cbz",
+            "fan/U/U - c001.cbz",
+            "fan/U/U - c002.cbz",
+            "fan/U/U - c003.cbz",
+        ] {
+            archives(tree.path(), &[file], 3);
+        }
+        let copies = ["S - c005 [GroupA].cbz", "S - c005 [GroupB].cbz"];
+        for name in copies {
+            write_archive_labelled(&tree.path().join("fan/S").join(name), 3, "jpg", name);
+        }
+        let (_tree, library) = walked(tree);
+        let conn = library.conn();
+        copy_pair(&conn, copies[0], copies[1], 0.8, 8, 8);
+        for placed in [copies[0], "S - c010.cbz", "U - c001.cbz"] {
+            partly_paired(&conn, placed, "S v01.cbz", 1.0, (20, 20), 0);
+        }
+        for (chapter, less, more) in [
+            (copies[1], "S v03.cbz", "S v02.cbz"),
+            ("S - c010.5.cbz", "S v03.cbz", "S v02.cbz"),
+            ("S - c020.cbz", "S v03.cbz", "S v02.cbz"),
+            ("U - c002.cbz", "T v01.cbz", "T v02.cbz"),
+        ] {
+            partly_paired(&conn, chapter, less, part, (16, 16), 0);
+            partly_paired(&conn, chapter, more, 20.0 / 23.0, (20, 23), 0);
+        }
+        derive::derive(&conn).expect("derives");
+        assert_eq!(
+            stands(&conn, "S - c020.cbz"),
+            ("S".to_owned(), None, true),
+            "the fixture: c020 has no volume at C {part}"
+        );
+        every_file(&conn)
+    };
+
+    assert_eq!(shelved(1.0), shelved(16.0 / 20.0));
+}
+
+/// Each file's path, role and edition key, with its work's slug, volume and
+/// place between volumes.
+fn every_file(conn: &Connection) -> Vec<String> {
+    conn.prepare(
+        "SELECT concat_ws('|', s.rel_path, f.role, e.key, w.slug, w.chapter_entry,
+                          ifnull(w.volume, '-'), ifnull(w.between_volume, '-'),
+                          ifnull(w.between_side, '-'))
+           FROM (SELECT edition_id, sha256, 'member' AS role FROM member
+                 UNION ALL SELECT edition_id, sha256, 'spare' FROM spare) f
+           JOIN edition e ON e.id = f.edition_id JOIN work w ON w.id = e.work_id
+           JOIN scan_entry s ON s.sha256 = f.sha256
+          ORDER BY 1",
+    )
+    .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
+    .expect("reads every file")
+}
+
+/// c001, put in v01 by hand, pairs two files of it: the shown one from page 5
+/// with all 20 of its slots, and [Low], of another edition, with 16 at a higher
+/// C. Its spare opens at page 5, which only the shown file's pair can say.
+#[test]
+fn a_hand_placed_chapter_opens_where_the_file_holding_more_of_it_does() {
+    let tree = crate::tests::tempdir("hand-placement-whole-chapter");
+    for (path, pages, label) in [
+        ("raw/S/S v01.cbz", 30, "v01 main"),
+        ("raw2/S/S v01 [Low].cbz", 30, "v01 low"),
+        ("ch/S/S - c001.cbz", 3, "c001"),
+    ] {
+        write_archive_labelled(&tree.path().join(path), pages, "jpg", label);
+    }
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    shelved_in(&conn, tree.path(), "raw", &["Manga"], None);
+    shelved_in(&conn, tree.path(), "raw2", &["Manga"], Some("raw2"));
+    shelved_in(&conn, tree.path(), "ch", &["Manga"], Some("raw"));
+    derive::derive(&conn).expect("derives");
+    let c001 = "S - c001.cbz";
+    partly_paired(&conn, c001, "S v01.cbz", 20.0 / 21.0, (20, 21), 5);
+    partly_paired(&conn, c001, "S v01 [Low].cbz", 1.0, (16, 16), 12);
+    crate::chapter_placements::put(&conn, &digest_named(&conn, c001), "S", 1.0, None)
+        .expect("placed by hand");
+
+    derive::derive(&conn).expect("derives");
+
+    let before = spare_columns(&conn)
+        .into_iter()
+        .find(|row| row.0 == c001)
+        .map(|row| row.4);
+    assert_eq!(before, Some(5), "the page the shown file holds it from");
 }
 
 /// Three chapters anchored in one volume sit by number in its edition of
@@ -8059,6 +8358,7 @@ fn a_split_takes_each_copy_derive_folded_whatever_better_pair_it_holds() {
         let best = NewChapterPair {
             other: better.clone(),
             c: 0.97,
+            span: span_at(own.chapter_slots, 0.97),
             ..own
         };
         chapter_matches::store(&conn, &digest, &[best], &[&better], &mark(VERSION))
@@ -12047,10 +12347,10 @@ fn hand_placement_records_best_qualifying_anchor_and_spare_offset() {
         chapter: c001_sha.clone(),
         other: other.to_owned(),
         c,
-        long_paired: 10,
-        span: 10,
+        long_paired: chapter_slots,
+        span: span_at(chapter_slots, c),
         chapter_slots,
-        other_slots: 30,
+        other_slots: 300,
         chapter_pages: 10,
         other_pages: 30,
         floor: None,
@@ -12068,10 +12368,10 @@ fn hand_placement_records_best_qualifying_anchor_and_spare_offset() {
         &conn,
         &c001_sha,
         &[
-            pair(&v01_sha, 0.92, 10, (5, 14)),
+            pair(&v01_sha, 0.92, 100, (5, 14)),
             pair(&v01_low_sha, 0.97, 4, (12, 21)),
-            pair(&v01_off_sha, 0.98, 10, (15, 24)),
-            pair(&v02_sha, 0.99, 10, (20, 29)),
+            pair(&v01_off_sha, 0.98, 100, (15, 24)),
+            pair(&v02_sha, 0.99, 100, (20, 29)),
         ],
         &[
             v01_sha.as_str(),

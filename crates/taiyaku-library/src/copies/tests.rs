@@ -736,7 +736,7 @@ fn a_chapter_paired_with_two_files_of_its_work_carries_the_best_pair() {
     );
     derive::shelved_in(&conn, tree.path(), "en", &["Manga"], Some("en"));
     derive::derive(&conn).expect("derives");
-    derive::volume_pair(&conn, "S - c001.cbz", en, 0.97, 10, 30);
+    derive::volume_pair(&conn, "S - c001.cbz", en, 0.97, 100, 300);
     let (to_raw, to_en) = (
         pair_id(&conn, "S - c001.cbz", raw),
         pair_id(&conn, "S - c001.cbz", en),
@@ -784,8 +784,8 @@ fn a_chapter_paired_with_two_files_of_its_work_carries_the_best_pair() {
         "the higher C, to en's"
     );
 
-    derive::volume_pair(&conn, "S - c001.cbz", raw, 0.97, 10, 30);
-    derive::volume_pair(&conn, "S - c001.cbz", en, 0.95, 10, 30);
+    derive::volume_pair(&conn, "S - c001.cbz", raw, 0.97, 100, 300);
+    derive::volume_pair(&conn, "S - c001.cbz", en, 0.95, 100, 300);
     assert_eq!(
         readable(&conn),
         BTreeMap::from([(to_raw, 0.97), (to_en, 0.95)]),
@@ -797,7 +797,7 @@ fn a_chapter_paired_with_two_files_of_its_work_carries_the_best_pair() {
         "the higher C, to raw's"
     );
 
-    derive::volume_pair(&conn, "S - c001.cbz", raw, 0.95, 10, 30);
+    derive::volume_pair(&conn, "S - c001.cbz", raw, 0.95, 100, 300);
     assert_eq!(
         readable(&conn),
         BTreeMap::from([(to_raw, 0.95), (to_en, 0.95)]),
@@ -815,8 +815,8 @@ fn the_label_names_the_shown_copys_pair_at_an_equal_c() {
     let (_tree, library) = derive::two_copies_of_v01("copies-placed-shown");
     let conn = library.conn();
     let (shown, spare) = ("S v01.cbz", "S v01 [scan].cbz");
-    derive::volume_pair(&conn, "S - c001.cbz", shown, 0.95, 10, 30);
-    derive::volume_pair(&conn, "S - c001.cbz", spare, 0.95, 10, 30);
+    derive::volume_pair(&conn, "S - c001.cbz", shown, 0.95, 100, 300);
+    derive::volume_pair(&conn, "S - c001.cbz", spare, 0.95, 100, 300);
     derive::derive(&conn).expect("derives");
 
     let to_shown = pair_id(&conn, "S - c001.cbz", shown);
@@ -1233,6 +1233,43 @@ fn curation_of_chapter_labels_and_shown_by_steps() {
 
     assert_eq!(chapters[3].shown_by, None);
     assert!(chapters.iter().all(|c| c.placement.is_none()));
+}
+
+/// c001 pairs two files of v01: all 20 of its slots with one, and 16 at a
+/// higher C with the other. The label and the curation page name the first's
+/// pair, as placement takes it, whether or not that is the shown copy.
+#[test]
+fn a_placed_chapter_names_the_file_holding_more_of_it_over_a_higher_c() {
+    let (_tree, library) = derive::two_copies_of_v01("copies-placed-whole-chapter");
+    let conn = library.conn();
+    let (shown, spare) = ("S v01.cbz", "S v01 [scan].cbz");
+    for (fuller, other) in [(shown, spare), (spare, shown)] {
+        let whole = 20.0 / 21.0;
+        derive::partly_paired(&conn, "S - c001.cbz", fuller, whole, (20, 21), 5);
+        derive::partly_paired(&conn, "S - c001.cbz", other, 1.0, (16, 16), 12);
+        derive::derive(&conn).expect("derives");
+
+        let to_fuller = pair_id(&conn, "S - c001.cbz", fuller);
+        assert!(
+            placements(&conn, shown).contains(&listed(
+                "fan",
+                "S - c001.cbz",
+                How::Name,
+                Some((to_fuller, whole))
+            )),
+            "the label names {fuller}"
+        );
+        let curation = curation_of(&conn, work_of(&conn, shown)).expect("reads curation");
+        let chapters = curation.editions["fan"].chapters.as_ref();
+        assert_eq!(
+            chapters.expect("fan's chapters")[0].placement,
+            Some(ChapterPlacement::Pages {
+                pair_id: to_fuller,
+                c: whole,
+            }),
+            "the curation page names {fuller}"
+        );
+    }
 }
 
 #[test]
