@@ -22,6 +22,8 @@
  * picks its `minimal` reporter instead, which hides it, when it detects an
  * agent running it — pass `--reporter=default` to see these.
  */
+import * as React from 'react'
+import { act } from 'react'
 import { afterEach, beforeEach } from 'vitest'
 import { emptyReads } from '../../src/reads'
 import { forgetScroll } from '../../src/scrollKeeper'
@@ -33,18 +35,86 @@ declare global {
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
+// The real ones, kept from a test that ends on fake timers.
+const later = globalThis.setTimeout
+const clock = performance.now.bind(performance)
+
+/** Whether React holds the queue of an `act` call, which it says only here. */
+const queueHeld = () =>
+  (
+    React as unknown as Record<
+      '__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE',
+      { actQueue: unknown }
+    >
+  ).__CLIENT_INTERNALS_DO_NOT_USE_OR_WARN_USERS_THEY_CANNOT_UPGRADE.actQueue !==
+  null
+
+/**
+ * Whether an `act` call is open. One that ended by throwing leaves its queue
+ * held, and an empty `act` lets go of that, but not of an open call's.
+ */
+const actOpen = () => {
+  if (queueHeld()) act(() => {})
+  return queueHeld()
+}
+
+/**
+ * How long `actEnded` waits, in ms: within Vitest's limit for a hook, 10 s in
+ * jsdom and 30 s in a browser, where a press can take seconds.
+ */
+const ACT_WAIT = navigator.userAgent.includes('jsdom') ? 8000 : 24_000
+
+/**
+ * How long a stopped test must open no `act`, in ms, to count as over: it can
+ * wait outside one, for a frame or a glide, and go on to open another.
+ */
+const QUIET = 1000
+
+/** An `act` of this file never ended: waiting again would only be slow. */
+let stuck = false
+
+/**
+ * Waits until no `act` call is open, and after a stopped test until it seems
+ * over. Vitest stops waiting for a test at its time limit but cannot stop the
+ * test. Were an `act` of its own to overlap one of the next test, the two
+ * would end out of order, and React would count one open from then on: it
+ * would draw nothing the tests after them set (O1019).
+ */
+async function actEnded(stopped: boolean) {
+  const from = clock()
+  let last = stopped ? from : -Infinity
+  while (!stuck) {
+    if (actOpen()) {
+      last = stopped ? clock() : -Infinity
+      if (clock() - from > ACT_WAIT) {
+        stuck = true
+        throw new Error(
+          'an act() of this test is still open: the tests after it in this file may draw nothing',
+        )
+      }
+    } else if (clock() - last >= QUIET) return
+    await new Promise((resolve) => later(resolve, 20))
+  }
+}
+
 // The read store, the scan feed and the scroll keeper are module-level, so
 // they outlive a test's unmount; emptied after every test, so one case's
 // answers, polls and scrolls never reach the next. A router's first entry
 // has the same key in every test, so a scroll kept under it would be
 // restored by the next.
-afterEach(async () => {
-  emptyReads()
-  // Imported here, once the test file's `vi.mock`s apply: imported above,
-  // the feed would load `pageReads` first, bound to the real clients.
-  const { resetScanFeed } = await import('../../src/scanFeed')
-  resetScanFeed()
-  forgetScroll()
+// Registered before every other, this hook runs last, once the test's page is
+// unmounted.
+afterEach(async ({ signal }) => {
+  try {
+    await actEnded(signal.aborted)
+  } finally {
+    emptyReads()
+    // Imported here, once the test file's `vi.mock`s apply: imported above,
+    // the feed would load `pageReads` first, bound to the real clients.
+    const { resetScanFeed } = await import('../../src/scanFeed')
+    resetScanFeed()
+    forgetScroll()
+  }
 })
 
 // Chromium keeps at most 50 entries in a page's session history, and Vitest

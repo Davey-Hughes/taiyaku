@@ -1609,6 +1609,19 @@ with that message is worth checking against the system log for an interface that
 came or went in the same second (docs/notes.md, "A module that did not load, and a
 scroll undone by a font (2026-12-23)").
 
+### A connection lost on macOS
+
+On macOS Chromium now and then loses a test page's WebSocket to Vitest as it
+connects, with `ERR_SOCKET_NOT_CONNECTED`. Vitest's client connects again after 2 s,
+but the page goes on waiting for the first connection, and after 60 s the whole run
+ends with "Cannot connect to the server in 60 seconds" and the files not yet started
+never run. `web/vitestReconnect.ts` mends that client as Vite serves it to the
+`browser` project, so the page follows the connection that replaces a lost one.
+
+`web/tests/vitestReconnect.test.ts` runs the client as installed. It fails where a
+new Vitest has changed that code, or has mended it: then change the plugin, or drop
+it (docs/notes.md, "A lost connection that ended the whole run (O1018, 2026-12-26)").
+
 ### Stability guards and the browser probe
 
 Because CI runs `node` and `jsdom` without Playwright, visual stability checks

@@ -48016,3 +48016,64 @@ What is left in scroll layout, by reading:
 - A drag that has ended at exactly 0 before the reader is ready is undone, and
   so is a move to 0 by an assistive technology before then. No saved place is
   lost by it, as the reader notes no move before it is ready.
+
+## A stopped test that took the rest of its file with it (O1019, 2026-12-26)
+
+- **The cause.** Vitest stops waiting for a test at its time limit and cannot
+  stop the test, so an `act()` call it was in goes on into the next test. When
+  that one opens its own, the two end out of order, and React counts one open
+  from then on. Every later `act()` in the file takes itself for a nested one
+  and draws nothing.
+- **Staged in jsdom.** A test stopped inside `act()` at 50 ms was followed by two
+  that draw. Without the change both failed, and the second still showed nothing
+  after its `act()` had ended.
+- **On the file that showed it.** `Library.continue.browser.test.tsx` ran whole in
+  Chromium with a limit of 1,300 ms, which several of its 80 tests run past, on
+  a busy desktop. Without the change 15, 44, 46 and 47 tests failed in four runs,
+  at loads of 46 to 82, and React warned of overlapping `act()` calls in the last
+  three. With it 13, 14, 13 and 14 failed, at loads of 64 to 91, with no such
+  warning. At 2,400 ms three runs without the change did not spread.
+- **Waiting for the open `act()` is not enough.** A form that waited for that
+  alone had 12, 12, 44 and 16 fail, with the warning in the last two. The tests
+  that compare a glide with the reduced-motion drive draw the page twice and
+  wait outside `act()` between, so a stopped one opened another in the next test.
+- **The change.** The shared `afterEach` in `browser-setup.ts` waits until React
+  has no `act()` open before the next test starts, and after a stopped test until
+  none has been open for 1 s. It asks React's own internals, the only place that
+  says so. If one is still open after about 8 s in jsdom or 24 s in a browser, it
+  fails with a message naming the cause.
+- **What remains.** The tests that run past the limit still fail; a busy machine
+  can still make one do so. A stopped test that stays out of `act()` for more
+  than 1 s and then opens another can still overlap the next test. One that
+  draws its page again after the stop leaves that page to the next test.
+
+## A lost connection that ended the whole run (O1018, 2026-12-26)
+
+- **The cause, for one of the two messages.** On one Mac, 40 tiny test files run
+  over and over in Chromium broke off with "Cannot connect to the server in 60
+  seconds". Chromium's network log showed a test page's WebSocket to Vitest lost
+  as it connected, with `ERR_SOCKET_NOT_CONNECTED`, and the next one opened 2 s
+  later. Vitest 5.1.2's client makes a new promise for the new connection, and the
+  page still waits on the old one, which only its 60 s limit settles.
+- **Measured there, 2026-12-26.** Of ten finished runs with the client as shipped,
+  seven broke off after a minute, and each one's log shows such a loss. With the
+  plugin 88 of 88 runs passed in 4 s or less, and 68 of them had lost
+  connections, 129 of 7,745 that those opened. All were test pages' WebSockets
+  to Vitest. Why macOS or Chromium loses those is not known.
+- **Not the network changing.** Two Chromiums, one kept from hearing of network
+  changes, each fetched about 153,700 small modules in 45 minutes. The Mac
+  changed its network twice in that time, and neither had one
+  `ERR_NETWORK_CHANGED`. Two changes are too few to rule it out.
+- **Modules are lost there too.** The same two lost 270 and 272 modules to
+  `ERR_SOCKET_NOT_CONNECTED`. In a later probe a Chromium whose server closed its
+  connections lost 97 of 17,036, and one whose server kept them open none of
+  17,060. The same page on a Linux desktop lost none of about 10,300.
+- **What remains.** Two of the three gates that opened O1018 ended with "The iframe
+  … did not become ready within 60000ms". A page says it is ready once its own
+  scripts have loaded, before it needs that WebSocket, so this change does not
+  cover it. It did not come up in those runs, but it did in a whole gate on that
+  Mac later the same day, with this change in: one file of 120 never started, and
+  the other 119 passed. The next gate of the same commit there was green. A
+  script of the page lost as the modules above were would explain it, but no run
+  with Chromium's network log lost one. On Linux an interface made to come and go
+  every 0.15 s, in a network of the tests' own, brought it in 3 runs of 3.
