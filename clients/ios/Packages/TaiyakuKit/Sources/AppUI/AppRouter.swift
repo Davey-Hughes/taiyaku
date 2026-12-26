@@ -357,7 +357,6 @@ public struct SidebarLayoutModel: Sendable, Equatable {
         public var id: String { source.id }
         public let source: Source
         public let libraries: [OPDSLibrary]
-        public let allRowTitle: String
         public let isCollapsible: Bool
         public let defaultIsExpanded: Bool
     }
@@ -408,7 +407,6 @@ public struct SidebarLayoutModel: Sendable, Equatable {
                     opdsSections.append(SourceSection(
                         source: source,
                         libraries: libraries,
-                        allRowTitle: "All in \(source.name)",
                         isCollapsible: true,
                         defaultIsExpanded: defaultOPDSExpansionState(
                             libraryCount: libraries.count,
@@ -11299,7 +11297,6 @@ public struct RootNavigationView: View {
 
                     ForEach(layout.opdsSections) { entry in
                         SidebarSourceSection(source: entry.source) {
-                            opdsAllInSourceRow(source: entry.source, title: entry.allRowTitle)
                             ForEach(entry.libraries) { library in
                                 opdsLibraryRow(
                                     sourceID: entry.source.id,
@@ -11342,14 +11339,6 @@ public struct RootNavigationView: View {
     private var allLibrariesRow: some View {
         NavigationLink(value: SidebarDestination.library(.all)) {
             Label("All Libraries", systemImage: "books.vertical")
-                .lineLimit(1)
-                .truncationMode(.tail)
-        }
-    }
-
-    private func opdsAllInSourceRow(source: Source, title: String) -> some View {
-        NavigationLink(value: SidebarDestination.library(.source(sourceID: source.id))) {
-            Label(title, systemImage: CompactScopeModel.icon(for: .opds))
                 .lineLimit(1)
                 .truncationMode(.tail)
         }

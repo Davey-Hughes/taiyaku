@@ -32,7 +32,6 @@ struct OPDSLibraryNavigationTests {
         #expect(layout.taiyakuSections.map(\.source.id) == [taiyaku.id])
         #expect(layout.opdsSections.count == 1)
         #expect(layout.opdsSections[0].source.id == multi.id)
-        #expect(layout.opdsSections[0].allRowTitle == "All in Example Komga")
         #expect(layout.opdsSections[0].isCollapsible == true)
         #expect(layout.opdsSections[0].libraries == [komgaComics, komgaManga])
         #expect(layout.opdsSections[0].defaultIsExpanded == true)

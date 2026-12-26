@@ -210,12 +210,11 @@ extension AppEnvironment {
         return taiyakuLibrary(id: libraryID)?.groupID == group.id && isLibraryGroupCollapsed(group)
     }
 
-    /// Whether a source's name in the sidebar is marked as open: no row in view stands for the open page. A Taiyaku
-    /// server's own page has no row, unlike an OPDS source's, and a collapsed section shows none.
+    /// Whether the name of a source's section in the sidebar is marked as open: no row in view stands for the open
+    /// page. The source's own page has no row, and a collapsed section shows none.
     func sidebarMarksName(of source: Source) -> Bool {
         guard case .library(let scope) = selectedDestination, scope.sourceID == source.id else { return false }
-        return !isSidebarSectionExpanded(for: source.id)
-            || (source.kind == .taiyaku && scope == .source(sourceID: source.id))
+        return !isSidebarSectionExpanded(for: source.id) || scope == .source(sourceID: source.id)
     }
 
     public func taiyakuLibraryGroup(id: String) -> TaiyakuLibraryGroup? {

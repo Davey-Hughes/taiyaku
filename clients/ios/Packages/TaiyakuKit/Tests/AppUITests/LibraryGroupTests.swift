@@ -1025,9 +1025,8 @@ struct LibraryGroupTests {
         // Settings has a row of its own, which is the one to mark.
         #expect(marked(.settings).isEmpty)
 
-        // So has all of an OPDS source, while its section is open.
         let zines = LibraryScope.opdsLibrary(sourceID: feed.id, libraryID: "zines")
-        #expect(marked(.library(.source(sourceID: feed.id))).isEmpty)
+        #expect(marked(.library(.source(sourceID: feed.id))) == ["Comics Feed"])
         #expect(marked(.library(zines)).isEmpty)
         env.setSidebarSectionExpanded(false, for: feed.id)
         #expect(marked(.library(.source(sourceID: feed.id))) == ["Comics Feed"])
@@ -1778,14 +1777,13 @@ struct LibraryGroupRowTests {
             let page = SidebarDestination.library(.source(sourceID: source.id))
             #expect(environment.selectedDestination == page)
             #expect(environment.isSidebarSectionExpanded(for: source.id))
-            // All of Home has no row. All of Comics Feed has the second, as Home's section is collapsed by then.
-            let isServer = source.kind == .taiyaku
-            try await eventually("The row of all of \(source.name) is not the open one") {
-                sidebar.selectedRows == (isServer ? [] : [1])
-            }
-            try await sidebar.settle(rows: isServer ? 8 : 4)
+            // All of a source has no row, so its name has the mark.
+            try await eventually("A row is selected beside the name of \(source.name)") { sidebar.selectedRows == [] }
+            // Home's section is collapsed by the time Comics Feed is opened.
+            try await sidebar.settle(rows: source.kind == .taiyaku ? 7 : 3)
+            #expect(sidebar.selectedRows == [])
             let marked = try await sidebar.element(source.name) { _ in true }
-            #expect(marked.accessibilityTraits.contains(.selected) == isServer)
+            #expect(marked.accessibilityTraits.contains(.selected))
 
             let chevron = try await sidebar.element("\(source.name) libraries") { $0.accessibilityValue == "Expanded" }
             #expect(chevron.accessibilityTraits.contains(.button))
@@ -1816,17 +1814,17 @@ struct LibraryGroupRowTests {
         let environment = sidebar.environment
         let zines = try #require(environment.opdsLibraries.last)
         let home = sidebar.manga.sourceID
-        // All Libraries, Home's four rows with Manga first, and Comics Feed's three with Zines last.
+        // All Libraries, Home's four rows with Manga first, and Comics Feed's two with Zines last.
         for (scope, row, sections) in [
             (LibraryScope.taiyakuGroup(sourceID: home, groupID: sidebar.manga.id), 1, [
-                (id: zines.sourceID, rows: 5, selected: [1]), (id: home, rows: 4, selected: []),
+                (id: zines.sourceID, rows: 5, selected: [1]), (id: home, rows: 3, selected: []),
             ]),
-            (.opdsLibrary(sourceID: zines.sourceID, libraryID: zines.id), 7, [
-                (id: home, rows: 4, selected: [3]), (id: zines.sourceID, rows: 5, selected: []),
+            (.opdsLibrary(sourceID: zines.sourceID, libraryID: zines.id), 6, [
+                (id: home, rows: 3, selected: [2]), (id: zines.sourceID, rows: 5, selected: []),
             ]),
         ] {
             environment.selectedDestination = .library(scope)
-            try await sidebar.settle(rows: 8)
+            try await sidebar.settle(rows: 7)
             #expect(sidebar.selectedRows == [row])
 
             for section in sections {
@@ -1834,7 +1832,7 @@ struct LibraryGroupRowTests {
                 try await sidebar.settle(rows: section.rows)
                 #expect(sidebar.selectedRows == section.selected, "\(scope), \(section.id)")
                 environment.setSidebarSectionExpanded(true, for: section.id)
-                try await sidebar.settle(rows: 8)
+                try await sidebar.settle(rows: 7)
                 #expect(sidebar.selectedRows == [row], "\(scope), \(section.id) again")
             }
         }
