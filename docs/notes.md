@@ -47734,3 +47734,127 @@ differ by a page, a chapter of another number on the pages of one still shows
 beside it, as on main; a count over the three stores found no link it refuses.
 And a Split reads the pairs of the split chapter's own volumes alone, so it can
 take a chapter derive kept apart for the pages its copy has in another volume.
+
+## The EPUB reader's limits against real books (2026-12-25)
+
+- **What was read.** 668 EPUBs, two of them with a fixed layout, each read in
+  full by a build that prints what it counts. All are read as before the limits,
+  each with its cover: every block, mark, link and figure was compared, and each
+  cover's bytes.
+
+  | Limit | Bound | Nearest real one |
+  | --- | --- | --- |
+  | Bytes one read of a book takes, in all | 256 MiB | 46,432,147 |
+  | Bytes, a file read as text | 32 MiB | 15,047,646, a stylesheet; 1,428,889, a document |
+  | Bytes to parse, a file: its own, its entities' and what its names are compared with | 32 MiB | 1,473,837 |
+  | Nodes, a file | 1,000,000 | 40,179 |
+  | Attributes and references to entities, a file | 1,000,000 | 23,723 |
+  | Bytes of blocks, marks, links and ids kept, a book | 192 MiB | 26,945,166 |
+  | Bytes of paths in the manifest | 32 MiB | 139,347 |
+  | Bytes, a path, with the directory it is resolved from | 4,096 | 136 |
+  | Depth, a document | 512 | 20, over 40,281 documents |
+  | Depth, a package or `container.xml` | 512 | 4 |
+  | Bytes of rules kept from the stylesheets linked, a book, the sheets' paths among them | 4 MiB | 17,810 |
+  | Bytes of rules kept from its `<style>`s, a document | 4 MiB | 219 |
+
+  The nearest is the limit on one file's text, 2.2 times the largest real
+  stylesheet, and 23 times the largest document; what one read takes stands at
+  5.8 times, what a book keeps at 7.5, and every other at more than 20. A
+  stylesheet counts once a book, however many documents link it. Past the limit
+  on what is kept, or on one file's text, a stylesheet is left out, and an image
+  or a link whose path is too long is too; past any other the book is refused,
+  with the limit named.
+  A book with its pictures written into its documents as `data:` URIs can run
+  far larger than these, and one with more than 32 MiB in a document is refused.
+  So is a book whose own stylesheets come to some 128 MiB, as with a font written
+  into a sheet of its own for each chapter, since reading them takes from what one
+  read may: a made book with 40 such sheets of 3 MB is read, and one with 45 is
+  not.
+- **What counts of a stylesheet.** Only what is kept: 24 bytes for each selector
+  of one class, or a tag and one, whose rule sets italic or bold, with its names,
+  and the sheet's path. A font or a picture written into it as a `data:` URI, and
+  every other rule, is let go once the sheet is read, and is bounded as text and
+  by what one read takes, which takes a linked sheet's bytes twice, to read and
+  to parse. So a font of 2.6 MB in the sheet of 20 chapters, or in a `<style>`,
+  and a sheet of 12 kB for each of 300 pages read with their italics; the last
+  keeps 25,090 bytes.
+- **A long serial.** A made book of 1,000 chapters, 560,000 paragraphs and 76 MB
+  of XHTML takes 171,592,797 bytes to read and keeps 146,733,598, 64 and 73 % of
+  what it may, and is read in 0.5 s and 163 MiB. The ceiling is near 100 MB: one
+  of 1,300 chapters, 728,000 paragraphs and 99 MB takes 83 % and keeps 95 %, and
+  one of 1,400 chapters, 784,000 paragraphs and 107 MB is refused for what it
+  keeps.
+- **What one read takes in all.** Every other limit is one file's or one kind of
+  thing's, and a spine may name one document any number of times, so the first
+  row is what bounds the time. It is taken by the bytes each entry inflates to,
+  each time it is read, by what each parse costs, and by 16 KiB for each entry
+  opened. It is taken as well by each path resolved, with the directory it is
+  resolved from, since an element of a few bytes can stand in a document whose
+  directory is thousands long, and by the stylesheets laid for each document
+  whose list of them is not the last one's. The slowest files found spend it in
+  3 to 6 s of processor time, over four runs of each on a busy machine: two
+  sheets of 68,500 selectors, no two alike, which documents link in one order and
+  the other by turns, and documents of 990,000 empty elements named over and
+  over. A run that has to wait for a processor takes longer by the clock.
+- **One element's attributes.** The parser looks for each attribute's double
+  among those before it, so 100,000 on one element took it seconds. The search
+  is counted into the bytes to parse, which stops one element at about 8,000
+  short ones. The most on a real element is 14, namespaces declared among them.
+- **What a small file can make a read take.** `roxmltree` 0.21 bounds how deep
+  entities nest and how many references one reference holds, not how often a
+  document names one or how much that comes to, so `book::cost` counts it before
+  the parse. Peak resident memory and time of one `read_book`, an optimised
+  build, each file made for this, stopped at 60 s or 16 GiB:
+
+  | File | Archive | Before | After |
+  | --- | --- | --- | --- |
+  | One entity of 1 MiB, named 1,000 times in text | 1.8 kB | 11,002 MiB, 7.6 s | 6 MiB, refused |
+  | The same in 1,000 attributes | 1.9 kB | 2,009 MiB, 4.5 s | 6 MiB, refused |
+  | An entity of 64 KiB named 250 times by another, named 60 times | 0.9 kB | 10,312 MiB, 6.3 s | 3 MiB, refused |
+  | 100,000 entities, and 40,000 references to the last | 238 kB | 11 MiB, 5.2 s | 22 MiB, refused |
+  | 64 MiB of `<a/>` | 66 kB | 1,217 MiB, 2.4 s | 42 MiB, refused |
+  | 20,000 namespaces, and 20,000 elements declaring one | 51 kB | past 60 s | 5 MiB, refused |
+  | 100,000 attributes on one element | 213 kB | 18 MiB, 4.2 s | 4 MiB, refused |
+  | 490,000 attributes on one element | 1.0 MB | past 60 s | 7 MiB, refused |
+  | A stylesheet of 690,000 selectors `.a`, and a class naming `a` 300 times | 2.8 kB | 9,506 MiB, 8.3 s | 9 MiB, 0.02 s, read without it |
+  | The same, naming it 2,000 times | 2.8 kB | past 16 GiB | 9 MiB, 0.01 s, read without it |
+  | A stylesheet of 26 MB | 6 MB | 841 MiB, 2.1 s | 32 MiB, 0.1 s, read without it |
+  | 989,000 empty paragraphs inside 509 `<sup>`, 18 times in the spine | 20 kB | past 60 s | 79 MiB, 2 to 3 s, read |
+  | The same, 40 times in the spine | 20 kB | past 60 s | 79 MiB, 4 s, refused |
+  | A blank document of 31 MiB 400,000 times in the spine | 52 kB | past 60 s | 195 MiB, 0.4 s, refused |
+  | A document of 1 MiB 2,000 times in the spine | 1.9 kB | 2,011 MiB, 8.4 s | 135 MiB, 0.5 s, refused |
+  | A package whose spine names a 60,000-byte path 200,000 times | 11 kB | 11,483 MiB, 10.0 s | 34 MiB, refused |
+  | 10,000 cover `<meta>`s that name no item, and 10,000 items | 1.9 kB | 8 MiB, 5.3 s | 9 MiB, 0.01 s, read |
+  | A cover page of 999,000 images in a directory 4,000 bytes long, named 9 times | 53 kB | past 60 s | 157 MiB, 0.9 s, refused |
+  | A document of 500 links to stylesheets in such a directory, 4,300 times in the spine | 9 kB | 20 MiB, 46.8 s | 4 MiB, 0.8 s, refused |
+  | 200,000 paragraphs inside 250 `<sup>` | 3 kB | 4,767 MiB, 2.8 s | 224 MiB, refused |
+  | 20,000 paragraphs inside a link of 1 MiB | 2 kB | past 16 GiB | 9 MiB, refused |
+  | 31 MiB of text in one document | 32 kB | 341 MiB, 0.3 s | 219 MiB, 0.2 s, read |
+  | 170,000 words, each in a `span` | 416 kB | 98 MiB, 0.1 s | 98 MiB, 0.1 s, read |
+  | 101,000 words, each with its reading | 11 kB | 59 MiB, 0.1 s | 57 MiB, 0.1 s, read |
+  | The most found, of a file that is read: some 170 MiB of blocks with ids, then a document of 18 MiB of text, 990,000 elements with an attribute each, a stylesheet of 29 MiB and a `<style>`, each with 4 MiB of rules to keep | 2 MB | not measured | 689 MiB, 2 to 3 s, read |
+
+  These are one read's: several at once each take their own.
+- **Books set word by word.** Each word in a `span` is three nodes, and each
+  word with its reading in a `ruby` four, so 1,000,000 nodes in one document are
+  some 330,000 words or 250,000 readings.
+- **How deep a document nests.** The walk calls itself for each element inside
+  another, and a spawned thread has 2 MiB of stack. Without a limit, an optimised
+  build read 2,000 links one inside another on that much and overran it at 3,000,
+  which ends the process; `font`, `ruby` and `i` read 3,000 deep and overran at
+  4,000. The limit, 512, is 25 times the deepest real one. An unoptimised build
+  reads a document that deep on 1,152 KiB of stack and overruns 1,024 KiB, and a
+  test reads one on a thread's 2,048.
+- **One walk for a directory.** Looks in the index cache that meet a walk of
+  their own directory under the same exclude patterns wait for it and use its
+  listing. Before, 32 requests at
+  once for one unlisted directory made 65 `READDIR` calls and took 340 ms,
+  against 3 and 65 ms when a walk held the whole cache's lock. Repeated with the
+  shared walk, on a directory of 226 pages over NFS, three runs answered all 32
+  in 223, 73 and 68 ms, with 3 `READDIR` and 423 `GETATTR` calls each; with the
+  whole cache's lock held, in 167, 69 and 144 ms, with 3 and 422 to 423. A test
+  holds eight looks at once to one walk.
+- **A file's hash through a buffer.** Four archives of 150 to 177 MiB, from the
+  page cache in an optimised build, took 69 to 84 ms each through the buffer and
+  104 to 137 ms read whole (medians of 5), with the same digest. Not measured
+  over a network share.

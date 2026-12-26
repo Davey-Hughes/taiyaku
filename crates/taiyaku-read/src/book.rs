@@ -18,13 +18,15 @@
 //! nor a block of its own.
 
 use std::{
-    collections::{HashMap, HashSet},
+    cell::Cell,
+    collections::{HashMap, HashSet, hash_map::Entry},
     fs::File,
     io::{Read, Seek},
     path::Path,
+    rc::Rc,
 };
 
-use self::styles::Styles;
+use self::styles::{Rules, Sheet, Styles};
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Block {
@@ -219,14 +221,15 @@ const SOFT_HYPHEN: char = '\u{ad}';
 /// Returns an error naming the file, and where it applies the document inside
 /// it, when the file is not a zip, when `META-INF/container.xml` or the package
 /// it names is missing or malformed, when the spine names an item the manifest
-/// lacks, when an href climbs out of the archive, or when a spine document is
-/// not well-formed XML.
+/// lacks, when an href climbs out of the archive, when a spine document is not
+/// well-formed XML or nests its elements deeper than this reader walks, or when
+/// the package, a document or the whole book holds more than this reader reads.
 pub fn read_book(path: &Path) -> Result<Book, String> {
     let named = |e: String| format!("{}: {e}", path.display());
     let file = File::open(path).map_err(|e| named(e.to_string()))?;
     let reader = std::io::BufReader::with_capacity(crate::pages::ARCHIVE_BUFFER, file);
     let mut archive = zip::ZipArchive::new(reader).map_err(|e| named(e.to_string()))?;
-    read_archive(&mut archive).map_err(named)
+    read_source(&mut Source::new(&mut archive)).map_err(named)
 }
 
 /// Read the resolved raster cover image from the EPUB at `path`, if it has one.
@@ -244,8 +247,9 @@ pub fn epub_cover(path: &Path) -> Result<Option<crate::Page>, String> {
     let file = File::open(path).map_err(|e| named(e.to_string()))?;
     let reader = std::io::BufReader::with_capacity(crate::pages::ARCHIVE_BUFFER, file);
     let mut archive = zip::ZipArchive::new(reader).map_err(|e| named(e.to_string()))?;
-    let package = open_package(&mut archive).map_err(named)?;
-    let Some(entry_name) = resolve_cover_entry(&package, &mut archive) else {
+    let mut source = Source::new(&mut archive);
+    let package = open_package(&mut source).map_err(named)?;
+    let Some(entry_name) = resolve_cover_entry(&package, &mut source) else {
         return Ok(None);
     };
     let entry = archive
@@ -314,30 +318,55 @@ pub fn open_book_with_images<'a>(
     file.rewind().map_err(|e| named(e.to_string()))?;
     let reader = std::io::BufReader::with_capacity(crate::pages::ARCHIVE_BUFFER, file);
     let mut archive = zip::ZipArchive::new(reader).map_err(|e| named(e.to_string()))?;
-    let book = read_archive(&mut archive).map_err(named)?;
+    let book = read_source(&mut Source::new(&mut archive)).map_err(named)?;
     Ok((book, listable.then_some(BookImages { path, archive })))
 }
 
-fn open_package<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> Result<Package, String> {
-    let container = entry_text(archive, "META-INF/container.xml")?;
-    let package_path = package_path(&container)?;
-    let package_text = entry_text(archive, &package_path)?;
-    Package::parse(&package_text, &package_path)
+fn open_package<R: Read + Seek>(source: &mut Source<'_, R>) -> Result<Package, String> {
+    const CONTAINER: &str = "META-INF/container.xml";
+    let container = source.text(CONTAINER, MAX_TEXT_BYTES)?;
+    let package_path = package_path(&source.parse(CONTAINER, &container)?)?;
+    let package = source.text(&package_path, MAX_TEXT_BYTES)?;
+    Package::read(&source.parse(&package_path, &package)?, &package_path)
 }
 
-fn read_archive<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> Result<Book, String> {
-    let package = open_package(archive)?;
-    let cover_entry = resolve_cover_entry(&package, archive);
+fn read_source<R: Read + Seek>(source: &mut Source<'_, R>) -> Result<Book, String> {
+    let package = open_package(source)?;
+    let cover_entry = resolve_cover_entry(&package, source);
+    // Only the cover is looked for in these, and they can be as large as all
+    // that is read after them.
+    drop((
+        package.manifest,
+        package.meta_covers,
+        package.guide_references,
+    ));
 
     let mut blocks = Vec::new();
     let mut figures = Vec::new();
-    let mut sheets = HashMap::new();
+    let mut sheets = Sheets::default();
+    let mut room = Room {
+        left: MAX_BOOK_BYTES,
+        full: false,
+    };
     let mut anchors = Vec::with_capacity(package.spine.len());
     for document in &package.spine {
-        let text = numbered_references(&entry_text(archive, document)?);
-        let parsed = parse_xml(&text).map_err(|e| format!("{document}: {e}"))?;
-        let styles = document_styles(archive, document, &parsed, &mut sheets);
-        let walk = document_blocks(&parsed, document, styles);
+        let text = numbered_references(&source.text(document, MAX_TEXT_BYTES)?);
+        let parsed = source.parse(document, &text)?;
+        let styles = document_styles(source, document, &parsed, &mut sheets);
+        let walk = document_blocks(&parsed, document, styles, room, &source.left);
+        room = walk.room;
+        // A stylesheet that cannot be read is left out, as an image or a link
+        // whose path cannot be is, but one that spent what the book may take
+        // ends the read as a document would.
+        source
+            .left
+            .take(0)
+            .map_err(|e| format!("{document}: {e}"))?;
+        if room.full {
+            return Err(format!(
+                "{document}: the book's text and marks take more than {MAX_BOOK_BYTES} bytes"
+            ));
+        }
         let (numbered, went) = numbered(walk.out);
         let first = blocks.len();
         let figures_from = figures.len();
@@ -364,7 +393,7 @@ fn read_archive<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> Result<Book
         for (ordinal, (walked, line)) in numbered.into_iter().enumerate() {
             blocks.push(Block {
                 id: BlockId {
-                    document: document.clone(),
+                    document: document.to_string(),
                     ordinal,
                 },
                 kind: walked.kind,
@@ -374,7 +403,14 @@ fn read_archive<R: Read + Seek>(archive: &mut zip::ZipArchive<R>) -> Result<Book
             });
         }
     }
-    join_links(&package.spine, &anchors, &mut blocks, &mut figures);
+    join_links(
+        &package.spine,
+        &anchors,
+        &mut blocks,
+        &mut figures,
+        &source.left,
+    );
+    source.left.take(0)?;
     Ok(Book {
         title: package.title,
         author: package.author,
@@ -421,15 +457,21 @@ const WEB_SCHEMES: &[&str] = &["http", "https", "mailto"];
 /// [`Walk::links`] it was read with, and drop each whose target cannot be
 /// found: a broken link is never worth refusing a book over. An image whose
 /// link is dropped is kept, unlinked.
-fn join_links(spine: &[String], anchors: &[Anchors], blocks: &mut [Block], figures: &mut [Figure]) {
-    let by_path: HashMap<&str, &Anchors> = spine.iter().map(String::as_str).zip(anchors).collect();
+fn join_links(
+    spine: &[Rc<str>],
+    anchors: &[Anchors],
+    blocks: &mut [Block],
+    figures: &mut [Figure],
+    left: &Allowance,
+) {
+    let by_path: HashMap<&str, &Anchors> = spine.iter().map(Rc::as_ref).zip(anchors).collect();
     let total = blocks.len();
     for (document, anchor) in spine.iter().zip(anchors) {
         let targets: Vec<Option<(LinkTarget, bool)>> = anchor
             .links
             .iter()
             .map(|link| {
-                link_target(&link.href, document, &by_path, total).map(|(to, into_note)| {
+                link_target(&link.href, document, &by_path, total, left).map(|(to, into_note)| {
                     // A note's way back to its reference, often set as the
                     // reference is, would otherwise open the text as a note.
                     let back_out = link.from_note && !into_note;
@@ -481,6 +523,7 @@ fn link_target(
     document: &str,
     by_path: &HashMap<&str, &Anchors>,
     total: usize,
+    left: &Allowance,
 ) -> Option<(LinkTarget, bool)> {
     let href = href.trim();
     if let Some(scheme) = scheme(href) {
@@ -495,10 +538,12 @@ fn link_target(
         return None;
     }
     let path = if path.is_empty() {
+        let bytes = u64::try_from(document.len()).unwrap_or(u64::MAX);
+        left.take(bytes).ok()?;
         document.to_string()
     } else {
         let directory = document.rsplit_once('/').map_or("", |(dir, _)| dir);
-        resolve(directory, path).ok()?
+        left.resolve(directory, path).ok()?
     };
     let anchor = by_path.get(path.as_str())?;
     let (walked, into_note) = if fragment.is_empty() {
@@ -526,65 +571,324 @@ fn scheme(href: &str) -> Option<&str> {
 }
 
 /// The styles `document` answers to: its linked stylesheets, then its
-/// `<style>` elements. A sheet that is missing or is not UTF-8 adds none, since
-/// styling is never worth refusing a book over. `sheets` holds each sheet read,
-/// by path, so one shared by every chapter is parsed once.
+/// `<style>` elements. A sheet that is missing, is not UTF-8 or is past
+/// [`MAX_TEXT_BYTES`] adds none, nor does one whose rules are past
+/// [`MAX_STYLE_BYTES`], since styling is not worth refusing a book over. What
+/// reading its sheets takes from [`MAX_READ_BYTES`] can still have the book
+/// refused, as nothing else bounds that time.
 fn document_styles<R: Read + Seek>(
-    archive: &mut zip::ZipArchive<R>,
+    source: &mut Source<'_, R>,
     document: &str,
     parsed: &roxmltree::Document<'_>,
-    sheets: &mut HashMap<String, Styles>,
+    sheets: &mut Sheets,
 ) -> Styles {
-    let directory = document.rsplit_once('/').map_or("", |(dir, _)| dir);
-    let mut styles = Styles::default();
-    for link in parsed.descendants().filter(|n| is_named(n, "link")) {
-        let stylesheet = link.attribute("rel").is_some_and(|rel| {
-            rel.split_whitespace()
-                .any(|r| r.eq_ignore_ascii_case("stylesheet"))
-        });
-        let Some(path) = link
-            .attribute("href")
-            .filter(|_| stylesheet)
-            .and_then(|href| resolve(directory, href).ok())
-        else {
-            continue;
-        };
-        let sheet = sheets.entry(path).or_insert_with_key(|path| {
-            entry_text(archive, path).map_or_else(|_| Styles::default(), |css| Styles::parse(&css))
-        });
-        styles.extend(sheet.clone());
+    let linked = sheets.linked(source, document, parsed);
+    let mut own = Sheet::default();
+    let mut left = MAX_STYLE_BYTES;
+    for style in outermost(parsed.root(), "style") {
+        // Its text was taken with the document's, read and parsed.
+        if let Some(rules) = Rules::of(node_text(style), left) {
+            left -= rules.kept();
+            if source.left.take(rules.bytes()).is_ok() {
+                own.lay(&rules);
+            }
+        }
     }
-    for style in parsed.descendants().filter(|n| is_named(n, "style")) {
-        let css: String = style
-            .descendants()
-            .filter(roxmltree::Node::is_text)
-            .filter_map(|n| n.text())
-            .collect();
-        styles.extend(Styles::parse(&css));
-    }
-    styles
+    Styles::new([linked, Rc::new(own)])
 }
 
-fn entry_text<R: Read + Seek>(
-    archive: &mut zip::ZipArchive<R>,
-    name: &str,
-) -> Result<String, String> {
-    let mut entry = archive.by_name(name).map_err(|e| format!("{name}: {e}"))?;
-    let mut text = String::new();
-    entry
-        .read_to_string(&mut text)
-        .map_err(|e| format!("{name}: {e}"))?;
-    Ok(text)
+/// The stylesheets a book's documents link, each read once, and the sheet the
+/// last document's come to. An element is so matched against two sheets
+/// however many its document links.
+struct Sheets {
+    /// What each sheet says, in the order they were first linked, nothing for
+    /// one that could not be read or kept.
+    rules: Vec<Rules>,
+    /// Each sheet's place in `rules` by its path.
+    places: HashMap<String, usize>,
+    /// How many more bytes of paths and rules may be kept.
+    left: usize,
+    /// The places of the sheets the last document linked, and the one sheet
+    /// they come to, since most of a book's chapters link the same. No other
+    /// list's is kept: each can take what all the sheets do, and a book can
+    /// link them in any number of lists.
+    last: (Vec<usize>, Rc<Sheet>),
 }
+
+impl Default for Sheets {
+    fn default() -> Self {
+        Self {
+            rules: Vec::new(),
+            places: HashMap::new(),
+            left: MAX_STYLE_BYTES,
+            last: (Vec::new(), Rc::default()),
+        }
+    }
+}
+
+impl Sheets {
+    /// The stylesheets `document` links as one, the later laid over the
+    /// earlier. Laying them is taken from what the read may take, since each
+    /// document can link another list.
+    fn linked<R: Read + Seek>(
+        &mut self,
+        source: &mut Source<'_, R>,
+        document: &str,
+        parsed: &roxmltree::Document<'_>,
+    ) -> Rc<Sheet> {
+        let directory = document.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let mut places = Vec::new();
+        for link in parsed.descendants().filter(|n| is_named(n, "link")) {
+            let stylesheet = link.attribute("rel").is_some_and(|rel| {
+                rel.split_whitespace()
+                    .any(|r| r.eq_ignore_ascii_case("stylesheet"))
+            });
+            if let Some(path) = link
+                .attribute("href")
+                .filter(|_| stylesheet)
+                .and_then(|href| source.left.resolve(directory, href).ok())
+                && let Some(place) = self.place(source, path)
+                && !self.rules[place].is_empty()
+            {
+                places.push(place);
+            }
+        }
+        if places != self.last.0 {
+            // Let go first, so that no two lists' are held at once.
+            self.last = (Vec::new(), Rc::default());
+            let mut sheet = Sheet::default();
+            for &place in &places {
+                let rules = &self.rules[place];
+                if source.left.take(rules.bytes()).is_err() {
+                    break;
+                }
+                sheet.lay(rules);
+            }
+            self.last = (places, Rc::new(sheet));
+        }
+        Rc::clone(&self.last.1)
+    }
+
+    /// Where the sheet at `path` stands in `rules`, read if it was not yet;
+    /// `None` once there is no room to keep its path.
+    fn place<R: Read + Seek>(&mut self, source: &mut Source<'_, R>, path: String) -> Option<usize> {
+        if let Some(&place) = self.places.get(&path) {
+            return Some(place);
+        }
+        self.left = self.left.checked_sub(size_of::<String>() + path.len())?;
+        let rules = source
+            .stylesheet(&path)
+            .and_then(|css| Rules::of(css, self.left))
+            .unwrap_or_default();
+        self.left -= rules.kept();
+        let place = self.rules.len();
+        self.rules.push(rules);
+        self.places.insert(path, place);
+        Some(place)
+    }
+}
+
+/// The most an entry may inflate to and be read as text, here
+/// ([`Source::text`]) and by `format::zip_flavour`, and the most one file may
+/// take to parse ([`cost::of`]). Reading a document takes some seven times its
+/// text, so this bounds the memory a small archive can ask for. It stands far
+/// out from what books hold (`docs/notes.md`, "The EPUB reader's limits against
+/// real books"), since a refusal costs the whole book. A page's read has no
+/// limit, and `pages::MAX_ENTRY_CAPACITY_HINT` says what sizes it instead.
+pub(crate) const MAX_TEXT_BYTES: u64 = 32 << 20;
+
+/// The most nodes one file may parse to: its elements, comments and runs of
+/// text. And the most attributes and references to entities it may hold. The
+/// parser takes some seventy bytes for each, where `<a/>` is four. A book set
+/// word by word, each in a `span` of its own for a reader to follow, holds
+/// three nodes a word.
+const MAX_NODES: u32 = 1_000_000;
+
+/// The most one read of a book may take in all, in bytes: what its entries
+/// inflate to, what they cost to parse, each time they are read, and the work a
+/// document asks for that its own size does not bound: the paths it names
+/// ([`Allowance::resolve`]) and the stylesheets laid for it ([`Rules::bytes`]).
+/// No other limit bounds how long a read lasts.
+const MAX_READ_BYTES: u64 = 256 << 20;
+
+/// What opening an entry takes from [`MAX_READ_BYTES`] beside its text: about
+/// the bytes that could be read in the time.
+const ENTRY_BYTES: u64 = 16 << 10;
+
+/// The most that may be kept of the stylesheets a book's documents link, their
+/// rules ([`Rules::kept`]) and their paths, and the most of the rules in one
+/// document's `<style>` elements. A rule laid for a document to answer to takes
+/// many times as much ([`Sheet`]). What else a sheet holds, a font written
+/// into it say, is let go once it is read, and only the limits on any text hold
+/// there: [`MAX_TEXT_BYTES`] and [`MAX_READ_BYTES`].
+const MAX_STYLE_BYTES: usize = 4 << 20;
+
+/// The most a book's blocks, marks, links and ids may take together
+/// ([`Room`]). Its files' own limits do not bound them: a spine may name one
+/// document any number of times, and a mark open around a run of paragraphs is
+/// kept again for each.
+const MAX_BOOK_BYTES: usize = 192 << 20;
+
+/// How many more bytes one read of a book may take ([`MAX_READ_BYTES`]), held
+/// by all that takes from them. `None` once more was asked for than was left:
+/// nothing further is read, whatever became of what asked.
+#[derive(Clone, Default, Debug)]
+struct Allowance(Rc<Cell<Option<u64>>>);
+
+impl Allowance {
+    fn of(bytes: u64) -> Self {
+        Self(Rc::new(Cell::new(Some(bytes))))
+    }
+
+    fn take(&self, bytes: u64) -> Result<(), String> {
+        let left = self.0.get().and_then(|left| left.checked_sub(bytes));
+        self.0.set(left);
+        match left {
+            Some(_) => Ok(()),
+            None => Err(format!(
+                "the book takes more than {MAX_READ_BYTES} bytes to read"
+            )),
+        }
+    }
+
+    /// [`resolve`], its bytes taken: `base` can be a thousand times as long as
+    /// the element that names `href`, and is gone through for each.
+    fn resolve(&self, base: &str, href: &str) -> Result<String, String> {
+        let bytes = (base.len() + href.len()).min(MAX_PATH_BYTES);
+        self.take(u64::try_from(bytes).unwrap_or(u64::MAX))?;
+        resolve(base, href)
+    }
+}
+
+/// An EPUB's archive in one read of the book, and how much more that read may
+/// take. A file's own limits do not bound it: a spine may name one document
+/// any number of times, and a package one page as its cover.
+struct Source<'a, R> {
+    archive: &'a mut zip::ZipArchive<R>,
+    left: Allowance,
+}
+
+impl<'a, R: Read + Seek> Source<'a, R> {
+    fn new(archive: &'a mut zip::ZipArchive<R>) -> Self {
+        Self {
+            archive,
+            left: Allowance::of(MAX_READ_BYTES),
+        }
+    }
+
+    /// The text of the entry `name`, refused where it holds more than `limit`
+    /// bytes: a zip entry declares its own size, which nothing holds it to, and
+    /// a few kilobytes of archive inflate to gigabytes, read at every scan that
+    /// meets the file. One byte past the limit is asked for, to tell an entry
+    /// that ends there from one that goes on.
+    fn text(&mut self, name: &str, limit: u64) -> Result<String, String> {
+        let named = |e: String| format!("{name}: {e}");
+        self.left.take(ENTRY_BYTES).map_err(named)?;
+        let entry = self
+            .archive
+            .by_name(name)
+            .map_err(|e| named(e.to_string()))?;
+        let mut text = String::new();
+        let mut bounded = entry.take(limit.saturating_add(1));
+        let read = bounded.read_to_string(&mut text);
+        let unread = bounded.limit();
+        drop(bounded);
+        // Taken whatever the read gave: a file refused is inflated all the same.
+        self.left
+            .take(limit.saturating_add(1) - unread)
+            .map_err(named)?;
+        // Before the read's own error: the limit may fall inside a character,
+        // which reads as text that is not UTF-8.
+        if unread == 0 {
+            return Err(named(format!("more than {limit} bytes of text")));
+        }
+        read.map_err(|e| named(e.to_string()))?;
+        Ok(text)
+    }
+
+    /// The text of the stylesheet at `path`, if it can be read. Taken twice, as
+    /// a document's is, once to read it and once to parse it.
+    fn stylesheet(&mut self, path: &str) -> Option<String> {
+        let css = self.text(path, MAX_TEXT_BYTES).ok()?;
+        let bytes = u64::try_from(css.len()).unwrap_or(u64::MAX);
+        self.left.take(bytes).ok()?;
+        Some(css)
+    }
+
+    /// `text`, the entry `name`'s, parsed. This is the one way XML is parsed,
+    /// so a file that would take too much to parse, or is nested past
+    /// [`MAX_DEPTH`], is refused here, and no walk of one needs a bound of its
+    /// own.
+    fn parse<'t>(&mut self, name: &str, text: &'t str) -> Result<roxmltree::Document<'t>, String> {
+        cost::of(text)
+            .and_then(|cost| self.left.take(cost))
+            .and_then(|()| parse_xml(text))
+            .map_err(|e| format!("{name}: {e}"))
+    }
+}
+
+/// How many elements deep a document may nest, its root element the first,
+/// before it is refused. Each walk of a parsed document ([`Walk`],
+/// [`first_raster_in`], [`walk_spine0_lone`]) calls itself once a level, and
+/// one that overruns its thread's stack ends the process on a signal nothing
+/// catches, at every scan that meets the file. 512 is far past what books nest,
+/// tags a conversion left unclosed among them, and is walked on a spawned
+/// thread's stack even unoptimised (`docs/notes.md`, "The EPUB reader's limits
+/// against real books").
+const MAX_DEPTH: usize = 512;
 
 /// XHTML documents routinely carry a `<!DOCTYPE>`, which `roxmltree` refuses
-/// unless told otherwise. The DTD itself is never fetched.
+/// unless told otherwise. The DTD itself is never fetched. Through
+/// [`Source::parse`] alone, which counts first what this would take.
 fn parse_xml(text: &str) -> Result<roxmltree::Document<'_>, String> {
     let options = roxmltree::ParsingOptions {
         allow_dtd: true,
+        // The parser counts the document itself among its nodes.
+        nodes_limit: MAX_NODES + 1,
         ..roxmltree::ParsingOptions::default()
     };
-    roxmltree::Document::parse_with_options(text, options).map_err(|e| e.to_string())
+    let doc = roxmltree::Document::parse_with_options(text, options).map_err(|e| match e {
+        roxmltree::Error::NodesLimitReached => {
+            format!("more than {MAX_NODES} elements, comments and runs of text")
+        }
+        e => e.to_string(),
+    })?;
+    within_depth(&doc)?;
+    Ok(doc)
+}
+
+/// Refuse `doc` if it nests an element more than [`MAX_DEPTH`] deep. Read in
+/// one pass and without recursion, being what stands between a deep document
+/// and the walks that recurse.
+fn within_depth(doc: &roxmltree::Document<'_>) -> Result<(), String> {
+    let mut node = doc.root();
+    // How many nodes `node` sits inside. Only the document's root node and
+    // elements hold others, so an element's count is its depth among
+    // elements, the root element's being 1.
+    let mut depth = 0_usize;
+    loop {
+        if node.is_element() && depth > MAX_DEPTH {
+            return Err(format!("an element is nested more than {MAX_DEPTH} deep"));
+        }
+        if let Some(child) = node.first_child() {
+            node = child;
+            depth += 1;
+            continue;
+        }
+        // The next node in document order: the sibling after `node`, or
+        // after the nearest node around it that has one.
+        loop {
+            if let Some(next) = node.next_sibling() {
+                node = next;
+                break;
+            }
+            let Some(parent) = node.parent() else {
+                return Ok(());
+            };
+            node = parent;
+            depth -= 1;
+        }
+    }
 }
 
 /// `text` with each XHTML named character reference written as the numeric
@@ -618,9 +922,9 @@ fn numbered_references(text: &str) -> String {
     out
 }
 
-fn package_path(container: &str) -> Result<String, String> {
-    let doc = parse_xml(container).map_err(|e| format!("META-INF/container.xml: {e}"))?;
-    doc.descendants()
+fn package_path(container: &roxmltree::Document<'_>) -> Result<String, String> {
+    container
+        .descendants()
         .find(|n| is_named(n, "rootfile"))
         .and_then(|n| n.attribute("full-path"))
         .map(str::to_string)
@@ -629,9 +933,19 @@ fn package_path(container: &str) -> Result<String, String> {
 
 struct ManifestItem {
     id: String,
-    href: String,
+    /// The path inside the archive its href leads to, if to one.
+    path: Option<String>,
     media_type: String,
     properties: String,
+}
+
+/// A `<meta name="cover">`.
+struct MetaCover {
+    content: String,
+    /// The first item in the manifest whose href is `content` as written, else
+    /// the first whose href is but for its case: where two items lead to one
+    /// file, the one meant.
+    by_href: Option<usize>,
 }
 
 struct GuideReference {
@@ -646,15 +960,15 @@ struct Package {
     language: Option<String>,
     page_progression_direction: Option<PageProgressionDirection>,
     /// Each readable spine document's path inside the archive, in spine order.
-    spine: Vec<String>,
+    /// Shared, since a spine may name one item any number of times.
+    spine: Vec<Rc<str>>,
     manifest: Vec<ManifestItem>,
-    meta_covers: Vec<String>,
+    meta_covers: Vec<MetaCover>,
     guide_references: Vec<GuideReference>,
 }
 
 impl Package {
-    fn parse(text: &str, package_path: &str) -> Result<Self, String> {
-        let doc = parse_xml(text).map_err(|e| format!("{package_path}: {e}"))?;
+    fn read(doc: &roxmltree::Document<'_>, package_path: &str) -> Result<Self, String> {
         let base = match package_path.rfind('/') {
             Some(slash) => &package_path[..slash],
             None => "",
@@ -662,33 +976,50 @@ impl Package {
 
         let mut manifest = Vec::new();
         let mut by_id = HashMap::new();
+        let mut path_bytes = 0;
         for item in doc.descendants().filter(|n| is_named(n, "item")) {
             let Some(href) = item.attribute("href") else {
                 continue;
             };
             let id = item.attribute("id").unwrap_or("");
+            // Each item's path repeats the package's directory.
+            path_bytes += u64::try_from(base.len() + href.len()).unwrap_or(u64::MAX);
+            if path_bytes > MAX_TEXT_BYTES {
+                return Err(format!(
+                    "{package_path}: more than {MAX_TEXT_BYTES} bytes of paths in the manifest"
+                ));
+            }
             let index = manifest.len();
             manifest.push(ManifestItem {
                 id: id.to_string(),
-                href: href.to_string(),
+                path: resolve(base, href.trim()).ok(),
                 media_type: item.attribute("media-type").unwrap_or("").to_string(),
                 properties: item.attribute("properties").unwrap_or("").to_string(),
             });
             if !id.is_empty() {
-                by_id.insert(id, index);
+                by_id.insert(id, (index, href));
             }
         }
 
         let mut spine = Vec::new();
+        let mut paths: HashMap<&str, Rc<str>> = HashMap::new();
         for itemref in doc.descendants().filter(|n| is_named(n, "itemref")) {
             let idref = itemref
                 .attribute("idref")
                 .ok_or_else(|| format!("{package_path}: a spine itemref has no idref"))?;
-            let item = by_id.get(idref).map(|&i| &manifest[i]).ok_or_else(|| {
+            let &(index, href) = by_id.get(idref).ok_or_else(|| {
                 format!("{package_path}: the spine names `{idref}`, which the manifest lacks")
             })?;
-            if DOCUMENT_TYPES.contains(&item.media_type.as_str()) {
-                spine.push(resolve(base, &item.href).map_err(|e| format!("{package_path}: {e}"))?);
+            if DOCUMENT_TYPES.contains(&manifest[index].media_type.as_str()) {
+                let path = match paths.entry(idref) {
+                    Entry::Occupied(path) => Rc::clone(path.get()),
+                    Entry::Vacant(place) => {
+                        let path =
+                            resolve(base, href).map_err(|e| format!("{package_path}: {e}"))?;
+                        Rc::clone(place.insert(path.into()))
+                    }
+                };
+                spine.push(path);
             }
         }
 
@@ -718,7 +1049,7 @@ impl Package {
                 .map(|text| text.trim().to_string())
                 .filter(|text| !text.is_empty())
         };
-        let meta_covers = metadata_root
+        let contents: Vec<&str> = metadata_root
             .descendants()
             .filter(|n| is_named(n, "meta"))
             .filter_map(|meta| {
@@ -727,7 +1058,19 @@ impl Package {
                     return None;
                 }
                 let content = meta.attribute("content")?.trim();
-                (!content.is_empty()).then(|| content.to_string())
+                (!content.is_empty()).then_some(content)
+            })
+            .collect();
+        let hrefs = doc
+            .descendants()
+            .filter(|n| is_named(n, "item"))
+            .filter_map(|n| n.attribute("href"));
+        let meta_covers = contents
+            .iter()
+            .zip(first_written(&contents, hrefs))
+            .map(|(content, by_href)| MetaCover {
+                content: (*content).to_string(),
+                by_href,
             })
             .collect();
 
@@ -761,6 +1104,37 @@ impl Package {
     }
 }
 
+/// For each of `contents`, the place of the first of `hrefs` that is written so,
+/// else of the first that is but for its case. Each href is looked up once,
+/// however many `contents` there are.
+fn first_written<'a>(
+    contents: &[&str],
+    hrefs: impl Iterator<Item = &'a str>,
+) -> Vec<Option<usize>> {
+    if contents.is_empty() {
+        return Vec::new();
+    }
+    let mut exact: HashMap<&str, Option<usize>> =
+        contents.iter().map(|content| (*content, None)).collect();
+    let mut folded: HashMap<String, Option<usize>> = contents
+        .iter()
+        .map(|content| (content.to_ascii_lowercase(), None))
+        .collect();
+    for (at, href) in hrefs.enumerate() {
+        let href = href.trim();
+        if let Some(first) = exact.get_mut(href) {
+            first.get_or_insert(at);
+        }
+        if let Some(first) = folded.get_mut(&href.to_ascii_lowercase()) {
+            first.get_or_insert(at);
+        }
+    }
+    contents
+        .iter()
+        .map(|content| exact[content].or(folded[&content.to_ascii_lowercase()]))
+        .collect()
+}
+
 fn node_text(node: roxmltree::Node<'_, '_>) -> String {
     node.descendants()
         .filter(roxmltree::Node::is_text)
@@ -779,9 +1153,29 @@ fn collapse_whitespace(text: &str) -> String {
     out
 }
 
+/// The elements called `name` in `node`, but for those inside another of that
+/// name: each is read with all the text it holds, and one text inside hundreds
+/// of them would be read as often.
+fn outermost<'a, 'input>(
+    node: roxmltree::Node<'a, 'input>,
+    name: &'static str,
+) -> impl Iterator<Item = roxmltree::Node<'a, 'input>> {
+    // A node's descendants are numbered on from it, so this is the number after
+    // those of the last one found.
+    let mut past = 0;
+    node.descendants().filter(move |n| {
+        let at = n.id().get_usize();
+        let found = at >= past && is_named(n, name);
+        if found {
+            past = at + n.descendants().len();
+        }
+        found
+    })
+}
+
 fn parse_author(metadata: roxmltree::Node<'_, '_>) -> Option<String> {
     let mut aut_ids = HashSet::new();
-    for meta in metadata.descendants().filter(|n| is_named(n, "meta")) {
+    for meta in outermost(metadata, "meta") {
         let Some(refines) = meta.attribute("refines") else {
             continue;
         };
@@ -796,7 +1190,7 @@ fn parse_author(metadata: roxmltree::Node<'_, '_>) -> Option<String> {
         }
     }
     let mut first_creator = None;
-    for creator in metadata.descendants().filter(|n| is_named(n, "creator")) {
+    for creator in outermost(metadata, "creator") {
         let name = collapse_whitespace(&node_text(creator));
         if name.is_empty() {
             continue;
@@ -859,26 +1253,82 @@ impl ArchiveEntries {
     }
 }
 
+/// A package's manifest by each name a cover may be given under, the first
+/// item's where several share one: a package may name as many covers as it
+/// lists items.
+struct ManifestIndex<'p> {
+    /// The package's directory.
+    base: &'p str,
+    items: &'p [ManifestItem],
+    ids: HashMap<&'p str, &'p ManifestItem>,
+    paths: HashMap<&'p str, &'p ManifestItem>,
+    /// By path in ASCII lowercase.
+    folded: HashMap<String, &'p ManifestItem>,
+}
+
+impl<'p> ManifestIndex<'p> {
+    fn of(pkg: &'p Package) -> Self {
+        let mut index = Self {
+            base: &pkg.base,
+            items: &pkg.manifest,
+            ids: HashMap::new(),
+            paths: HashMap::new(),
+            folded: HashMap::new(),
+        };
+        for item in &pkg.manifest {
+            index.ids.entry(&item.id).or_insert(item);
+            if let Some(path) = &item.path {
+                index.paths.entry(path).or_insert(item);
+                index
+                    .folded
+                    .entry(path.to_ascii_lowercase())
+                    .or_insert(item);
+            }
+        }
+        index
+    }
+
+    /// The item whose file is at `path`, in any case if none is in this one.
+    fn at(&self, path: &str) -> Option<&'p ManifestItem> {
+        self.paths
+            .get(path)
+            .or_else(|| self.folded.get(&path.to_ascii_lowercase()))
+            .copied()
+    }
+
+    /// The item `cover` means by its content: an id, or in some books an href.
+    fn named(&self, cover: &MetaCover, left: &Allowance) -> Option<&'p ManifestItem> {
+        self.ids
+            .get(cover.content.as_str())
+            .copied()
+            .or_else(|| self.items.get(cover.by_href?))
+            .or_else(|| self.at(&left.resolve(self.base, &cover.content).ok()?))
+    }
+}
+
 fn resolve_cover_entry<R: Read + Seek>(
     pkg: &Package,
-    archive: &mut zip::ZipArchive<R>,
+    source: &mut Source<'_, R>,
 ) -> Option<String> {
-    let entries = ArchiveEntries::scan(archive);
+    let entries = ArchiveEntries::scan(source.archive);
+    let manifest = ManifestIndex::of(pkg);
 
     for item in &pkg.manifest {
         if item
             .properties
             .split_whitespace()
             .any(|p| p == "cover-image")
-            && let Some(entry) = resolve_manifest_raster(pkg, item, &entries)
+            && let Some(entry) = resolve_manifest_raster(item, &entries)
         {
             return Some(entry);
         }
     }
 
-    for content in &pkg.meta_covers {
-        if let Some(item) = find_meta_cover_item(pkg, content)
-            && let Some(entry) = resolve_cover_item(pkg, item, &entries, archive)
+    for cover in &pkg.meta_covers {
+        if let Some(item) = manifest.named(cover, &source.left)
+            && let Some(path) = &item.path
+            && let Some(entry) =
+                resolve_cover_target(&manifest, path, &item.media_type, &entries, source)
         {
             return Some(entry);
         }
@@ -886,14 +1336,14 @@ fn resolve_cover_entry<R: Read + Seek>(
 
     for reference in &pkg.guide_references {
         if reference.ref_type.eq_ignore_ascii_case("cover")
-            && let Some(entry) = resolve_guide_cover(pkg, &reference.href, &entries, archive)
+            && let Some(entry) = resolve_guide_cover(&manifest, &reference.href, &entries, source)
         {
             return Some(entry);
         }
     }
 
     if let Some(first_doc) = pkg.spine.first()
-        && let Some(entry) = resolve_spine0_lone_image(pkg, first_doc, &entries, archive)
+        && let Some(entry) = resolve_spine0_lone_image(&manifest, first_doc, &entries, source)
     {
         return Some(entry);
     }
@@ -956,56 +1406,27 @@ fn is_raster_candidate(path: &str, media_type: &str) -> bool {
     crate::pages::is_page_name(path) || is_raster_media_type(media_type)
 }
 
-fn manifest_item_at<'a>(pkg: &'a Package, resolved_path: &str) -> Option<&'a ManifestItem> {
-    pkg.manifest
-        .iter()
-        .find(|item| resolve(&pkg.base, item.href.trim()).is_ok_and(|p| p == resolved_path))
-        .or_else(|| {
-            pkg.manifest.iter().find(|item| {
-                resolve(&pkg.base, item.href.trim())
-                    .is_ok_and(|p| p.eq_ignore_ascii_case(resolved_path))
-            })
-        })
-}
-
-fn resolve_manifest_raster(
-    pkg: &Package,
-    item: &ManifestItem,
-    entries: &ArchiveEntries,
-) -> Option<String> {
-    let resolved = resolve(&pkg.base, item.href.trim()).ok()?;
-    is_raster_candidate(&resolved, &item.media_type)
-        .then(|| entries.resolve(&resolved))
+fn resolve_manifest_raster(item: &ManifestItem, entries: &ArchiveEntries) -> Option<String> {
+    let resolved = item.path.as_deref()?;
+    is_raster_candidate(resolved, &item.media_type)
+        .then(|| entries.resolve(resolved))
         .flatten()
 }
 
-fn find_meta_cover_item<'a>(pkg: &'a Package, content: &str) -> Option<&'a ManifestItem> {
-    if let Some(item) = pkg.manifest.iter().find(|item| item.id == content) {
-        return Some(item);
-    }
-    if let Some(item) = pkg.manifest.iter().find(|item| item.href.trim() == content) {
-        return Some(item);
-    }
-    pkg.manifest
-        .iter()
-        .find(|item| item.href.trim().eq_ignore_ascii_case(content))
-        .or_else(|| {
-            let target = resolve(&pkg.base, content).ok()?;
-            manifest_item_at(pkg, &target)
-        })
-}
-
 fn resolve_cover_target<R: Read + Seek>(
-    pkg: &Package,
+    manifest: &ManifestIndex<'_>,
     resolved: &str,
     media_type: &str,
     entries: &ArchiveEntries,
-    archive: &mut zip::ZipArchive<R>,
+    source: &mut Source<'_, R>,
 ) -> Option<String> {
+    // A package can name one item's path as its cover any number of times.
+    let bytes = u64::try_from(resolved.len()).unwrap_or(u64::MAX);
+    source.left.take(bytes).ok()?;
     if is_document_media_type(media_type)
         || (media_type.trim().is_empty() && is_document_path(resolved))
     {
-        extract_wrapper_cover(pkg, resolved, entries, archive)
+        extract_wrapper_cover(manifest, resolved, entries, source)
     } else {
         is_raster_candidate(resolved, media_type)
             .then(|| entries.resolve(resolved))
@@ -1013,34 +1434,26 @@ fn resolve_cover_target<R: Read + Seek>(
     }
 }
 
-fn resolve_cover_item<R: Read + Seek>(
-    pkg: &Package,
-    item: &ManifestItem,
-    entries: &ArchiveEntries,
-    archive: &mut zip::ZipArchive<R>,
-) -> Option<String> {
-    let resolved = resolve(&pkg.base, item.href.trim()).ok()?;
-    resolve_cover_target(pkg, &resolved, &item.media_type, entries, archive)
-}
-
 fn resolve_guide_cover<R: Read + Seek>(
-    pkg: &Package,
+    manifest: &ManifestIndex<'_>,
     href: &str,
     entries: &ArchiveEntries,
-    archive: &mut zip::ZipArchive<R>,
+    source: &mut Source<'_, R>,
 ) -> Option<String> {
-    let resolved = resolve(&pkg.base, href.trim()).ok()?;
-    let media_type = manifest_item_at(pkg, &resolved).map_or("", |item| item.media_type.as_str());
-    resolve_cover_target(pkg, &resolved, media_type, entries, archive)
+    let resolved = source.left.resolve(manifest.base, href.trim()).ok()?;
+    let media_type = manifest
+        .at(&resolved)
+        .map_or("", |item| item.media_type.as_str());
+    resolve_cover_target(manifest, &resolved, media_type, entries, source)
 }
 
 fn read_matched_xml<R: Read + Seek>(
-    archive: &mut zip::ZipArchive<R>,
+    source: &mut Source<'_, R>,
     entries: &ArchiveEntries,
     path: &str,
 ) -> Option<(String, String)> {
     let matched = entries.resolve(path)?;
-    let raw_text = entry_text(archive, &matched).ok()?;
+    let raw_text = source.text(&matched, MAX_TEXT_BYTES).ok()?;
     let doc_dir = matched
         .rsplit_once('/')
         .map_or("", |(dir, _)| dir)
@@ -1051,40 +1464,44 @@ fn read_matched_xml<R: Read + Seek>(
 fn resolve_doc_raster(
     raw_src: &str,
     doc_dir: &str,
-    pkg: &Package,
+    manifest: &ManifestIndex<'_>,
     entries: &ArchiveEntries,
+    left: &Allowance,
 ) -> Option<String> {
     let src = raw_src.trim();
     if src.is_empty() || scheme(src).is_some() {
         return None;
     }
-    let resolved = resolve(doc_dir, src).ok()?;
-    let media_type = manifest_item_at(pkg, &resolved).map_or("", |item| item.media_type.as_str());
+    let resolved = left.resolve(doc_dir, src).ok()?;
+    let media_type = manifest
+        .at(&resolved)
+        .map_or("", |item| item.media_type.as_str());
     is_raster_candidate(&resolved, media_type)
         .then(|| entries.resolve(&resolved))
         .flatten()
 }
 
 fn extract_wrapper_cover<R: Read + Seek>(
-    pkg: &Package,
+    manifest: &ManifestIndex<'_>,
     doc_path: &str,
     entries: &ArchiveEntries,
-    archive: &mut zip::ZipArchive<R>,
+    source: &mut Source<'_, R>,
 ) -> Option<String> {
-    let (doc_dir, text) = read_matched_xml(archive, entries, doc_path)?;
-    let doc = parse_xml(&text).ok()?;
+    let (doc_dir, text) = read_matched_xml(source, entries, doc_path)?;
+    let doc = source.parse(doc_path, &text).ok()?;
     let root = doc
         .descendants()
         .find(|n| is_named(n, "body"))
         .unwrap_or_else(|| doc.root());
-    first_raster_in(root, &doc_dir, pkg, entries)
+    first_raster_in(root, &doc_dir, manifest, entries, &source.left)
 }
 
 fn first_raster_in(
     node: roxmltree::Node<'_, '_>,
     doc_dir: &str,
-    pkg: &Package,
+    manifest: &ManifestIndex<'_>,
     entries: &ArchiveEntries,
+    left: &Allowance,
 ) -> Option<String> {
     for child in node.children() {
         if !child.is_element() {
@@ -1096,11 +1513,11 @@ fn first_raster_in(
         }
         if matches!(name, "img" | "image")
             && let Some(src) = image_src(&child)
-            && let Some(resolved) = resolve_doc_raster(src, doc_dir, pkg, entries)
+            && let Some(resolved) = resolve_doc_raster(src, doc_dir, manifest, entries, left)
         {
             return Some(resolved);
         }
-        if let Some(found) = first_raster_in(child, doc_dir, pkg, entries) {
+        if let Some(found) = first_raster_in(child, doc_dir, manifest, entries, left) {
             return Some(found);
         }
     }
@@ -1108,18 +1525,18 @@ fn first_raster_in(
 }
 
 fn resolve_spine0_lone_image<R: Read + Seek>(
-    pkg: &Package,
+    manifest: &ManifestIndex<'_>,
     doc_path: &str,
     entries: &ArchiveEntries,
-    archive: &mut zip::ZipArchive<R>,
+    source: &mut Source<'_, R>,
 ) -> Option<String> {
-    let (doc_dir, text) = read_matched_xml(archive, entries, doc_path)?;
-    let doc = parse_xml(&text).ok()?;
+    let (doc_dir, text) = read_matched_xml(source, entries, doc_path)?;
+    let doc = source.parse(doc_path, &text).ok()?;
     let body = doc.descendants().find(|n| is_named(n, "body"))?;
     let mut images = Vec::new();
     let mut has_text = false;
     walk_spine0_lone(body, false, &mut images, &mut has_text, &|src| {
-        resolve_doc_raster(src, &doc_dir, pkg, entries)
+        resolve_doc_raster(src, &doc_dir, manifest, entries, &source.left)
     });
     if has_text || images.len() != 1 {
         return None;
@@ -1189,8 +1606,12 @@ fn image_src<'a>(element: &roxmltree::Node<'a, '_>) -> Option<&'a str> {
 /// `href` as a path inside the archive: percent-decoded, any fragment dropped,
 /// and its `.` and `..` segments resolved against `base`, the package's
 /// directory. An href that climbs above the archive's root is refused rather
-/// than clamped, since clamping would read some other file.
+/// than clamped, since clamping would read some other file, and so is one too
+/// long to be a file's ([`MAX_PATH_BYTES`]).
 fn resolve(base: &str, href: &str) -> Result<String, String> {
+    if base.len() + href.len() > MAX_PATH_BYTES {
+        return Err(format!("a path of more than {MAX_PATH_BYTES} bytes"));
+    }
     let without_fragment = href.split('#').next().unwrap_or(href);
     let decoded = percent_decode(without_fragment)
         .ok_or_else(|| format!("`{href}` is not valid percent-encoded UTF-8"))?;
@@ -1208,6 +1629,11 @@ fn resolve(base: &str, href: &str) -> Result<String, String> {
     }
     Ok(segments.join("/"))
 }
+
+/// The longest a path inside the archive may be, its directory's among it, as
+/// Linux bounds a file's. Each image and link in a document is resolved from
+/// the document's directory, which a zip entry's name could make 64 KiB long.
+const MAX_PATH_BYTES: usize = 4096;
 
 fn percent_decode(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
@@ -1375,9 +1801,17 @@ fn number(text: &str) -> Option<u32> {
 /// boundaries is a block of the innermost block element holding it. Text a
 /// block element holds outside its nested blocks is split around them, as a
 /// browser lays it out, so a loose line after a paragraph stays after it.
-fn document_blocks(doc: &roxmltree::Document<'_>, document: &str, styles: Styles) -> Walk {
+fn document_blocks(
+    doc: &roxmltree::Document<'_>,
+    document: &str,
+    styles: Styles,
+    room: Room,
+    left: &Allowance,
+) -> Walk {
     let mut walk = Walk {
         styles,
+        room,
+        left: left.clone(),
         document: document.to_string(),
         directory: document
             .rsplit_once('/')
@@ -1385,12 +1819,43 @@ fn document_blocks(doc: &roxmltree::Document<'_>, document: &str, styles: Styles
             .to_string(),
         ..Walk::default()
     };
+    for sup in doc.descendants().filter(|n| is_named(n, "sup")) {
+        // Those around an element already held are held.
+        for around in sup.ancestors() {
+            if !walk.around_sups.insert(around.id()) {
+                break;
+            }
+        }
+    }
     if let Some(body) = doc.descendants().find(|n| is_named(n, "body")) {
-        walk.record_id(body);
+        let mut around: Vec<_> = body.ancestors().collect();
+        let mut stands = Notes::default();
+        walk.in_sup = around.iter().any(|n| is_named(n, "sup"));
+        while let Some(node) = around.pop() {
+            stands = walk.notes.enter(node);
+        }
+        walk.record_id(body, stands);
         walk.within(body, BlockKind::Paragraph);
         walk.flush(BlockKind::Paragraph);
     }
     walk
+}
+
+/// How much more of a book may be kept, in bytes: each block, mark, link and id
+/// as it is read, the strings it holds among them.
+#[derive(Clone, Copy, Default, Debug)]
+struct Room {
+    left: usize,
+    /// Whether more was asked for than was left. The walk then reads no
+    /// further, and the book is refused.
+    full: bool,
+}
+
+impl Room {
+    fn take(&mut self, bytes: usize) {
+        self.full |= bytes > self.left;
+        self.left = self.left.saturating_sub(bytes);
+    }
 }
 
 /// A block as the walk reads it, before any verse number is taken out.
@@ -1427,6 +1892,15 @@ struct Walk {
     /// here, since the target may lie in a document not yet read;
     /// [`join_links`] puts the target in.
     links: Vec<ReadLink>,
+    /// Where the element being read stands towards the notes around it.
+    notes: Notes,
+    /// Whether each group of notes looked into opens on a heading
+    /// ([`Self::opens_on_heading`]).
+    openings: HashMap<roxmltree::NodeId, bool>,
+    /// The elements that hold a `sup`, however deep, and each `sup`.
+    around_sups: HashSet<roxmltree::NodeId>,
+    /// Whether the element being read is a `sup` or sits inside one.
+    in_sup: bool,
     /// The path of the document being read, which each figure keeps.
     document: String,
     /// The directory of the document being read, which its images' paths
@@ -1435,6 +1909,11 @@ struct Walk {
     /// The images read standing between blocks, each `before` the index in
     /// `out` of the block after it.
     figures: Vec<Figure>,
+    /// What the book may still keep, this document's share taken as it is
+    /// read.
+    room: Room,
+    /// What the read may still take.
+    left: Allowance,
 }
 
 impl Walk {
@@ -1449,6 +1928,9 @@ impl Walk {
     /// Read one child of a block: text joins the block, and an element is read
     /// under the italic and bold its tag, class and style leave in force.
     fn child(&mut self, child: roxmltree::Node<'_, '_>, kind: BlockKind) {
+        if self.room.full {
+            return;
+        }
         if child.is_text() {
             self.text.push_str(child.text().unwrap_or(""));
         } else if child.is_element() {
@@ -1456,11 +1938,13 @@ impl Walk {
             if SKIPPED_ELEMENTS.contains(&name) {
                 return;
             }
-            let outside = (self.italic, self.bold);
+            let outside = (self.italic, self.bold, self.notes, self.in_sup);
+            self.in_sup |= name == "sup";
+            let stands = self.notes.enter(child);
             self.enter_style(child);
             let block = BLOCK_ELEMENTS.contains(&name);
             if !block {
-                self.record_id(child);
+                self.record_id(child, stands);
             }
             match name {
                 "ruby" => self.ruby(child, kind),
@@ -1468,7 +1952,7 @@ impl Walk {
                     self.flush(kind);
                     // After the flush, since the text before it is a block
                     // of its own, and the element's is the next.
-                    self.record_id(child);
+                    self.record_id(child, stands);
                     let inner = kind_of(child);
                     self.within(child, inner);
                     self.flush(inner);
@@ -1481,10 +1965,12 @@ impl Walk {
                             to: LinkTarget::Block(self.links.len()),
                             note: false,
                         };
+                        self.room.take(size_of::<ReadLink>() + href.len());
+                        let from_note = self.noted(child, stands);
                         self.links.push(ReadLink {
                             href: href.to_string(),
-                            reference: is_note_reference(child),
-                            from_note: in_note(child),
+                            reference: self.is_note_reference(child),
+                            from_note,
                         });
                         self.marked_within(mark, child, kind);
                     }
@@ -1497,7 +1983,34 @@ impl Walk {
             }
             self.turn(MarkKind::Italic, outside.0.is_some());
             self.turn(MarkKind::Bold, outside.1.is_some());
+            self.notes = outside.2;
+            self.in_sup = outside.3;
         }
+    }
+
+    /// Keep `mark` for the current block, with the address its link leads to,
+    /// which [`join_links`] copies into each mark of that link. An image is
+    /// taken for the figure it may end as. Any other mark over nothing ends as
+    /// none ([`Self::flush`]), and each block that a style sets leaves one.
+    fn mark(&mut self, mark: Mark) {
+        if mark.range.is_empty() && !matches!(mark.kind, MarkKind::Image { .. }) {
+            return;
+        }
+        let address = |to: &LinkTarget| match to {
+            LinkTarget::Block(read) => self.links.get(*read).map_or(0, |link| link.href.len()),
+            LinkTarget::Url(url) => url.len(),
+        };
+        let strings = match &mark.kind {
+            MarkKind::Italic | MarkKind::Bold | MarkKind::Sup | MarkKind::Sub => 0,
+            MarkKind::Ruby { reading } => reading.len(),
+            MarkKind::Link { to, .. } => address(to),
+            MarkKind::Image { src, alt, link } => {
+                let link = link.as_ref().map_or(0, |link| address(&link.to));
+                size_of::<Figure>() + self.document.len() + src.len() + alt.len() + link
+            }
+        };
+        self.room.take(size_of::<Mark>() + strings);
+        self.marks.push(mark);
     }
 
     /// Read `element`'s children under `mark`.
@@ -1505,7 +2018,7 @@ impl Walk {
         self.open.push((mark, self.text.len()));
         self.within(element, kind);
         if let Some((mark, start)) = self.open.pop() {
-            self.marks.push(Mark {
+            self.mark(Mark {
                 range: start..self.text.len(),
                 kind: mark,
             });
@@ -1522,7 +2035,7 @@ impl Walk {
         let Some(src) = image_src(&element)
             .map(str::trim)
             .filter(|src| !src.is_empty() && scheme(src).is_none())
-            .and_then(|src| resolve(&self.directory, src).ok())
+            .and_then(|src| self.left.resolve(&self.directory, src).ok())
         else {
             return;
         };
@@ -1535,19 +2048,66 @@ impl Walk {
             _ => None,
         });
         let at = self.text.len();
-        self.marks.push(Mark {
+        self.mark(Mark {
             range: at..at,
             kind: MarkKind::Image { src, alt, link },
         });
     }
 
-    fn record_id(&mut self, element: roxmltree::Node<'_, '_>) {
-        if let Some(id) = element.attribute("id") {
-            let at = self.out.len();
-            self.ids
-                .entry(id.to_string())
-                .or_insert_with(|| (at, in_note(element)));
+    /// Whether `element`, which `stands` so, is a note or sits inside one. Asked
+    /// only of an element with an id or a link, since a group is looked into
+    /// to tell.
+    fn noted(&mut self, element: roxmltree::Node<'_, '_>, stands: Notes) -> bool {
+        match stands {
+            Notes::Outside => false,
+            // A group linked to itself lands on its first block: a group's
+            // heading, or, where it opens on none, a note set in a `div`.
+            Notes::Listed => !self.opens_on_heading(element),
+            Notes::Untyped | Notes::Typed => true,
         }
+    }
+
+    /// Whether the first thing `group` holds, read down through any groups
+    /// inside it, is a heading. Kept for each group gone through, so that one
+    /// inside hundreds is gone through once.
+    fn opens_on_heading(&mut self, group: roxmltree::Node<'_, '_>) -> bool {
+        let mut passed = Vec::new();
+        let mut node = group;
+        let opens = loop {
+            if let Some(&known) = self.openings.get(&node.id()) {
+                break known;
+            }
+            passed.push(node.id());
+            let first = node.children().find(|c| {
+                c.is_element() || (c.is_text() && c.text().is_some_and(|t| !t.trim().is_empty()))
+            });
+            match first {
+                Some(c) if is_heading(c) => break true,
+                Some(c) if c.is_element() && is_note_group(c) => node = c,
+                _ => break false,
+            }
+        };
+        self.openings
+            .extend(passed.into_iter().map(|id| (id, opens)));
+        opens
+    }
+
+    /// Record where `element`'s id falls, and whether it is in a note, going by
+    /// how it `stands`.
+    fn record_id(&mut self, element: roxmltree::Node<'_, '_>, stands: Notes) {
+        if let Some(id) = element.attribute("id") {
+            let noted = self.noted(element, stands);
+            let at = self.out.len();
+            self.room
+                .take(size_of::<(String, (usize, bool))>() + id.len());
+            self.ids.entry(id.to_string()).or_insert((at, noted));
+        }
+    }
+
+    /// Whether the link `a` is a note reference by its own markup: so typed, or
+    /// set as a superscript, the way printed books set a note's number.
+    fn is_note_reference(&self, a: roxmltree::Node<'_, '_>) -> bool {
+        epub_types(a).any(|t| t == "noteref") || self.in_sup || self.around_sups.contains(&a.id())
     }
 
     /// Put `element`'s italic and bold in force: what its class or style says,
@@ -1579,7 +2139,7 @@ impl Walk {
         match (slot.take(), on) {
             (None, true) => *slot = Some(at),
             (Some(start), true) => *slot = Some(start),
-            (Some(start), false) => self.marks.push(Mark {
+            (Some(start), false) => self.mark(Mark {
                 range: start..at,
                 kind,
             }),
@@ -1602,7 +2162,7 @@ impl Walk {
                     .collect();
                 let (reading, _) = collapse_mapped(&raw);
                 if !reading.is_empty() && base < self.text.len() {
-                    self.marks.push(Mark {
+                    self.mark(Mark {
                         range: base..self.text.len(),
                         kind: MarkKind::Ruby { reading },
                     });
@@ -1618,53 +2178,49 @@ impl Walk {
     /// at the start of the next block, so italics set around several
     /// paragraphs mark each of them and no mark crosses a block.
     fn flush(&mut self, kind: BlockKind) {
+        if self.text.is_empty() {
+            // Every mark open here opened at 0 and covers nothing, so none is
+            // cut. Hundreds can be open around a million empty blocks.
+            self.figures_alone();
+            return;
+        }
         let end = self.text.len();
-        for (mark, start) in &mut self.open {
-            self.marks.push(Mark {
+        let mut open = std::mem::take(&mut self.open);
+        for (mark, start) in &mut open {
+            self.mark(Mark {
                 range: *start..end,
                 kind: mark.clone(),
             });
             *start = 0;
         }
-        for (kind, slot) in [
-            (MarkKind::Italic, &mut self.italic),
-            (MarkKind::Bold, &mut self.bold),
-        ] {
-            if let Some(start) = slot {
-                self.marks.push(Mark {
-                    range: *start..end,
+        self.open = open;
+        for kind in [MarkKind::Italic, MarkKind::Bold] {
+            let slot = if kind == MarkKind::Italic {
+                &mut self.italic
+            } else {
+                &mut self.bold
+            };
+            if let Some(start) = slot.as_mut().map(std::mem::take) {
+                self.mark(Mark {
+                    range: start..end,
                     kind,
                 });
-                *start = 0;
             }
         }
         let (text, at) = collapse_mapped(&self.text);
         self.text.clear();
-        let raw = std::mem::take(&mut self.marks);
+        let at = |offset: usize| at[offset] as usize;
         if text.is_empty() {
-            // A block of images alone is the figures between its
-            // neighbours, never a block of no text.
-            for mark in raw {
-                if let MarkKind::Image { src, alt, link } = mark.kind {
-                    self.figures.push(Figure {
-                        document: self.document.clone(),
-                        before: self.out.len(),
-                        src,
-                        alt,
-                        link,
-                        page: false,
-                    });
-                }
-            }
+            self.figures_alone();
             return;
         }
-        let mut marks: Vec<Mark> = raw
+        let mut marks: Vec<Mark> = std::mem::take(&mut self.marks)
             .into_iter()
             .filter_map(|mark| {
                 if let MarkKind::Image { .. } = mark.kind {
                     // On the space between two words it stands before the
                     // second, as a range starting there would.
-                    let mut at = at[mark.range.start];
+                    let mut at = at(mark.range.start);
                     if text.as_bytes().get(at) == Some(&b' ') {
                         at += 1;
                     }
@@ -1673,7 +2229,7 @@ impl Walk {
                         kind: mark.kind,
                     });
                 }
-                let range = within_words(&text, at[mark.range.start]..at[mark.range.end]);
+                let range = within_words(&text, at(mark.range.start)..at(mark.range.end));
                 (!range.is_empty()).then_some(Mark {
                     range,
                     kind: mark.kind,
@@ -1681,7 +2237,30 @@ impl Walk {
             })
             .collect();
         sort_marks(&mut marks);
+        // A vector is made with room for four, and most blocks have one or
+        // none: [`Room`] counts what is held.
+        marks.shrink_to_fit();
+        // The block, and its place in `Anchors::went`.
+        self.room
+            .take(size_of::<Block>() + size_of::<usize>() + self.document.len() + text.len());
         self.out.push(Walked { kind, text, marks });
+    }
+
+    /// End a block of no text: its images are the figures between its
+    /// neighbours, never a block.
+    fn figures_alone(&mut self) {
+        for mark in std::mem::take(&mut self.marks) {
+            if let MarkKind::Image { src, alt, link } = mark.kind {
+                self.figures.push(Figure {
+                    document: self.document.clone(),
+                    before: self.out.len(),
+                    src,
+                    alt,
+                    link,
+                    page: false,
+                });
+            }
+        }
     }
 }
 
@@ -1704,40 +2283,51 @@ fn epub_types<'a>(node: roxmltree::Node<'a, '_>) -> impl Iterator<Item = &'a str
         .flat_map(|a| a.value().split_whitespace())
 }
 
-/// Whether `element` is a note or sits inside one.
-fn in_note(element: roxmltree::Node<'_, '_>) -> bool {
-    // `ancestors` starts at `element` itself.
-    if element
-        .ancestors()
-        .any(|n| epub_types(n).any(|t| NOTE_TYPES.contains(&t)))
-    {
-        return true;
-    }
-    let Some(list) = element
-        .ancestors()
-        .skip(1)
-        .find(|n| epub_types(*n).any(|t| NOTE_LIST_TYPES.contains(&t)))
-    else {
-        return false;
-    };
-    // Down from the list: a heading met among the groups is the list's or a
-    // group's, where a contents entry or a "see Notes" points, and opened as
-    // a note it would show a title instead of notes. The first element that
-    // is no group is an untyped note, and a heading inside it is the note's,
-    // its links the note's way back.
-    let mut path: Vec<_> = element.ancestors().take_while(|n| *n != list).collect();
-    path.reverse();
-    for n in path {
-        if is_heading(n) {
-            return false;
+/// Where an element stands towards the notes around it, followed down from the
+/// document's root: found from each element's ancestors, those of a document
+/// nested deep would be read again for each.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+enum Notes {
+    /// In no note: outside every list of notes, or in a heading of one.
+    #[default]
+    Outside,
+    /// In a list of notes, and in nothing there but the groups it sets them in.
+    Listed,
+    /// In a note its list alone makes one: the first element there that is no
+    /// group and no heading.
+    Untyped,
+    /// In an element typed as a note.
+    Typed,
+}
+
+impl Notes {
+    /// Go into `element` from where its parent stands, and say where it stands
+    /// itself: a list of notes stands as what is around it says, and what it
+    /// holds is in it.
+    fn enter(&mut self, element: roxmltree::Node<'_, '_>) -> Self {
+        let typed = |types: &[&str]| epub_types(element).any(|t| types.contains(&t));
+        if *self == Self::Typed || typed(NOTE_TYPES) {
+            *self = Self::Typed;
+            return Self::Typed;
         }
-        if !is_note_group(n) {
-            return true;
+        // Down from the list: a heading met among the groups is the list's or
+        // a group's, where a contents entry or a "see Notes" points, and opened
+        // as a note it would show a title instead of notes. The first element
+        // that is no group is an untyped note, and a heading inside it is the
+        // note's, its links the note's way back.
+        if *self == Self::Listed {
+            if is_heading(element) {
+                *self = Self::Outside;
+            } else if !is_note_group(element) {
+                *self = Self::Untyped;
+            }
         }
+        let stands = *self;
+        if typed(NOTE_LIST_TYPES) {
+            *self = Self::Listed;
+        }
+        stands
     }
-    // A group linked to itself lands on its first block: a group's heading,
-    // or, where it opens on none, a note set in a `div`.
-    !opens_on_heading(element)
 }
 
 /// The elements a notes list groups its notes in, by chapter say, rather than
@@ -1746,30 +2336,6 @@ const NOTE_GROUPS: &[&str] = &["div", "section", "nav", "header", "hgroup", "ol"
 
 fn is_note_group(node: roxmltree::Node<'_, '_>) -> bool {
     NOTE_GROUPS.contains(&node.tag_name().name())
-}
-
-/// Whether the first thing `group` holds, read down through any groups
-/// inside it, is a heading.
-fn opens_on_heading(group: roxmltree::Node<'_, '_>) -> bool {
-    let mut node = group;
-    loop {
-        let first = node.children().find(|c| {
-            c.is_element() || (c.is_text() && c.text().is_some_and(|t| !t.trim().is_empty()))
-        });
-        match first {
-            Some(c) if is_heading(c) => return true,
-            Some(c) if c.is_element() && is_note_group(c) => node = c,
-            _ => return false,
-        }
-    }
-}
-
-/// Whether the link `a` is a note reference by its own markup: so typed, or
-/// set as a superscript, the way printed books set a note's number.
-fn is_note_reference(a: roxmltree::Node<'_, '_>) -> bool {
-    epub_types(a).any(|t| t == "noteref")
-        || a.descendants().any(|n| is_named(&n, "sup"))
-        || a.ancestors().any(|n| is_named(&n, "sup"))
 }
 
 /// The italic and bold a tag implies, before any stylesheet is read.
@@ -1829,8 +2395,10 @@ fn is_heading(node: roxmltree::Node<'_, '_>) -> bool {
 /// a soft hyphen maps to the end of what was kept before it, so that a range
 /// ending there ends with that word, and a range starting there starts on the
 /// space [`within_words`] steps over.
-fn collapse_mapped(text: &str) -> (String, Vec<usize>) {
+fn collapse_mapped(text: &str) -> (String, Vec<u32>) {
     let mut out = String::with_capacity(text.len());
+    // In 32 bits, far over [`MAX_TEXT_BYTES`]: the map is the most a read holds
+    // for each byte of text.
     let mut at = Vec::with_capacity(text.len() + 1);
     let mut gap = false;
     for c in text.chars() {
@@ -1842,13 +2410,15 @@ fn collapse_mapped(text: &str) -> (String, Vec<usize>) {
             }
             gap = false;
         }
-        let here = out.len();
+        let here = u32::try_from(out.len()).unwrap_or(u32::MAX);
         at.extend(std::iter::repeat_n(here, c.len_utf8()));
         if !c.is_whitespace() && c != SOFT_HYPHEN {
             out.push(c);
         }
     }
-    at.push(out.len());
+    at.push(u32::try_from(out.len()).unwrap_or(u32::MAX));
+    // Kept with its book, and `text` may be blank for the most part.
+    out.shrink_to_fit();
     (out, at)
 }
 
@@ -1858,6 +2428,7 @@ fn is_named(node: &roxmltree::Node<'_, '_>, name: &str) -> bool {
     node.is_element() && node.tag_name().name() == name
 }
 
+mod cost;
 mod entities;
 mod styles;
 

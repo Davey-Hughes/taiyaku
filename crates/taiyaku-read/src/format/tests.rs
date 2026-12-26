@@ -285,6 +285,57 @@ fn an_epub_is_split_by_its_declared_layout() {
     assert_eq!(sniff(&fixed), Ok(Format::EpubFixed));
 }
 
+/// The sniff reads `mimetype` and each package at every scan, of any zip in
+/// a library, so they are read to one limit and no further. An
+/// EPUB's `mimetype` is 20 bytes: one past the limit declares nothing, however
+/// it begins. A package past it declares no layout, and is refused by name
+/// when the book is read.
+#[test]
+fn an_epubs_declarations_are_sniffed_to_a_limit() {
+    let dir = tempdir();
+    let padding = vec![b' '; usize::try_from(crate::book::MAX_TEXT_BYTES).expect("fits")];
+    let padded = |head: &[u8]| [head, &padding].concat();
+
+    let mimetype = zip_with(
+        dir.path(),
+        "mimetype.epub",
+        &[
+            ("mimetype", &padded(b"application/epub+zip")),
+            ("content.opf", b"<package><metadata></metadata></package>"),
+        ],
+    );
+    assert_eq!(sniff(&mimetype), Ok(Format::Zip));
+
+    let package = zip_with(
+        dir.path(),
+        "package.epub",
+        &[
+            ("mimetype", b"application/epub+zip"),
+            ("content.opf", &padded(b"<package>pre-paginated</package>")),
+        ],
+    );
+    assert_eq!(sniff(&package), Ok(Format::EpubReflow));
+
+    // The limit is on them all together: the last package here is within it
+    // alone, and past it after the others.
+    let packages = |name: &str, bytes: usize| {
+        let plain = &padding[..bytes];
+        zip_with(
+            dir.path(),
+            name,
+            &[
+                ("mimetype", b"application/epub+zip"),
+                ("1.opf", plain),
+                ("2.opf", b"<package>pre-paginated</package>"),
+            ],
+        )
+    };
+    let within = packages("within.epub", padding.len() - 100);
+    assert_eq!(sniff(&within), Ok(Format::EpubFixed));
+    let past = packages("past.epub", padding.len() - 30);
+    assert_eq!(sniff(&past), Ok(Format::EpubReflow));
+}
+
 #[test]
 fn a_file_that_is_none_of_them_is_unknown_rather_than_an_error() {
     let dir = tempdir();

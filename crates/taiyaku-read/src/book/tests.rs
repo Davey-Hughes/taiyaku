@@ -371,6 +371,1285 @@ fn a_document_that_is_not_well_formed_is_refused_by_name() {
     assert!(error.contains("book.epub"), "{error}");
 }
 
+/// `inner` inside `depth` elements, each opened by `open` and closed by
+/// `close`.
+fn nested(depth: usize, open: &str, close: &str, inner: &str) -> String {
+    format!("{}{inner}{}", open.repeat(depth), close.repeat(depth))
+}
+
+/// How many elements below `body` reach [`MAX_DEPTH`] exactly: `html` and
+/// `body` are the first two.
+const TO_THE_BOUND: usize = MAX_DEPTH - 2;
+
+/// The environment variable that makes
+/// [`a_document_nested_past_any_stack_is_refused_and_never_walked`] the child
+/// of itself, its value the walker the child feeds the document to.
+const ABYSS_CHILD: &str = "TAIYAKU_TEST_ABYSS_CHILD";
+
+/// A document nested 100,000 elements deep, about 1.3 MB of markup, is
+/// refused by name through each way a document is walked, and never walked:
+/// each walker calls itself once a level, and so deep a walk overruns any
+/// thread's stack. That ends the process on a signal, which no test in the
+/// same process outlives to report, so each walker is fed the document in a
+/// child running this test again. "1 passed", because a filter that matched
+/// nothing passes too.
+#[test]
+fn a_document_nested_past_any_stack_is_refused_and_never_walked() {
+    const DEPTH: usize = 100_000;
+    if let Some(walker) = std::env::var_os(ABYSS_CHILD) {
+        let dir = TempDir::new("book-abyss");
+        let deep = xhtml(&nested(DEPTH, "<span>", "</span>", "text"));
+        let shallow = xhtml("<p>Text.</p>");
+        let item = |id: &str, href: &str| {
+            format!(r#"<item id="{id}" href="{href}" media-type="{XHTML}"/>"#)
+        };
+        let write = |manifest: &str, spine: &str, guide: &str| {
+            CustomEpub {
+                filename: "book.epub",
+                package_path: "content.opf",
+                opf_version: "2.0",
+                metadata: "",
+                manifest,
+                spine,
+                guide,
+                files: &[
+                    ("deep.xhtml", deep.as_bytes()),
+                    ("shallow.xhtml", shallow.as_bytes()),
+                ],
+            }
+            .write(dir.path())
+        };
+        let both = item("deep", "deep.xhtml") + &item("shallow", "shallow.xhtml");
+        match walker.to_str().expect("a walker's name") {
+            // `walk_spine0_lone`, looking in the first spine document for a
+            // lone image to call the cover.
+            "lone" => {
+                let path = write(&both, r#"<itemref idref="deep"/>"#, "");
+                assert_eq!(epub_cover(&path).map(|cover| cover.is_some()), Ok(false));
+                let error = read_book(&path).expect_err("refused");
+                assert!(error.contains("book.epub: deep.xhtml: "), "{error}");
+                assert!(error.contains("nested"), "{error}");
+            }
+            // `Walk`, reading a spine document's blocks. The first spine
+            // document is shallow, so the cover's walk meets nothing deep.
+            "blocks" => {
+                let spine = r#"<itemref idref="shallow"/><itemref idref="deep"/>"#;
+                let error = read_book(&write(&both, spine, "")).expect_err("refused");
+                assert!(error.contains("book.epub: deep.xhtml: "), "{error}");
+                assert!(error.contains("nested"), "{error}");
+            }
+            // `first_raster_in`, looking in the document the guide calls the
+            // cover for its image. No cover is found there, and the book is
+            // read all the same: the spine holds nothing deep.
+            "wrapper" => {
+                let guide = r#"<reference type="cover" href="deep.xhtml"/>"#;
+                let path = write(&both, r#"<itemref idref="shallow"/>"#, guide);
+                assert_eq!(epub_cover(&path).map(|cover| cover.is_some()), Ok(false));
+                let book = read_book(&path).expect("read");
+                assert_eq!(texts(&book), [(BlockKind::Paragraph, "Text.")]);
+                assert_eq!(book.cover_entry, None);
+            }
+            other => panic!("no walker is called `{other}`"),
+        }
+        return;
+    }
+    let exe = std::env::current_exe().expect("the test binary's own path");
+    for walker in ["lone", "blocks", "wrapper"] {
+        let ran = std::process::Command::new(&exe)
+            .args([
+                "--exact",
+                "book::tests::a_document_nested_past_any_stack_is_refused_and_never_walked",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(ABYSS_CHILD, walker)
+            .output()
+            .expect("the test binary runs again");
+        let stdout = String::from_utf8_lossy(&ran.stdout);
+        let stderr = String::from_utf8_lossy(&ran.stderr);
+        assert!(
+            ran.status.success(),
+            "{walker}: {}\n{stdout}\n{stderr}",
+            ran.status
+        );
+        assert!(stdout.contains("1 passed"), "{walker}:\n{stdout}\n{stderr}");
+    }
+}
+
+/// [`MAX_DEPTH`] is the last depth read, on a test thread's stack and through
+/// the costliest thing to nest: a link, whose walk calls three functions a
+/// level where a `span`'s calls two. One element deeper is refused whatever
+/// the element.
+#[test]
+fn a_document_nested_to_the_bound_is_read_and_one_deeper_is_refused() {
+    let dir = TempDir::new("book-depth");
+    for (open, close) in [
+        (r##"<a href="#x">"##, "</a>"),
+        ("<div>", "</div>"),
+        ("<ruby>", "</ruby>"),
+    ] {
+        let book = one_document(dir.path(), &nested(TO_THE_BOUND, open, close, "Text."));
+        assert_eq!(texts(&book), [(BlockKind::Paragraph, "Text.")], "{open}");
+
+        let path = Epub {
+            package_path: "content.opf",
+            manifest: &[("d", "deep.xhtml", XHTML)],
+            spine: &["d"],
+            files: &[(
+                "deep.xhtml",
+                &xhtml(&nested(TO_THE_BOUND + 1, open, close, "Text.")),
+            )],
+        }
+        .write(dir.path());
+        let error = read_book(&path).expect_err("refused");
+        assert_eq!(
+            error,
+            format!(
+                "{}: deep.xhtml: an element is nested more than {MAX_DEPTH} deep",
+                path.display()
+            ),
+            "{open}"
+        );
+    }
+    // An element one deeper than the bound is refused wherever it stands
+    // among its siblings, after text as well as first.
+    let path = Epub {
+        package_path: "content.opf",
+        manifest: &[("d", "deep.xhtml", XHTML)],
+        spine: &["d"],
+        files: &[(
+            "deep.xhtml",
+            &xhtml(&nested(TO_THE_BOUND, "<span>", "</span>", "Text.<br/>")),
+        )],
+    }
+    .write(dir.path());
+    let error = read_book(&path).expect_err("refused");
+    assert!(error.contains("nested more than"), "{error}");
+}
+
+/// An entry's text is read to its limit and no further: an entry a few
+/// kilobytes long in the archive can inflate to gigabytes, and one read whole
+/// takes the process's memory with it. An entry at the limit is read, and one
+/// past it is refused by name and by size, a character cut by the read
+/// included, which must not read as text that is not UTF-8. The read stops a
+/// byte past the limit, so the character that is cut begins at that byte.
+#[test]
+fn an_entrys_text_is_read_to_its_limit_and_refused_by_name_past_it() {
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, bytes) in [
+        ("at.txt", "four".as_bytes()),
+        ("over.txt", b"fiver"),
+        ("cut.txt", "fouré".as_bytes()),
+        ("latin1.txt", b"\xe9"),
+    ] {
+        zip.start_file(name, zip::write::SimpleFileOptions::default())
+            .expect("start");
+        std::io::Write::write_all(&mut zip, bytes).expect("write");
+    }
+    let mut archive = zip::ZipArchive::new(zip.finish().expect("finish")).expect("opens");
+    let mut source = Source::new(&mut archive);
+
+    assert_eq!(source.text("at.txt", 4), Ok("four".to_string()));
+    for name in ["over.txt", "cut.txt"] {
+        assert_eq!(
+            source.text(name, 4),
+            Err(format!("{name}: more than 4 bytes of text")),
+        );
+    }
+    let error = source.text("latin1.txt", 4).expect_err("not UTF-8");
+    assert!(error.contains("UTF-8"), "{error}");
+}
+
+/// The package is read to the same limit as a document, here past it by its
+/// padding alone: the limit is on what an entry inflates to, whatever it holds.
+#[test]
+fn a_package_past_the_text_limit_is_refused_by_name() {
+    let dir = TempDir::new("book-package-limit");
+    let padding = " ".repeat(usize::try_from(MAX_TEXT_BYTES).expect("fits"));
+    let path = CustomEpub {
+        filename: "book.epub",
+        package_path: "content.opf",
+        opf_version: "2.0",
+        metadata: &padding,
+        manifest: r#"<item id="d" href="doc.xhtml" media-type="application/xhtml+xml"/>"#,
+        spine: r#"<itemref idref="d"/>"#,
+        guide: "",
+        files: &[("doc.xhtml", xhtml("<p>Text.</p>").as_bytes())],
+    }
+    .write(dir.path());
+
+    let error = read_book(&path).expect_err("refused");
+    assert_eq!(
+        error,
+        format!(
+            "{}: content.opf: more than {MAX_TEXT_BYTES} bytes of text",
+            path.display()
+        )
+    );
+    assert_eq!(epub_cover(&path).map(|cover| cover.is_some()), Err(error));
+}
+
+/// `doc.xhtml` holding `document` whole, alone in a book's spine.
+fn whole_document(dir: &Path, document: &str) -> PathBuf {
+    Epub {
+        package_path: "content.opf",
+        manifest: &[("d", "doc.xhtml", XHTML)],
+        spine: &["d"],
+        files: &[("doc.xhtml", document)],
+    }
+    .write(dir)
+}
+
+/// `body` in a document whose DOCTYPE declares `entities`.
+fn with_entities(entities: &str, body: &str) -> String {
+    format!("<!DOCTYPE html [{entities}]><html><body>{body}</body></html>")
+}
+
+/// What a file that takes too much to parse is refused with.
+fn past_parsing() -> String {
+    format!(
+        "more than {MAX_TEXT_BYTES} bytes to parse, its entities expanded and its names looked for"
+    )
+}
+
+/// What `read_book` refuses `path` with, past the path and the document.
+fn refusal(path: &Path) -> String {
+    let error = read_book(path).map(|_| "read").expect_err("refused");
+    let named = format!("{}: doc.xhtml: ", path.display());
+    error
+        .strip_prefix(&named)
+        .unwrap_or_else(|| panic!("names the document: {error}"))
+        .to_owned()
+}
+
+/// A few kilobytes of archive that name one large entity over and over, in
+/// text or in an attribute, or nest small ones, are refused before the parser
+/// expands them. Forty megabytes of text here, where a thousand names would be
+/// a gigabyte.
+#[test]
+fn a_document_whose_entities_expand_past_the_text_limit_is_refused() {
+    let dir = TempDir::new("book-entities");
+    let past = past_parsing();
+    let large = format!(r#"<!ENTITY e "{}">"#, "x ".repeat(1 << 19));
+    // Within the 255 references the parser follows inside one.
+    let nested = format!(
+        r#"<!ENTITY inner "{}"><!ENTITY outer "{}">"#,
+        "x ".repeat(1 << 13),
+        "&inner;".repeat(250)
+    );
+    for (what, document) in [
+        ("text", with_entities(&large, &"&e;".repeat(40))),
+        (
+            "attributes",
+            with_entities(&large, &r#"<i title="&e;&e;"/>"#.repeat(20)),
+        ),
+        (
+            "nested",
+            with_entities(&nested, &"<p>&outer;</p>".repeat(10)),
+        ),
+    ] {
+        let path = whole_document(dir.path(), &document);
+        assert_eq!(refusal(&path), past, "{what}");
+        assert_eq!(
+            epub_cover(&path).map(|cover| cover.is_some()),
+            Ok(false),
+            "{what}: a cover is looked for there and none found"
+        );
+    }
+}
+
+/// The package and the container are parsed under the same limits.
+#[test]
+fn a_package_or_container_whose_entities_expand_is_refused() {
+    let dir = TempDir::new("book-package-entities");
+    let doctype = format!(r#"<!DOCTYPE p [<!ENTITY e "{}">]>"#, "x ".repeat(1 << 19));
+    let references = "&e;".repeat(40);
+    let container = |inner: &str| {
+        format!(r#"{doctype}<container><rootfile full-path="c.opf"/>{inner}</container>"#)
+    };
+    let plain = r#"<container><rootfile full-path="c.opf"/></container>"#.to_owned();
+    for (name, container, package) in [
+        (
+            "META-INF/container.xml",
+            container(&references),
+            "<package/>".to_owned(),
+        ),
+        (
+            "c.opf",
+            plain,
+            format!("{doctype}<package><title>{references}</title></package>"),
+        ),
+    ] {
+        let path = dir.path().join("book.epub");
+        let mut zip = zip::ZipWriter::new(File::create(&path).expect("create"));
+        for (name, text) in [("META-INF/container.xml", container), ("c.opf", package)] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default())
+                .expect("start");
+            std::io::Write::write_all(&mut zip, text.as_bytes()).expect("write");
+        }
+        zip.finish().expect("finish");
+        let error = format!("{}: {name}: {}", path.display(), past_parsing());
+        assert_eq!(read_book(&path).err().as_ref(), Some(&error));
+        assert_eq!(epub_cover(&path).err().as_ref(), Some(&error));
+    }
+}
+
+/// Entities as books use them are read: none declared under a DOCTYPE, a few
+/// small ones of the book's own, one inside another, in text and in an
+/// attribute, and a named reference no DOCTYPE declares.
+#[test]
+fn a_document_with_a_few_small_entities_is_read() {
+    let dir = TempDir::new("book-small-entities");
+    let document = with_entities(
+        r#"<!ENTITY house "A &amp; B"><!ENTITY imprint '&house; <i>Books</i>'>"#,
+        r#"<p>&imprint;,&nbsp;caf&eacute;</p><p>&house;<img src="a.png" alt="&house;"/></p>"#,
+    );
+    let book = read_book(&whole_document(dir.path(), &document)).expect("reads");
+    assert_eq!(
+        texts(&book),
+        [
+            (BlockKind::Paragraph, "A & B Books, café"),
+            (BlockKind::Paragraph, "A & B"),
+        ]
+    );
+    assert!(
+        matches!(&book.blocks[1].marks[0].kind, MarkKind::Image { alt, .. } if alt == "A & B"),
+        "{:?}",
+        book.blocks[1].marks
+    );
+}
+
+/// A document parses to [`MAX_NODES`] nodes and no more, however few bytes
+/// each takes: elements, and elements an entity holds.
+#[test]
+fn a_document_of_too_many_nodes_is_refused() {
+    let dir = TempDir::new("book-nodes");
+    let most = usize::try_from(MAX_NODES).expect("fits");
+    // `html` and `body` are two, and the text one.
+    let at_the_limit =
+        |more: usize| with_entities("", &format!("{}t", "<a/>".repeat(most - 3 + more)));
+    let book = read_book(&whole_document(dir.path(), &at_the_limit(0))).expect("reads");
+    assert_eq!(texts(&book), [(BlockKind::Paragraph, "t")]);
+
+    let past = format!("more than {MAX_NODES} elements, comments and runs of text");
+    let path = whole_document(dir.path(), &at_the_limit(1));
+    assert_eq!(refusal(&path), past);
+    let entity = format!(r#"<!ENTITY e "{}">"#, "<a/>".repeat(1000));
+    let path = whole_document(
+        dir.path(),
+        &with_entities(&entity, &"&e;".repeat(most / 1000)),
+    );
+    assert_eq!(refusal(&path), past);
+}
+
+/// What a book keeps is bounded over all its documents: a spine that names one
+/// document again and again, and marks open around a run of paragraphs, each
+/// kept once for every one of them.
+#[test]
+fn a_book_that_keeps_too_much_is_refused() {
+    let dir = TempDir::new("book-room");
+    let past = format!("the book's text and marks take more than {MAX_BOOK_BYTES} bytes");
+    let document = xhtml(&"<p>x</p>".repeat(10_000));
+    let path = Epub {
+        package_path: "content.opf",
+        manifest: &[("d", "doc.xhtml", XHTML)],
+        spine: &["d"; 250],
+        files: &[("doc.xhtml", &document)],
+    }
+    .write(dir.path());
+    assert_eq!(refusal(&path), past);
+
+    let paragraphs = "<p>x</p>".repeat(10_000);
+    let marked = nested(400, "<sup>", "</sup>", &paragraphs);
+    let path = whole_document(dir.path(), &xhtml(&marked));
+    assert_eq!(refusal(&path), past);
+
+    let address = "x".repeat(100_000);
+    let linked = format!(
+        r#"<a href="http://{address}">{}</a>"#,
+        "<p>x</p>".repeat(3_000)
+    );
+    let path = whole_document(dir.path(), &xhtml(&linked));
+    assert_eq!(refusal(&path), past);
+}
+
+/// What a read may take, far more than any test here does.
+fn plenty() -> Allowance {
+    Allowance::of(u64::MAX)
+}
+
+/// Everything a book keeps is taken from its room as it is read, the strings
+/// it holds among it: each piece here is added to a document that has what
+/// stands around it already.
+#[test]
+fn everything_a_book_keeps_is_taken_from_its_room() {
+    const ROOM: usize = 1 << 30;
+    let name = "d".repeat(500);
+    let taken = |document: &str, body: &str| {
+        let text = xhtml(body);
+        let doc = parse_xml(&text).expect("parses");
+        let room = Room {
+            left: ROOM,
+            full: false,
+        };
+        let walk = document_blocks(&doc, document, Styles::default(), room, &plenty());
+        assert!(!walk.room.full);
+        ROOM - walk.room.left
+    };
+    let in_document = |body: &str| taken("d", body);
+    let long = "x".repeat(1000);
+    let block = size_of::<Block>() + size_of::<usize>();
+    for (what, without, with, least) in [
+        (
+            "a block",
+            String::new(),
+            format!("<p>{long}</p>"),
+            block + 1000,
+        ),
+        (
+            "an id",
+            "<p>x</p>".to_owned(),
+            format!(r#"<p id="{long}">x</p>"#),
+            size_of::<(String, (usize, bool))>() + 1000,
+        ),
+        (
+            "a mark over nothing",
+            r#"<p>x</p>"#.to_owned(),
+            r#"<p>x<b/><sup/></p>"#.to_owned(),
+            0,
+        ),
+        (
+            "a block set bold",
+            "<p>x</p>".to_owned(),
+            r#"<p style="font-weight: bold">x</p>"#.to_owned(),
+            size_of::<Mark>(),
+        ),
+        (
+            "a mark",
+            "<p>x</p>".to_owned(),
+            "<p><i>x</i></p>".to_owned(),
+            size_of::<Mark>(),
+        ),
+        (
+            "a reading",
+            "<p><ruby>x<rt>y</rt></ruby></p>".to_owned(),
+            format!("<p><ruby>x<rt>y{long}</rt></ruby></p>"),
+            1000,
+        ),
+        // The link's address is kept with the link, and again in its mark or
+        // in the image it holds.
+        (
+            "a link",
+            "<p>x</p>".to_owned(),
+            format!(r#"<p><a href="http://{long}">x</a></p>"#),
+            size_of::<ReadLink>() + size_of::<Mark>() + 2 * 1000,
+        ),
+        (
+            "an image",
+            "<p>x</p>".to_owned(),
+            format!(r#"<p>x<img src="{long}" alt="{long}"/></p>"#),
+            size_of::<Mark>() + size_of::<Figure>() + 2 * 1000,
+        ),
+        (
+            "an image's link",
+            r#"<p>x<img src="a.png"/></p>"#.to_owned(),
+            format!(r#"<p>x<a href="http://{long}"><img src="a.png"/></a></p>"#),
+            size_of::<ReadLink>() + 2 * 1000,
+        ),
+    ] {
+        let more = in_document(&with) - in_document(&without);
+        assert!(more >= least, "{what}: {more} of {least}");
+        assert!(more <= least + 100, "{what}: {more} of {least}");
+    }
+    // A block and a figure keep their document's path.
+    for body in ["<p>x</p>", r#"<img src="a.png"/>"#] {
+        assert_eq!(taken(&name, body) - in_document(body), name.len() - 1);
+    }
+}
+
+/// A block is kept in no more memory than its text and marks fill: the room
+/// counts those, and a hundred thousand blocks can be kept.
+#[test]
+fn a_block_is_kept_in_the_memory_it_fills() {
+    let text = xhtml(&format!("<p>a <i>b</i>{}</p>", " ".repeat(1000)));
+    let doc = parse_xml(&text).expect("parses");
+    let room = Room {
+        left: 1 << 20,
+        full: false,
+    };
+    let walk = document_blocks(&doc, "d", Styles::default(), room, &plenty());
+    let block = &walk.out[0];
+    assert_eq!((block.text.as_str(), block.marks.len()), ("a b", 1));
+    assert_eq!((block.text.capacity(), block.marks.capacity()), (3, 1));
+}
+
+/// A walk that has filled the room reads no further: what it kept past that
+/// would be bounded by its document alone.
+#[test]
+fn a_walk_ends_where_the_room_is_full() {
+    let text = xhtml(&"<p>x</p>".repeat(10_000));
+    let doc = parse_xml(&text).expect("parses");
+    let blocks = |left: usize| {
+        let room = Room { left, full: false };
+        let walk = document_blocks(&doc, "d", Styles::default(), room, &plenty());
+        (walk.room.full, walk.out.len())
+    };
+    assert_eq!(blocks(1 << 30), (false, 10_000));
+    let (full, read) = blocks(10_000);
+    assert!(full);
+    assert!(read < 100, "{read}");
+}
+
+/// What reading the EPUB at `path` takes of the `left` it is given, and what
+/// comes of it.
+fn read_within(path: &Path, left: u64) -> (Option<u64>, Result<Book, String>) {
+    let mut archive = zip::ZipArchive::new(File::open(path).expect("open")).expect("opens");
+    let mut source = Source {
+        left: Allowance::of(left),
+        ..Source::new(&mut archive)
+    };
+    let book = read_source(&mut source);
+    (source.left.0.get().map(|rest| left - rest), book)
+}
+
+/// Every entry a read inflates and every file it parses is taken from what the
+/// read may take, each time it does: a document the spine names again, a page
+/// each cover `<meta>` names again, one of them no text at all, and a
+/// stylesheet. A read that comes to more is refused under the name of the
+/// document it had come to, though a stylesheet was the last of it.
+#[test]
+fn a_read_takes_what_it_inflates_and_parses_each_time() {
+    let dir = TempDir::new("book-read-budget");
+    let blank = |bytes: usize| format!("<html><body>{}</body></html>", " ".repeat(bytes));
+    let (long, page) = (blank(100_000), blank(50_000));
+    let latin1 = [&[0xe9][..], &[b' '; 70_000]].concat();
+    let css = " ".repeat(30_000);
+    let styled = r#"<html><head><link rel="stylesheet" href="s.css"/></head><body/></html>"#;
+    let write = |covers: &[&str], spine: &[&str]| {
+        let named = |ids: &[&str], tag: &dyn Fn(&str) -> String| -> String {
+            ids.iter().map(|id| tag(id)).collect()
+        };
+        let item = |id: &str| format!(r#"<item id="{id}" href="{id}" media-type="{XHTML}"/>"#);
+        CustomEpub {
+            filename: "book.epub",
+            package_path: "content.opf",
+            opf_version: "2.0",
+            metadata: &named(covers, &|id| {
+                format!(r#"<meta name="cover" content="{id}"/>"#)
+            }),
+            manifest: &named(&["empty", "long", "page", "latin1", "styled"], &item),
+            spine: &named(spine, &|id| format!(r#"<itemref idref="{id}"/>"#)),
+            guide: "",
+            files: &[
+                ("empty", b"<html><body/></html>"),
+                ("long", long.as_bytes()),
+                ("page", page.as_bytes()),
+                ("latin1", &latin1),
+                ("styled", styled.as_bytes()),
+                ("s.css", css.as_bytes()),
+            ],
+        }
+        .write(dir.path())
+    };
+    let taken = |covers: &[&str], spine: &[&str]| {
+        let (taken, book) = read_within(&write(covers, spine), MAX_READ_BYTES);
+        book.expect("reads");
+        taken.expect("has some left")
+    };
+    let least = taken(&[], &["empty"]);
+    let entry = ENTRY_BYTES;
+    for (what, covers, spine, more) in [
+        (
+            "documents",
+            &[][..],
+            &["empty", "long", "long"][..],
+            2 * (entry + 200_000),
+        ),
+        (
+            "covers",
+            &["page", "page", "page"],
+            &["empty"],
+            3 * (entry + 100_000),
+        ),
+        (
+            "no text",
+            &["latin1", "latin1"],
+            &["empty"],
+            2 * (entry + 70_000),
+        ),
+        (
+            "a stylesheet",
+            &[],
+            &["empty", "styled"],
+            2 * entry + 2 * 30_000,
+        ),
+    ] {
+        let more_taken = taken(covers, spine) - least;
+        assert!(more_taken >= more, "{what}: {more_taken} of {more}");
+        assert!(more_taken <= more + 2_000, "{what}: {more_taken} of {more}");
+    }
+
+    for last in ["long", "styled"] {
+        let spine = ["empty", last];
+        let all = taken(&[], &spine);
+        let path = write(&[], &spine);
+        assert!(read_within(&path, all).1.is_ok(), "{last}");
+        let past = format!("{last}: the book takes more than {MAX_READ_BYTES} bytes to read");
+        assert_eq!(read_within(&path, all - 1), (None, Err(past)), "{last}");
+    }
+}
+
+/// Work a document or a package asks for by naming a path is taken by the
+/// path's length, the directory it is resolved from among it: an element of a
+/// few bytes can stand in a document whose directory is thousands long. And
+/// the stylesheets a document links are laid out of the same allowance each
+/// time they are not the last document's, as its own `<style>` is.
+#[test]
+fn a_read_takes_the_paths_it_resolves_and_the_sheets_it_lays() {
+    let dir = TempDir::new("book-read-work");
+    let long = "d".repeat(2_000);
+    let taken = |metadata: &str, guide: &str, spine: &[&str], page: &str| {
+        let item = |id: &str, href: &str| {
+            format!(r#"<item id="{id}" href="{href}" media-type="{XHTML}"/>"#)
+        };
+        let sheet = |links: &str| format!("<html><head>{links}</head><body/></html>");
+        let link = |href: &str| format!(r#"<link rel="stylesheet" href="{href}"/>"#);
+        let path = CustomEpub {
+            filename: "book.epub",
+            package_path: &format!("{long}/c.opf"),
+            opf_version: "2.0",
+            metadata,
+            manifest: &(item("e", "../e")
+                + &item("page", "page")
+                + &item("one", "../one")
+                + &item("two", "../two")
+                + r#"<item id="far" href="far" media-type="image/png"/>"#),
+            spine: &spine.iter().fold(String::new(), |all, id| {
+                all + &format!(r#"<itemref idref="{id}"/>"#)
+            }),
+            guide,
+            files: &[
+                ("e", b"<html><body/></html>"),
+                (&format!("{long}/page"), page.as_bytes()),
+                ("one", sheet(&link("1.css")).as_bytes()),
+                ("two", sheet(&(link("1.css") + &link("2.css"))).as_bytes()),
+                ("1.css", ".a{font-style:italic}".repeat(1_000).as_bytes()),
+                ("2.css", b".b{font-style:italic}"),
+            ],
+        }
+        .write(dir.path());
+        let (taken, book) = read_within(&path, MAX_READ_BYTES);
+        book.expect("reads");
+        let taken = taken.expect("has some left");
+        assert!(read_within(&path, taken).1.is_ok());
+        let (left, less) = read_within(&path, taken - 1);
+        assert!(left.is_none() && less.is_err(), "{spine:?} {page}");
+        taken
+    };
+    // Each beside what the same markup takes where it names nothing.
+    let page = |body: &str| format!("<html><body>{body}</body></html>");
+    let in_page = |element: &str| taken("", "", &["e", "page"], &page(&element.repeat(10)));
+    let in_package = |meta: &str, reference: &str, body: &str| {
+        taken(&meta.repeat(10), &reference.repeat(10), &["e"], &page(body))
+    };
+    let least = 10 * 2_000;
+    for (what, named, unnamed) in [
+        (
+            "images",
+            in_page(r#"<img src="a"/>"#),
+            in_page(r#"<img alt="a"/>"#),
+        ),
+        (
+            "links",
+            in_page(r#"<a href="a"/>"#),
+            in_page(r#"<a name="a"/>"#),
+        ),
+        (
+            "links within",
+            in_page(r##"<a href="#a"/>"##),
+            in_page(r##"<a name="#a"/>"##),
+        ),
+        (
+            "stylesheets",
+            in_page(r#"<link rel="stylesheet" href="page"/>"#),
+            in_page(r#"<link rel="stylesheet" name="page"/>"#),
+        ),
+        (
+            "covers",
+            in_package(r#"<meta name="cover" content="a"/>"#, "", ""),
+            in_package(r#"<meta name="other" content="a"/>"#, "", ""),
+        ),
+        (
+            "covers by an id",
+            in_package(r#"<meta name="cover" content="far"/>"#, "", ""),
+            in_package(r#"<meta name="other" content="far"/>"#, "", ""),
+        ),
+        (
+            "guide covers",
+            in_package("", r#"<reference type="cover" href="../a"/>"#, ""),
+            in_package("", r#"<reference type="other" href="../a"/>"#, ""),
+        ),
+        (
+            "images of a cover page",
+            in_package(
+                r#"<meta name="cover" content="page"/>"#,
+                "",
+                &r#"<img src="a"/>"#.repeat(10),
+            ),
+            in_package(
+                r#"<meta name="cover" content="page"/>"#,
+                "",
+                &r#"<img alt="a"/>"#.repeat(10),
+            ) + 9 * least,
+        ),
+    ] {
+        let more = named - unnamed;
+        assert!(more >= least, "{what}: {more}");
+        // A missing stylesheet is an entry opened, once.
+        assert!(more <= 3 * least + ENTRY_BYTES, "{what}: {more}");
+    }
+
+    let spine = |ids: &[&str]| taken("", "", ids, "<html/>");
+    let one = spine(&["e", "one", "one"]) - spine(&["e", "one"]);
+    let laid = spine(&["e", "one", "two", "one", "two"]) - spine(&["e", "one", "two"]);
+    let two = spine(&["e", "one", "two", "two"]) - spine(&["e", "one", "two"]);
+    let sheet = 1_000 * 25;
+    assert!(
+        one < ENTRY_BYTES + 1_000,
+        "the last document's list again: {one}"
+    );
+    assert!(laid - one - two >= 2 * sheet, "{laid} {one} {two}");
+
+    let own = |css: &str| {
+        let style = format!(
+            "<html><head><style>{}</style></head><body/></html>",
+            css.repeat(1_000)
+        );
+        taken("", "", &["e", "page"], &style)
+    };
+    let more = own(".a{font-style:italic}") - own(".a{font-other:italic}");
+    assert_eq!(more, sheet);
+}
+
+/// Each item's path repeats the package's directory, and a path longer than a
+/// file's can be is no path: a document there refuses the book, and an image
+/// or a link is left out.
+#[test]
+fn paths_are_bounded_each_and_together() {
+    let dir = TempDir::new("book-paths");
+    let package_path = format!("{}/c.opf", "d".repeat(60_000));
+    let items = vec![("d", "doc.xhtml", XHTML); 600];
+    let path = Epub {
+        package_path: &package_path,
+        manifest: &items,
+        spine: &["d"],
+        files: &[],
+    }
+    .write(dir.path());
+    assert_eq!(
+        read_book(&path),
+        Err(format!(
+            "{}: {package_path}: more than {MAX_TEXT_BYTES} bytes of paths in the manifest",
+            path.display()
+        ))
+    );
+
+    let of_bytes = |bytes: usize| "p".repeat(bytes);
+    let body = format!(
+        r#"<p>a<img src="{}"/><img src="{}"/></p>"#,
+        of_bytes(MAX_PATH_BYTES),
+        of_bytes(MAX_PATH_BYTES + 1)
+    );
+    let read = |name: &str| {
+        let path = Epub {
+            package_path: "c.opf",
+            manifest: &[("d", name, XHTML)],
+            spine: &["d"; 3],
+            files: &[(name, &xhtml(&body))],
+        }
+        .write(dir.path());
+        read_book(&path).map_err(|e| e.replace(&path.display().to_string(), ""))
+    };
+    let book = read("doc.xhtml").expect("reads");
+    assert_eq!(book.blocks.len(), 3);
+    assert_eq!(book.blocks[2].marks.len(), 1);
+    let past = format!(": c.opf: a path of more than {MAX_PATH_BYTES} bytes");
+    assert_eq!(read(&of_bytes(MAX_PATH_BYTES + 1)), Err(past));
+    assert!(read(&of_bytes(MAX_PATH_BYTES)).is_ok());
+}
+
+/// A novel can stand in one document with each word in an element of its own,
+/// for a reader to follow, or each with its reading.
+#[test]
+fn a_novel_set_word_by_word_in_one_document_is_read() {
+    let dir = TempDir::new("book-words");
+    for (words, word, ruby) in [
+        (170_000, "<span>word</span> ", 0),
+        (101_000, "<ruby>w<rt>r</rt></ruby> ", 101_000),
+    ] {
+        let path = Epub {
+            package_path: "c.opf",
+            manifest: &[("d", "d.xhtml", XHTML)],
+            spine: &["d"],
+            files: &[("d.xhtml", &xhtml(&format!("<p>{}</p>", word.repeat(words))))],
+        }
+        .write(dir.path());
+        let book = read_book(&path).expect("reads");
+        assert_eq!(book.blocks[0].text.split(' ').count(), words);
+        assert_eq!(book.blocks[0].marks.len(), ruby);
+    }
+}
+
+/// The books of `sheets` (a name and its text) and `documents`, each the links
+/// of its head by those names and the same sentence, its last word in the
+/// class `it`: whether that word is italic in each document.
+fn italic_in_each(dir: &Path, sheets: &[(String, String)], documents: &[Vec<&str>]) -> Vec<bool> {
+    let names: Vec<String> = (0..documents.len()).map(|n| format!("{n}.xhtml")).collect();
+    let texts: Vec<String> = documents
+        .iter()
+        .map(|linked| {
+            let links: String = linked
+                .iter()
+                .map(|href| format!(r#"<link rel="stylesheet" href="{href}"/>"#))
+                .collect();
+            format!(r#"<html><head>{links}</head><body><p>a <b class="it">b</b></p></body></html>"#)
+        })
+        .collect();
+    let files: Vec<(&str, &str)> = sheets
+        .iter()
+        .map(|(name, css)| (name.as_str(), css.as_str()))
+        .chain(
+            names
+                .iter()
+                .map(String::as_str)
+                .zip(texts.iter().map(String::as_str)),
+        )
+        .collect();
+    let path = Epub {
+        package_path: "c.opf",
+        manifest: &names
+            .iter()
+            .map(|name| (name.as_str(), name.as_str(), XHTML))
+            .collect::<Vec<_>>(),
+        spine: &names.iter().map(String::as_str).collect::<Vec<_>>(),
+        files: &files,
+    }
+    .write(dir);
+    let book = read_book(&path).expect("reads");
+    assert_eq!(book.blocks.len(), documents.len());
+    book.blocks
+        .iter()
+        .map(|block| block.marks.iter().any(|mark| mark.kind == MarkKind::Italic))
+        .collect()
+}
+
+/// A font of `bytes` written into a stylesheet.
+fn font(bytes: usize) -> String {
+    let base64 = "AbC/".repeat(bytes / 4);
+    format!("@font-face {{ font-family: F; src: url(data:font/otf;base64,{base64}) }}\n")
+}
+
+/// A rule kept in `bytes` that sets nothing a test looks for.
+fn kept_css(bytes: usize) -> String {
+    let one = ".x { font-weight: normal }";
+    let least = Rules::of(one.to_owned(), usize::MAX).expect("fits").kept();
+    one.replace('x', &"x".repeat(bytes - least + 1))
+}
+
+/// `css` and rules that say nothing of italic or bold after it, `bytes` in all.
+fn padded_css(css: &str, bytes: usize) -> String {
+    let filler = ".other { margin: 0 0 0 1em }\n";
+    let mut text = css.to_owned();
+    while text.len() + filler.len() <= bytes {
+        text += filler;
+    }
+    let rest = bytes - text.len();
+    text + &" ".repeat(rest)
+}
+
+/// A stylesheet is counted once however many documents link it, each beside
+/// one of its own: every chapter of a long book keeps its styling.
+#[test]
+fn a_sheet_every_chapter_links_beside_its_own_is_counted_once() {
+    let dir = TempDir::new("book-chapter-sheets");
+    for (common, chapters) in [(60_000, 60), (20_000, 300)] {
+        let own: Vec<String> = (0..chapters).map(|n| format!("{n}.css")).collect();
+        let mut sheets = vec![(
+            "common.css".to_owned(),
+            padded_css(".it { font-style: italic }", common),
+        )];
+        sheets.extend(
+            own.iter()
+                .map(|name| (name.clone(), ".own { color: red }".to_owned())),
+        );
+        let documents: Vec<Vec<&str>> = own.iter().map(|name| vec!["common.css", name]).collect();
+        let italic = italic_in_each(dir.path(), &sheets, &documents);
+        assert_eq!(italic, vec![true; chapters], "{common} bytes");
+    }
+}
+
+/// What a sheet holds beside the rules that are kept of it is no part of what
+/// may be: a book with its font written into its stylesheet, or a stylesheet to
+/// each page, keeps its italics.
+#[test]
+fn what_is_not_kept_of_a_stylesheet_does_not_count() {
+    let dir = TempDir::new("book-style-font");
+    let italic = ".it { font-style: italic }";
+    let sheets = [("s.css".to_owned(), font(MAX_STYLE_BYTES + 4) + italic)];
+    let documents = vec![vec!["s.css"]; 3];
+    assert_eq!(italic_in_each(dir.path(), &sheets, &documents), [true; 3]);
+
+    let book = styled(
+        dir.path(),
+        &format!("<style>{}{italic}</style>", font(MAX_STYLE_BYTES + 4)),
+        r#"<p>a <span class="it">word</span> b</p>"#,
+        &[],
+    );
+    assert_eq!(marked(&book.blocks[0]), [(&MarkKind::Italic, "word")]);
+
+    let names: Vec<String> = (0..30).map(|n| format!("{n}.css")).collect();
+    let page = padded_css(italic, MAX_STYLE_BYTES / 25);
+    let sheets: Vec<_> = names.iter().map(|n| (n.clone(), page.clone())).collect();
+    let documents: Vec<Vec<&str>> = names.iter().map(|n| vec![n.as_str()]).collect();
+    assert_eq!(italic_in_each(dir.path(), &sheets, &documents), [true; 30]);
+}
+
+/// What may be kept of a book's stylesheets is one allowance over all its
+/// documents, not one for each: of four sheets of three tenths of it, each
+/// linked by a document of its own, the third is the last that fits. A small
+/// one after them does, and one read before is still at hand.
+#[test]
+fn the_style_limit_is_one_over_all_a_books_documents() {
+    let dir = TempDir::new("book-style-allowance");
+    let css = kept_css(MAX_STYLE_BYTES * 3 / 10) + ".it { font-style: italic }";
+    let names = ["1.css", "2.css", "3.css", "4.css"];
+    let sheets = names.map(|name| (name.to_owned(), css.clone()));
+    let small = [("5.css".to_owned(), ".it { font-style: italic }".to_owned())];
+    let documents: Vec<Vec<&str>> = names
+        .iter()
+        .chain(&["5.css", "1.css"])
+        .map(|name| vec![*name])
+        .collect();
+    assert_eq!(
+        italic_in_each(dir.path(), &[&sheets[..], &small].concat(), &documents),
+        [true, true, true, false, true, true]
+    );
+}
+
+/// The paths of the sheets linked are kept too, and count with them, those
+/// that lead to no file among them.
+#[test]
+fn the_paths_of_stylesheets_count_towards_the_style_limit() {
+    let dir = TempDir::new("book-style-paths");
+    let css = kept_css(5_000) + ".it { font-style: italic }";
+    let sheets = [("s.css".to_owned(), css)];
+    let missing: Vec<String> = (0..MAX_STYLE_BYTES / 4_000)
+        .map(|n| format!("{n:04000}"))
+        .collect();
+    let after = |count: usize| {
+        let mut links: Vec<&str> = missing[..count].iter().map(String::as_str).collect();
+        links.push("s.css");
+        italic_in_each(dir.path(), &sheets, &[links])
+    };
+    assert_eq!(after(10), [true]);
+    assert_eq!(after(missing.len()), [false]);
+}
+
+/// Each document's sheets are laid in the order it links them, whatever order
+/// or company another document linked the same ones in.
+#[test]
+fn each_document_lays_the_sheets_it_links_in_its_own_order() {
+    let dir = TempDir::new("book-style-order");
+    let sheets = [
+        ("on.css", ".it { font-style: italic }"),
+        ("off.css", ".it { font-style: normal }"),
+        ("none.css", ".x { color: red }"),
+    ]
+    .map(|(name, css)| (name.to_owned(), css.to_owned()));
+    let documents = [
+        (vec!["on.css", "off.css"], false),
+        (vec!["off.css", "on.css"], true),
+        (vec!["off.css", "none.css", "on.css"], true),
+        (vec!["off.css"], false),
+        (vec![], false),
+        (vec!["on.css", "off.css", "on.css"], true),
+        (vec!["missing.css", "on.css"], true),
+        (vec!["none.css"], false),
+    ];
+    let (links, expected): (Vec<_>, Vec<_>) = documents.into_iter().unzip();
+    assert_eq!(italic_in_each(dir.path(), &sheets, &links), expected);
+}
+
+/// An element read with all the text it holds is read once, not again for each
+/// of its name around it.
+#[test]
+fn an_element_inside_another_of_its_name_is_not_read_again() {
+    let text = "<a><b>1<c><b>2</b></c></b><c><b>3<b/></b></c></a>";
+    let doc = parse_xml(text).expect("parses");
+    let read: Vec<String> = outermost(doc.root(), "b").map(node_text).collect();
+    assert_eq!(read, ["12", "3"]);
+}
+
+/// A cover `<meta>` names the first item under an id, else the first at a
+/// path, in its own case before any other.
+#[test]
+fn a_cover_names_the_first_item_of_an_id_or_a_path() {
+    let item = |id: &str, path: &str, media_type: &str| ManifestItem {
+        id: id.to_owned(),
+        path: Some(path.to_owned()),
+        media_type: media_type.to_owned(),
+        properties: String::new(),
+    };
+    let package = Package {
+        base: "in".to_owned(),
+        title: None,
+        author: None,
+        language: None,
+        page_progression_direction: None,
+        spine: Vec::new(),
+        manifest: vec![
+            item("a", "in/COVER.jpg", "1"),
+            item("a", "in/b", "2"),
+            item("in", "in/cover.jpg", "3"),
+            item("", "in/cover.jpg", "4"),
+            item("b", "in/a", "5"),
+        ],
+        meta_covers: Vec::new(),
+        guide_references: Vec::new(),
+    };
+    let index = ManifestIndex::of(&package);
+    let named = |content: &str| {
+        let cover = MetaCover {
+            content: content.to_owned(),
+            by_href: None,
+        };
+        index
+            .named(&cover, &plenty())
+            .map(|item| item.media_type.as_str())
+    };
+    assert_eq!(named("a"), Some("1"), "the first of an id, before a path");
+    assert_eq!(named("b"), Some("5"), "an id before a path");
+    assert_eq!(named("cover.jpg"), Some("3"));
+    assert_eq!(named("./COVER.jpg"), Some("1"));
+    assert_eq!(named("Cover.jpg"), Some("1"), "the first in any case");
+    assert_eq!(named("../in/A"), Some("5"));
+    assert_eq!(named("none.jpg"), None);
+    assert_eq!(named("../../a"), None);
+}
+
+/// Where a manifest lists one file twice, a cover `<meta>` that gives an href
+/// means the item that writes it so, and that item's media type says whether
+/// the file is an image: by its path alone the first would be taken. An href
+/// that differs in case alone comes next, and an id before either.
+#[test]
+fn a_cover_named_by_an_href_is_the_item_that_writes_it() {
+    let dir = TempDir::new("book-cover-href");
+    let cover = |content: &str, items: &str| {
+        let path = CustomEpub {
+            filename: "book.epub",
+            package_path: "content.opf",
+            opf_version: "2.0",
+            metadata: &format!(r#"<meta name="cover" content="{content}"/>"#),
+            manifest: &format!(r#"{items}<item id="d" href="d.xhtml" media-type="{XHTML}"/>"#),
+            spine: r#"<itemref idref="d"/>"#,
+            guide: "",
+            files: &[
+                ("d.xhtml", xhtml("<p>x</p>").as_bytes()),
+                ("a.png", b"a"),
+                ("b.png", b"b"),
+            ],
+        }
+        .write(dir.path());
+        read_book(&path).expect("reads").cover_entry
+    };
+    let item = |id: &str, href: &str, media_type: &str| {
+        format!(r#"<item id="{id}" href="{href}" media-type="{media_type}"/>"#)
+    };
+    let drawn = item("1", "./a.png", "image/svg+xml");
+    let picture = |href: &str| item("2", href, "image/png");
+    let named = Some("a.png".to_owned());
+    assert_eq!(
+        cover("a.png", &(drawn.clone() + &picture(" a.png "))),
+        named
+    );
+    assert_eq!(cover("A.png", &(drawn.clone() + &picture("a.png"))), named);
+    assert_eq!(cover("./a.png", &(drawn.clone() + &picture("a.png"))), None);
+    assert_eq!(
+        cover(
+            "a.png",
+            &(item("1", "A.png", "image/svg+xml") + &picture("a.png"))
+        ),
+        named
+    );
+    let by_id = item("a.png", "b.png", "image/png");
+    assert_eq!(
+        cover("a.png", &(picture("a.png") + &by_id)),
+        Some("b.png".to_owned())
+    );
+}
+
+/// No part of a small book is looked for again and again in another: the item
+/// each cover `<meta>` names among the manifest's, and the notes around each
+/// element that has an id. Either is minutes of work where it grows as the
+/// product of the two, and under a second as it is.
+#[test]
+fn a_small_book_is_read_in_little_time() {
+    let dir = TempDir::new("book-time");
+    let read = |metadata: &str, items: &str, body: &str| {
+        let manifest = format!(r#"{items}<item id="d" href="d.xhtml" media-type="{XHTML}"/>"#);
+        let path = CustomEpub {
+            filename: "book.epub",
+            package_path: "content.opf",
+            opf_version: "2.0",
+            metadata,
+            manifest: &manifest,
+            spine: r#"<itemref idref="d"/>"#,
+            guide: "",
+            files: &[("d.xhtml", xhtml(body).as_bytes())],
+        }
+        .write(dir.path());
+        let started = std::time::Instant::now();
+        read_book(&path).expect("reads");
+        started.elapsed()
+    };
+    let covers = r#"<meta name="cover" content="none"/>"#.repeat(40_000);
+    let items = r#"<item href="b"/>"#.repeat(40_000);
+    let mut ids = String::new();
+    for n in 0..20_000 {
+        write!(ids, r#"<b id="{n}"/>"#).expect("write");
+    }
+    let attributes: String = (0..500).map(|n| format!(r#" a{n}="""#)).collect();
+    let noted = nested(200, &format!("<i{attributes}>"), "</i>", &ids);
+    for (what, took) in [
+        ("covers", read(&covers, &items, "<p>x</p>")),
+        ("notes", read("", "", &noted)),
+    ] {
+        assert!(
+            took < std::time::Duration::from_secs(20),
+            "{what}: {took:?}"
+        );
+    }
+}
+
+/// Styling is bounded and never refuses a book: a sheet past what is left of
+/// [`MAX_STYLE_BYTES`] adds nothing, and one that fits is read after it. A
+/// document's own `<style>` elements are bounded the same way.
+#[test]
+fn stylesheets_past_the_limit_are_left_out() {
+    let dir = TempDir::new("book-style-limit");
+    let italic = ".it { font-style: italic }";
+    let bold = ".it { font-weight: bold }";
+    let kept = |css: &str| Rules::of(css.to_owned(), usize::MAX).expect("fits").kept();
+    // Rules kept in `bytes`, the short one among them.
+    let filled = |css: &str, bytes: usize| kept_css(bytes - kept(css)) + css;
+    let read = |first: &str, second: &str, own: &str| {
+        let linked = |href: &str| format!(r#"<link rel="stylesheet" href="{href}"/>"#);
+        let document = format!(
+            r#"<html><head>{}{}<style>{own}</style></head><body><p>a <span class="it">b</span></p></body></html>"#,
+            linked("1.css"),
+            linked("2.css"),
+        );
+        let path = Epub {
+            package_path: "content.opf",
+            manifest: &[("d", "doc.xhtml", XHTML)],
+            spine: &["d"],
+            files: &[
+                ("doc.xhtml", &document),
+                ("1.css", first),
+                ("2.css", second),
+            ],
+        }
+        .write(dir.path());
+        let book = read_book(&path).expect("reads");
+        let has = |kind: &MarkKind| book.blocks[0].marks.iter().any(|mark| mark.kind == *kind);
+        (has(&MarkKind::Italic), has(&MarkKind::Bold))
+    };
+    let half = MAX_STYLE_BYTES / 2;
+    let sheets =
+        |first: usize, second: usize| read(&filled(italic, first), &filled(bold, second), "");
+    assert_eq!(sheets(half, half - 1000), (true, true), "both fit");
+    assert_eq!(sheets(half, half), (true, false), "their paths count too");
+    assert_eq!(
+        sheets(MAX_STYLE_BYTES, half),
+        (false, true),
+        "the first does not fit"
+    );
+    let own = |bytes: usize| read("", "", &filled(italic, bytes)).0;
+    assert!(own(MAX_STYLE_BYTES));
+    assert!(!own(MAX_STYLE_BYTES + 1));
+    // Short rules are kept in many times their text.
+    let many = |rules: usize| ".a,".repeat(rules) + italic;
+    let most = MAX_STYLE_BYTES / kept(".a { font-style: italic }");
+    assert!(many(most).len() < MAX_STYLE_BYTES / 8);
+    assert!(read("", "", &many(most / 2)).0);
+    assert!(!read("", "", &many(most)).0);
+    // Two elements share what one may keep.
+    let half = filled(italic, half + 1);
+    assert_eq!(
+        read(
+            "",
+            "",
+            &format!(
+                "{half}</style><style>{}",
+                half.replace("style: italic", "weight: bold")
+            )
+        ),
+        (true, false)
+    );
+}
+
+/// A block of no text goes through none of the marks open around it: a small
+/// file can hold a million such blocks inside hundreds. What it holds beside
+/// text is read all the same.
+#[test]
+fn an_empty_block_leaves_the_marks_open_around_it_alone() {
+    let mut walk = Walk {
+        room: Room {
+            left: 1 << 20,
+            full: false,
+        },
+        ..Walk::default()
+    };
+    // Where no block starts one, to tell a mark gone through from one not.
+    walk.open.push((MarkKind::Sup, 7));
+    walk.flush(BlockKind::Paragraph);
+    walk.mark(Mark {
+        range: 0..0,
+        kind: MarkKind::Image {
+            src: "a.png".to_owned(),
+            alt: String::new(),
+            link: None,
+        },
+    });
+    walk.flush(BlockKind::Paragraph);
+    assert_eq!(walk.open, [(MarkKind::Sup, 7)]);
+    assert_eq!((walk.figures.len(), walk.out.len()), (1, 0));
+
+    let dir = TempDir::new("book-empty-blocks");
+    let book = one_document(
+        dir.path(),
+        r##"<sup><a href="#to"><p/><p id="to"/><p><img src="a.png"/></p><p/><p>x</p><p/></a><p> <img src="b.png"/> </p>y</sup>"##,
+    );
+    let read: Vec<_> = book.blocks.iter().map(marked).collect();
+    let link = MarkKind::Link {
+        to: LinkTarget::Block(0),
+        note: true,
+    };
+    assert_eq!(
+        read,
+        [
+            vec![(&MarkKind::Sup, "x"), (&link, "x")],
+            vec![(&MarkKind::Sup, "y")]
+        ]
+    );
+    let figures: Vec<_> = book
+        .figures
+        .iter()
+        .map(|f| (f.src.as_str(), f.before))
+        .collect();
+    assert_eq!(figures, [("a.png", 0), ("b.png", 1)]);
+}
+
 #[test]
 fn a_spine_id_the_manifest_lacks_is_refused_by_name() {
     let dir = TempDir::new("book");
@@ -819,7 +2098,7 @@ fn collapsing_maps_every_raw_offset() {
     assert_eq!(at[raw.find('a').unwrap()], 0);
     assert_eq!(at[raw.find('b').unwrap()], 1);
     assert_eq!(at[raw.find('c').unwrap()], 3);
-    assert_eq!(at[raw.len()], text.len());
+    assert_eq!(at[raw.len()] as usize, text.len());
 }
 
 #[test]
@@ -1012,6 +2291,23 @@ fn a_noteref_links_to_its_note_block_and_is_a_note() {
     );
     let note = block_of(&book, "The note.");
     assert_eq!(links(&book), [("1", &LinkTarget::Block(note), true)]);
+}
+
+/// A `sup` makes note references of the links inside it, however deep, and of
+/// none that comes after it.
+#[test]
+fn a_sup_reaches_the_links_inside_it_and_no_further() {
+    let dir = TempDir::new("book");
+    let book = linked(
+        dir.path(),
+        r#"<p>A<sup><i>x<a href="notes.xhtml">1</a></i> <a href="notes.xhtml">2</a></sup> <a href="notes.xhtml">3</a></p><p><a href="notes.xhtml">4</a></p>"#,
+        "<p>One.</p>",
+    );
+    let read: Vec<(&str, bool)> = links(&book)
+        .into_iter()
+        .map(|(text, _, note)| (text, note))
+        .collect();
+    assert_eq!(read, [("1", true), ("2", true), ("3", false), ("4", false)]);
 }
 
 #[test]
@@ -1262,6 +2558,76 @@ fn a_heading_of_a_group_of_notes_and_the_group_itself_are_no_notes() {
             ("two", &LinkTarget::Block(block_of(&book, "Two.")), true),
         ]
     );
+}
+
+/// A document whose `body` or `html` is the notes list, as one that holds
+/// nothing else may be typed, and one that is a single note. Under a list that
+/// is the `html`, the `body` is no group of notes and so the note itself, its
+/// heading with it.
+#[test]
+fn a_notes_type_on_the_body_or_the_document_counts() {
+    let dir = TempDir::new("book-body-notes");
+    let text = xhtml(r#"<p><a href="b.xhtml#n1">one</a> <a href="b.xhtml#top">top</a></p>"#);
+    for (from, to, top) in [
+        ("<body>", r#"<body type="endnotes">"#, false),
+        ("<html ", r#"<html type="footnotes" "#, true),
+        ("<body>", r#"<body type="footnote">"#, true),
+        ("<html ", r#"<html type="footnote" "#, true),
+        ("<body>", r#"<body type="chapter">"#, false),
+    ] {
+        let notes = xhtml(r#"<h2 id="top">Notes</h2><p id="n1">One.</p>"#).replace(from, to);
+        let path = Epub {
+            package_path: "content.opf",
+            manifest: &[("a", "a.xhtml", XHTML), ("b", "b.xhtml", XHTML)],
+            spine: &["a", "b"],
+            files: &[("a.xhtml", &text), ("b.xhtml", &notes)],
+        }
+        .write(dir.path());
+        let book = read_book(&path).expect("reads");
+        let one = LinkTarget::Block(block_of(&book, "One."));
+        let heading = LinkTarget::Block(block_of(&book, "Notes"));
+        assert_eq!(
+            links(&book),
+            [
+                ("one", &one, !to.contains("chapter")),
+                ("top", &heading, top)
+            ],
+            "{to}"
+        );
+    }
+}
+
+/// A group of notes is looked into only where an id or a link asks what it
+/// opens on, and each group once: one of hundreds inside one another, before
+/// a long run of comments, would else be gone through from each.
+#[test]
+fn a_group_of_notes_is_looked_into_once_and_only_where_it_is_asked_of() {
+    let walked = |outer: &str, group: &str| {
+        let body = nested(49, group, "</div>", "<h2>Notes</h2>");
+        let body = nested(1, outer, "</div>", &body);
+        let text = xhtml(&format!(r#"<section type="endnotes">{body}</section>"#));
+        let doc = parse_xml(&text).expect("parses");
+        let room = Room {
+            left: 1 << 20,
+            full: false,
+        };
+        document_blocks(&doc, "d", Styles::default(), room, &plenty())
+            .openings
+            .len()
+    };
+    let (plain, linked) = ("<div>", r#"<div id="a">"#);
+    assert_eq!(walked(plain, plain), 0);
+    assert_eq!(walked(linked, plain), 50);
+    assert_eq!(walked(linked, linked), 50);
+
+    // What is known of a group stands for each around it.
+    let text = "<div><div><p/></div></div>";
+    let doc = parse_xml(text).expect("parses");
+    let inner = doc.root_element().first_child().expect("a group");
+    let mut walk = Walk::default();
+    assert!(!walk.opens_on_heading(doc.root_element()));
+    walk.openings = HashMap::from([(inner.id(), true)]);
+    assert!(walk.opens_on_heading(doc.root_element()));
 }
 
 #[test]

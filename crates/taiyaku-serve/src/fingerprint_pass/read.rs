@@ -527,7 +527,7 @@ fn hex(bytes: &[u8]) -> String {
 /// ([`fingerprint::strip_run_bytes`]); smaller work runs side by side.
 ///
 /// A page that large decodes to a buffer far past an ordinary page's, and a
-/// file or page that large is held whole while it is hashed, so several at
+/// directory's page that large is held whole while it is hashed, so several at
 /// once could take memory that one at a time does not. The CLI keeps the same
 /// rule for its decodes, a strip run's by `variant::unit_bytes`.
 pub(crate) struct LargePages {

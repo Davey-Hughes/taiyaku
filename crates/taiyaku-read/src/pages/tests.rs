@@ -348,6 +348,30 @@ fn a_resource_fork_and_a_dotfile_are_each_skipped_on_their_own_account() {
     );
 }
 
+/// A file is hashed a buffer at a time, so its digest is pinned over a file
+/// several buffers long that ends partway through one, of bytes that repeat
+/// on no buffer's length: a piece hashed twice, left out, or hashed past the
+/// bytes read moves it. Computed outside this crate, as the test below says
+/// why: `hashlib.sha256(bytes(i % 251 for i in range(3 * 65536 + 5)))`.
+#[test]
+fn a_files_digest_is_the_same_taken_a_buffer_at_a_time() {
+    const LEN: usize = 3 * 65_536 + 5;
+    assert!(
+        LEN > 2 * HASH_BUFFER && !LEN.is_multiple_of(HASH_BUFFER),
+        "the fixture: several buffers and part of one"
+    );
+    let scratch = TempDir::new("digest-buffers");
+    let file = scratch.join("long.cbz");
+    let bytes: Vec<u8> = (0..LEN)
+        .map(|i| u8::try_from(i % 251).expect("under 251"))
+        .collect();
+    std::fs::write(&file, bytes).unwrap();
+    assert_eq!(
+        member_digest(&file).unwrap(),
+        "9937582fc9d65ea246b1bf6c8cdb8951b0c260f394854366097033af709f86f7"
+    );
+}
+
 /// The digest is what tells a reader the archive was replaced, so a stub
 /// returning a constant would report every member as unchanged forever.
 /// Pinned against a hash computed outside this crate rather than against
@@ -490,7 +514,7 @@ fn a_guarded_digest_reads_each_page_inside_its_guard() {
         "names the page its guard read twice: {twice}"
     );
 
-    // A single file is read whole, with no call to the guard.
+    // A single file is hashed with no call to the guard.
     let file = dir.join("10.jpg");
     let mut called = false;
     let got = member_digest_guarded(&file, &mut |_, _, read| {
@@ -1461,6 +1485,101 @@ fn member_entry_matches_an_archive_entrys_name_case_insensitively() {
 
     let found = member_entry(&path, "ComicInfo.xml").unwrap();
     assert_eq!(found, Some(b"comicinfo.xml".to_vec()));
+}
+
+/// An entry `zip` will not open is no match, so a later entry of the name is
+/// found past it, and an archive holding no other has none: a locked
+/// `ComicInfo.xml` is an archive without one, never an error.
+#[test]
+fn member_entry_passes_over_an_entry_that_will_not_open() {
+    use std::io::Write as _;
+    let dir = TempDir::new("member-entry-locked");
+    let stored =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let locked = stored.with_aes_encryption(zip::AesMode::Aes256, "password");
+    let write = |name: &str, entries: &[(&str, zip::write::SimpleFileOptions)]| {
+        let path = dir.join(name);
+        let mut zip = zip::ZipWriter::new(File::create(&path).unwrap());
+        for (entry, options) in entries {
+            zip.start_file(*entry, *options).unwrap();
+            zip.write_all(entry.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        path
+    };
+
+    let both = write(
+        "both.cbz",
+        &[("comicinfo.xml", locked), ("ComicInfo.XML", stored)],
+    );
+    assert_eq!(
+        member_entry(&both, "ComicInfo.xml").unwrap(),
+        Some(b"ComicInfo.XML".to_vec())
+    );
+    let alone = write("alone.cbz", &[("comicinfo.xml", locked)]);
+    assert_eq!(member_entry(&alone, "ComicInfo.xml").unwrap(), None);
+}
+
+/// A reader counting the seeks made through it.
+struct Seeks<R> {
+    inner: R,
+    seeks: std::rc::Rc<std::cell::Cell<usize>>,
+}
+
+impl<R: Read> Read for Seeks<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        self.inner.read(buffer)
+    }
+}
+
+impl<R: Seek> Seek for Seeks<R> {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.seeks.set(self.seeks.get() + 1);
+        self.inner.seek(to)
+    }
+}
+
+/// An entry is found by name in the central directory the open already
+/// parsed, and only one of that name is opened: opening an entry seeks to its
+/// local header, a round trip on a network share, and a volume holds hundreds
+/// of pages before its `ComicInfo.xml`.
+#[test]
+fn finding_an_entry_opens_none_of_another_name() {
+    use std::io::Write as _;
+    const PAGES: usize = 64;
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for page in 0..PAGES {
+        zip.start_file(
+            format!("p{page:03}.jpg"),
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(b"page").unwrap();
+    }
+    zip.start_file("ComicInfo.xml", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(b"info").unwrap();
+    let bytes = zip.finish().unwrap().into_inner();
+
+    let seeks = std::rc::Rc::default();
+    let mut zip = zip::ZipArchive::new(Seeks {
+        inner: std::io::Cursor::new(bytes),
+        seeks: std::rc::Rc::clone(&seeks),
+    })
+    .unwrap();
+    seeks.set(0);
+    assert_eq!(
+        entry_named(&mut zip, "comicinfo.xml").as_deref(),
+        Some("ComicInfo.xml")
+    );
+    assert!(
+        seeks.get() < PAGES / 8,
+        "{} seeks to find one entry among {PAGES} pages",
+        seeks.get()
+    );
+    seeks.set(0);
+    assert_eq!(entry_named(&mut zip, "Nonexistent.xml"), None);
+    assert_eq!(seeks.get(), 0, "no entry of the name, so none opened");
 }
 
 /// The directory branch of `member_entry` — an alt edition stored as loose

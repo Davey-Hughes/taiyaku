@@ -262,11 +262,23 @@ fn zip_flavour(path: &Path) -> Format {
     let Ok(mut zip) = zip::ZipArchive::new(buffered) else {
         return Format::Zip;
     };
-    let mut mimetype = String::new();
-    if let Ok(mut entry) = zip.by_name("mimetype") {
-        let _ = entry.read_to_string(&mut mimetype);
-    }
-    if mimetype.trim() != "application/epub+zip" {
+    // What a read gives of an entry before it fails counts, and an entry
+    // past the limit declares nothing, nor does any after it: the sniff meets
+    // every zip in a library, and an entry can inflate to any size.
+    let mut left = crate::book::MAX_TEXT_BYTES;
+    let mut text = |zip: &mut zip::ZipArchive<_>, name: &str| {
+        let mut text = String::new();
+        if let Ok(entry) = zip.by_name(name) {
+            let mut bounded = entry.take(left + 1);
+            let _ = bounded.read_to_string(&mut text);
+            if bounded.limit() == 0 {
+                text.clear();
+            }
+            left = bounded.limit().saturating_sub(1);
+        }
+        text
+    };
+    if text(&mut zip, "mimetype").trim() != "application/epub+zip" {
         return Format::Zip;
     }
     let opf_names: Vec<String> = zip
@@ -276,11 +288,7 @@ fn zip_flavour(path: &Path) -> Format {
         .map(std::borrow::Cow::into_owned)
         .collect();
     for name in opf_names {
-        let mut body = String::new();
-        if let Ok(mut entry) = zip.by_name(&name) {
-            let _ = entry.read_to_string(&mut body);
-        }
-        if body.contains("pre-paginated") {
+        if text(&mut zip, &name).contains("pre-paginated") {
             return Format::EpubFixed;
         }
     }

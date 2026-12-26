@@ -977,6 +977,13 @@ pub(crate) fn read_entry(
     Ok(Page { name, bytes })
 }
 
+/// The buffer a file is hashed through ([`member_digest_guarded`]), all its
+/// hash holds of the file: an archive runs to hundreds of megabytes, and
+/// several are hashed at once. The size archives are opened through
+/// ([`ARCHIVE_BUFFER`]), so a file on a network share is not hashed in reads
+/// smaller than it is listed in.
+const HASH_BUFFER: usize = ARCHIVE_BUFFER;
+
 /// Content hash of a member, so a reader can tell the archive was replaced.
 ///
 /// Over the file for an archive, and over every page in order for a directory —
@@ -984,6 +991,7 @@ pub(crate) fn read_entry(
 /// actually identifies the content. A directory's pages are read and hashed
 /// one at a time, each released before the next is read, so hashing a folder
 /// holds one page's bytes and its list of paths at once, whatever its size.
+/// An archive is read and hashed a buffer at a time ([`HASH_BUFFER`]).
 ///
 /// [`member_digest_guarded`] with a guard that only reads.
 ///
@@ -1015,8 +1023,8 @@ pub type PageGuard<'a> = dyn FnMut(&Path, Option<u64>, &mut dyn FnMut() -> Resul
 /// is handed, so whatever `guard` holds around that read is held from before
 /// the page's first byte is read until its buffer is gone, and let go before
 /// the next page is opened. The pages, their order, the digest and the errors
-/// are [`member_digest`]'s. A single file is read whole, with no call to
-/// `guard`: a caller that bounds a file's hash bounds the whole call.
+/// are [`member_digest`]'s. A single file is hashed with no call to `guard`:
+/// its hash holds one buffer ([`HASH_BUFFER`]), which needs no bounding.
 ///
 /// # Errors
 ///
@@ -1057,7 +1065,18 @@ pub fn member_digest_guarded<'a>(
             }
         }
     } else {
-        hasher.update(std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?);
+        let failed = |e: std::io::Error| format!("{}: {e}", path.display());
+        let mut file = File::open(path).map_err(failed)?;
+        let mut buffer = vec![0; HASH_BUFFER];
+        loop {
+            match file.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => hasher.update(&buffer[..read]),
+                // Read again, as `std::fs::read` does.
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(failed(e)),
+            }
+        }
     }
     Ok(hasher.finalize().iter().fold(String::new(), |mut hex, b| {
         let _ = write!(hex, "{b:02x}");
@@ -1558,12 +1577,7 @@ pub fn member_entry(path: &Path, name: &str) -> Result<Option<Vec<u8>>, String> 
         #[cfg(pdf)]
         Archive::Pdf(_) => return Ok(None),
     };
-    let matched = (0..zip.len()).find_map(|i| {
-        let entry = zip.by_index(i).ok()?;
-        let entry_name = entry.name().ok()?;
-        (entry.is_file() && entry_name.eq_ignore_ascii_case(name)).then(|| entry_name.into_owned())
-    });
-    let Some(matched) = matched else {
+    let Some(matched) = entry_named(&mut zip, name) else {
         return Ok(None);
     };
     let mut entry = zip
@@ -1578,6 +1592,25 @@ pub fn member_entry(path: &Path, name: &str) -> Result<Option<Vec<u8>>, String> 
         .read_to_end(&mut bytes)
         .map_err(|e| format!("{}: {matched}: {e}", path.display()))?;
     Ok(Some(bytes))
+}
+
+/// The name, as the archive spells it, of its first file entry named `name`
+/// in any ASCII case that `zip` opens.
+///
+/// Names are matched in the central directory the open already parsed, as
+/// [`page_entries_from`] lists from it, and only an entry of the name is
+/// opened: `by_index` seeks to an entry's local header, a round trip on a
+/// network share for each page ahead of a volume's `ComicInfo.xml`.
+fn entry_named<R: Read + Seek>(zip: &mut zip::ZipArchive<R>, name: &str) -> Option<String> {
+    (0..zip.len()).find_map(|i| {
+        let entry = zip.by_index_data(i).ok()?;
+        let entry_name = entry.name().ok()?;
+        let named = (entry.is_file() && entry_name.eq_ignore_ascii_case(name))
+            .then(|| entry_name.into_owned())?;
+        // One `zip` will not open (locked, in a method it cannot decode, its
+        // local header damaged) is passed over for the next of the name.
+        zip.by_index(i).is_ok().then_some(named)
+    })
 }
 
 /// The file entries of a member that are neither a page nor a companion, in
