@@ -1674,6 +1674,55 @@ async fn the_expanded_row_does_not_wait_on_the_shared_connections_mutex() {
     }
 }
 
+/// `POST /{id}/resolution` resolves every `scan_entry` row through the whole
+/// rule set, at each keystroke of the rule form, so it too reads on
+/// `Library::working` and leaves `Library::conn` to the requests beside it.
+///
+/// Measured as
+/// [`the_expanded_row_does_not_wait_on_the_shared_connections_mutex`] measures
+/// it: by whether the holder was still holding when told to let go.
+#[tokio::test]
+async fn the_dry_run_does_not_wait_on_the_shared_connections_mutex() {
+    use axum::extract::{Extension, Path as AxPath, State};
+    use std::sync::Arc;
+
+    let (fixture, library, _db) = a_file_backed_library("resolution-second-connection");
+    let works = crate::Works::library(&library).expect("projects the works");
+    let (_router, state) = test_support::router_over(Arc::new(library), works, &fixture);
+    let id = the_one_open_proposal(&state);
+    // Read before the holder takes the mutex: this is the fixture, not the
+    // measurement.
+    let rule = taiyaku_library::proposals::preview(&state.library.conn(), id)
+        .expect("the fixture's proposal is offered a rule");
+
+    let held = test_support::hold_the_shared_connection(&state.library);
+
+    let response = crate::curation::resolution(
+        State(Arc::clone(&state)),
+        Extension(an_administrator()),
+        test_support::from_a_browser(),
+        AxPath(id),
+        axum::Json(crate::curation::rule_json(&rule)),
+    )
+    .await;
+    let released = held.release();
+
+    assert!(
+        released,
+        "POST /api/library/proposals/{id}/resolution answered only once the holder gave up \
+         `Library::conn`: it sweeps every scan entry, so it must read on `Library::working`'s \
+         own connection"
+    );
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_str(&test_support::body_string(response).await).expect("a JSON body");
+    assert_eq!(
+        body["subject_reached"], true,
+        "the second connection reads what the first wrote: {body}"
+    );
+    assert_eq!(body["works_moved"], 1, "{body}");
+}
+
 /// What [`at_a_row_of`] is to do, and what it has seen done.
 struct WriteBeside {
     /// Text of the statement the write runs beside.
@@ -1730,17 +1779,29 @@ fn at_a_row_of(event: rusqlite::trace::TraceEvent<'_>) {
 }
 
 /// The expanded row of `id` read on `library`'s connection, with `write` run
-/// at the first row that connection reads from a statement holding `at`
-/// ([`at_a_row_of`]). `write` returns once it has committed on a connection
-/// of its own. `then` is text of a read it changes, which the route must make
-/// after it: a write that lands after the last such read leaves the test
-/// passing whether or not the route holds a snapshot.
+/// beside it ([`read_with_a_write_beside`]).
 fn expanded_with_a_write_beside(
     library: &taiyaku_library::Library,
     id: i64,
     at: &'static str,
     then: &'static str,
     write: impl FnOnce() + 'static,
+) -> Result<serde_json::Value, super::NoAnswer> {
+    read_with_a_write_beside(library, at, then, write, |conn| super::expanded(conn, id))
+}
+
+/// A route's body, `read`, on `library`'s connection, with `write` run
+/// at the first row that connection reads from a statement holding `at`
+/// ([`at_a_row_of`]). `write` returns once it has committed on a connection
+/// of its own. `then` is text of a read it changes, which the route must make
+/// after it: a write that lands after the last such read leaves the test
+/// passing whether or not the route holds a snapshot.
+fn read_with_a_write_beside(
+    library: &taiyaku_library::Library,
+    at: &'static str,
+    then: &'static str,
+    write: impl FnOnce() + 'static,
+    read: impl FnOnce(&rusqlite::Connection) -> Result<serde_json::Value, super::NoAnswer>,
 ) -> Result<serde_json::Value, super::NoAnswer> {
     WRITE_BESIDE.with(|cell| {
         *cell.borrow_mut() = Some(WriteBeside {
@@ -1758,7 +1819,7 @@ fn expanded_with_a_write_beside(
         Some(at_a_row_of),
     )
     .expect("installs the trace");
-    let answer = super::expanded(&conn, id);
+    let answer = read(&conn);
     conn.trace_v2(
         rusqlite::trace::TraceEventCodes::empty(),
         None::<fn(rusqlite::trace::TraceEvent<'_>)>,
@@ -1870,13 +1931,54 @@ fn the_expanded_row_reads_a_proposal_it_found_from_the_snapshot_it_found_it_in()
     );
 }
 
+/// The dry run is one committed state of the store, from its first read: the
+/// proposal is deleted on a second connection as the route finds it, and the
+/// answer is still the state before, the row found and its rule resolved.
+/// Read a statement at a time, the row the route found would be gone when
+/// `resolves` looked it up, a 500 for a proposal that is a 404 from then on.
+#[test]
+fn the_dry_run_reads_a_proposal_it_found_from_the_snapshot_it_found_it_in() {
+    use taiyaku_library::proposals;
+
+    let (_fixture, library, db) = a_file_backed_library("resolution-one-snapshot");
+    let id = its_one_open_proposal(&library);
+    let rule =
+        proposals::preview(&library.conn(), id).expect("the fixture's proposal is offered a rule");
+    let other = taiyaku_library::Library::open(&db).expect("a second connection on the same file");
+
+    let during = read_with_a_write_beside(
+        &library,
+        "FROM proposal",
+        "FROM proposal",
+        move || {
+            let deleted = other
+                .conn()
+                .execute("DELETE FROM proposal WHERE id = ?1", [id])
+                .expect("the other connection deletes the proposal");
+            assert_eq!(deleted, 1, "the fixture: the proposal was there to delete");
+        },
+        |conn| super::dry_run(conn, id, &rule),
+    );
+
+    let during = during.expect("the proposal was there when the route started, so it answers");
+    assert_eq!(
+        during["subject_reached"], true,
+        "the state before the delete: {during}"
+    );
+    let after = super::dry_run(&library.conn(), id, &rule);
+    assert!(
+        matches!(after, Err(super::NoAnswer::Missing(gone)) if gone == id),
+        "and the proposal is gone after it: {after:?}"
+    );
+}
+
 /// **No curation route does its SQLite work on the async worker.**
 ///
 /// Every handler here holds the library's `MutexGuard` across the whole of its
-/// work — `GET /{id}`, Split and Undo through `working()`, over this fixture
-/// the guard `conn()` hands out — and several sweep every `scan_entry` row,
-/// `POST /{id}/resolution` on every keystroke of C3's rule form among them.
-/// On the async worker, a handler stalls the runtime.
+/// work — `GET /{id}`, the dry run, Split and Undo through `working()`, over
+/// this fixture the guard `conn()` hands out — and several sweep every
+/// `scan_entry` row, `POST /{id}/resolution` on every keystroke of C3's rule
+/// form among them. On the async worker, a handler stalls the runtime.
 ///
 /// **The milliseconds are deliberately not quoted here, and `docs/notes.md`
 /// says why** ("What a swept row actually costs"): the cost is per byte of

@@ -561,9 +561,9 @@ mod a_checked_save {
         state,
     };
 
-    /// Long enough for a save to pass the guard and take its arrival in the
-    /// handler, which has to come before the arrival of what overtakes it.
-    const ARRIVED: std::time::Duration = std::time::Duration::from_millis(500);
+    /// How long [`Served::overtaken`] waits for its save to reach the work's
+    /// document before it fails: far longer than a busy machine takes.
+    const ARRIVES_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
 
     struct Served {
         router: Router,
@@ -631,12 +631,18 @@ mod a_checked_save {
         /// The answer to `body`, sent first, where `later` arrived after it
         /// and was written before it. It waits for the work's document
         /// meanwhile, which `later` must not read.
+        ///
+        /// `later` runs once the save holds the work: the handler takes its
+        /// arrival before it looks the work up, and then keeps it while it
+        /// waits for the document. The counter arrivals come from would not
+        /// do, since every test in the process moves it.
         #[expect(
             clippy::result_large_err,
             reason = "the closure's `Err` is the `Response` `Work::update` answers with"
         )]
         async fn overtaken(&self, body: &Value, later: impl AsyncFnOnce()) -> Answer {
             let work = Arc::clone(&self.state.works.snapshot()[0]);
+            let watched = Arc::clone(&work);
             let (held, holds) = std::sync::mpsc::channel();
             let (release, released) = std::sync::mpsc::channel::<()>();
             let holder = std::thread::spawn(move || {
@@ -648,13 +654,21 @@ mod a_checked_save {
                 });
             });
             holds.recv().expect("the document is held");
+            let before = Arc::strong_count(&watched);
 
             let (router, uri, body) = (self.router.clone(), self.uri.clone(), body.to_string());
             let waiting = tokio::spawn(async move {
                 let response = test_support::send_raw(&router, Method::PUT, &uri, &body).await;
                 Answer::of(response).await
             });
-            tokio::time::sleep(ARRIVED).await;
+            let sent = std::time::Instant::now();
+            while Arc::strong_count(&watched) == before && !waiting.is_finished() {
+                assert!(
+                    sent.elapsed() < ARRIVES_WITHIN,
+                    "the save had not reached the work's document {ARRIVES_WITHIN:?} after it was sent"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
             later().await;
             let answered = waiting.is_finished();
             drop(release);

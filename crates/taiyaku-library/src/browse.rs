@@ -1597,6 +1597,9 @@ struct WorkQuery<'a> {
 /// binds after the root placeholders, in text order; `account` is the full
 /// grant used for edition counts, page 0, and `finished` when `access` narrows
 /// to one library.
+///
+/// [`work_rows`]' listing made cards by [`cards_of`]. [`home`] calls the two
+/// apart, to cut its lists to their caps between them.
 fn works_of(
     conn: &Connection,
     access: &Access,
@@ -1605,6 +1608,19 @@ fn works_of(
     query: WorkQuery<'_>,
     known: Option<KnownPositions<'_>>,
 ) -> Result<Vec<WorkCard>, String> {
+    let rows = work_rows(conn, access, account, user_id, query)?;
+    cards_of(conn, access, account, user_id, rows, known)
+}
+
+/// [`works_of`]'s listing alone: one row for each work matching
+/// `query.predicate` with an edition `access` lists, in `query.order`.
+fn work_rows(
+    conn: &Connection,
+    access: &Access,
+    account: &Access,
+    user_id: i64,
+    query: WorkQuery<'_>,
+) -> Result<Vec<WorkRow>, String> {
     let aligned = aligned_clause(access, account);
     let listed = listed_editions(access);
     // Placeholders bind in text order, all anonymous: `aligned`'s
@@ -1628,24 +1644,37 @@ fn works_of(
     params.extend_from_slice(query.extra);
 
     let mut stmt = prepare(conn, &sql).map_err(|e| format!("preparing the work listing: {e}"))?;
-    let rows: Vec<WorkRow> = stmt
-        .query_map(params.as_slice(), |row| {
-            Ok((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-                row.get(5)?,
-                row.get(6)?,
-                row.get(7)?,
-                row.get(8)?,
-            ))
-        })
-        .map_err(|e| format!("listing works: {e}"))?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(|e| format!("reading works: {e}"))?;
+    stmt.query_map(params.as_slice(), |row| {
+        Ok((
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get(4)?,
+            row.get(5)?,
+            row.get(6)?,
+            row.get(7)?,
+            row.get(8)?,
+        ))
+    })
+    .map_err(|e| format!("listing works: {e}"))?
+    .collect::<rusqlite::Result<_>>()
+    .map_err(|e| format!("reading works: {e}"))
+}
 
+/// A card for each of `rows`, in their order, as [`works_of`] makes it from
+/// [`work_rows`]' listing under the same `access` and `account`. A card reads
+/// nothing of another row's work, so the cards of some of a listing's rows are
+/// the cards the whole listing gives those works. No two of `rows` may name one
+/// work: the second would get a card with no editions.
+fn cards_of(
+    conn: &Connection,
+    access: &Access,
+    account: &Access,
+    user_id: i64,
+    rows: Vec<WorkRow>,
+    known: Option<KnownPositions<'_>>,
+) -> Result<Vec<WorkCard>, String> {
     // **O85: the editions for the whole set, not one work at a time.** Two
     // statements for any number of works.
     let ids: Vec<i64> = rows.iter().map(|(id, ..)| *id).collect();
@@ -2156,7 +2185,11 @@ pub fn home(
         done: &done,
         places: &places,
     };
-    let positioned = works_of(
+    // **Rows, and cards only for the rows under a cap.** A reader's positions
+    // grow with everything they have ever opened, and a card costs its work's
+    // editions, members and scan rows: each list is ordered and cut as rows,
+    // and one [`cards_of`] makes the cards of both.
+    let positioned = work_rows(
         conn,
         &listed,
         access,
@@ -2168,11 +2201,23 @@ pub fn home(
             order: "(SELECT MAX(datetime(updated)) FROM progress p
            WHERE p.work_id = w.id AND p.user_id = ?) DESC",
         },
-        Some(known),
     )?;
-    let (read, continuing): (Vec<WorkCard>, Vec<WorkCard>) =
-        positioned.into_iter().partition(|card| card.finished);
-    let continuing = with_next_volumes(conn, &listed, access, user_id, known, continuing, &nexts)?;
+    let cap = usize::try_from(LIST_CAP).unwrap_or(usize::MAX);
+    // A card's `finished` is its work's place in `done` ([`cards_of`]).
+    let (mut read, continuing): (Vec<WorkRow>, Vec<WorkRow>) = positioned
+        .into_iter()
+        .partition(|(id, ..)| done.contains(id));
+    read.truncate(cap);
+    let mut continuing =
+        with_next_volumes(conn, &listed, access, user_id, known, continuing, &nexts)?;
+    continuing.truncate(cap);
+    // No work is in both, nor twice in `continuing`: a position is finished or
+    // it is not, and a next item holds none, since it starts after the furthest
+    // work the reader holds one in, or is an entry they hold none in.
+    let kept_read = read.len();
+    read.extend(continuing);
+    let mut read = cards_of(conn, &listed, access, user_id, read, Some(known))?;
+    let continuing = read.split_off(kept_read);
     // **`LIMIT` in the SQL, not `.take()` afterwards.** It keeps the rows read
     // proportional to what the route returns rather than to the size of
     // the library.
@@ -2189,15 +2234,14 @@ pub fn home(
         Some(known),
     )?;
 
-    let cap = usize::try_from(LIST_CAP).unwrap_or(usize::MAX);
     Ok(Home {
-        continuing: continuing.into_iter().take(cap).collect(),
-        read: read.into_iter().take(cap).collect(),
+        continuing,
+        read,
         added: added.into_iter().take(cap).collect(),
     })
 }
 
-/// `continuing` and the cards of `nexts` in one list, newest first: a next
+/// `continuing` and the rows of `nexts` in one list, newest first: a next
 /// item by its `since`, a continuing work by its last read, and a grown one by
 /// the later of that and the newest arrival `account` sees on its newest
 /// position's edition ([`crate::next_volume::arrived`]).
@@ -2212,19 +2256,19 @@ fn with_next_volumes(
     account: &Access,
     user_id: i64,
     known: KnownPositions<'_>,
-    continuing: Vec<WorkCard>,
+    continuing: Vec<WorkRow>,
     nexts: &[Next],
-) -> Result<Vec<WorkCard>, String> {
+) -> Result<Vec<WorkRow>, String> {
     let ids: Vec<i64> = nexts.iter().map(|next| next.work_id).collect();
-    // The next items' cards are read through `listed`, so a page that does
+    // The next items' rows are read through `listed`, so a page that does
     // not hold one drops it.
-    let cards = if ids.is_empty() {
+    let rows = if ids.is_empty() {
         Vec::new()
     } else {
         let extra: Vec<&dyn rusqlite::ToSql> =
             ids.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
         let predicate = format!("w.id IN ({}) AND w.missing_since IS NULL", holes(ids.len()));
-        works_of(
+        work_rows(
             conn,
             listed,
             account,
@@ -2234,7 +2278,6 @@ fn with_next_volumes(
                 extra: &extra,
                 order: "w.id",
             },
-            Some(known),
         )?
     };
     let since: HashMap<i64, &str> = nexts
@@ -2243,34 +2286,31 @@ fn with_next_volumes(
         .collect();
     let grown: Vec<(i64, Option<String>)> = continuing
         .iter()
-        .filter_map(|card| {
-            let at = known.newest.get(&card.id)?;
-            at.end()
-                .is_some()
-                .then(|| (card.id, Some(at.edition.clone())))
+        .filter_map(|(id, ..)| {
+            let at = known.newest.get(id)?;
+            at.end().is_some().then(|| (*id, Some(at.edition.clone())))
         })
         .collect();
     let arrivals = crate::next_volume::arrived(conn, account, &grown)?;
-    let mut merged: Vec<(&str, WorkCard)> = continuing
+    let mut merged: Vec<(&str, WorkRow)> = continuing
         .into_iter()
-        .map(|card| {
+        .map(|row| {
             let read_at = known
                 .newest
-                .get(&card.id)
+                .get(&row.0)
                 .map_or("", |at| at.read_at.as_str());
-            let arrival = arrivals.get(&card.id).map_or("", String::as_str);
-            (read_at.max(arrival), card)
+            let arrival = arrivals.get(&row.0).map_or("", String::as_str);
+            (read_at.max(arrival), row)
         })
         .chain(
-            cards
-                .into_iter()
-                .map(|card| (since.get(&card.id).copied().unwrap_or_default(), card)),
+            rows.into_iter()
+                .map(|row| (since.get(&row.0).copied().unwrap_or_default(), row)),
         )
         .collect();
     // Stable over `continuing` first, so a tie keeps the work already being
     // read ahead of the one not yet begun.
     merged.sort_by(|a, b| b.0.cmp(a.0));
-    Ok(merged.into_iter().map(|(_, card)| card).collect())
+    Ok(merged.into_iter().map(|(_, row)| row).collect())
 }
 
 /// The work whose hub cover stands for this series.
