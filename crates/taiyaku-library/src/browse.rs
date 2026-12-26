@@ -2518,11 +2518,21 @@ pub fn series_custom_cover(
 
 /// Whether series `s` has a present edition visible to the caller.
 fn visible_series(access: &Access) -> String {
+    series_with_an_edition("s.id", access)
+}
+
+/// Whether the series `id` names, a column of the statement around it, is one
+/// a listing shows somebody: some work of it is present and has an edition.
+pub(crate) fn series_shown(id: &str) -> String {
+    series_with_an_edition(id, &Access::Every)
+}
+
+fn series_with_an_edition(id: &str, access: &Access) -> String {
     let clause = root_clause(access);
     format!(
         "EXISTS (SELECT 1 FROM work w
                  JOIN edition e ON e.work_id = w.id{clause}
-                 WHERE w.series_id = s.id AND w.missing_since IS NULL)"
+                 WHERE w.series_id = {id} AND {PRESENT_WORK})"
     )
 }
 

@@ -121,6 +121,10 @@ describe('the empty states', () => {
     const clear = mount(<EmptyState kind="inbox-clear" />)
     const hidden = mount(<EmptyState kind="inbox-weak-hidden" />)
     expect(clear.textContent).toContain('taiyaku library scan')
+    expect(clear.textContent).toContain('No proposal is waiting on a decision.')
+    // An open proposal about a series with no book to show is in no list, so
+    // an empty one does not mean that each was judged.
+    expect(clear.textContent).not.toContain('accepted or dismissed')
     expect(clear.textContent).not.toContain('Show weak proposals')
     expect(hidden.textContent).toContain('Show weak proposals')
     expect(hidden.textContent).not.toContain('taiyaku library scan')

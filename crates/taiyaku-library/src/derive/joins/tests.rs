@@ -981,7 +981,7 @@ fn a_series_less_volume_takes_no_part_in_a_join() {
 
 /// What [`apply`] makes of this derive's groups and the stored pairs.
 fn joined(conn: &Connection) -> (BTreeMap<GroupKey, Group>, Joins) {
-    apply(conn, groups(conn), &[], &mut DeriveReport::default()).expect("applies the pairs")
+    apply(conn, groups(conn), &[], None, &mut DeriveReport::default()).expect("applies the pairs")
 }
 
 /// Each work holding `digest`, by id.

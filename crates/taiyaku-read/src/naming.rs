@@ -534,6 +534,19 @@ pub fn chapter_number_from(name: &str, from: usize) -> Option<f64> {
     marked_at(&chars, &CHAPTER_MARKERS, from).map(|(number, _)| number)
 }
 
+/// The year a file's name gives, `(2013)`, or the first of a span,
+/// `(2019-2020)` with a hyphen or an en dash. Only what opens a parenthesis
+/// counts, since a bare `2018–2022` or `2099` can be part of a title, and
+/// only from 1900 to 2099, so a count such as `(of 04)` is none.
+#[must_use]
+pub fn year_in_parentheses(name: &str) -> Option<u32> {
+    name.split('(').skip(1).find_map(|opened| {
+        let (year, rest) = opened.split_at_checked(4)?;
+        let year = year.parse().ok()?;
+        (rest.starts_with([')', '-', '–']) && (1900..=2099).contains(&year)).then_some(year)
+    })
+}
+
 /// Compare two names in natural order.
 ///
 /// Fractional chapters belong after their whole-number chapter.

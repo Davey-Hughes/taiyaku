@@ -2275,9 +2275,9 @@ fn with_changes_of(
         moved_editions,
         retired_editions,
         dropped_page_flags,
-        // Not added: where two works share an address, as after one volume's
-        // file replaces another's, every derive can count the same work again,
-        // so a sum would count it twice.
+        // Not added: where two works share an address, as after one translation
+        // of a volume replaces another, every derive can count the same work
+        // again, so a sum would count it twice.
         rekeyed,
         // Counted afresh by every derive, so `after` holds them and a sum would
         // double them.
@@ -2291,6 +2291,7 @@ fn with_changes_of(
         chapters_by_hand: _,
         chapters_by_name: _,
         folded_series: _,
+        split_series: _,
         titletree_thumbnails: _,
         unreadable: _,
         suppressed: _,

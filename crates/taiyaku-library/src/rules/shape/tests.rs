@@ -572,3 +572,158 @@ fn a_root_without_mangas_does_not_know_it() {
     );
     assert!(!shape.holds_mangas(""));
 }
+
+/// Each entry's `rel_path` beside what `Shape::of(entries)` drops from the
+/// front of its name.
+fn reading_order_of_each(entries: &[Entry]) -> Vec<(&'static str, Option<usize>)> {
+    let shape = Shape::of(entries.iter().copied(), &[]);
+    entries
+        .iter()
+        .map(|(rel_path, _, _)| (*rel_path, shape.reading_order(rel_path)))
+        .collect()
+}
+
+/// Asserts what each book, a CBZ, has dropped from the front of its name in a
+/// shape built from all of them.
+fn assert_reading_order(expected: &[(&'static str, Option<usize>)]) {
+    let entries: Vec<Entry> = expected.iter().map(|(book, _)| file(book, "zip")).collect();
+    assert_eq!(reading_order_of_each(&entries), expected);
+}
+
+/// Only the zero tells: each book is alone in its directory, or carries the
+/// number another volume of its title does.
+#[test]
+fn a_number_opening_with_a_zero_and_a_digit_is_a_reading_orders() {
+    assert_reading_order(&[
+        ("A/03. X v01.cbz", Some(4)),
+        ("B/03 X v01.cbz", Some(3)),
+        ("C/01.05 X v01.cbz", Some(6)),
+        ("D/01.05.  X v01.cbz", Some(8)),
+        ("E/3. X v01.cbz", None),
+        ("F/0.5 X v01.cbz", None),
+        ("G/03.X v01.cbz", None),
+        ("H/03_X v01.cbz", None),
+        ("I/03.cbz", None),
+        ("J/X 03. v01.cbz", None),
+        ("K/03. X v01.cbz", Some(4)),
+        ("K/03. X v02.cbz", Some(4)),
+        // The root holds its books as any directory does.
+        ("03. X v01.cbz", Some(4)),
+    ]);
+}
+
+#[test]
+fn a_shape_reads_no_reading_order_for_a_book_it_never_saw() {
+    const BOOK: &str = "A/03. X v01.cbz";
+    assert_eq!(Shape::default().reading_order(BOOK), None);
+    let other = Shape::of([file("A/04. X v02.cbz", "zip")], &[]);
+    assert_eq!(other.reading_order(BOOK), None);
+}
+
+#[test]
+fn different_numbers_in_one_directory_are_a_reading_order() {
+    assert_reading_order(&[
+        ("Two/11. X v01.cbz", Some(4)),
+        ("Two/12. X v02.cbz", Some(4)),
+        // A number two titles share is neither title's own.
+        ("Shared/1 X v01.cbz", Some(2)),
+        ("Shared/1 Y v02.cbz", Some(2)),
+        ("Shared/2 X v03.cbz", Some(2)),
+        // Two copies of one volume are one place in the order.
+        ("Copies/1 X v01 (2001).cbz", Some(2)),
+        ("Copies/1 X v01 (2009).cbz", Some(2)),
+        ("Copies/2 X v02.cbz", Some(2)),
+        ("Copies/3 X v01-02 part 1 c005 (2001).cbz", Some(2)),
+        ("Copies/3 X v01-02 part 1 c005 (2009).cbz", Some(2)),
+        // One number, on one book or on two titles, orders nothing.
+        ("One/11. X v01.cbz", None),
+        ("Same/11. X v01.cbz", None),
+        ("Same/11. Y v01.cbz", None),
+    ]);
+}
+
+/// `12 X` is numbered as its neighbours' titles are not, and drops its number
+/// beside them.
+#[test]
+fn a_number_two_volumes_of_one_title_carry_is_the_titles() {
+    assert_reading_order(&[
+        ("Mixed/100 Bullets v01.cbz", None),
+        ("Mixed/100 Bullets v02.cbz", None),
+        ("Mixed/2.5 Dimensional Seduction v01.cbz", None),
+        ("Mixed/2.5 Dimensional Seduction v02.cbz", None),
+        ("Mixed/12 X v01.cbz", Some(3)),
+    ]);
+}
+
+/// A chapter or a part is another book of its title as a volume is, whether or
+/// not a volume is named with it.
+#[test]
+fn a_number_two_chapters_or_parts_of_one_title_carry_is_the_titles() {
+    assert_reading_order(&[
+        ("Chapters/7 X v01 c001.cbz", None),
+        ("Chapters/7 X v01 c002.cbz", None),
+        ("Chapters/8 X v02.cbz", Some(2)),
+        ("Parts/7 X v01 part 1.cbz", None),
+        ("Parts/7 X v01 part 2.cbz", None),
+        ("Parts/8 X v02.cbz", Some(2)),
+        ("No volume/7 X vs Y c001.cbz", None),
+        ("No volume/7 X vs Y c002.cbz", None),
+        ("No volume/8 X v02.cbz", Some(2)),
+    ]);
+}
+
+/// A number before a dash is no reading order's, and is no other number for
+/// `12` to be ordered among.
+#[test]
+fn a_number_before_a_dash_orders_nothing() {
+    assert_reading_order(&[
+        ("Hyphen/01 - X v01.cbz", None),
+        ("Hyphen/12. X v02.cbz", None),
+        ("En/01 – X v01.cbz", None),
+        ("En/12. X v02.cbz", None),
+        ("Em/01 — X v01.cbz", None),
+        ("Em/12. X v02.cbz", None),
+        ("Dotted/01.  - X v01.cbz", None),
+    ]);
+}
+
+/// The books of one parent directory are read apart from every other's, a
+/// volume's own directory included, though [`holding_dir`] climbs past it.
+#[test]
+fn a_reading_order_is_one_directorys() {
+    assert_reading_order(&[
+        ("S/X v01-02/11. X v01.cbz", None),
+        ("S/X v03-04/12. X v03.cbz", None),
+        ("S/13. X v05.cbz", None),
+        ("T/14. X v06.cbz", None),
+    ]);
+}
+
+/// `Pages` holds a directory of images beside its archive, and `Lone` only a
+/// file no build reads and a container, whose numbers order nothing.
+#[test]
+fn only_books_are_in_a_reading_order() {
+    let entries = [
+        dir("Pages", 9),
+        file("Pages/11. X v01.cbz", "zip"),
+        dir("Pages/12. Y", 9),
+        dir("Lone", 0),
+        file("Lone/11. X v01.cbz", "zip"),
+        file("Lone/12. X.7z", "7z"),
+        dir("Lone/13. X", 0),
+        file("Lone/13. X/Y.cbz", "zip"),
+    ];
+    assert_eq!(
+        reading_order_of_each(&entries),
+        [
+            ("Pages", None),
+            ("Pages/11. X v01.cbz", Some(4)),
+            ("Pages/12. Y", Some(4)),
+            ("Lone", None),
+            ("Lone/11. X v01.cbz", None),
+            ("Lone/12. X.7z", None),
+            ("Lone/13. X", None),
+            ("Lone/13. X/Y.cbz", None),
+        ]
+    );
+}

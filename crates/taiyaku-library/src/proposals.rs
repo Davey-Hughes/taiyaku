@@ -205,14 +205,22 @@ pub struct Proposal {
 ///
 /// # Errors
 ///
-/// Returns an error if `series`, `series_title`, `work` or `rule` cannot be
-/// read, or if a write to `proposal` is refused.
+/// Returns an error if `series`, `series_title`, `work`, `edition` or `rule`
+/// cannot be read, or if a write to `proposal` is refused.
 pub fn raise(conn: &Connection) -> Result<usize, String> {
-    let series = all_series(conn)?;
+    let series = shown_series(conn)?;
     let mut newly_open = 0;
     newly_open += raise_edition_of(conn, &series)?;
     newly_open += raise_same_series(conn, &series)?;
-    newly_open += reopen_orphaned_accepts(conn)?.len();
+    let reopened = reopen_orphaned_accepts(conn)?;
+    if !reopened.is_empty() {
+        // Counted as listed: one reopened about a series that shows no book is
+        // in nobody's inbox, and shows uncounted once the books are back.
+        newly_open += open(conn, 0.0)?
+            .iter()
+            .filter(|proposal| reopened.contains(&proposal.id))
+            .count();
+    }
     Ok(newly_open)
 }
 
@@ -252,6 +260,22 @@ fn proposal_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Proposal> {
         state: r.get(6)?,
         created_rule_id: r.get(7)?,
     })
+}
+
+/// Whether a `proposal` row `p` is judged, or open with a book to show on each
+/// side it names. Every read of what is open asks this but [`every_open`].
+///
+/// [`crate::browse`]'s test, and not `DeriveReport::series_holding_no_work`'s,
+/// which counts a work whose files are all missing as held. No screen shows
+/// that work, so nobody can judge a question about it; the row stays, and is
+/// asked again once a file is back.
+fn asked() -> String {
+    format!(
+        "(p.state != '{STATE_OPEN}' \
+          OR ({} AND (p.target_id IS NULL OR {})))",
+        crate::browse::series_shown("p.subject_id"),
+        crate::browse::series_shown("p.target_id"),
+    )
 }
 
 /// One proposal **as a list of them is read**: the row, plus the `sort_title`
@@ -309,11 +333,10 @@ fn listed_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ListedProposal> {
 /// **Not the one query every *read* goes through.** [`counts_by_kind`]
 /// answers "how many", not "which rows", and runs its own `GROUP BY` rather
 /// than counting this query's output; [`resolves`] reads the two ends of one
-/// proposal with a `SELECT` of its own; and [`lookup`] reads a single row by
-/// id — it is `pub`, and `taiyaku-serve`'s curation routes call it to tell an
-/// absent proposal apart from a failed read. Everything else in this module
-/// that wants a single proposal reaches it through [`lookup`], which [`one`]
-/// wraps.
+/// proposal with a `SELECT` of its own, and each open one from [`every_open`];
+/// and [`lookup`] reads a single row by id — it is `pub`, and `taiyaku-serve`'s
+/// curation routes call it to tell an absent proposal apart from a failed read.
+/// The rest of this module reads a single proposal by it, or by [`one`].
 ///
 /// So a filter or an audit hook meant to reach every read of `proposal` has
 /// to go into each statement that names the table rather than here alone —
@@ -334,7 +357,8 @@ pub fn list(conn: &Connection, filter: &Filter) -> Result<Vec<ListedProposal>, S
          FROM proposal p \
          JOIN series s ON s.id = p.subject_id \
          LEFT JOIN series t ON t.id = p.target_id \
-         WHERE p.score >= ?1"
+         WHERE p.score >= ?1 AND {}",
+        asked()
     );
     let mut params: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(filter.min_score)];
     if let Some(state) = &filter.state {
@@ -359,7 +383,8 @@ pub fn list(conn: &Connection, filter: &Filter) -> Result<Vec<ListedProposal>, S
 }
 
 /// How many proposals of each kind currently sit in `state` at or above
-/// `min_score` — what the inbox's filter tabs count themselves by.
+/// `min_score` — what the inbox's filter tabs count themselves by. An open one
+/// counts while [`list`] would show it ([`asked`]).
 ///
 /// **`min_score` is a parameter because a count over a different set from the
 /// list beside it is a wrong number, not a looser one.** `kind` is deliberately
@@ -376,9 +401,11 @@ pub fn counts_by_kind(
     min_score: f64,
 ) -> Result<BTreeMap<String, usize>, String> {
     let mut stmt = conn
-        .prepare(
-            "SELECT kind, count(*) FROM proposal WHERE state = ?1 AND score >= ?2 GROUP BY kind",
-        )
+        .prepare(&format!(
+            "SELECT p.kind, count(*) FROM proposal p \
+              WHERE p.state = ?1 AND p.score >= ?2 AND {} GROUP BY p.kind",
+            asked()
+        ))
         .map_err(|e| format!("counting proposals: {e}"))?;
     let rows = stmt
         .query_map(rusqlite::params![state, min_score], |r| {
@@ -416,8 +443,13 @@ pub type States = BTreeMap<i64, String>;
 ///
 /// Returns an error if the query against `proposal` fails.
 pub(crate) fn states(conn: &Connection) -> Result<States, String> {
+    // Less the open ones nobody is asked: a derivation that reopens one of
+    // those puts no question back in front of anybody.
     let mut stmt = conn
-        .prepare("SELECT id, state FROM proposal")
+        .prepare(&format!(
+            "SELECT p.id, p.state FROM proposal p WHERE {}",
+            asked()
+        ))
         .map_err(|e| format!("preparing the proposal-state query: {e}"))?;
     let rows = stmt
         .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
@@ -1065,7 +1097,7 @@ fn accept_recording<T>(
     //
     // **Guarded on `state = 'open'` for the same reason, and this is the
     // group the race actually costs something.** `resolution.also_resolves`
-    // is read by `resolves`, outside any transaction, from `open`'s own
+    // is read by `resolves`, outside any transaction, from `every_open`'s
     // `state = 'open'` filter; a second process that accepted one of these in
     // between would otherwise have its `created_rule_id` replaced by this
     // rule's id and its own rule orphaned — live, and pointed at by nothing.
@@ -1236,7 +1268,7 @@ pub fn resolves(conn: &Connection, id: i64, rule: &ProposedRule) -> Result<Resol
         allowed.insert(target_id);
         targets.insert(target_id);
     }
-    for other in open(conn, 0.0)? {
+    for other in every_open(conn)? {
         if other.id == id || !answers(conn, &reach, &other)? {
             continue;
         }
@@ -1276,6 +1308,25 @@ pub fn resolves(conn: &Connection, id: i64, rule: &ProposedRule) -> Result<Resol
         subject_reached,
         works_moved,
     })
+}
+
+/// Every open proposal, whether or not anybody is asked it ([`asked`]).
+///
+/// A rule reads files, not the inbox: it moves the files of a series that shows
+/// no book, and answers the question about it. Without that question here, the
+/// series would count as collateral and refuse the rule.
+fn every_open(conn: &Connection) -> Result<Vec<Proposal>, String> {
+    let failed = |e: rusqlite::Error| format!("listing every open proposal: {e}");
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {PROPOSAL_COLUMNS} FROM proposal p WHERE p.state = ?1 \
+              ORDER BY p.score DESC, p.id"
+        ))
+        .map_err(failed)?;
+    let rows = stmt
+        .query_map([STATE_OPEN], proposal_from_row)
+        .map_err(failed)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(failed)
 }
 
 /// Whether the rule behind `reach` answers `other` — reaches its subject's
@@ -1471,11 +1522,11 @@ pub fn evaluable(rule: &ProposedRule) -> Result<(), String> {
 /// [`CANDIDATE_RULE_ID`] appearing in the resolution's provenance, which is
 /// the engine's own record of who decided what rather than a second reading
 /// of the pattern. The live engine says which series each of those entries
-/// belongs to *today*, which is the series a person would see move: the
-/// oldest of that name in the store. An entry no rule gives a series to, or
-/// a series name no `series` row carries — a container directory resolving
-/// to its publisher's name, say — counts towards `entries_matched` and towards
-/// no series, and is a moved member only where the candidate files it in one.
+/// belongs to *today* (a run's, where its title splits), which a person would
+/// see move: the oldest of that name in the store. An entry no rule gives a
+/// series to, or a series name no `series` row carries — a container directory
+/// resolving to its publisher's name, say — counts towards `entries_matched`
+/// and towards no series, and moves only where the candidate files it in one.
 /// That gap is why [`Resolution::subject_reached`] exists:
 /// a rule reaching *only* such entries matches something and decides nothing,
 /// and `entries_matched` alone cannot tell [`accept_with`] so.
@@ -1534,6 +1585,10 @@ fn series_reached_by(conn: &Connection, rule: &ProposedRule) -> Result<Reach, St
         .map_err(|e| format!("reading scan entries for the dry run: {e}"))?;
     let mut series_ids: BTreeMap<String, Option<i64>> = BTreeMap::new();
     let paused = crate::scan::paused(conn)?;
+    // Each rule set's own, over the whole store: a candidate can split or join
+    // a title by what it decides in one of its directories.
+    let live_runs = crate::derive::runs_of_store(conn, &live, &roots, &paused)?;
+    let widened_runs = crate::derive::runs_of_store(conn, &widened, &roots, &paused)?;
 
     for root in &roots {
         let rows: Vec<(String, Option<String>, Option<u32>)> = stmt
@@ -1562,12 +1617,14 @@ fn series_reached_by(conn: &Connection, rule: &ProposedRule) -> Result<Reach, St
                 continue;
             }
             reach.entries_matched += 1;
-            let current = live.resolve(root, &shape, &rel_path).series;
+            let current = live.resolve(root, &shape, &rel_path);
+            let current = crate::derive::filed_series(&live_runs, root, &rel_path, &current);
+            let becomes = crate::derive::filed_series(&widened_runs, root, &rel_path, &resolved);
             // Recorded before the series row is looked up, because "would
             // this entry's material change series" is a question about the
             // two resolutions and nothing else: a standalone book the
             // candidate files in a series moves as surely as a volume does.
-            if resolved.series != current {
+            if becomes != current {
                 reach
                     .moved_members
                     .insert(root.path.join(&rel_path).to_string_lossy().into_owned());
@@ -1589,7 +1646,7 @@ fn series_reached_by(conn: &Connection, rule: &ProposedRule) -> Result<Reach, St
                 title: current,
                 becomes: std::collections::BTreeSet::new(),
             });
-            if let Some(becomes) = resolved.series {
+            if let Some(becomes) = becomes {
                 reached.becomes.insert(becomes);
             }
         }
@@ -2514,9 +2571,13 @@ struct SeriesRow {
     sort_title: String,
 }
 
-fn all_series(conn: &Connection) -> Result<Vec<SeriesRow>, String> {
+/// Every series that shows a book, by id: the ones [`raise`] may ask about.
+fn shown_series(conn: &Connection) -> Result<Vec<SeriesRow>, String> {
     let mut stmt = conn
-        .prepare("SELECT id, sort_title FROM series ORDER BY id")
+        .prepare(&format!(
+            "SELECT s.id, s.sort_title FROM series s WHERE {} ORDER BY s.id",
+            crate::browse::series_shown("s.id")
+        ))
         .map_err(|e| format!("listing series: {e}"))?;
     let rows = stmt
         .query_map([], |r| {
@@ -2788,6 +2849,14 @@ fn raise_edition_of(conn: &Connection, series: &[SeriesRow]) -> Result<usize, St
 /// some *other* series' known title joins that series, wherever its files
 /// are.
 fn raise_same_series(conn: &Connection, series: &[SeriesRow]) -> Result<usize, String> {
+    // An owner that shows no book is passed over, or it would hide the
+    // question about a younger one that does.
+    let owned_by = format!(
+        "SELECT st.series_id FROM series_title st \
+          WHERE st.title = ?1 AND st.series_id != ?2 AND {} \
+          ORDER BY st.series_id LIMIT 1",
+        crate::browse::series_shown("st.series_id")
+    );
     let mut newly_open = 0;
     for candidate in series {
         // `ORDER BY series_id` before `LIMIT 1`: two different series can
@@ -2799,8 +2868,7 @@ fn raise_same_series(conn: &Connection, series: &[SeriesRow]) -> Result<usize, S
         // proposal's identity needs to be idempotent across a rescan.
         let owner: Option<i64> = conn
             .query_row(
-                "SELECT series_id FROM series_title WHERE title = ?1 AND series_id != ?2 \
-                  ORDER BY series_id LIMIT 1",
+                &owned_by,
                 rusqlite::params![candidate.sort_title, candidate.id],
                 |r| r.get(0),
             )

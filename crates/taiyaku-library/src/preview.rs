@@ -114,7 +114,7 @@ pub struct Impact {
     /// proposal writer — [`crate::proposals::raise`], which only ever inserts a
     /// fresh `open` row or reopens an orphaned `accepted` one — so nothing a
     /// derive does can ever move a proposal *out* of `open`, and the count of
-    /// `open` proposals after a derivation can never be less than the count
+    /// `open` rows after a derivation can never be less than the count
     /// before it. That difference, taken before minus after and floored at
     /// zero, would be `0` structurally rather than merely usually, and would
     /// floor the one signal a derivation can actually produce — a reopen —

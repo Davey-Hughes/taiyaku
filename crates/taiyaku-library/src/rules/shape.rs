@@ -28,21 +28,36 @@
 //! A shape also knows which directories hold a `mangas` directory, so the
 //! `thumbnails` beside it is read as Titletree's ([`super::titletree`]).
 //!
+//! **A reading-order number** opens a book's name to say where the book comes
+//! in its directory, `03. ` or `01.05 `, and is no part of its series
+//! (`docs/superpowers/specs/2026-12-22-comics-runs-design.md`, "Rule 1"). A
+//! title can open with a number too, so a shape tells them apart by the books
+//! of the one directory: a number that starts with a zero and a digit is a
+//! reading order's, and so is any other where the books carry different
+//! numbers, unless two books of one title carry it, as `100 Bullets v01` and
+//! `v02` do: another range end, chapter or part is another book too, and a
+//! copy is not. A number before a dash, `01 - Foo`, is none, since dropping it
+//! would leave the dash to open the series.
+//!
 //! Like [`super::Engine`], a shape is read from the facts a scan already
 //! wrote and never from the disk, so a rule edit re-derives from the store
 //! alone.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::LazyLock;
 
+use regex::Regex;
 use taiyaku_read::Format;
 
 use super::titletree::{MANGAS, dirs_holding};
+use super::{SEEDED_RULE_FOUR_PATTERN, captured_series};
 use crate::scan::Root;
 
-/// The series directories of one root, by `rel_path`, and the directories
-/// holding a `mangas` directory.
+/// The series directories of one root, by `rel_path`, the directories holding
+/// a `mangas` directory, and the books a reading order numbers.
 ///
-/// [`Shape::default`] holds none, so under it every entry is lone.
+/// [`Shape::default`] holds none, so under it every entry is lone and no
+/// number is a reading order's.
 #[derive(Debug, Default)]
 pub struct Shape {
     series_dirs: BTreeSet<String>,
@@ -50,6 +65,9 @@ pub struct Shape {
     /// named exactly `mangas`, from any entry at or below it: a paused root's
     /// frozen entries may lack the directory's own row.
     mangas_holders: BTreeSet<String>,
+    /// Each book, by `rel_path`, whose name opens with a reading-order number,
+    /// and how many bytes the number and its separator take.
+    reading_order: BTreeMap<String, usize>,
 }
 
 impl Shape {
@@ -66,7 +84,7 @@ impl Shape {
         entries: impl IntoIterator<Item = (&'a str, Option<&'a str>, Option<u32>)>,
         nested: &[String],
     ) -> Self {
-        let mut held: HashMap<&'a str, Held> = HashMap::new();
+        let mut books = Vec::new();
         let mut containers: HashSet<&'a str> = HashSet::new();
         let mut with_pages = Vec::new();
         let mut mangas_holders: HashSet<&'a str> = HashSet::new();
@@ -86,7 +104,7 @@ impl Shape {
                 }
             }
             match format {
-                Some(Format::Dir) if reads_a_volume(name(rel_path)) => count(&mut held, rel_path),
+                Some(Format::Dir) if reads_a_volume(name(rel_path)) => books.push(rel_path),
                 // One holding another root's directory is no book: that root
                 // scans what is beneath, so its pages are a walk's from before
                 // it, and derive makes it no member. One named as a volume
@@ -96,14 +114,28 @@ impl Shape {
                         with_pages.push(rel_path);
                     }
                 }
-                Some(format) if format.is_readable() => count(&mut held, rel_path),
+                Some(format) if format.is_readable() => books.push(rel_path),
                 _ => {}
             }
         }
-        for dir in with_pages {
-            if !containers.contains(dir) {
-                count(&mut held, dir);
-            }
+        books.extend(
+            with_pages
+                .into_iter()
+                .filter(|dir| !containers.contains(dir)),
+        );
+        Self {
+            mangas_holders: mangas_holders.into_iter().map(str::to_owned).collect(),
+            ..Self::of_books(&books)
+        }
+    }
+
+    /// The shape `books` make, each by its `rel_path`, for paths known to be a
+    /// book's whether or not a scan still finds them. No directory is known to
+    /// hold a `mangas` one.
+    pub(crate) fn of_books(books: &[&str]) -> Self {
+        let mut held: HashMap<&str, Held> = HashMap::new();
+        for book in books {
+            count(&mut held, book);
         }
         let series_dirs = held
             .into_iter()
@@ -112,7 +144,8 @@ impl Shape {
             .collect();
         Self {
             series_dirs,
-            mangas_holders: mangas_holders.into_iter().map(str::to_owned).collect(),
+            mangas_holders: BTreeSet::new(),
+            reading_order: reading_orders(books),
         }
     }
 
@@ -161,6 +194,14 @@ impl Shape {
         self.series_dirs
             .get(holding_dir(rel_path))
             .map(|dir| name(dir))
+    }
+
+    /// How many bytes to drop from the front of `rel_path`'s name to leave out
+    /// its reading-order number and the separator after it, or `None` where
+    /// the name opens with no such number.
+    #[must_use]
+    pub fn reading_order(&self, rel_path: &str) -> Option<usize> {
+        self.reading_order.get(rel_path).copied()
     }
 }
 
@@ -229,6 +270,110 @@ fn count<'a>(held: &mut HashMap<&'a str, Held>, book: &'a str) {
     let held = held.entry(dir).or_default();
     held.books += 1;
     held.numbered |= numbered(name(book));
+}
+
+/// A number, an optional `.`, then spaces with the rest of the name after
+/// them, which no dash opens.
+static LEADING_NUMBER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?<dropped>(?<number>\d+(\.\d+)?)\.? +)[^ \-–—]").expect("a valid pattern")
+});
+
+/// Seeded rule 4, to read a title as the rule would with no number before it.
+static RULE_FOUR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(SEEDED_RULE_FOUR_PATTERN).expect("a valid pattern"));
+
+/// The number a book's name opens with, a reading order's or its title's own.
+struct Leading<'a> {
+    number: &'a str,
+    /// The bytes the number and its separator take.
+    len: usize,
+    /// The title after them, where [`RULE_FOUR`] reads one.
+    title: Option<&'a str>,
+}
+
+impl<'a> Leading<'a> {
+    fn of(name: &'a str) -> Option<Self> {
+        let caps = LEADING_NUMBER.captures(name)?;
+        let len = caps.name("dropped")?.len();
+        Some(Self {
+            number: caps.name("number")?.as_str(),
+            len,
+            title: RULE_FOUR
+                .captures(&name[len..])
+                .as_ref()
+                .and_then(captured_series),
+        })
+    }
+
+    /// Whether a zero stands before the number's next digit, which a title's
+    /// own number is taken never to have, whatever stands beside the book.
+    fn zero_padded(&self) -> bool {
+        self.number
+            .strip_prefix('0')
+            .is_some_and(|rest| rest.starts_with(char::is_numeric))
+    }
+}
+
+/// The number `rel_path`'s name opens with and the separator after it, a reading
+/// order's or its title's own.
+pub(super) fn leading_number(rel_path: &str) -> Option<&str> {
+    let name = name(rel_path);
+    name.get(..Leading::of(name)?.len)
+}
+
+/// The series seeded rule 4 captures from a name that opens with a number, that
+/// number with it.
+pub(crate) fn numbered_title(rel_path: &str) -> Option<&str> {
+    leading_number(rel_path)?;
+    captured_series(&RULE_FOUR.captures(name(rel_path))?)
+}
+
+/// The volume, its range's end, the chapter and the part a name reads, as bits
+/// to be hashed. Two books of one title alike in all four are copies.
+type Numbering = [Option<u64>; 4];
+
+fn numbering(name: &str) -> Numbering {
+    [
+        taiyaku_read::volume_number_marked(name),
+        taiyaku_read::volume_range_marked(name).map(|(_, last)| last),
+        taiyaku_read::chapter_number(name),
+        taiyaku_read::part_number(name),
+    ]
+    .map(|number| number.map(f64::to_bits))
+}
+
+/// Which of `books` a reading order numbers, as [`Shape::reading_order`]
+/// answers it: the module doc's rule, each directory's books read apart from
+/// every other's.
+fn reading_orders(books: &[&str]) -> BTreeMap<String, usize> {
+    let leading: Vec<_> = books
+        .iter()
+        .filter_map(|book| Some((*book, Leading::of(name(book))?)))
+        .collect();
+    let mut numbers: HashMap<&str, HashSet<&str>> = HashMap::new();
+    let mut numberings: HashMap<(&str, &str, &str), HashSet<Numbering>> = HashMap::new();
+    for (book, Leading { number, title, .. }) in &leading {
+        let dir = parent(book);
+        numbers.entry(dir).or_default().insert(number);
+        if let Some(title) = title {
+            numberings
+                .entry((dir, number, title))
+                .or_default()
+                .insert(numbering(name(book)));
+        }
+    }
+    leading
+        .iter()
+        .filter(|(book, leading)| {
+            let dir = parent(book);
+            let is_the_titles = leading
+                .title
+                .and_then(|title| numberings.get(&(dir, leading.number, title)))
+                .is_some_and(|numberings| numberings.len() > 1);
+            leading.zero_padded() || (numbers[dir].len() > 1 && !is_the_titles)
+        })
+        .map(|(book, leading)| ((*book).to_owned(), leading.len))
+        .collect()
 }
 
 fn numbered(name: &str) -> bool {

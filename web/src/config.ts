@@ -294,6 +294,11 @@ export interface Derived {
    */
   folded_series: string[]
   /**
+   * Each title filed as several series because its numbering restarts (O962),
+   * as `X-Force → X-Force (2002), X-Force (2014)`.
+   */
+  split_series: string[]
+  /**
    * Entries left unread as Titletree's covers: a `thumbnails` directory
    * beside a `mangas` one, and each entry beneath it.
    */

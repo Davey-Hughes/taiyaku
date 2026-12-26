@@ -1934,6 +1934,28 @@ fn derive_summary_names_each_series_fold() {
     );
 }
 
+/// The runs' clause (O962) names each split title with its runs and prints
+/// nothing where none split.
+#[test]
+fn derive_summary_names_each_title_split_into_runs() {
+    let mut report = derive_report();
+    let quiet = derive_summary(&report, 0);
+    assert!(!quiet.contains("split into runs"), "{quiet}");
+    report.split_series = vec![
+        "Fantastic Four → Fantastic Four (2013), Fantastic Four (2014)".to_owned(),
+        "X-Force → X-Force (2002), X-Force (2014)".to_owned(),
+    ];
+    let line = derive_summary(&report, 0);
+    assert!(
+        line.contains(
+            ", titles split into runs: \
+             Fantastic Four → Fantastic Four (2013), Fantastic Four (2014); \
+             X-Force → X-Force (2002), X-Force (2014)"
+        ),
+        "{line}"
+    );
+}
+
 /// Each chapter clause prints where its count is not 0, and the chapters
 /// placed by their pages and by hand sit between the two others.
 #[test]

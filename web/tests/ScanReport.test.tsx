@@ -31,6 +31,7 @@ const derived = (over: Partial<Derived> = {}): Derived => ({
   chapters_by_hand: 0,
   chapters_by_name: 0,
   folded_series: [],
+  split_series: [],
   titletree_thumbnails: 0,
   unreadable: {
     total: 0,
@@ -111,15 +112,15 @@ describe('ScanReport', () => {
   })
 
   it('draws every field of both reports', () => {
-    // Seventy: twelve from the walk, fifty-three from the derive, and the
-    // five causes drawn under `unreadable`. The derive's fifty-fourth,
+    // Seventy-one: twelve from the walk, fifty-four from the derive, and the
+    // five causes drawn under `unreadable`. The derive's fifty-fifth,
     // `kept_seed_rule`, names a rule rather than counting, and is null here.
     // The walk's thirteenth, `taken_over`, is drawn only when it is not zero,
     // which it is not here.
     // Counted rather than spot-checked, because the failure this guards is a
     // field quietly dropped on the way out.
     const host = mount(<ScanReport outcome={finished()} />)
-    expect(host.querySelectorAll('[data-field]')).toHaveLength(70)
+    expect(host.querySelectorAll('[data-field]')).toHaveLength(71)
     expect(
       Array.from(host.querySelectorAll('[data-field*="chapter"]'), (row) =>
         row.getAttribute('data-field'),
@@ -201,6 +202,46 @@ describe('ScanReport', () => {
     )
   })
 
+  it('draws each title split into runs after the folded series', () => {
+    const host = mount(
+      <ScanReport
+        outcome={finished({
+          derive: derived({
+            split_series: [
+              'Fantastic Four → Fantastic Four (2013), Fantastic Four (2014)',
+              'X-Force → X-Force (2002), X-Force (2014)',
+            ],
+          }),
+        })}
+      />,
+    )
+    const row = host.querySelector('.derived [data-field="split_series"]')
+    expect(row?.querySelector('dt')?.textContent).toBe('Titles split into runs')
+    expect(row?.querySelector('dd')?.textContent).toBe('2')
+    expect(row?.hasAttribute('data-zero')).toBe(false)
+    expect(
+      Array.from(row?.querySelectorAll('li') ?? [], (li) => li.textContent),
+    ).toEqual([
+      'Fantastic Four → Fantastic Four (2013), Fantastic Four (2014)',
+      'X-Force → X-Force (2002), X-Force (2014)',
+    ])
+    const fields = Array.from(
+      host.querySelectorAll('.derived [data-field]'),
+      (field) => field.getAttribute('data-field'),
+    )
+    expect(fields.indexOf('split_series')).toBe(
+      fields.indexOf('folded_series') + 1,
+    )
+  })
+
+  it('draws no title split into runs as zero, with no list', () => {
+    const host = mount(<ScanReport outcome={finished()} />)
+    const row = host.querySelector('.derived [data-field="split_series"]')
+    expect(row?.querySelector('dd')?.textContent).toBe('0')
+    expect(row?.hasAttribute('data-zero')).toBe(true)
+    expect(row?.querySelectorAll('li')).toHaveLength(0)
+  })
+
   it.each<[keyof Derived, string, number]>([
     ['chapters_by_pages', 'Chapters placed in a volume by their pages', 2],
     ['chapters_by_hand', 'Chapters placed in a volume by hand', 4],
@@ -238,7 +279,7 @@ describe('ScanReport', () => {
     const row = took.querySelector('[data-field="taken_over"]')
     expect(row?.querySelector('dt')?.textContent).toBe('Taken over')
     expect(row?.querySelector('dd')?.textContent).toBe('4')
-    expect(took.querySelectorAll('[data-field]')).toHaveLength(71)
+    expect(took.querySelectorAll('[data-field]')).toHaveLength(72)
 
     const none = mount(<ScanReport outcome={finished()} />)
     expect(none.querySelector('[data-field="taken_over"]')).toBeNull()
@@ -987,7 +1028,7 @@ describe('ScanReport', () => {
     expect(lines[0].previousElementSibling?.className).toBe('report-heading')
     expect(lines[0].nextElementSibling?.tagName).toBe('DL')
     // A sentence and not a row: the rows the report draws are the same.
-    expect(host.querySelectorAll('[data-field]')).toHaveLength(70)
+    expect(host.querySelectorAll('[data-field]')).toHaveLength(71)
   })
 
   it('says a kept rule 1 that is off is off', () => {

@@ -614,6 +614,35 @@ fn a_count_of_parts_needs_two_and_holds_its_part() {
     }
 }
 
+/// A year is four digits a parenthesis opens on, closed there or going on to
+/// the year a span ends in. A count, a page size or a bare span in a
+/// directory's name is none, and none of them hides a year after it.
+#[test]
+fn year_in_parentheses_reads_the_first_year_a_parenthesis_opens_on() {
+    for (name, year) in [
+        ("X-Force v01 (2013).cbz", Some(2013)),
+        ("X-Force v01 (2019-2020).cbz", Some(2019)),
+        ("X-Force v01 (2019–2020).cbz", Some(2019)),
+        ("X-Force (Icons) (2001) 01 (of 04).cbz", Some(2001)),
+        ("X-Force v01 (2013) (2019).cbz", Some(2013)),
+        ("X-Force v01 (1900).cbz", Some(1900)),
+        ("X-Force v01 (2099).cbz", Some(2099)),
+        ("X-Force v01 (1899).cbz", None),
+        ("X-Force v01 (2100).cbz", None),
+        ("X-Force v01 (1899) (2001).cbz", Some(2001)),
+        ("X-Force 01 (of 04).cbz", None),
+        ("Luminous Seven by Ivy Crane 2018–2022", None),
+        ("2001-2004 X-Force v01.cbz", None),
+        ("X-Force v01 (2013", None),
+        ("X-Force v01 (2013px).cbz", None),
+        ("X-Force v01 (20130).cbz", None),
+        ("X-Force v01 (201).cbz", None),
+        ("X-Force v01 (二〇一三).cbz", None),
+    ] {
+        assert_eq!(year_in_parentheses(name), year, "{name}");
+    }
+}
+
 /// Not a check: run by hand over a library listing (`find <root> -printf
 /// '%P\n'`) to see every real name a range or a part answers for, since
 /// the fixtures above cannot hold every spelling a library uses.

@@ -5,11 +5,12 @@
 //! holding their page.
 //!
 //! A row lands with its anchor untouched, at the slot `state::` reads it at
-//! there (O121, O240, O244). One that cannot land waits where it is, and none
-//! is overwritten, merged or deleted: a slot the reader is in the middle of,
-//! or a note they wrote, has no file on disk to come back from. Only
-//! [`follow_rekeyed`] moves a row already on the target, a place older than
-//! the one that lands there.
+//! there (O121, O240, O244), but for one whose anchor names no file any more,
+//! which can take the page it is carried to ([`Anchor`]). One that cannot land
+//! waits where it is, and none is overwritten, merged or deleted: a slot the
+//! reader is in the middle of, or a note they wrote, has no file on disk to come
+//! back from. Only [`follow_rekeyed`] moves a row already on the target, a place
+//! older than the one that lands there.
 //!
 //! A position past every page of a volume its edition held reads that volume
 //! through, and the volume is marked read at the end the reader sees, as if
@@ -21,7 +22,7 @@ use rusqlite::{Connection, params};
 use taiyaku_core::{Direction, Edition, MemberPage, SlotOf};
 
 use crate::state::{
-    Aside, AtColumns, Numbering, at_from_columns, copies_aside, onto_the_shown_copy,
+    Aside, AtColumns, Numbering, at_columns, at_from_columns, copies_aside, onto_the_shown_copy,
     put_progress_at_with_end,
 };
 use crate::{EndObservation, Progress};
@@ -349,6 +350,131 @@ pub(crate) fn rows_weighed(
         .count())
 }
 
+/// What [`follow_row`] does with the anchor of the row it carries. A row whose
+/// anchor names bytes no file has is read by its slot, as the file its edition
+/// shows there: another book, where one hides the row's own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Anchor {
+    /// It stays as it is.
+    Kept,
+    /// It becomes the page the row is carried to, on whichever work the row ends.
+    Taken,
+    /// The same, but only where the row ends on an edition that does not show it.
+    TakenWhereHidden,
+}
+
+/// What [`follow_row`] did with a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Went {
+    /// It is on another work now, or under another key of its own.
+    Moved,
+    /// Its reader holds a row of its key on the work that would take it, which
+    /// can be carried off that itself.
+    Waits,
+    /// It is where it was.
+    Stays,
+}
+
+/// Carry one row of work `from.0`'s edition `from.1`, which read there at slot
+/// `stood`, in one transaction to the one `onto` edition holding `at`: a page
+/// the caller read for it, where the row's own anchor names none any edition
+/// holds or one `from` keeps after its files left. `onto` can name `from`, where
+/// a row whose page still shows at `stood` keeps its slot.
+///
+/// The row's anchor becomes `at` as `anchor` says, where it is if it waits or no
+/// `onto` takes it.
+///
+/// # Errors
+///
+/// As [`follow`].
+pub(crate) fn follow_row(
+    conn: &Connection,
+    from: (i64, &str),
+    (row, stood): (&Row, u32),
+    onto: &[Onto],
+    (at, anchor): (&MemberPage, Anchor),
+) -> Result<Went, String> {
+    let (from_work, from_key) = from;
+    let tx = crate::Nested::open(conn, "follow_row")
+        .map_err(|e| format!("starting to follow {row:?} off work {from_work}: {e}"))?;
+    // A fold can have taken the row with its work since the caller read it.
+    let Some((.., named)) =
+        (rows_on(&tx, from_work, from_key)?.into_iter()).find(|(held, ..)| held == row)
+    else {
+        return Ok(Went::Stays);
+    };
+    let targets = onto
+        .iter()
+        .map(|onto| Holder::read(&tx, onto.work_id, &onto.key))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut went = Went::Stays;
+    let mut on = Onto {
+        work_id: from_work,
+        key: from_key.to_owned(),
+    };
+    let mut is_shown = false;
+    let mut is_written = false;
+    if let Ok((target, slot)) = landing(&targets, targets.len(), at) {
+        let onto = &onto[target];
+        if *onto != on && already_held(&tx, row, from_work, onto)?.is_some() {
+            went = Went::Waits;
+        } else {
+            if *onto != on {
+                went = Went::Moved;
+            }
+            if *onto != on || slot != stood {
+                land(&tx, row, from, onto, slot, How::Move)?;
+                is_written = true;
+            }
+            is_shown = (targets[target].as_ref())
+                .is_some_and(|holder| holder.edition.slot_of(at, holder.reading).is_some());
+            on = onto.clone();
+        }
+    }
+    let is_taken = match anchor {
+        Anchor::Kept => false,
+        Anchor::Taken => true,
+        Anchor::TakenWhereHidden => !is_shown,
+    };
+    if is_taken && named.as_ref() != Some(at) {
+        anchor_row(&tx, row, &on, at)?;
+        is_written = true;
+    }
+    if !is_written {
+        return Ok(went);
+    }
+    if let Row::Position { user_id } = row {
+        let reader = BTreeSet::from([*user_id]);
+        crate::fold::keep_position_end_identity(&tx, on.work_id, &on.key, Some(&reader))?;
+    }
+    tx.commit()
+        .map_err(|e| format!("committing {row:?} followed off work {from_work}: {e}"))?;
+    Ok(went)
+}
+
+/// Write `at` as the page `row` names, on `on`.
+fn anchor_row(conn: &Connection, row: &Row, on: &Onto, at: &MemberPage) -> Result<(), String> {
+    let (sha256, nth, page, half) = at_columns(Some(at));
+    let written = match row {
+        Row::Position { user_id } => conn.execute(
+            "UPDATE progress SET at_sha256 = ?1, at_nth = ?2, at_page = ?3, at_half = ?4
+              WHERE user_id = ?5 AND work_id = ?6 AND edition = ?7",
+            params![sha256, nth, page, half, user_id, on.work_id, on.key],
+        ),
+        Row::Note { user_id, id } => conn.execute(
+            "UPDATE note SET at_sha256 = ?1, at_nth = ?2, at_page = ?3, at_half = ?4
+              WHERE user_id = ?5 AND work_id = ?6 AND id = ?7",
+            params![sha256, nth, page, half, user_id, on.work_id, id],
+        ),
+    };
+    written.map(drop).map_err(|e| {
+        format!(
+            "anchoring {row:?} on `{}` of work {} to the file it reads: {e}",
+            on.key, on.work_id
+        )
+    })
+}
+
 /// One edition's layout, with the copies it does not show.
 struct Holder {
     edition: Edition,
@@ -426,10 +552,14 @@ fn landing(
 }
 
 /// A reader's row, its stored slot and the page it names.
-type AnchoredRow = (Row, i64, Option<MemberPage>);
+pub(crate) type AnchoredRow = (Row, i64, Option<MemberPage>);
 
 /// Every position, then every note, on work `work_id`'s edition `key`, by reader.
-fn rows_on(conn: &Connection, work_id: i64, key: &str) -> Result<Vec<AnchoredRow>, String> {
+pub(crate) fn rows_on(
+    conn: &Connection,
+    work_id: i64,
+    key: &str,
+) -> Result<Vec<AnchoredRow>, String> {
     let failed = |e| format!("reading the rows on `{key}` of work {work_id}: {e}");
     let at = |row: &rusqlite::Row<'_>, first: usize| -> rusqlite::Result<AtColumns> {
         Ok(AtColumns {

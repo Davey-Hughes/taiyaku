@@ -185,10 +185,7 @@ export function EmptyState({
     return (
       <section className="empty">
         <h2>Nothing to answer</h2>
-        <p>
-          Every proposal this library has raised has been accepted or dismissed.
-          A scan raises new ones:
-        </p>
+        <p>No proposal is waiting on a decision. A scan raises new ones:</p>
         <pre>taiyaku library scan</pre>
       </section>
     )

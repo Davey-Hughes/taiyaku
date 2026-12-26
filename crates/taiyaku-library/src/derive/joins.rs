@@ -422,6 +422,7 @@ pub(super) fn apply(
     conn: &Connection,
     mut groups: BTreeMap<GroupKey, Group>,
     moved: &[super::copy_sets::Moved],
+    lost: Option<super::runs::Lost<'_>>,
     report: &mut DeriveReport,
 ) -> Result<(BTreeMap<GroupKey, Group>, Joins), String> {
     let _snapshot =
@@ -449,7 +450,7 @@ pub(super) fn apply(
         return Ok((groups, Joins::default()));
     }
     let ages = ages(conn, &groups, edges.iter().chain(&together))?;
-    let standing = standings(conn, &groups, &edges, &ages)?;
+    let standing = standings_by(conn, &groups, &edges, &ages, lost)?;
     let order = |edge: &Edge| {
         let [one, two] = edge.at.each_ref().map(|(group, _)| &ages[&group.0]);
         (
@@ -1525,16 +1526,29 @@ pub(super) fn ages<'e>(
     Ok(ages)
 }
 
-/// Each group's [`Rank`] after its kind, for each group an edge links. A
-/// work's age is the row [`super::held_work`] would write the group onto,
-/// which only reads.
+/// [`standings_by`] for the pick of a book's copies, whose pairs link one volume
+/// under two series' names: their ages differ, so no work's age is asked, and
+/// which run a lost book is of changes nothing.
 pub(super) fn standings(
     conn: &Connection,
     groups: &BTreeMap<GroupKey, Group>,
     edges: &[Edge],
     ages: &BTreeMap<Option<String>, Age>,
 ) -> Result<BTreeMap<GroupKey, Standing>, String> {
-    let placed = super::Placed::of(groups)?;
+    standings_by(conn, groups, edges, ages, None)
+}
+
+/// Each group's [`Rank`] after its kind, for each group an edge links. A
+/// work's age is the row [`super::held_work`] would write the group onto,
+/// which only reads, so `lost` has to be what the derive writes by.
+fn standings_by(
+    conn: &Connection,
+    groups: &BTreeMap<GroupKey, Group>,
+    edges: &[Edge],
+    ages: &BTreeMap<Option<String>, Age>,
+    lost: Option<super::runs::Lost<'_>>,
+) -> Result<BTreeMap<GroupKey, Standing>, String> {
+    let placed = super::Placed::of(conn, groups, lost)?;
     let mut standing = BTreeMap::new();
     for (key, _) in edges.iter().flat_map(|edge| &edge.at) {
         if standing.contains_key(key) {

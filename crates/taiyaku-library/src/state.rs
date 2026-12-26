@@ -83,7 +83,7 @@ pub(crate) const NEWEST_FIRST: &str = "p.work_id,
                 p.updated DESC, p.edition";
 
 /// Whether work `work_id` has an edition `key`, as [`NEWEST_FIRST`] asks it.
-fn has_edition(conn: &Connection, work_id: i64, key: &str) -> Result<bool, String> {
+pub(crate) fn has_edition(conn: &Connection, work_id: i64, key: &str) -> Result<bool, String> {
     conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM edition WHERE work_id = ?1 AND key = ?2)",
         params![work_id, key],
@@ -872,7 +872,9 @@ pub(crate) struct AtColumns {
 /// The one place a row's anchor columns are made, so the first three are all
 /// set or all NULL: [`at_from_columns`] refuses anything else, and the
 /// migration has no CHECK across the columns to keep it.
-fn at_columns(at: Option<&MemberPage>) -> (Option<&str>, Option<u32>, Option<u32>, Option<&str>) {
+pub(crate) fn at_columns(
+    at: Option<&MemberPage>,
+) -> (Option<&str>, Option<u32>, Option<u32>, Option<&str>) {
     match at {
         Some(at) => (
             Some(at.sha256.as_str()),

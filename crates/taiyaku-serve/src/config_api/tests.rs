@@ -2710,6 +2710,34 @@ fn the_derive_report_renders_each_series_fold() {
     );
 }
 
+/// Each title the derive split into runs (O962), as the library words it.
+#[test]
+fn the_derive_report_renders_each_title_split_into_runs() {
+    let report = taiyaku_library::derive::DeriveReport {
+        split_series: vec!["X-Force → X-Force (2002), X-Force (2014)".to_owned()],
+        ..Default::default()
+    };
+    let json = crate::config_api::derive_report_json(&report);
+
+    assert_eq!(
+        json.get("split_series"),
+        Some(&serde_json::json!([
+            "X-Force → X-Force (2002), X-Force (2014)"
+        ]))
+    );
+    assert_eq!(
+        json.get("folded_series"),
+        Some(&serde_json::json!([])),
+        "and under no other list's key"
+    );
+    assert_eq!(
+        crate::config_api::derive_report_json(&taiyaku_library::derive::DeriveReport::default())
+            .get("split_series"),
+        Some(&serde_json::json!([])),
+        "drawn empty where nothing split"
+    );
+}
+
 /// The one count of 1 in an otherwise empty report, for the thumbnails' reason.
 #[test]
 fn the_derive_report_renders_the_chapters_placed_by_their_pages() {

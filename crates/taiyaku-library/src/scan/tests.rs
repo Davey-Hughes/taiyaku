@@ -12019,6 +12019,8 @@ fn a_removal_counts_the_works_its_own_transaction_marks_and_finds_again() {
 /// dry run does. Manga holds Foo and Kids its colour edition, whose proposal is
 /// accepted; the rule accepting it wrote is scoped to Kids' directory and goes
 /// with it, so the first derive reopens the proposal and the second finds it open.
+/// Manga holds the edition's volume 2 by then, or its series would hold nothing
+/// after the removal and nobody would be asked about it.
 #[test]
 fn a_removal_counts_the_proposal_its_own_transaction_reopens() {
     for whole_library in [false, true] {
@@ -12031,7 +12033,7 @@ fn a_removal_counts_the_proposal_its_own_transaction_reopens() {
         );
         let library = Library::open_in_memory().expect("open");
         let conn = library.conn();
-        let [_, kids] = [("a", "Manga"), ("b", "Kids")].map(|(dir, name)| {
+        let [manga, kids] = [("a", "Manga"), ("b", "Kids")].map(|(dir, name)| {
             let root = add_root_in(&conn, &top.path().join(dir), InLibrary::Named(name))
                 .expect("adds a directory");
             scan_root(&conn, &root).expect("scans it");
@@ -12044,6 +12046,12 @@ fn a_removal_counts_the_proposal_its_own_transaction_reopens() {
         };
         let proposal = proposal.id;
         crate::proposals::accept(&conn, proposal).expect("accepts it");
+        write_archive(
+            &top.path()
+                .join("a/Foo - Full Color Edition/Foo - Full Color Edition v02.cbz"),
+            5,
+        );
+        scan_root(&conn, &manga).expect("scans volume 2");
         crate::derive::derive(&conn).expect("derives under its rule");
         assert_eq!(open(), Vec::new(), "the fixture: accepted, so none is open");
 
@@ -12061,50 +12069,49 @@ fn a_removal_counts_the_proposal_its_own_transaction_reopens() {
     }
 }
 
-/// A removal counts a work once where both its derives rekey it. Alpha's file
-/// is replaced with Beta's bytes and Beta's goes, as
-/// `a_volume_replaced_by_a_copy_of_another_does_not_fail_the_derive` does the
-/// other way round, so Beta's work, found by content, joins Alpha's stale one
-/// at Alpha's address. The stale one has the lower id, so every derive finds it
-/// there first and counts a rekey, a removal's two among them.
+/// A removal counts a work once where both its derives rekey it. Volume 3's
+/// Korean file goes, and volume 4's is renamed to that number, so two works
+/// stand at one address: the old one, whose key is the original's now, and the
+/// one the content names. Every derive finds the old one first and counts a
+/// rekey, a removal's two among them.
 #[test]
 fn a_removal_counts_once_a_rekey_that_every_derive_counts() {
     for whole_library in [false, true] {
         let top = crate::tests::tempdir(&format!("removal-recounted-rekey-{whole_library}"));
         for (rel, pages) in [
-            ("a/Alpha/Alpha v01.cbz", 3),
-            ("a/Beta/Beta v01.cbz", 5),
-            ("b/Gamma/Gamma v01.cbz", 4),
+            ("a/Foo/Foo v03.cbz", 3),
+            ("ko/Foo/Foo v03.cbz", 4),
+            ("ko/Foo/Foo v04.cbz", 5),
+            ("b/Gamma/Gamma v01.cbz", 6),
         ] {
             write_archive(&top.path().join(rel), pages);
         }
         let library = Library::open_in_memory().expect("open");
         let conn = library.conn();
-        let [manga, kids] = [("a", "Manga"), ("b", "Kids")].map(|(dir, name)| {
-            let root = add_root_in(&conn, &top.path().join(dir), InLibrary::Named(name))
-                .expect("adds a directory");
-            scan_root(&conn, &root).expect("scans it");
-            root
-        });
+        let [_, korean, kids] =
+            [("a", "Manga"), ("ko", "Korean"), ("b", "Kids")].map(|(dir, name)| {
+                let root = add_root_in(&conn, &top.path().join(dir), InLibrary::Named(name))
+                    .expect("adds a directory");
+                scan_root(&conn, &root).expect("scans it");
+                root
+            });
+        conn.execute(
+            "UPDATE root SET edition_key = 'ko' WHERE id = ?1",
+            [korean.id],
+        )
+        .expect("gives the directory a key");
         crate::derive::derive(&conn).expect("derives");
-        let [alpha, beta] =
-            ["Alpha/Alpha v01.cbz", "Beta/Beta v01.cbz"].map(|rel| manga.path.join(rel));
-        assert!(
-            work_of(&conn, &alpha) < work_of(&conn, &beta),
-            "the fixture: Alpha's work has the lower id"
-        );
-
-        std::fs::copy(&beta, &alpha).expect("Beta's bytes over Alpha's");
-        std::fs::remove_file(&beta).expect("Beta's file goes");
-        // Stamped later, as a scan compares sizes and whole seconds.
-        let later = std::time::SystemTime::now() + Duration::from_secs(10);
-        std::fs::File::options()
-            .write(true)
-            .open(&alpha)
-            .expect("opens Alpha's file")
-            .set_times(std::fs::FileTimes::new().set_modified(later))
-            .expect("stamps it as changed");
-        scan_root(&conn, &manga).expect("scans the change");
+        let [third, fourth, renamed] = [
+            "Foo/Foo v03.cbz",
+            "Foo/Foo v04.cbz",
+            "Foo/Foo v03 - Korean.cbz",
+        ]
+        .map(|rel| korean.path.join(rel));
+        std::fs::remove_file(&third).expect("volume 3's Korean file goes");
+        scan_root(&conn, &korean).expect("scans the change");
+        crate::derive::derive(&conn).expect("derives it");
+        std::fs::rename(&fourth, &renamed).expect("volume 4's takes its number");
+        scan_root(&conn, &korean).expect("scans the rename");
         crate::derive::derive(&conn).expect("derives it");
         assert_eq!(
             crate::derive::derive(&conn).expect("derives again").rekeyed,
@@ -12119,6 +12126,45 @@ fn a_removal_counts_once_a_rekey_that_every_derive_counts() {
             "whole_library={whole_library}: (the dry run's rekeyed, the removal's)"
         );
     }
+}
+
+/// A work found by its content at another's address is not rekeyed. Alpha's
+/// file is replaced with Beta's bytes and Beta's goes, as
+/// `a_volume_replaced_by_a_copy_of_another_does_not_fail_the_derive` does the
+/// other way round, so Beta's work joins Alpha's stale one at Alpha's address.
+/// The stale one has the lower id, and no work's key changes.
+#[test]
+fn a_work_its_content_finds_at_anothers_address_is_not_counted_as_rekeyed() {
+    let top = crate::tests::tempdir("content-at-anothers-address");
+    for (rel, pages) in [("Alpha/Alpha v01.cbz", 3), ("Beta/Beta v01.cbz", 5)] {
+        write_archive(&top.path().join(rel), pages);
+    }
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = add_root(&conn, top.path()).expect("adds a directory");
+    scan_root(&conn, &root).expect("scans it");
+    crate::derive::derive(&conn).expect("derives");
+    let [alpha, beta] = ["Alpha/Alpha v01.cbz", "Beta/Beta v01.cbz"].map(|rel| root.path.join(rel));
+    assert!(
+        work_of(&conn, &alpha) < work_of(&conn, &beta),
+        "the fixture: Alpha's work has the lower id"
+    );
+
+    std::fs::copy(&beta, &alpha).expect("Beta's bytes over Alpha's");
+    std::fs::remove_file(&beta).expect("Beta's file goes");
+    // Stamped later, as a scan compares sizes and whole seconds.
+    let later = std::time::SystemTime::now() + Duration::from_secs(10);
+    std::fs::File::options()
+        .write(true)
+        .open(&alpha)
+        .expect("opens Alpha's file")
+        .set_times(std::fs::FileTimes::new().set_modified(later))
+        .expect("stamps it as changed");
+    scan_root(&conn, &root).expect("scans the change");
+
+    let rekeyed = [(); 2].map(|()| crate::derive::derive(&conn).expect("derives").rekeyed);
+
+    assert_eq!(rekeyed, [0, 0], "the change's derive, and one after it");
 }
 
 /// Spec §4: reach is per directory, so a file-level pattern at Manga's `m`
@@ -14056,6 +14102,7 @@ fn numbered_report(from: usize) -> crate::derive::DeriveReport {
         chapters_by_hand: n(),
         chapters_by_name: n(),
         folded_series: named(),
+        split_series: named(),
         titletree_thumbnails: n(),
         unreadable: crate::derive::Unreadable {
             no_pages: n(),

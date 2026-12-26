@@ -36,7 +36,7 @@ pub use index_cache::FileStamp;
 pub use left_out::{LeftOut, MemberAt};
 pub use naming::{
     chapter_number, chapter_number_from, digit_run_cmp, natural_cmp, part_number, title_end,
-    volume_number, volume_number_marked, volume_range_marked,
+    volume_number, volume_number_marked, volume_range_marked, year_in_parentheses,
 };
 pub use orientation::{exif_orientation, header_exif_segments, unambiguous_exif_orientation};
 pub use page_height::median_page_height;

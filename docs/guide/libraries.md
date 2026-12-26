@@ -187,6 +187,53 @@ in the volumes' series or in the chapter's own, the chapter stays in that entry
 with them (O948). The scan report lists each series read this way under
 "Chapter series read as their volumes' series".
 
+**A reading-order number is no part of a series.** The file
+`03. Fantastic Four v02 (2013).cbz` is volume 2 of `Fantastic Four`. A number
+and a space that open a file's name, with or without a full stop between them,
+are dropped where the number starts with a zero and another digit (`03. `,
+`01.05 `), or where the files of its directory open with different numbers and
+no other volume or chapter of the title there has this one. So
+`100 Bullets v01` and `100 Bullets v02` keep theirs. A number before a dash
+(`01 - Foo v01`) and a range of issues (`410-415 Uncanny X-Men v01`) stay too,
+and so does the number in a series named after its directory or by a rule of
+yours. What is in the directory can change this: `7 Seeds v01` beside
+`86 v01` is a book of `Seeds`, and of `7 Seeds` once `7 Seeds v02` is there
+too. The title, tags and cover you gave the series stay on it, and readers keep
+their place. Where several numbered series become one, it has the edits of the one
+with the most books, or of the oldest of those with as many. The others' edits are
+kept but not shown, and so are a numbered series' where a series already has the new
+name.
+
+**A title whose numbering restarts is split into runs.** This happens only where
+two directories hold the same volume number of the title, in one edition, under
+different years in parentheses. Each run becomes a series named after the title
+and the run's earliest year:
+
+```
+Early 2000s/X-Force v01 (2002).cbz    X-Force (2002)
+Early 2000s/X-Force v02 (2003).cbz    X-Force (2002)
+Marvel Now/X-Force v01 (2014).cbz     X-Force (2014)
+```
+
+A directory is never divided: it joins the latest run that ends before its first
+volume, or starts a new one. A volume's own directory
+(`X-Force/X-Force v01 (2002)/`) counts as the directory above it. A file with no
+year splits nothing, and a directory with no dated volume stays under the plain
+title, `X-Force`. A loose chapter that matched the title by its letters alone, as
+`Go Go c001` does beside `Go Go! v01`, goes back to a series of its own name when
+the title splits. The scan report lists each title it split under "Titles split
+into runs".
+
+Only the names are read, so a split can be wrong. Two runs that start in one
+year stay one series. A reissue in a directory of its own, with another year,
+looks like a run, and once a title splits so can a second copy. To join what is
+really one run, add a rule that matches all its files and names their series
+with `set_series`, which a scan never splits or renames. Of kind `regex`, matched
+on the `name`, the pattern `^([0-9.]+ +)?X-Force v` with `set_series` `X-Force`
+keeps the whole title together, with or without reading-order numbers. Join only
+what is one run: of the books that share a volume number and an edition, a
+joined series shows one, and the rest become spares, which readers do not see.
+
 ## The Libraries screen
 
 The Libraries screen, at `/config/libraries`, is an admin-only settings area
@@ -311,7 +358,12 @@ copy in that directory, and where a chapter becomes a spare only because a volum
 prints it on the same pages as the chapter shown. Each place and note on the file
 that became a spare then opens the same page number of the copy shown, where the
 note is marked as no longer on its page, and those on the edition's other files
-follow their pages.
+follow their pages. Places and notes on a volume or a chapter of a title split into
+runs follow to the copy shown too, and are back on its file once it has its old key.
+Where a library shows each copy as an edition of its own, they stay on the file,
+in that edition. So they do without that setting where a library that holds the file
+does not hold the copy shown: a volume is then an edition of its own, and a chapter
+stays shown beside that copy.
 
 Where all its files take one key that no other edition of the book has, a reader
 with no place in the book opens the same files as before, and its book pins hold.
@@ -514,7 +566,9 @@ The web app's **More → Proposals** inbox shows an administrator suggestions
 from the library, such as a colour edition that may belong with another
 series. The badge counts open proposals at or above the usual score
 threshold, regardless of the filters in the inbox. The badge and any open
-inbox refresh after a scan (including a CLI scan) or a library update.
+inbox refresh after a scan (including a CLI scan) or a library update. An open
+proposal is left out while a series it names has no book in the library, and
+is back once the series has one.
 
 1. Expand a proposal in **Open** to compare the two sides. Review or edit
    the suggested rule and wait for the preview to finish. It estimates what
@@ -560,7 +614,9 @@ CLI acceptance does not queue the web app's background update.
 `--accepted` lists the accepted ones, and `--unaccept` undoes an accept: that
 removes its rule and reopens every proposal the rule answered. The next scan
 files the material as it was before the accept; a volume's edition whose file
-has since gone to a work of its own stays on the work it left.
+has since gone to a work of its own stays on the work it left. Where the accept
+had already moved books, a proposal opened again this way, or by deleting its
+rule or importing rules, is listed again after the next scan.
 
 ## Rules and roots over HTTP
 

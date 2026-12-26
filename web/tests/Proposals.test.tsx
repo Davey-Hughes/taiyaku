@@ -1329,7 +1329,7 @@ describe('Proposals', () => {
     await click(weakBox(host))
     expect(weakBox(host).checked).toBe(true)
     expect(emptyText()).toContain('Nothing is open above the score threshold.')
-    expect(emptyText()).not.toContain('Every proposal this library has raised')
+    expect(emptyText()).not.toContain('No proposal is waiting on a decision.')
 
     await flush(() =>
       weakPending?.({

@@ -1051,7 +1051,7 @@ fn a_pass_leaves_a_volume_whose_address_a_work_still_holds_until_it_moves() {
     // volume arm of rule 2 would agree with it, and this test could not tell
     // the two apart.
     let groups = groups(&conn);
-    let placed = Placed::of(&groups).expect("places the groups");
+    let placed = Placed::of(&conn, &groups, None).expect("places the groups");
     let at_v1 = groups
         .values()
         .find(|group| group.volume == Some(1.0))

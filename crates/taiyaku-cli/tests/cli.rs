@@ -2391,7 +2391,10 @@ fn library_proposals_accepted_lists_the_ids_unaccept_takes() {
     let unaccept_out = proposals(&["--unaccept", strong_id.as_str()]);
     assert_eq!(
         unaccept_out,
-        format!("un-accepted proposal {strong_id}, and removed the rule it had written\n")
+        format!(
+            "un-accepted proposal {strong_id}, and removed the rule it had written\n\
+             {LISTED_AFTER_A_SCAN}\n"
+        )
     );
     assert_eq!(proposals(&["--accepted"]), format!("{weak}\n"));
     assert!(
@@ -2723,7 +2726,8 @@ fn library_proposals_judges_a_proposal_id_before_the_library_opens() {
     assert_eq!(
         f.proposals(&["--unaccept", &f.accepted_id]),
         format!(
-            "un-accepted proposal {}, and removed the rule it had written\n",
+            "un-accepted proposal {}, and removed the rule it had written\n\
+             {LISTED_AFTER_A_SCAN}\n",
             f.accepted_id
         )
     );
@@ -2837,6 +2841,11 @@ fn library_proposals_refusals_exit_one_with_the_librarys_own_sentence() {
     assert!(!stdout.contains("reopened proposal"), "{stdout}");
 }
 
+/// What an un-accept and an import both say of a proposal they open again: its
+/// rule is gone, but its books stay where the rule put them until a derive.
+const LISTED_AFTER_A_SCAN: &str =
+    "  if a rule had already moved books, its proposal is listed again after the next scan";
+
 /// **`if !reopened.is_empty()`, not `if reopened.is_empty()`.** An import
 /// that orphans an accepted proposal's rule must say so; `library.rs`'s own
 /// unit tests call `rules` directly and this crate has no stdout-capturing
@@ -2926,6 +2935,10 @@ fn library_rules_import_reports_a_proposal_that_lost_its_accepted_rule() {
              [{id}]"
         )),
         "the accepted proposal must be reported reopened, not left unmentioned: {out}"
+    );
+    assert!(
+        out.contains(&format!("\n{LISTED_AFTER_A_SCAN}\n")),
+        "and that `library proposals` can leave it out until then: {out}"
     );
 }
 

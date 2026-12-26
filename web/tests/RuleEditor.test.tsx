@@ -106,6 +106,7 @@ const derived = (over: Partial<config.Derived> = {}): config.Derived => ({
   chapters_by_hand: 0,
   chapters_by_name: 0,
   folded_series: [],
+  split_series: [],
   titletree_thumbnails: 0,
   unreadable: {
     total: 0,
@@ -639,6 +640,35 @@ describe('RuleEditor', () => {
     const notice = host.querySelector('[role="alert"]')?.textContent ?? ''
     expect(notice).toContain('not been re-derived')
     expect(notice).toContain('Save')
+    expect(notice).not.toContain('reopened')
+    expect(notice).not.toContain('listed again')
+  })
+
+  it('says a proposal an import reopened may be listed again only after a Save or a scan', async () => {
+    // The import takes the rule and moves no book, and an open proposal about
+    // a series with no book is in no list, so the inbox can lack the very ids
+    // this notice names.
+    vi.mocked(rulesApi.importRules).mockResolvedValue({
+      rules: [rule()],
+      complaints: [],
+      reopened_proposals: [7, 12],
+    })
+    const host = await render()
+    const input = host.querySelector<HTMLInputElement>('input[type="file"]')
+    if (!input) throw new Error('no file input')
+    const file = new File(['[]'], 'rules.json', { type: 'application/json' })
+    Object.defineProperty(input, 'files', { value: [file], configurable: true })
+    await act(async () => {
+      input.dispatchEvent(new Event('change', { bubbles: true }))
+      await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    const notice = host.querySelector('[role="alert"]')?.textContent ?? ''
+    expect(notice).toContain('It also reopened 2 accepted proposals: 7, 12')
+    expect(notice).toContain(
+      'If a rule had already moved books, its proposal is listed again after the next Save or scan.',
+    )
   })
 
   /** How the Preview heading's line draws "Previewing…". */

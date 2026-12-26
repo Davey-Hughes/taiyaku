@@ -75,6 +75,7 @@ use crate::proposals;
 use crate::rules::Engine;
 use crate::rules::shape::{Shape, holds_a_root, roots_within, standalone_scope};
 use crate::scan::Root;
+use runs::Runs;
 
 /// The edition key a work gets when nothing sets one.
 ///
@@ -216,6 +217,13 @@ pub struct DeriveReport {
     /// fold is read anew from the names each derive, and a person who finds
     /// one wrong holds the chapters apart with a rule's literal `set_series`.
     pub folded_series: Vec<String>,
+    /// Each title filed as several series because its numbering restarts
+    /// ([`runs`], O962), as
+    /// `X-Force → X-Force (2002), X-Force (2014), X-Force (2019)`, by title.
+    /// Read anew from the names each derive, as [`Self::folded_series`] is,
+    /// and a person who finds one wrong holds the title together with a rule's
+    /// literal `set_series`.
+    pub split_series: Vec<String>,
     /// Entries left unread as Titletree's covers: a `thumbnails` directory
     /// beside a `mangas` one, and each entry beneath it
     /// ([`crate::rules::Resolved::unread_by`]). [`admit`] refuses them
@@ -254,15 +262,13 @@ pub struct DeriveReport {
     /// here, and all of them are ordinary. A number nobody prints is a change
     /// nobody can see.
     ///
-    /// **It over-counts in one degenerate case.** The test is "the row at this
-    /// address holds a different key", which is not quite "this work followed
-    /// its files": where one volume's file moves over another's, content
-    /// resolves the group onto the moved file's own row and the address is
-    /// never consulted, so the address's row followed nothing and this still
-    /// counts one. That needs a file moved between volumes to reach — see
-    /// `a_volume_replaced_by_a_copy_of_another_does_not_fail_the_derive` — and
-    /// narrowing it would mean asking `import` which probe answered, a third
-    /// question for a signature that answers two.
+    /// **It over-counts in one degenerate case.** The test is "the work found
+    /// for this group holds a different key", which is not quite "this work
+    /// followed its files": a work at the group's address whose key is that of
+    /// another edition of the group is answered before the group's content is
+    /// looked up. Where that names a second work, the import writes that one,
+    /// the first followed nothing, and every derive still counts one. See
+    /// `a_removal_counts_once_a_rekey_that_every_derive_counts`.
     pub rekeyed: usize,
     /// Editions left standing on a work this derive wrote or left as it stands,
     /// that it did not derive and [`retire`] did not take: one that holds hand
@@ -880,6 +886,10 @@ struct Setup {
     /// its loose chapters' entry ([`own_key`]): an early pass and [`place`]
     /// read this one answer, so a held-back group is the one `place` fills.
     reaching: HashMap<i64, Vec<i64>>,
+    /// The digest of every file an edition had, shown or aside, before any pass wrote
+    /// one, which tells a file rewritten since from a book already here
+    /// ([`reading::in_runs`]).
+    held: HashSet<String>,
 }
 
 /// The [`Setup`] of a derive given `fresh`. A filling derive reads it once
@@ -911,12 +921,17 @@ fn setup(conn: &Connection, fresh: &[i64]) -> Result<Setup, String> {
         .collect();
     let matched = crate::matches::reach(conn)?.into_keys().collect();
     let reaching = crate::reach::libraries_reaching_each(&roots);
+    let held = conn
+        .prepare("SELECT sha256 FROM member UNION SELECT sha256 FROM spare")
+        .and_then(|mut statement| statement.query_map([], |r| r.get(0))?.collect())
+        .map_err(|e| format!("reading the digests the editions have: {e}"))?;
     Ok(Setup {
         engine,
         roots,
         frozen,
         matched,
         reaching,
+        held,
     })
 }
 
@@ -935,7 +950,12 @@ fn derive_in(
     mode: Mode,
     vanished: Vec<String>,
 ) -> Result<Outcome<DeriveReport>, String> {
-    let Setup { roots, frozen, .. } = setup;
+    let Setup {
+        engine,
+        roots,
+        frozen,
+        ..
+    } = setup;
 
     let mut report = DeriveReport {
         kept_seed_rule: crate::rules::kept_seed_rule(conn)?,
@@ -946,6 +966,7 @@ fn derive_in(
         groups,
         mut named_series,
         waiting,
+        runs,
     } = match grouped(conn, setup, watch, mode, &mut report)? {
         Outcome::Done(grouped) => grouped,
         Outcome::Cancelled(step) => return Ok(Outcome::Cancelled(step)),
@@ -964,7 +985,8 @@ fn derive_in(
         moved,
         mut unmeasured,
     } = copy_sets::pick(conn, groups, frozen, watch, mode, &mut report)?;
-    let (groups, joined) = joins::apply(conn, groups, &moved, &mut report)?;
+    let lost = Some(runs::Lost { runs: &runs, roots });
+    let (groups, joined) = joins::apply(conn, groups, &moved, lost, &mut report)?;
     // After the joins: a volume can join another spelling's work, and a
     // chapter anchored in it goes where its file ends up.
     let placement::Placement {
@@ -978,7 +1000,7 @@ fn derive_in(
     // row whose content another group claims, or that holds another group's
     // file, and a group an early pass leaves still claims its content and
     // holds its files, so no group it writes takes that group's row.
-    let placed = Placed::of(&groups)?;
+    let placed = Placed::of(conn, &groups, lost)?;
     if mode == Mode::Early {
         let writes =
             fill::early_writes(conn, &groups, &waiting, &named_before, &unmeasured, &placed)?;
@@ -1042,7 +1064,10 @@ fn derive_in(
     // rows follow.
     let chapters_read = if mode == Mode::Full {
         wrote.stood = stored_editions(conn)?;
-        Some(reading::before(conn)?)
+        let before = reading::before(conn)?;
+        let in_runs =
+            reading::in_runs(conn, engine, runs::Lost { runs: &runs, roots }, &setup.held)?;
+        Some((before, in_runs))
     } else {
         None
     };
@@ -1167,6 +1192,7 @@ fn derive_in(
     // deletes one of its editions.
     let mut refused_folds: BTreeMap<i64, usize> = BTreeMap::new();
     let mut entries_with_competing_progress = BTreeSet::new();
+    let mut folded: BTreeMap<i64, i64> = BTreeMap::new();
     for (from_work, into_work) in superseded(conn, &written, &written_editions, &wrote.copies)? {
         // **Refused while the target's document did not read this pass.** The
         // hand-value clash check reads rows and cannot see what that document
@@ -1214,6 +1240,7 @@ fn derive_in(
                 }
                 report.emptied_works += 1;
                 report.count_moved(&moved);
+                folded.insert(from_work, into_work);
                 // Only a completed fold orphans anything — a refused one
                 // deletes nothing, per `Outcome::Refused`'s own doc. A path
                 // of `None` means `from_work` had no document to strand
@@ -1247,12 +1274,11 @@ fn derive_in(
         &entries_with_competing_progress,
         &spares_held,
         documents,
-        chapters_read.as_ref(),
         &mut report,
     )?;
     // A refusal said nothing was deleted, which the retirement just made
     // untrue of its work's edition.
-    for (work, keys) in &retired {
+    for (work, keys) in &retired.keys {
         if let Some(&at) = refused_folds.get(work) {
             report.unfoldable[at] = retired_after(&report.unfoldable[at], keys);
         }
@@ -1267,7 +1293,16 @@ fn derive_in(
     // After the folds, which carry a whole work's rows by their own rule, and
     // after the retirement, so a row on an edition it took follows on this
     // derive rather than the next.
-    if let Some(chapters_read) = &chapters_read {
+    if let Some((chapters_read, in_runs)) = &chapters_read {
+        let lost = runs::Lost { runs: &runs, roots };
+        reading::follow_runs(
+            conn,
+            in_runs,
+            (&lost, &folded),
+            &written_editions,
+            &mut report,
+        )?;
+        count_waiting(conn, &retired.followed_off, chapters_read, &mut report)?;
         reading::follow_chapters(conn, chapters_read, &written_editions, &mut report)?;
         reading::read_through_volumes(conn, chapters_read, &wrote, &mut report)?;
     }
@@ -1393,7 +1428,8 @@ fn pay_derive_owed(conn: &Connection) -> Result<(), String> {
 
 /// Every root's entries resolved, hashed where they become members, filed
 /// into groups by [`place`], and each copy those groups hold measured by
-/// [`measure_heights`]. Nothing is written but digests and page heights.
+/// [`measure_heights`]. Nothing is written but digests, page heights and the
+/// series rows [`runs::carry`] renames.
 ///
 /// In [`Mode::Early`] nothing is hashed, sized or measured: an entry
 /// [`hashes`] accepts puts itself and its own key into [`Grouped::waiting`]
@@ -1411,6 +1447,7 @@ fn grouped(
         frozen,
         matched,
         reaching,
+        held: _,
     } = setup;
     let mut staged: Vec<Staged> = Vec::new();
     let mut named_series: BTreeSet<String> = BTreeSet::new();
@@ -1423,10 +1460,14 @@ fn grouped(
     watch.at(Step::Hashing, 0, None);
 
     let size = mode == Mode::Full;
-    let to_classify = match read_input(conn, engine, roots, frozen, watch, report, size)? {
-        Outcome::Done(to_classify) => to_classify,
+    let input = read_input(conn, engine, roots, frozen, watch, report, size)?;
+    let (to_classify, mut runs) = match input {
+        Outcome::Done(read) => read,
         Outcome::Cancelled(step) => return Ok(Outcome::Cancelled(step)),
     };
+    // Before anything looks a series up by its name, and before [`place`] reads
+    // the hand placements this moves.
+    runs::carry(conn, roots, &mut runs)?;
 
     // Every root is admitted and claimed before the first digest, so the
     // bytes to hash are known before the first is read. Nothing a root's classify
@@ -1519,6 +1560,7 @@ fn grouped(
         groups,
         named_series,
         waiting,
+        runs,
     }))
 }
 
@@ -1531,6 +1573,8 @@ struct Grouped {
     /// In [`Mode::Early`], every entry still to hash. Empty in
     /// [`Mode::Full`], which hashes them.
     waiting: Waiting,
+    /// The runs that named the series.
+    runs: runs::Runs,
 }
 
 /// The entries an early pass finds still to hash and the groups that depend
@@ -1553,12 +1597,12 @@ struct Waiting {
 /// Every root's entries as derivation reads them: each admitted, any that
 /// another entry speaks for dropped and counted, and each kept one paired with
 /// the bytes its digest reads where [`hashes`] says it is read and `report`
-/// does not already name it gone.
+/// does not already name it gone. With them, the runs, by which each series is
+/// named here, so that every reader of the input files a book alike.
 ///
 /// With `size` false nothing is sized, so every bytes is `None`, and no
 /// cancel flag is read, since the only long step a cancel here interrupts is
-/// sizing: a caller that needs only what the input holds pays no folder
-/// listing for it.
+/// sizing.
 fn read_input<'r>(
     conn: &Connection,
     engine: &Engine,
@@ -1567,7 +1611,7 @@ fn read_input<'r>(
     watch: &dyn Watch,
     report: &mut DeriveReport,
     size: bool,
-) -> Result<Outcome<Input<'r>>, String> {
+) -> Result<Outcome<(Input<'r>, Runs)>, String> {
     // **Two passes over each root's entries, and the second is what stops a
     // volume being counted twice.** The fact layer records the container
     // directory *and* everything beneath it, so "each entry is one member"
@@ -1586,38 +1630,21 @@ fn read_input<'r>(
         // A paused root's shape is what passes its freeze, so a file waiting
         // for Scan cannot move a frozen lone book into a series (O320).
         let shape = shape_of(&read, &within);
-        let mut seen = Vec::new();
-        let mut unread = BTreeSet::new();
-        for entry in read {
-            let Some(admitted) = admit(engine, root, &shape, &within, entry, report, &mut unread)
-            else {
-                continue;
-            };
-            seen.push(admitted);
-        }
-        let claims = claims_of(&seen, unread);
+        let Walked { seen, claims } = walk(engine, root, &shape, &within, read, report);
         let mut kept = Vec::new();
         for admitted in seen {
-            // A directory in no series that claims nothing is the root or one
-            // above books standing alone, or holds nothing readable: no rule
-            // set hid anything there, so neither `suppressed` nor
-            // `no_pages` counts it. One of chapters claims, and is counted.
-            if admitted.series.is_none()
-                && is_folder(&admitted.entry)
-                && !admitted.claims_subtree(&claims)
-            {
-                continue;
-            }
-            // Counted, never merely skipped, and from both directions. See
-            // `DeriveReport::suppressed`: a rule set that made a series
-            // directory speak for its volumes would swallow every one of
-            // them, and a report with no number for that reads exactly like a
-            // library that holds nothing.
-            if nested_in_claim(&claims, &admitted.entry.rel_path)
-                || admitted.produces(&claims) == Produces::Deferred
-            {
-                report.suppressed += 1;
-                continue;
+            match fate(&admitted, &claims) {
+                Fate::Kept => {}
+                Fate::PassedOver => continue,
+                // Counted, never merely skipped, and from both directions. See
+                // `DeriveReport::suppressed`: a rule set that made a series
+                // directory speak for its volumes would swallow every one of
+                // them, and a report with no number for that reads exactly
+                // like a library that holds nothing.
+                Fate::Suppressed => {
+                    report.suppressed += 1;
+                    continue;
+                }
             }
             let bytes = if size && hashes(&admitted) {
                 // Sizing a folder lists it and stats each page, so the flag is
@@ -1647,7 +1674,229 @@ fn read_input<'r>(
     if size {
         watch.reading(conn, None);
     }
-    Ok(Outcome::Done(to_classify))
+    // After every root is read: a title is decided whole, and its runs can be
+    // in different roots.
+    let mut runs = runs_among(
+        to_classify
+            .iter()
+            .flat_map(|(root, kept)| kept.iter().map(move |(seen, _)| (*root, seen))),
+    );
+    for (root, kept) in &mut to_classify {
+        for (seen, _) in kept {
+            name_by_run(&runs, root, seen);
+        }
+    }
+    runs.record_read(to_classify.iter().flat_map(|(root, kept)| {
+        kept.iter().filter_map(|(seen, _)| {
+            let series = seen.series.as_deref()?;
+            Some((root.id, seen.entry.rel_path.as_str(), series))
+        })
+    }));
+    report.split_series = runs
+        .split()
+        .iter()
+        .map(|(title, names)| format!("{title} → {}", names.join(", ")))
+        .collect();
+    Ok(Outcome::Done((to_classify, runs)))
+}
+
+/// One root's entries as the rules read them.
+struct Walked {
+    /// Each entry [`admit`] let in, in path order.
+    seen: Vec<Seen>,
+    /// Which of them speak for their subtrees ([`claims_of`]).
+    claims: BTreeSet<String>,
+}
+
+/// `read`, entries of `root`, as the rules read them over `shape`.
+fn walk(
+    engine: &Engine,
+    root: &Root,
+    shape: &Shape,
+    within: &[String],
+    read: Vec<Entry>,
+    report: &mut DeriveReport,
+) -> Walked {
+    let mut unread = BTreeSet::new();
+    let seen: Vec<Seen> = read
+        .into_iter()
+        .filter_map(|entry| admit(engine, root, shape, within, entry, report, &mut unread))
+        .collect();
+    let claims = claims_of(&seen, unread);
+    Walked { seen, claims }
+}
+
+/// What a derive does with an entry of a [`Walked`] ([`fate`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    /// Handed to [`classify`].
+    Kept,
+    /// Dropped for another entry that speaks for it, and counted in
+    /// [`DeriveReport::suppressed`].
+    Suppressed,
+    /// Dropped uncounted.
+    PassedOver,
+}
+
+fn fate(seen: &Seen, claims: &BTreeSet<String>) -> Fate {
+    // A directory in no series that claims nothing is the root or one above
+    // books standing alone, or holds nothing readable: no rule set hid
+    // anything there, so neither `suppressed` nor `no_pages` counts it. One of
+    // chapters claims, and is counted.
+    if seen.series.is_none() && is_folder(&seen.entry) && !seen.claims_subtree(claims) {
+        Fate::PassedOver
+    } else if nested_in_claim(claims, &seen.entry.rel_path)
+        || seen.produces(claims) == Produces::Deferred
+    {
+        Fate::Suppressed
+    } else {
+        Fate::Kept
+    }
+}
+
+/// Every root's every row as the rules read it, each series named by its run,
+/// for a reader of the rows a paused root's derive leaves for Scan too.
+///
+/// One walk of a root both decides the runs and answers the reader. A paused
+/// root alone is walked again, over what its derive reads of it
+/// ([`frozen_entries`]): decided by its rows, a file waiting for Scan would
+/// name a run no derive has made.
+///
+/// # Errors
+///
+/// If the store refuses a read.
+fn walk_store<'r>(
+    conn: &Connection,
+    engine: &Engine,
+    roots: &'r [Root],
+    paused: &HashSet<i64>,
+) -> Result<Vec<(&'r Root, Walked)>, String> {
+    // What it counts is the derive's to report, over the same entries.
+    let mut report = DeriveReport::default();
+    let mut walked = Vec::with_capacity(roots.len());
+    let mut frozen = Vec::new();
+    for root in roots {
+        let within = roots_within(roots, root);
+        let rows = entries(conn, root.id)?;
+        let shape = if paused.contains(&root.id) {
+            let read = frozen_entries(conn, root)?;
+            let shape = shape_of(&read, &within);
+            let read = walk(engine, root, &shape, &within, read, &mut report);
+            frozen.push((root, read));
+            shape
+        } else {
+            shape_of(&rows, &within)
+        };
+        let rows = walk(engine, root, &shape, &within, rows, &mut report);
+        walked.push((root, rows));
+    }
+    let runs = runs_among(
+        walked
+            .iter()
+            .filter(|(root, _)| !paused.contains(&root.id))
+            .chain(&frozen)
+            .flat_map(|(root, Walked { seen, claims })| {
+                seen.iter()
+                    .filter(move |seen| fate(seen, claims) == Fate::Kept)
+                    .map(move |seen| (*root, seen))
+            }),
+    );
+    for (root, rows) in &mut walked {
+        for seen in &mut rows.seen {
+            name_by_run(&runs, root, seen);
+        }
+    }
+    Ok(walked)
+}
+
+/// The runs a derive under `engine`'s rules names its series by, `frozen`
+/// naming the roots it reads frozen, for a caller that resolves its entries
+/// itself and names each by [`filed_series`].
+///
+/// # Errors
+///
+/// If the store refuses a read.
+pub(crate) fn runs_of_store(
+    conn: &Connection,
+    engine: &Engine,
+    roots: &[Root],
+    frozen: &HashSet<i64>,
+) -> Result<Runs, String> {
+    let mut report = DeriveReport::default();
+    match read_input(conn, engine, roots, frozen, &Unwatched, &mut report, false)? {
+        Outcome::Done((_, runs)) => Ok(runs),
+        Outcome::Cancelled(_) => unreachable!("nothing is sized, so no cancel is read"),
+    }
+}
+
+/// The runs of `kept`, the entries of every root that a derive keeps.
+fn runs_among<'s>(kept: impl Iterator<Item = (&'s Root, &'s Seen)>) -> Runs {
+    let files: Vec<runs::File<'s>> = kept
+        .filter_map(|(root, seen)| {
+            let rel_path = seen.entry.rel_path.as_str();
+            Some(runs::File {
+                root_id: root.id,
+                rel_path,
+                title: seen.series.as_deref()?,
+                other_spelling: seen.resolved.other_spelling.as_deref(),
+                volume: seen.resolved.volume,
+                through: seen.resolved.through(),
+                edition_key: edition_key_of(&seen.resolved),
+                year: taiyaku_read::year_in_parentheses(&chapter_name(rel_path, root)),
+                counts: seen.resolved.volume.is_some()
+                    && !seen.resolved.is_chapter()
+                    && seen.resolved.series_was_captured,
+            })
+        })
+        .collect();
+    Runs::read(&files)
+}
+
+/// Name `seen`'s series by the run it is in, if it is in one.
+fn name_by_run(runs: &Runs, root: &Root, seen: &mut Seen) {
+    let Some(read) = &seen.series else {
+        return;
+    };
+    let run = run_of(runs, root, &seen.entry.rel_path, read, &seen.resolved);
+    if let Some(run) = run {
+        seen.series = Some(run.to_owned());
+    }
+}
+
+/// The run of the entry `resolved` read at `rel_path`, whose series reads as
+/// `read`. `None` where it keeps that name, as one a rule's literal
+/// `set_series` gives always does: a person decided it.
+fn run_of<'n>(
+    runs: &'n Runs,
+    root: &Root,
+    rel_path: &str,
+    read: &str,
+    resolved: &crate::rules::Resolved,
+) -> Option<&'n str> {
+    runs.name_of(root.id, rel_path, read, edition_key_of(resolved))
+        .filter(|_| resolved.series_was_captured)
+}
+
+/// The series a derive files an entry under, `resolved` being what the rules
+/// read of it and `runs` those of the same rules ([`runs_of_store`]). Its work
+/// can still stand in a series an admin gave it.
+pub(crate) fn filed_series(
+    runs: &Runs,
+    root: &Root,
+    rel_path: &str,
+    resolved: &crate::rules::Resolved,
+) -> Option<String> {
+    let read = resolved.series.as_deref()?;
+    let run = run_of(runs, root, rel_path, read, resolved);
+    Some(run.unwrap_or(read).to_owned())
+}
+
+/// The edition key an entry files under.
+fn edition_key_of(resolved: &crate::rules::Resolved) -> &str {
+    resolved
+        .edition_key
+        .as_deref()
+        .unwrap_or(DEFAULT_EDITION_KEY)
 }
 
 /// What [`read_input`] keeps: each root, in the order given, with its kept
@@ -2191,9 +2440,11 @@ impl Candidate {
 
 /// What this derive's groups hold, read before any group is written, so
 /// every group's [`held_work`] reads the one answer.
-struct Placed {
-    /// Every path a group holds.
-    paths: HashSet<String>,
+struct Placed<'r> {
+    /// The group holding each path.
+    holder: HashMap<String, GroupKey>,
+    /// The group holding each file's bytes, a spare's too.
+    bytes: HashMap<String, GroupKey>,
     /// The `content_key` each edition of a group would hash to as its hub,
     /// with the group: the import finds the row holding that key by content
     /// for that group, so no other group takes the row by its address, but
@@ -2211,12 +2462,22 @@ struct Placed {
     /// The key of every between-volume work's group by series, place, and
     /// reaching libraries, which [`held_work`] leaves to it.
     betweens: BTreeMap<BetweenAddress, GroupKey>,
+    /// The series rows a title's split, its end or a number read the other way can
+    /// have left a book in.
+    families: runs::Families,
+    /// Which run a book with no file left is of. `None` asks only for its
+    /// address.
+    lost: Option<runs::Lost<'r>>,
 }
 
 type BetweenAddress = (String, u64, bool, Option<u64>, Option<String>);
 
-impl Placed {
-    fn of(groups: &BTreeMap<GroupKey, Group>) -> Result<Self, String> {
+impl<'r> Placed<'r> {
+    fn of(
+        conn: &Connection,
+        groups: &BTreeMap<GroupKey, Group>,
+        lost: Option<runs::Lost<'r>>,
+    ) -> Result<Self, String> {
         let mut claims = HashMap::new();
         let mut volumes: HashMap<String, Vec<f64>> = HashMap::new();
         for (key, group) in groups {
@@ -2232,7 +2493,16 @@ impl Placed {
             }
         }
         Ok(Self {
-            paths: groups.values().flat_map(Group::paths).cloned().collect(),
+            holder: groups
+                .iter()
+                .flat_map(|(key, group)| group.paths().map(|path| (path.clone(), key.clone())))
+                .collect(),
+            bytes: groups
+                .iter()
+                .flat_map(|(key, group)| {
+                    fill::held_files(group).map(|file| (file.sha256.clone(), key.clone()))
+                })
+                .collect(),
             claims,
             volumes,
             ranged: groups
@@ -2267,6 +2537,8 @@ impl Placed {
                     ))
                 })
                 .collect(),
+            families: runs::Families::read(conn, lost.map(|lost| lost.runs))?,
+            lost,
         })
     }
 
@@ -2573,7 +2845,8 @@ fn frozen_entries(conn: &Connection, root: &Root) -> Result<Vec<Entry>, String> 
 /// out of at all: readable bytes, in a series or in none.
 ///
 /// `Resolved::series` is moved out into its own field, so the rest of the
-/// module reads the series from one place. `None` is a book standing alone,
+/// module reads the series from one place, its run's name where the title it
+/// was read as splits ([`name_by_run`]). `None` is a book standing alone,
 /// a chapter with no series directory to hold it, or a directory above such
 /// entries, which [`read_input`] passes over.
 struct Seen {
@@ -2886,8 +3159,8 @@ fn classify(
 
     // Chapters that sit *inside* a volume never reach here as loose ones —
     // `nested_in_claim` dropped them, as pages of that volume. A loose one's
-    // series gets a row whether or not it becomes a member, as
-    // `proposals::raise` still asks about its directory.
+    // series gets a row whether or not it becomes a member; with no member the
+    // row holds no work, and `proposals::raise` asks nothing about it.
     let unless_held = !loose && resolved.is_chapter();
     if loose && let Some(series) = &series {
         into.named_series.insert(series.clone());
@@ -2960,9 +3233,9 @@ fn classify(
     // series' title only where that title reads a chapter of its own (any
     // other name is placed whole, the design's Goal 3) and the rules read the
     // chapter after it: they keep the whole name's chapter after a title
-    // captured from the name with no volume after it. This series is the one
-    // after O89's restore, which a name in a directory qualifying its title
-    // does not begin with, so such a name is placed whole (O867).
+    // captured from the name with no volume after it. A name does not begin
+    // with this series where O89 restored its directory's qualifier, a number
+    // before it was dropped or it is a run's, so it is placed whole (O867).
     let entry_place = (loose || unless_held).then(|| {
         let name = chapter_name(&entry.rel_path, root);
         let after_title = series.as_deref().filter(|series| {
@@ -3430,9 +3703,9 @@ pub(crate) fn parent_of(rel_path: &str) -> &str {
 ///
 /// **`sort_title` is the name the files gave the series, and a correction does
 /// not move it — O114.** `librarydoc::set_series_titles` and `apply_series`'s
-/// matched branch leave it alone: were either to move this column, the next
-/// pass would find nothing under the scanned name, mint a second series and
-/// move every volume onto it.
+/// matched branch leave it alone: were either to move it, the next pass would
+/// find nothing under the scanned name and mint a second series. Only
+/// [`runs::carry`] moves it, where the files give its books another name.
 ///
 /// **A `SELECT` then an `INSERT`, not `INSERT … ON CONFLICT DO NOTHING`.**
 /// There is no unique constraint on `series.sort_title` — `001_initial.sql`
@@ -4871,6 +5144,15 @@ impl Wrote {
     }
 }
 
+/// What [`retire`] deleted.
+#[derive(Default)]
+struct Retired {
+    /// The keys of the editions it deleted, by work.
+    keys: BTreeMap<i64, Vec<String>>,
+    /// The work and key of each whose readers' rows it had follow their pages.
+    followed_off: Vec<(i64, String)>,
+}
+
 /// Delete each edition this derive did not write that, standing, would serve
 /// a spare or show a file twice, and answer each work's retired keys: one
 /// holding a file it filed as a spare, a `<key>-N` renumbered within its set
@@ -4888,9 +5170,8 @@ fn retire(
     entries_with_competing_progress: &BTreeSet<i64>,
     spares_held: &HashMap<i64, Vec<(String, String)>>,
     documents: Documents,
-    chapters_read: Option<&reading::Before>,
     report: &mut DeriveReport,
-) -> Result<BTreeMap<i64, Vec<String>>, String> {
+) -> Result<Retired, String> {
     type Row = (
         i64,
         i64,
@@ -4903,9 +5184,8 @@ fn retire(
         bool,
     );
     type Held = (i64, bool, bool, bool, Vec<(String, String, Option<i64>)>);
-    let mut retired: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+    let mut retired = Retired::default();
     let mut carried = Carried::default();
-    let mut followed_off: Vec<(i64, String)> = Vec::new();
     if !may_retire(conn, written_editions)? {
         return Ok(retired);
     }
@@ -5221,9 +5501,9 @@ fn retire(
             let followed = follow_rekeyed(&tx, (work, &key), &onto, &beside, &mut carried)?;
             report.moved_positions += followed.positions;
             report.moved_notes += followed.notes;
-            followed_off.push((work, key.clone()));
+            retired.followed_off.push((work, key.clone()));
         } else if behind_another {
-            followed_off.push((work, key.clone()));
+            retired.followed_off.push((work, key.clone()));
         }
         if let Some(given) = given {
             tx.execute(
@@ -5246,21 +5526,32 @@ fn retire(
         if hubs.contains_key(&work) {
             report.kept_editions = report.kept_editions.saturating_sub(1);
         }
-        retired.entry(work).or_default().push(key);
+        retired.keys.entry(work).or_default().push(key);
     }
-    // Once every edition went, as retiring one can put a place back on the key
-    // of another: each row that did not follow stands on one of these keys.
-    // [`reading::follow_chapters`] weighs those `chapters_read` holds again,
-    // later in this derive, and counts them itself.
     report.moved_positions -= carried.returned;
-    for (work, key) in &followed_off {
-        let again = match chapters_read {
-            Some(before) => before.weighs(conn, (*work, key))?,
-            None => 0,
-        };
+    Ok(retired)
+}
+
+/// Count in `report` the rows left on each work's keys of `followed_off`
+/// ([`Retired::followed_off`]). Once every edition went, as retiring one can put a
+/// place back on the key of another, and after [`reading::follow_runs`], which can
+/// carry a row off one. [`reading::follow_chapters`] weighs those `chapters_read`
+/// holds again, and counts them itself.
+///
+/// # Errors
+///
+/// As [`rows_weighed`].
+fn count_waiting(
+    conn: &Connection,
+    followed_off: &[(i64, String)],
+    chapters_read: &reading::Before,
+    report: &mut DeriveReport,
+) -> Result<(), String> {
+    for (work, key) in followed_off {
+        let again = chapters_read.weighs(conn, (*work, key))?;
         report.waiting_rows += rows_weighed(conn, (*work, key), None)? - again;
     }
-    Ok(retired)
+    Ok(())
 }
 
 /// The path and digest of each spare an edition holds, by its id. Read before
@@ -5602,11 +5893,43 @@ fn settle_brought(
 }
 
 /// `ORDER BY` text putting a `work` row some directory holds — one with a
-/// member under a root — before one none does. See [`held_work`].
+/// member under a root — before one none does. See [`probed_work`].
 const HELD_FIRST: &str = "NOT EXISTS (SELECT 1 FROM edition held_e
                                      JOIN member held_m ON held_m.edition_id = held_e.id
                                     WHERE held_e.work_id = work.id
                                       AND held_m.root_id IS NOT NULL)";
+
+/// The `work` row this group already sits on ([`probed_work`]), as the import
+/// will resolve it. The import looks the group's content up before the row it
+/// is handed, so a row whose key no group hashes to gives way to the one that
+/// content names: two books can share an address, one of them missing, and
+/// answering the other's row would hand its document and its typed title to
+/// this book, and find something to write on every derive.
+///
+/// # Errors
+///
+/// Returns an error if SQLite refuses a statement.
+fn held_work(
+    conn: &Connection,
+    series_id: Option<i64>,
+    group: &Group,
+    placed: &Placed,
+) -> Result<Option<(i64, String, String)>, String> {
+    let Some(row) = probed_work(conn, series_id, group, placed)? else {
+        return Ok(None);
+    };
+    // A series has two entries where its title stopped splitting, and either's key
+    // can be one a group hashes to, so an entry's content is always looked up.
+    if placed.claims.contains_key(&row.2) && !group.entry {
+        return Ok(Some(row));
+    }
+    let doc = document(group, held_hub(conn, group, Some(&row))?.as_deref());
+    let key = crate::identity::content_key(&doc)?;
+    Ok(Some(match crate::import::find_by_key(conn, &key)? {
+        Some(id) if id != row.0 => (id, doc.hub, key),
+        _ => row,
+    }))
+}
 
 /// The `work` row this group already sits on, as `(id, hub, content_key)`, or
 /// `None` for a group no derive has written.
@@ -5621,12 +5944,12 @@ const HELD_FIRST: &str = "NOT EXISTS (SELECT 1 FROM edition held_e
 /// other's row (`IS`, as a volume's `volume_end` is NULL). Where no row is
 /// there, its files find one in no series: the book joining that series.
 ///
-/// `ORDER BY … id`, first wins, because two rows really can sit at one address, and
-/// reading the hub off whichever one SQLite happened to return would make the
-/// answer depend on the page order of a b-tree. **A row some directory holds
-/// wins over one none does** (an imported work placed here by hand), then the
-/// oldest, which is the one a reader's progress is on: taking the imported row
-/// would strand the row these files were already derived onto.
+/// `ORDER BY … id`, first wins but for what the rows hold
+/// ([`standing_at_the_address`]): two rows really can sit at one address, and
+/// the one SQLite returned would depend on the page order of a b-tree. **A row
+/// some directory holds wins over one none does**: taking the other, an imported
+/// work placed here by hand, would leave the row these files were derived onto,
+/// and its reader, with no file. Of two alike the oldest wins, with the reader.
 ///
 /// **One derive can produce that state on its own**, content deciding before
 /// the address: [`write_work`] can stamp a row with an address another holds
@@ -5662,7 +5985,7 @@ const HELD_FIRST: &str = "NOT EXISTS (SELECT 1 FROM edition held_e
 /// # Errors
 ///
 /// Returns an error if SQLite refuses a statement.
-fn held_work(
+fn probed_work(
     conn: &Connection,
     series_id: Option<i64>,
     group: &Group,
@@ -5708,10 +6031,11 @@ fn held_work(
             .map_err(|e| format!("looking up the chapter entry of a series: {e}"))?;
         let series = group.series.as_deref();
         let address = group.entry_address.as_deref();
-        if let Some(row) = rows.into_iter().find(|row| {
+        let rows = rows.into_iter().filter(|row| {
             (placed.claims.get(&row.2))
                 .is_none_or(|by| by == mine || placed.left_to_its_address(by, series, address))
-        }) {
+        });
+        if let Some(row) = standing_at_the_address(conn, group, mine, placed, rows)? {
             return Ok(Some(row));
         }
     }
@@ -5754,7 +6078,7 @@ fn held_work(
             .map_err(|e| format!("looking up a between-volume work of a series: {e}"))?;
         let series = group.series.as_deref();
         let address = group.entry_address.as_deref();
-        if let Some(row) = rows.into_iter().find(|row| {
+        let rows = rows.into_iter().filter(|row| {
             (placed.claims.get(&row.2)).is_none_or(|by| {
                 by == mine
                     || placed.left_to_its_between_address(
@@ -5766,7 +6090,8 @@ fn held_work(
                         address,
                     )
             })
-        }) {
+        });
+        if let Some(row) = standing_at_the_address(conn, group, mine, placed, rows)? {
             return Ok(Some(row));
         }
     }
@@ -5798,6 +6123,7 @@ fn held_work(
                 .collect()
             })
             .map_err(|e| format!("looking up an existing work at this volume: {e}"))?;
+        let mut standing = Vec::new();
         for (row, derived) in rows {
             let takes = match placed.claims.get(&row.2) {
                 None => true,
@@ -5810,11 +6136,14 @@ fn held_work(
                 // One moved by hand from another series is that group's: the
                 // volume arriving here takes a work of its own.
                 Some(by) if by.0 == group.series => true,
-                Some(_) => holds_a_file_of(conn, row.0, group)?,
+                Some(_) => holds_any(&files_of(conn, &row)?, group.paths()),
             };
             if takes {
-                return Ok(Some(row));
+                standing.push(row);
             }
+        }
+        if let Some(row) = standing_at_the_address(conn, group, &mine, placed, standing)? {
+            return Ok(Some(row));
         }
         if let Some(row) = stitched_before_copies(conn, group)? {
             return Ok(Some(row));
@@ -5989,7 +6318,7 @@ fn held_work(
                 .map_err(failed)?;
             if !held
                 .iter()
-                .all(|file| own.contains(file) || !placed.paths.contains(file))
+                .all(|file| own.contains(file) || !placed.holder.contains_key(file))
             {
                 continue;
             }
@@ -6007,7 +6336,354 @@ fn held_work(
             }
         }
     }
+    // Last, once its own series and the works in none hold no file of it.
+    left_under_its_title(conn, group, placed)
+}
+
+/// Which of the `rows` at `group`'s address, in the order read, is the
+/// group's, whose key is `mine`.
+///
+/// The first is where a group has its content. Else one holding a file the
+/// group shows, here or under another name of the title, has the reader. With
+/// none the address decides, for a book back under another name: its first row
+/// still shown, as a missing one's reader waits for its own file. Never a row
+/// whose files are, or were, another run's: a split gives one run the title's
+/// row, and the other's works with it.
+///
+/// # Errors
+///
+/// Returns an error if SQLite refuses a statement.
+fn standing_at_the_address(
+    conn: &Connection,
+    group: &Group,
+    mine: &GroupKey,
+    placed: &Placed,
+    rows: impl IntoIterator<Item = (i64, String, String)>,
+) -> Result<Option<(i64, String, String)>, String> {
+    let shown = || group.editions.values().flatten().flat_map(Candidate::paths);
+    let mut spare = None;
+    let mut others: Vec<((i64, String, String), Vec<RowFile>)> = Vec::new();
+    for row in rows {
+        let claimed = placed.claims.contains_key(&row.2);
+        if claimed && others.is_empty() {
+            return Ok(Some(row));
+        }
+        let files = files_of(conn, &row)?;
+        if !claimed {
+            let holders = holders_of(&files, placed, group.entry);
+            let series = group.series.as_deref();
+            let of_another_run = if holders.is_empty() {
+                series.is_some_and(|series| {
+                    lost_run_of(&files, series, placed)
+                        .is_some_and(|run| runs::of_one_title(run, series))
+                })
+            } else {
+                // A chapter that became another run's volume, or a volume its
+                // chapter, leaves the row behind and makes it no run's.
+                let as_mine = |by: &GroupKey| is_entry(by) == is_entry(mine);
+                !holders.contains(mine)
+                    && (holders.iter()).any(|by| as_mine(by) && of_one_title(by, mine))
+            };
+            if of_another_run {
+                continue;
+            }
+        }
+        if holds_any(&files, shown()) {
+            return Ok(Some(row));
+        }
+        // Only where no row holds a shown file: a book back with other bytes is
+        // on its own work then, not that of the copy that stood there without it.
+        if spare.is_none() && holds_any(&files, group.paths()) {
+            spare = Some(row);
+        } else {
+            others.push((row, files));
+        }
+    }
+    if spare.is_some() {
+        return Ok(spare);
+    }
+    let mut first = 0;
+    if others.len() > 1 {
+        let missing = (others.iter())
+            .map(|((id, ..), _)| is_missing(conn, *id))
+            .collect::<Result<Vec<_>, _>>()?;
+        first = missing.iter().position(|missing| !missing).unwrap_or(0);
+    }
+    let Some((row, files)) = others.into_iter().nth(first) else {
+        return Ok(None);
+    };
+    let bytes: HashSet<&String> = files.iter().map(|file| &file.sha256).collect();
+    if fill::held_files(group).any(|file| bytes.contains(&file.sha256)) {
+        return Ok(Some(row));
+    }
+    let held = held_under_its_title(conn, group, placed)?;
+    Ok(Some(held.unwrap_or(row)))
+}
+
+/// The row of `group`'s book in a series under another name of its series'
+/// title: one that splits or stops, or whose number is read the other way, moves
+/// its books to another series, and a book whose bytes change in the same scan is
+/// found there by nothing else. The row holding a file of the group, else one
+/// whose own files are gone.
+///
+/// # Errors
+///
+/// Returns an error if SQLite refuses a statement.
+fn left_under_its_title(
+    conn: &Connection,
+    group: &Group,
+    placed: &Placed,
+) -> Result<Option<(i64, String, String)>, String> {
+    match held_under_its_title(conn, group, placed)? {
+        Some(row) => Ok(Some(row)),
+        None => lost_under_its_title(conn, group, placed),
+    }
+}
+
+/// The row [`left_under_its_title`] answers whose files are gone from the
+/// directory of `group`'s run, at the group's volume: what its address would
+/// find had the title not split. Never one whose file a scan still finds,
+/// though no group holds it, and never for a book with no volume, which has no
+/// address.
+///
+/// # Errors
+///
+/// Returns an error if SQLite refuses a statement.
+fn lost_under_its_title(
+    conn: &Connection,
+    group: &Group,
+    placed: &Placed,
+) -> Result<Option<(i64, String, String)>, String> {
+    let (Some(series), Some(volume)) = (group.series.as_deref(), group.volume) else {
+        return Ok(None);
+    };
+    for id in placed.families.beside(series) {
+        let rows: Vec<((i64, String, String), String)> = conn
+            .prepare_cached(&format!(
+                "SELECT work.id, work.hub, work.content_key, series.sort_title
+                   FROM work JOIN series ON series.id = work.series_id
+                  WHERE work.series_id = ?1 AND work.volume IS ?2 AND work.volume_end IS ?3
+                    AND work.chapter_entry = 0 AND work.between_volume IS NULL
+                  ORDER BY {HELD_FIRST}, work.id"
+            ))
+            .and_then(|mut stmt| {
+                stmt.query_map(rusqlite::params![id, volume, group.through], |r| {
+                    Ok(((r.get(0)?, r.get(1)?, r.get(2)?), r.get(3)?))
+                })?
+                .collect()
+            })
+            .map_err(|e| format!("looking for a lost work of `{series}`: {e}"))?;
+        for (row, named) in rows {
+            let files = files_of(conn, &row)?;
+            if lost_run_of(&files, &named, placed) != Some(series)
+                || claimed_elsewhere(placed, group, &row.2)?
+            {
+                continue;
+            }
+            let mut scanned = Scanned::new(conn)?;
+            let mut gone = true;
+            for file in &files {
+                gone &= match file.root_id {
+                    Some(root_id) => scanned.gone(root_id, &file.path)?,
+                    None => false,
+                };
+            }
+            if gone {
+                return Ok(Some(row));
+            }
+        }
+    }
     Ok(None)
+}
+
+/// The run of the files a row in `series` is keyed by, no group holding any of
+/// its `files` ([`runs::Lost::run_of`]).
+fn lost_run_of<'r>(files: &[RowFile], series: &str, placed: &Placed<'r>) -> Option<&'r str> {
+    let lost = placed.lost?;
+    (files.iter().filter(|file| file.keyed))
+        .find_map(|file| lost.run_of(file.root_id?, &file.path, &file.edition, series))
+}
+
+/// The row holding one of `group`'s files, in a series under another name of its
+/// series' title, at its own volume. By its path, and an entry's by its bytes
+/// first, as [`holders_of`] says.
+///
+/// Not a row whose content another group has, which the import finds for that
+/// group. Nor one that group's own address answers while it holds a file the
+/// row is keyed by, or the two would write the row in turn.
+///
+/// # Errors
+///
+/// Returns an error if SQLite refuses a statement.
+fn held_under_its_title(
+    conn: &Connection,
+    group: &Group,
+    placed: &Placed,
+) -> Result<Option<(i64, String, String)>, String> {
+    let Some(series) = group.series.as_deref() else {
+        return Ok(None);
+    };
+    let beside = placed.families.beside(series);
+    if beside.is_empty() {
+        return Ok(None);
+    }
+    let failed = |e: rusqlite::Error| {
+        format!("looking for a work of `{series}` under another name of its title: {e}")
+    };
+    let mine = group.paths().find_map(|path| placed.holder.get(path));
+    let bytes =
+        (fill::held_files(group).filter(|_| group.entry)).map(|file| ("sha256", &file.sha256));
+    let paths = group.paths().map(|path| ("path", path));
+    for (column, file) in bytes.chain(paths) {
+        for id in &beside {
+            // The filters on kind mirror [`probed_work`]'s own by path: only an
+            // entry takes an entry's row, and only a between-volume work one's.
+            let rows = conn
+                .prepare_cached(&format!(
+                    "SELECT work.id, work.hub, work.content_key, series.sort_title,
+                            work.chapter_entry, work.between_volume IS NOT NULL
+                       FROM work JOIN series ON series.id = work.series_id
+                      WHERE work.series_id = ?1 AND work.volume IS ?3
+                        AND (?4 OR work.chapter_entry = 0)
+                        AND (?5 OR work.between_volume IS NULL)
+                        AND EXISTS (SELECT 1 FROM edition
+                                      JOIN member ON member.edition_id = edition.id
+                                     WHERE edition.work_id = work.id AND member.{column} = ?2)
+                      ORDER BY {HELD_FIRST}, work.id"
+                ))
+                .and_then(|mut on| {
+                    let between = group.between.is_some();
+                    let params = rusqlite::params![id, file, group.volume, group.entry, between];
+                    on.query_map(params, |r| {
+                        let row = (r.get(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?);
+                        let kind = (r.get::<_, bool>(4)?, r.get::<_, bool>(5)?);
+                        Ok((row, r.get::<_, String>(3)?, kind))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()
+                })
+                .map_err(failed)?;
+            for (row, named, kind) in rows {
+                if claimed_elsewhere(placed, group, &row.2)? {
+                    continue;
+                }
+                let holders = holders_of(&files_of(conn, &row)?, placed, group.entry);
+                let answered = holders.iter().any(|&by| {
+                    by.0.as_deref() == Some(named.as_str())
+                        && by.1 == group.volume.map(f64::to_bits)
+                        && (is_entry(by), is_between(by)) == kind
+                });
+                if !answered && mine.is_some_and(|mine| holders.contains(mine)) {
+                    return Ok(Some(row));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Whether work `id` is marked missing.
+///
+/// # Errors
+///
+/// Returns an error if SQLite refuses a statement.
+fn is_missing(conn: &Connection, id: i64) -> Result<bool, String> {
+    conn.prepare_cached("SELECT missing_since IS NOT NULL FROM work WHERE id = ?1")
+        .and_then(|mut stmt| stmt.query_row([id], |r| r.get(0)))
+        .map_err(|e| format!("reading whether work {id} is missing: {e}"))
+}
+
+/// A file of a `work` row, as its member holds it.
+struct RowFile {
+    path: String,
+    sha256: String,
+    /// The root it was in, unless that root was removed.
+    root_id: Option<i64>,
+    /// The key of its edition.
+    edition: String,
+    /// Whether the row's content key hashes that edition.
+    keyed: bool,
+}
+
+/// The files the `row` of a work holds.
+///
+/// It is keyed by its hub, or by another edition once a derive found its hub's
+/// files gone ([`document`]). The hub's name and its files stay then, and can
+/// be another run's: a translation back after its title split.
+///
+/// # Errors
+///
+/// Returns an error if SQLite refuses a statement.
+fn files_of(
+    conn: &Connection,
+    (id, hub, content_key): &(i64, String, String),
+) -> Result<Vec<RowFile>, String> {
+    let mut files: Vec<RowFile> = conn
+        .prepare_cached(
+            "SELECT member.path, member.sha256, member.root_id, edition.key
+               FROM member JOIN edition ON edition.id = member.edition_id
+              WHERE edition.work_id = ?1
+              ORDER BY edition.key = ?2 DESC, edition.key, member.ordinal",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map(rusqlite::params![id, hub], |r| {
+                Ok(RowFile {
+                    path: r.get(0)?,
+                    sha256: r.get(1)?,
+                    root_id: r.get(2)?,
+                    edition: r.get(3)?,
+                    keyed: false,
+                })
+            })?
+            .collect()
+        })
+        .map_err(|e| format!("reading the files of work {id}: {e}"))?;
+    let keyed = (files.chunk_by(|a, b| a.edition == b.edition))
+        .find(|edition| {
+            let digests = edition.iter().map(|file| file.sha256.as_str());
+            crate::identity::key_over(digests) == *content_key
+        })
+        .map_or(hub, |edition| &edition[0].edition)
+        .clone();
+    for file in &mut files {
+        file.keyed = file.edition == keyed;
+    }
+    Ok(files)
+}
+
+/// Whether any of `files` is at one of `paths`.
+fn holds_any<'p>(files: &[RowFile], mut paths: impl Iterator<Item = &'p String>) -> bool {
+    let held: HashSet<&String> = files.iter().map(|file| &file.path).collect();
+    paths.any(|path| held.contains(path))
+}
+
+/// The groups holding this derive the files a row is keyed by, or its other
+/// `files` where none of those is held.
+///
+/// Each of an `entry`'s is found by its bytes before its path: a chapter
+/// renamed is still the row's, and what has its old name is not. A volume's is
+/// found by its path alone: its row goes with its number, not with one of its
+/// files that moved to another book, and the import finds it by its bytes.
+fn holders_of<'p>(files: &[RowFile], placed: &'p Placed, entry: bool) -> BTreeSet<&'p GroupKey> {
+    let held = |keyed: bool| -> BTreeSet<&GroupKey> {
+        (files.iter())
+            .filter(|file| file.keyed == keyed)
+            .filter_map(|file| {
+                let by_bytes = entry.then(|| placed.bytes.get(&file.sha256)).flatten();
+                by_bytes.or_else(|| placed.holder.get(&file.path))
+            })
+            .collect()
+    };
+    let by_key = held(true);
+    if by_key.is_empty() {
+        held(false)
+    } else {
+        by_key
+    }
+}
+
+/// Whether two groups are in two series of one title ([`runs::of_one_title`]).
+fn of_one_title(a: &GroupKey, b: &GroupKey) -> bool {
+    matches!((&a.0, &b.0), (Some(a), Some(b)) if runs::of_one_title(a, b))
 }
 
 /// A hand number can hide a work from its file-derived address. Treat a
@@ -6253,18 +6929,6 @@ fn claimed_elsewhere(placed: &Placed, group: &Group, key: &str) -> Result<bool, 
         }
     }
     Ok(true)
-}
-
-/// Whether work `id` holds a member at one of `group`'s paths.
-fn holds_a_file_of(conn: &Connection, id: i64, group: &Group) -> Result<bool, String> {
-    let held: HashSet<String> = conn
-        .prepare_cached(
-            "SELECT member.path FROM member JOIN edition ON edition.id = member.edition_id
-              WHERE edition.work_id = ?1",
-        )
-        .and_then(|mut stmt| stmt.query_map([id], |r| r.get(0))?.collect())
-        .map_err(|e| format!("reading the files of work {id}: {e}"))?;
-    Ok(group.paths().any(|path| held.contains(path)))
 }
 
 /// Put first, among one digest's staged entries in walk order, those whose directory the store
@@ -7247,7 +7911,7 @@ fn resolved_metadata(candidates: &[Candidate]) -> ResolvedMetadata {
 pub struct Loose {
     pub root_id: i64,
     pub rel_path: String,
-    /// The series it resolved to, if any.
+    /// The series a derive files it under, its run's among them; `None` in none.
     pub series: Option<String>,
     /// Its `scan_entry.sha256`, which a derive or a fingerprint pass records.
     pub sha256: Option<String>,
@@ -7272,30 +7936,9 @@ pub(crate) fn loose_chapters(conn: &Connection) -> Result<Vec<Loose>, String> {
     let roots = crate::scan::roots(conn)?;
     let paused = crate::scan::paused(conn)?;
     let matched: HashSet<i64> = crate::matches::reach(conn)?.into_keys().collect();
-    let mut report = DeriveReport::default();
     let mut loose = Vec::new();
 
-    for root in &roots {
-        let read = entries(conn, root.id)?;
-        let shape = derived_shape(conn, &roots, root, &paused, &read)?;
-        let within = roots_within(&roots, root);
-        let mut seen = Vec::new();
-        let mut unread = BTreeSet::new();
-        for entry in read {
-            let Some(admitted) = admit(
-                &engine,
-                root,
-                &shape,
-                &within,
-                entry,
-                &mut report,
-                &mut unread,
-            ) else {
-                continue;
-            };
-            seen.push(admitted);
-        }
-        let claims = claims_of(&seen, unread);
+    for (root, Walked { seen, claims }) in walk_store(conn, &engine, &roots, &paused)? {
         for admitted in seen {
             if nested_in_claim(&claims, &admitted.entry.rel_path) {
                 continue;
@@ -7393,9 +8036,9 @@ pub fn claimed_units(conn: &Connection) -> Result<Vec<Claimed>, String> {
 }
 
 /// Every `(root id, rel_path)`, across every root, that the rules currently
-/// resolve to `series` — every `scan_entry` there [`admit`]
-/// would place in this series, with unreadable entries refused by that
-/// function and an entry in no series in no answer.
+/// resolve to `series`, a run's name where its title splits: every
+/// `scan_entry` there [`admit`] would place in this series, with unreadable
+/// entries refused by that function and an entry in no series in no answer.
 ///
 /// **Shared with `proposals::accept` so rule previews use the derive's
 /// inputs.** Reading the series' own `sort_title` as the answer to "which paths
@@ -7490,30 +8133,13 @@ pub(crate) fn rel_paths_by_series(
     let (engine, _complaints) = Engine::load(conn)?;
     let roots = crate::scan::roots(conn)?;
     let paused = crate::scan::paused(conn)?;
-    let mut report = DeriveReport::default();
     let mut found: RelPathsBySeries = series
         .iter()
         .map(|title| ((*title).to_string(), Vec::new()))
         .collect();
 
-    for root in &roots {
-        let read = entries(conn, root.id)?;
-        let shape = derived_shape(conn, &roots, root, &paused, &read)?;
-        let within = roots_within(&roots, root);
-        // Asks no claims, so the paths left unread are dropped.
-        let mut unread = BTreeSet::new();
-        for entry in read {
-            let Some(admitted) = admit(
-                &engine,
-                root,
-                &shape,
-                &within,
-                entry,
-                &mut report,
-                &mut unread,
-            ) else {
-                continue;
-            };
+    for (root, Walked { seen, .. }) in walk_store(conn, &engine, &roots, &paused)? {
+        for admitted in seen {
             if let Some(series) = &admitted.series
                 && let Some(paths) = found.get_mut(series)
             {
@@ -7534,6 +8160,7 @@ mod fill;
 mod joins;
 mod placement;
 mod reading;
+mod runs;
 mod series_fold;
 pub(crate) mod spreads;
 

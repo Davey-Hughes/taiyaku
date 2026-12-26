@@ -86,7 +86,7 @@ pub(crate) type PageSpan = (u32, u32);
 /// A `volume` pair (100 slots against 300) from `chapter` to `volume` at `c`,
 /// with `runs` (chapter pages to volume pages) and the page counts given,
 /// stored with the chapter's lookup at [`VERSION`].
-fn volume_pair_runs(
+pub(in crate::derive) fn volume_pair_runs(
     conn: &Connection,
     chapter: &str,
     volume: &str,
@@ -7943,7 +7943,7 @@ fn split_set(conn: &Connection, id: i64) -> BTreeSet<i64> {
 
 /// The library named `library` shows each copy as an edition of its own, or
 /// with `on` false no longer does.
-fn show_each_copy(conn: &Connection, library: &str, on: bool) {
+pub(in crate::derive) fn show_each_copy(conn: &Connection, library: &str, on: bool) {
     let id = conn
         .query_row("SELECT id FROM library WHERE name = ?1", [library], |r| {
             r.get(0)

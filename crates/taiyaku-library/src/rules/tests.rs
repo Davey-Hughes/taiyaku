@@ -2744,6 +2744,231 @@ fn a_series_a_regex_captures_from_the_directory_is_a_title_without_a_volume() {
     assert_eq!(resolved.provenance[&Field::Chapter], 3);
 }
 
+/// The series each of `paths` reads under the seeded rules, in a shape built
+/// from all of them.
+fn seeded_series_of_each(paths: &[&'static str]) -> Vec<(&'static str, Option<String>)> {
+    let engine = engine_of(&the_directory_rule_then_defaults("parent"));
+    let shape = shape_of(paths);
+    paths
+        .iter()
+        .map(|&rel_path| (rel_path, engine.resolve(&root(), &shape, rel_path).series))
+        .collect()
+}
+
+/// Each path beside the series it should read.
+fn reads(expected: &[(&'static str, &str)]) -> Vec<(&'static str, Option<String>)> {
+    expected
+        .iter()
+        .map(|&(rel_path, series)| (rel_path, Some(series.to_owned())))
+        .collect()
+}
+
+/// The last book's number is its directory's too, so O89 would put the
+/// directory's name back if it saw the title before its number was dropped.
+#[test]
+fn a_reading_order_number_is_no_part_of_the_series() {
+    const V01: &str = "Luminous Seven/13. Luminous Seven by Ivy Crane 2018–2022/01. Luminous Seven v01 - Daybreak (2019).cbz";
+    const V07: &str = "Luminous Seven/13. Luminous Seven by Ivy Crane 2018–2022/11. Luminous Seven v07 - The Silent Lamps.cbz";
+    const V09: &str = "Luminous Seven/13. Luminous Seven by Ivy Crane 2018–2022/13. Luminous Seven v09 - Distant Shore (2022).cbz";
+    assert_eq!(
+        seeded_series_of_each(&[V01, V07, V09]),
+        reads(&[
+            (V01, "Luminous Seven"),
+            (V07, "Luminous Seven"),
+            (V09, "Luminous Seven"),
+        ])
+    );
+}
+
+#[test]
+fn each_form_of_reading_order_number_is_dropped() {
+    const CABLE: &str = "Cable/01 Cable - The Last Hope v01 (2009).cbz";
+    const GOLD_V01: &str = "X-Men/01.05 X-Men Gold v01 (2017).cbz";
+    const GOLD_V02: &str = "X-Men/01.06 X-Men Gold v02 (2018).cbz";
+    assert_eq!(
+        seeded_series_of_each(&[CABLE, GOLD_V01, GOLD_V02]),
+        reads(&[
+            (CABLE, "Cable - The Last Hope"),
+            (GOLD_V01, "X-Men Gold"),
+            (GOLD_V02, "X-Men Gold"),
+        ])
+    );
+}
+
+/// A title repeats its number on every volume and a reading order does not.
+#[test]
+fn a_title_that_starts_with_a_number_keeps_it() {
+    let expected = [
+        ("Mixed/100 Bullets v01.cbz", "100 Bullets"),
+        ("Mixed/100 Bullets v02.cbz", "100 Bullets"),
+        (
+            "Mixed/2.5 Dimensional Seduction v01.cbz",
+            "2.5 Dimensional Seduction",
+        ),
+        (
+            "Mixed/2.5 Dimensional Seduction v02.cbz",
+            "2.5 Dimensional Seduction",
+        ),
+        // Alone in its directory, with no other number to order it among.
+        ("Alone/100 Bullets v01.cbz", "100 Bullets"),
+    ];
+    assert_eq!(
+        seeded_series_of_each(&expected.map(|(rel_path, _)| rel_path)),
+        reads(&expected)
+    );
+}
+
+/// A range is another volume than the one it starts at, as a derive files it.
+#[test]
+fn a_title_that_repeats_its_number_on_a_range_keeps_it() {
+    let expected = [
+        ("Mixed/100 Bullets v01.cbz", "100 Bullets"),
+        ("Mixed/100 Bullets v01-02.cbz", "100 Bullets"),
+        ("Mixed/2 Guns v01.cbz", "Guns"),
+    ];
+    assert_eq!(
+        seeded_series_of_each(&expected.map(|(rel_path, _)| rel_path)),
+        reads(&expected)
+    );
+}
+
+#[test]
+fn a_title_that_repeats_its_number_on_chapters_or_parts_keeps_it() {
+    let expected = [
+        ("Chapters/7 Seeds v01 c001.cbz", "7 Seeds"),
+        ("Chapters/7 Seeds v01 c002.cbz", "7 Seeds"),
+        ("Chapters/100 Bullets v01.cbz", "100 Bullets"),
+        ("Chapters/100 Bullets v02.cbz", "100 Bullets"),
+        ("Parts/100 Bullets v01 part 1.cbz", "100 Bullets"),
+        ("Parts/100 Bullets v01 part 2.cbz", "100 Bullets"),
+        ("Parts/2 Guns v01.cbz", "Guns"),
+    ];
+    assert_eq!(
+        seeded_series_of_each(&expected.map(|(rel_path, _)| rel_path)),
+        reads(&expected)
+    );
+}
+
+/// Dropped, the number would leave a series called `- Foo`. A bracket opens a
+/// title, so a number before one goes.
+#[test]
+fn a_number_before_a_dash_is_kept() {
+    let expected = [
+        ("Dash/01 - Foo v01.cbz", "01 - Foo"),
+        ("Dash/02 - Foo v02.cbz", "02 - Foo"),
+        ("Bracket/01. [Oshi no Ko] v01.cbz", "[Oshi no Ko]"),
+    ];
+    assert_eq!(
+        seeded_series_of_each(&expected.map(|(rel_path, _)| rel_path)),
+        reads(&expected)
+    );
+}
+
+/// `07` is the whole series, and `300` is what would be left of `01. 300`.
+#[test]
+fn a_number_is_kept_where_no_letter_would_be_left() {
+    let expected = [
+        ("07 v01.cbz", "07"),
+        ("08 v01.cbz", "08"),
+        ("Miller/01. 300 v01.cbz", "01. 300"),
+    ];
+    assert_eq!(
+        seeded_series_of_each(&expected.map(|(rel_path, _)| rel_path)),
+        reads(&expected)
+    );
+}
+
+#[test]
+fn a_rule_four_an_admin_edited_keeps_the_number() {
+    const V01: &str = "01. Fantastic Four v01.cbz";
+    let mut rules = the_directory_rule_then_defaults("parent");
+    rules[3].pattern = r"^(?<series>.+?)[ _-]+v\d".to_string();
+    let resolved = engine_of(&rules).resolve(&root(), &shape_of(&[V01]), V01);
+    assert_eq!(resolved.series.as_deref(), Some("01. Fantastic Four"));
+    assert_eq!(resolved.provenance[&Field::Series], 4);
+}
+
+/// Rule 4 matches the name too, but the later rule's literal decides.
+#[test]
+fn a_series_a_later_rule_sets_keeps_its_number() {
+    const V01: &str = "01. Cable v01.cbz";
+    let mut rules = the_directory_rule_then_defaults("parent");
+    rules.push(rule(5, "prefix", "01. Cable", "name").sets_series("01. Cable"));
+    let resolved = engine_of(&rules).resolve(&root(), &shape_of(&[V01]), V01);
+    assert_eq!(resolved.series.as_deref(), Some("01. Cable"));
+    assert_eq!(resolved.provenance[&Field::Series], 5);
+}
+
+/// The directory rule gives the series here, so the number that opens both the
+/// directory's name and the file's is the directory's own.
+#[test]
+fn a_directorys_own_name_keeps_its_number() {
+    let expected = [
+        ("01. Cable/01. Cable Omnibus.cbz", "01. Cable"),
+        ("01. Cable/02. Cable Annual.cbz", "01. Cable"),
+    ];
+    assert_eq!(
+        seeded_series_of_each(&expected.map(|(rel_path, _)| rel_path)),
+        reads(&expected)
+    );
+}
+
+/// O89 compares the title with its number dropped, so a directory that
+/// qualifies the title keeps its qualifier.
+#[test]
+fn a_directory_qualifies_a_title_read_without_its_number() {
+    const V01: &str = "Death Note (Colored Cabinet)/01. Death Note v01.cbz";
+    let engine = engine_of(&the_directory_rule_then_defaults("parent"));
+    let resolved = engine.resolve(&root(), &shape_of(&[V01]), V01);
+    assert_eq!(
+        resolved.series.as_deref(),
+        Some("Death Note (Colored Cabinet)")
+    );
+    assert_eq!(resolved.provenance[&Field::Series], 1);
+}
+
+/// What a file's series would be had its number been read the other way, and
+/// `None` where the number is a directory's own, or another rule gives the series.
+#[test]
+fn a_title_has_another_spelling_where_a_reading_orders_number_makes_it() {
+    let expected = [
+        ("Beside/7 Seeds v01.cbz", Some("7 Seeds")),
+        ("Beside/86 v01.cbz", None),
+        ("Repeated/7 Seeds v01.cbz", Some("Seeds")),
+        ("Repeated/7 Seeds v02.cbz", Some("Seeds")),
+        ("Alone/02. Seeds v01.cbz", Some("02. Seeds")),
+        ("Alone/Seeds v02.cbz", None),
+        ("Dash/01 - Seeds v01.cbz", None),
+        ("7 Seeds/v01.cbz", None),
+        ("7 Seeds (Deluxe)/7 Seeds v01.cbz", None),
+        ("08. Seeds by Two/08. Seeds v01.cbz", None),
+        ("Seeds (Deluxe)/7 Seeds v01.cbz", Some("Seeds (Deluxe)")),
+        ("Seeds (Second)/07 Seeds v01.cbz", Some("07 Seeds")),
+        ("Ruled/9. Seeds v01.cbz", None),
+    ];
+    let mut rules = the_directory_rule_then_defaults("parent");
+    rules.push(rule(5, "prefix", "9. Seeds", "name").sets_series("9. Seeds"));
+    let engine = engine_of(&rules);
+    let shape = shape_of(&expected.map(|(rel_path, _)| rel_path));
+    for (rel_path, other) in expected {
+        let resolved = engine.resolve(&root(), &shape, rel_path);
+        assert_eq!(resolved.other_spelling.as_deref(), other, "{rel_path}");
+    }
+}
+
+/// The chapter is read after the title as the name writes it, number included:
+/// a name does not begin with the title the number was dropped from.
+#[test]
+fn a_chapter_phrase_after_a_reading_order_number_is_no_chapter() {
+    const FLAT: &str = "01. No Game No Life Chapter 2 - Eastern Union Arc - v01 (2024).cbz";
+    let engine = engine_of(&the_directory_rule_then_defaults("parent"));
+    let resolved = engine.resolve(&root(), &shape_of(&[FLAT]), FLAT);
+    assert_eq!(resolved.series.as_deref(), Some(NGNL));
+    assert_eq!(resolved.provenance[&Field::Series], 4);
+    assert_eq!(resolved.volume, Some(1.0));
+    assert_eq!(resolved.chapter, None);
+}
+
 /// A fresh store holds the directory rule in seeded rule 1's place, so no rule
 /// is kept.
 #[test]

@@ -87,7 +87,7 @@ fn counts(r: &derive::DeriveReport) -> [usize; 9] {
     ]
 }
 
-fn keyed(conn: &Connection, root: &scan::Root, key: Option<&str>) -> scan::Root {
+pub(super) fn keyed(conn: &Connection, root: &scan::Root, key: Option<&str>) -> scan::Root {
     scan::update_root(
         conn,
         root.id,
@@ -106,7 +106,7 @@ fn keyed(conn: &Connection, root: &scan::Root, key: Option<&str>) -> scan::Root 
     root
 }
 
-fn rule(conn: &Connection, ordinal: i64, pattern: &str, key: &str) {
+pub(super) fn rule(conn: &Connection, ordinal: i64, pattern: &str, key: &str) {
     conn.execute(
         "INSERT INTO rule (ordinal, kind, pattern, match_on, set_edition_key)
          VALUES (?1, 'regex', ?2, 'path', ?3)",

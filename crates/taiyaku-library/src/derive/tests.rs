@@ -2465,7 +2465,7 @@ fn every_candidate_place_files_sits_under_its_own_key() {
     let setup = derive::setup(&conn, &[]).expect("reads the setup");
     let mut report = derive::DeriveReport::default();
     let watch = &crate::progress::Unwatched;
-    let Outcome::Done(input) =
+    let Outcome::Done((input, _)) =
         derive::read_input(&conn, &engine, &roots, &frozen, watch, &mut report, false)
             .expect("reads")
     else {
@@ -2556,7 +2556,7 @@ fn the_input_read_without_sizes_sizes_no_folder_and_reads_no_cancel() {
         )
         .expect("reads")
         {
-            Outcome::Done(input) => Some(
+            Outcome::Done((input, _)) => Some(
                 input
                     .iter()
                     .flat_map(|(_, kept)| kept)
@@ -15576,7 +15576,7 @@ fn a_derive_cancelled_after_one_work_keeps_that_work() {
 /// Under a directory of its own, a work whose one file went after it was
 /// derived; beside it, two volumes and a directory of two chapters, walked
 /// and not derived. The tail would mark the first work missing and raise a
-/// proposal about the scanned name already known by the first series.
+/// proposal about the scanned name already known by the chapters' series.
 #[test]
 fn a_derive_cancelled_before_the_tail_raises_and_marks_nothing() {
     let library = Library::open_in_memory().expect("open");
@@ -15586,7 +15586,9 @@ fn a_derive_cancelled_before_the_tail_raises_and_marks_nothing() {
     write_archive(&file, 2);
     let other = scanned_root(&conn, away.path(), None);
     derive::derive(&conn).expect("derives Other's work");
-    record_known_title(&conn, "Other", "Alpha");
+    conn.execute("INSERT INTO series (sort_title) VALUES ('Kaguya')", [])
+        .expect("a series standing before its chapters are walked");
+    record_known_title(&conn, "Kaguya", "Alpha");
     std::fs::remove_file(&file).expect("its file goes");
     scan::scan_root(&conn, &other).expect("walks without it");
     let tree = crate::tests::tempdir("derive-cancel-tail");

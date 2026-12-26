@@ -15,6 +15,7 @@ export const emptyDerive: Derived = {
   chapters_by_hand: 0,
   chapters_by_name: 0,
   folded_series: [],
+  split_series: [],
   titletree_thumbnails: 0,
   unreadable: {
     total: 0,

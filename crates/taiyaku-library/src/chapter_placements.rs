@@ -52,6 +52,21 @@ pub fn put(
     .map_err(|e| format!("storing hand placement for chapter {sha256}: {e}"))
 }
 
+/// Name `series_title` in the hand placement for `sha256`, whose book is found
+/// under that key now. Who placed it and when stay: nobody placed it again.
+///
+/// # Errors
+///
+/// Returns an error if SQLite refuses the write.
+pub(crate) fn move_to(conn: &Connection, sha256: &str, series_title: &str) -> Result<(), String> {
+    conn.execute(
+        "UPDATE chapter_placement SET series_title = ?2 WHERE chapter_sha256 = ?1",
+        [sha256, series_title],
+    )
+    .map(drop)
+    .map_err(|e| format!("moving the hand placement for chapter {sha256}: {e}"))
+}
+
 /// Remove the hand placement for `sha256`, answering whether one existed.
 ///
 /// # Errors

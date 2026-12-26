@@ -930,8 +930,8 @@ fn unreadable_causes(unreadable: &taiyaku_library::derive::Unreadable) -> String
 /// `series`/`works`/`editions`/`members` print unconditionally — a library that genuinely
 /// derived nothing is exactly as informative a zero as any other.
 /// `chapters_in_entries`, `chapters_by_pages`, `chapters_by_hand`, `chapters_by_name`,
-/// `between_volumes` and `titletree_thumbnails` print only when non-zero, `folded_series`
-/// only when it names a fold, and so do `unreadable` (with [`unreadable_causes`]), `suppressed`,
+/// `between_volumes` and `titletree_thumbnails` print only when non-zero, `folded_series` and
+/// `split_series` only when filled, and so do `unreadable` (with [`unreadable_causes`]), `suppressed`,
 /// `rekeyed`, `kept_editions`, `merged`, `spares`, `retired_editions`, `unretired_editions`,
 /// `dropped_page_flags`, `dropped_alignments`, `unrecognised_kinds`, `emptied_works` and
 /// `moved_editions` (with what their folds and moves wrote, what stopped existing, what
@@ -1018,6 +1018,13 @@ fn derive_summary(report: &taiyaku_library::derive::DeriveReport, raised: usize)
             line,
             ", chapter series read as their volumes': {}",
             report.folded_series.join("; ")
+        );
+    }
+    if !report.split_series.is_empty() {
+        let _ = write!(
+            line,
+            ", titles split into runs: {}",
+            report.split_series.join("; ")
         );
     }
     if report.titletree_thumbnails > 0 {
@@ -1290,6 +1297,12 @@ fn kept_seed_line(kept: &taiyaku_library::rules::KeptSeedRule) -> String {
     )
 }
 
+/// What follows a line naming a proposal opened again because its rule is gone:
+/// the rule's books stay where it put them until a derive, and an open proposal
+/// about a series with no book is in no list.
+const LISTED_AFTER_A_SCAN: &str =
+    "  if a rule had already moved books, its proposal is listed again after the next scan";
+
 /// `taiyaku library rules`: print this library's rule set as JSON
 /// (`--export`, or nothing — the default is "show me what is there"), or
 /// replace it wholesale from a file (`--import FILE`). §4: rules travel as
@@ -1339,7 +1352,7 @@ fn rules(args: &[String]) -> Result<(), String> {
         if !reopened.is_empty() {
             println!(
                 "  {} accepted proposal(s) lost the rule they were accepted by and are open \
-                 again: {reopened:?}",
+                 again: {reopened:?}\n{LISTED_AFTER_A_SCAN}",
                 reopened.len()
             );
         }
@@ -1511,7 +1524,9 @@ fn proposals(args: &[String]) -> Result<(), String> {
         {
             return Err(why);
         }
-        println!("un-accepted proposal {id}, and removed the rule it had written");
+        println!(
+            "un-accepted proposal {id}, and removed the rule it had written\n{LISTED_AFTER_A_SCAN}"
+        );
         return Ok(());
     }
     // The undo of `--dismiss` (O72), folded back into this command's error the

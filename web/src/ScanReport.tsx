@@ -459,6 +459,11 @@ export function DeriveSection({
           label="Chapter series read as their volumes' series"
           paths={derive.folded_series}
         />
+        <Paths
+          field="split_series"
+          label="Titles split into runs"
+          paths={derive.split_series}
+        />
         <Count
           field="titletree_thumbnails"
           label="Cover thumbnail(s) left unread"

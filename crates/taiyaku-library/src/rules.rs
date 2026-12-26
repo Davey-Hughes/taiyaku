@@ -62,6 +62,18 @@
 //! the name was written with. A capture's chapter is the user's own and is
 //! kept.
 //!
+//! **A fourth exception: a reading-order number before the title**
+//! (`docs/superpowers/specs/2026-12-22-comics-runs-design.md`, "Rule 1"). Rule
+//! 4's pattern begins at the name's start, so from `03. Luminous Seven v02 -
+//! Roadtrip (2013).cbz` it captures `03. Luminous Seven`, and a run would be as
+//! many series as it has books. So where a row as seeded decided the series and
+//! the [`Shape`] reads the number the name opens with as a reading order's, the
+//! number is dropped, unless no letter would be left. This runs after the third
+//! exception, which skips the title as the name writes it, and before O89's
+//! reconcile, which compares the directory with the title alone: `13. Luminous
+//! Seven by Ivy Crane` would qualify `13. Luminous Seven` and does not qualify
+//! `Luminous Seven`. A directory's own name keeps its number.
+//!
 //! # Six kinds
 //!
 //! - [`RuleKind::Prefix`] — the one-click case, "this whole directory is
@@ -338,6 +350,12 @@ pub struct Resolved {
     /// a file where its name puts it against a match by content (spec §4 of
     /// `2026-11-19-content-matching-volume-joins-design.md`).
     pub series_was_captured: bool,
+    /// What `series` would be had the module doc's fourth exception read the
+    /// number the name opens with the other way: with the number where it is
+    /// dropped, without it where it stays. What else is in the directory decides
+    /// that, so the next scan can read the other. `None` for a series with no such
+    /// number, or one whose number a directory's name or another rule gives.
+    pub other_spelling: Option<String>,
     /// Private so only the engine writes it, keeping a range with the volume
     /// that read it; see [`Resolved::through`].
     through: Option<f64>,
@@ -383,6 +401,7 @@ impl Resolved {
             title: None,
             provenance: BTreeMap::new(),
             series_was_captured: false,
+            other_spelling: None,
             through: None,
             layout_chapter: false,
             unread_by: None,
@@ -552,9 +571,10 @@ impl Engine {
     /// fields it provides — and fall back to `root`'s own defaults for
     /// whatever no rule decided.
     ///
-    /// **Three exceptions, all in the module doc:** O89's restored qualifier,
-    /// seeded rule 4 on a lone book, which needs a volume, and a chapter
-    /// phrase in the series' title, which is no chapter.
+    /// **Four exceptions, all in the module doc:** O89's restored qualifier,
+    /// seeded rule 4 on a lone book, which needs a volume, a chapter phrase in
+    /// the series' title, which is no chapter, and a reading-order number,
+    /// which is no part of the series rule 4 reads.
     #[must_use]
     pub fn resolve(&self, root: &Root, shape: &Shape, rel_path: &str) -> Resolved {
         let mut skipped = Vec::new();
@@ -566,12 +586,7 @@ impl Engine {
             let lone_and_unnumbered =
                 resolved.volume.is_none() && shape.series_of(rel_path).is_none();
             match resolved.provenance.get(&Field::Series) {
-                Some(&decided_by)
-                    if lone_and_unnumbered
-                        && self.rules.iter().any(|compiled| {
-                            compiled.seeded_rule_four && compiled.rule.id == decided_by
-                        }) =>
-                {
+                Some(&decided_by) if lone_and_unnumbered && self.is_rule_four(decided_by) => {
                     // A skipped row never decides again, so this ends.
                     skipped.push(decided_by);
                 }
@@ -591,6 +606,13 @@ impl Engine {
     pub(crate) fn reads_chapter(&self, root_id: Option<i64>, rel_path: &str) -> bool {
         self.resolve_without(root_id, &Shape::default(), rel_path, &[])
             .is_chapter()
+    }
+
+    /// Whether rule `id` is seeded rule 4 as seeded.
+    fn is_rule_four(&self, id: i64) -> bool {
+        self.rules
+            .iter()
+            .any(|compiled| compiled.seeded_rule_four && compiled.rule.id == id)
     }
 
     /// [`Engine::resolve`]'s one pass, every rule whose id `skipped` holds
@@ -725,6 +747,7 @@ impl Engine {
         // Before O89's reconcile, so the title is the one the name was written
         // with: see the module doc's third exception.
         self.read_chapter_after_title(rel_path, series_was_captured, &mut resolved);
+        let spellings = self.drop_reading_order(shape, rel_path, &mut resolved);
         // O89: restore a qualifier a capture discarded.
         //
         // The directory rule (or seeded rule 1) reads `[Oshi no Ko] - Alt
@@ -745,6 +768,20 @@ impl Engine {
             resolved.set(Field::Series, directory_rule, directory);
         }
         resolved.series_was_captured = series_was_captured;
+        resolved.other_spelling = spellings.and_then(|[numbered, title]| {
+            let restored = |series: &str| {
+                let (directory, ..) = from_directory.as_ref()?;
+                qualifies(directory, series).then(|| directory.clone())
+            };
+            // Then the number is in the directory's own name, which keeps it.
+            if restored(&numbered).is_some() {
+                None
+            } else if resolved.series.as_ref() == Some(&numbered) {
+                Some(restored(&title).unwrap_or(title))
+            } else {
+                Some(numbered)
+            }
+        });
         resolved
     }
 
@@ -818,6 +855,33 @@ impl Engine {
         if let Some(chapter) = taiyaku_read::chapter_number_from(target, from) {
             resolved.set_number(Field::Chapter, rule.id, chapter);
         }
+    }
+
+    /// The module doc's fourth exception: the series seeded rule 4 captured,
+    /// without the reading-order number the name opens with. Answers the series
+    /// with the number and without it, whichever it is left as, or `None` where
+    /// there is no number to drop.
+    fn drop_reading_order(
+        &self,
+        shape: &Shape,
+        rel_path: &str,
+        resolved: &mut Resolved,
+    ) -> Option<[String; 2]> {
+        let decided_by = *resolved.provenance.get(&Field::Series)?;
+        if !self.is_rule_four(decided_by) {
+            return None;
+        }
+        // A capture can end inside the number's separator, as `07` does in
+        // `07 v01.cbz`, and then holds no number to drop.
+        let numbered = resolved.series.clone()?;
+        let title = numbered
+            .strip_prefix(shape::leading_number(rel_path)?)
+            .filter(|title| title.chars().any(char::is_alphabetic))?
+            .to_owned();
+        if shape.reading_order(rel_path).is_some() {
+            resolved.series = Some(title.clone());
+        }
+        Some([numbered, title])
     }
 }
 

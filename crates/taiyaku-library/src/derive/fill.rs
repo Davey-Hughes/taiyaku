@@ -111,9 +111,10 @@ pub fn derive_filling_at(
         frozen,
         matched,
         reaching,
+        held: _,
     } = &setup;
     let input = match read_input(conn, engine, roots, frozen, watch, &mut scratch, true)? {
-        Outcome::Done(input) => input,
+        Outcome::Done((input, _)) => input,
         Outcome::Cancelled(_) => return Ok(Outcome::Cancelled(Step::Hashing)),
     };
     // Only what `read_input` sized: an entry `hashes` passes over holds its
@@ -353,7 +354,10 @@ pub(super) fn early_writes(
             }
             None => address_held(conn, None, group, placed)?,
         };
-        if at_address {
+        // Rule 2 for a work left under another name of the title. A file still to
+        // hash is in no group, so a work two runs' files are on reads as this
+        // group's alone where the other's wait: the full derive says whose it is.
+        if at_address || super::left_under_its_title(conn, group, placed)?.is_some() {
             continue;
         }
         if bytes_held(conn, group)? {
@@ -538,7 +542,7 @@ fn in_a_named_directory(group: &Group, named: &HashMap<i64, HashSet<String>>) ->
 
 /// Every file `group` holds: each one its editions show, and each spare they
 /// keep, which a reader never sees but the full derive places with the rest.
-fn held_files(group: &Group) -> impl Iterator<Item = &Candidate> {
+pub(super) fn held_files(group: &Group) -> impl Iterator<Item = &Candidate> {
     group.editions.values().flatten().flat_map(|candidate| {
         std::iter::once(candidate).chain(candidate.spares.iter().map(|spare| &spare.candidate))
     })

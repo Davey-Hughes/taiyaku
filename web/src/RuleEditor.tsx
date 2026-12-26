@@ -782,7 +782,8 @@ export function RuleEditor() {
             ? ` It also reopened ${answer.reopened_proposals.length} accepted ` +
               `proposals: ${answer.reopened_proposals.join(', ')} — an imported ` +
               'document carries none of this library’s rule ids, so every rule ' +
-              'it replaces is a new row.'
+              'it replaces is a new row. If a rule had already moved books, its ' +
+              'proposal is listed again after the next Save or scan.'
             : ''
         setImportNotice(
           'The imported rules are stored, but the library has not been re-derived ' +

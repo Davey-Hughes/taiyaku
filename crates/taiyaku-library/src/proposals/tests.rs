@@ -1,6 +1,6 @@
 use crate::proposals::Offer;
 use crate::scan::tests::{fixture, write_pages};
-use crate::{Library, derive, proposal_processing, proposals, scan};
+use crate::{Library, derive, proposal_processing, proposals, rules, scan};
 
 /// What a write made, where the test needs it made: a refusal or a store
 /// failure fails the test with what it said.
@@ -75,9 +75,26 @@ fn library_with_two_suffixed_series() -> Library {
     ])
 }
 
+/// Gives a bare `series` row a book, since nothing is asked about a series that
+/// shows none. A chapter entry, which is no volume, so the volume signal reads
+/// what it would without it.
+fn give_a_book(conn: &rusqlite::Connection, series: i64) {
+    conn.execute(
+        "INSERT INTO work (content_key, slug, series_id, title, reading, hub, chapter_entry)
+         VALUES ('a-book-key-' || ?1, 'a-book-' || ?1, ?1, 'Chapters', 'rtl', 'raw', 1)",
+        [series],
+    )
+    .expect("a work");
+    conn.execute(
+        "INSERT INTO edition (work_id, key, label) VALUES (?1, 'raw', 'raw')",
+        [conn.last_insert_rowid()],
+    )
+    .expect("its edition");
+}
+
 /// A library holding each `(series title, volume count)` pair with that many
-/// `work` rows actually attached, raised, and the score of the one proposal
-/// that comes back.
+/// `work` rows actually attached beside a chapter entry, raised, and the score
+/// of the one proposal that comes back.
 ///
 /// `content_key` and `slug` only need to be unique within one call's
 /// database, so they are derived from the title and volume rather than
@@ -95,6 +112,7 @@ fn score_for(series: &[(&str, i64)]) -> f64 {
                 rusqlite::params![series_id, title],
             )
             .expect("title");
+            give_a_book(&conn, series_id);
             for volume in 1..=*volumes {
                 conn.execute(
                     "INSERT INTO work (content_key, slug, series_id, volume, title, reading, hub) \
@@ -1364,6 +1382,7 @@ fn raise_refreshes_a_stale_open_proposals_score_and_reason() {
             rusqlite::params![id, title],
         )
         .expect("title");
+        give_a_book(&conn, id);
     }
 
     let first_open = proposals::raise(&conn).expect("first raise");
@@ -1459,6 +1478,7 @@ fn a_suffix_in_the_edition_vocabulary_and_one_outside_it_are_worded_differently(
             rusqlite::params![id, title],
         )
         .expect("title");
+        give_a_book(&conn, id);
     }
 
     let raised = proposals::raise(&conn).expect("raise");
@@ -1973,6 +1993,7 @@ fn library_where_two_series_claim_one_title() -> (Library, i64, i64, i64) {
                 rusqlite::params![id, title],
             )
             .expect("primary title");
+            give_a_book(&conn, id);
             ids.push(id);
         }
         (first, second, claimant) = (ids[0], ids[1], ids[2]);
@@ -2065,6 +2086,7 @@ fn a_rescan_does_not_rescore_a_proposal_someone_has_already_dismissed() {
             rusqlite::params![id, title],
         )
         .expect("title");
+        give_a_book(&conn, id);
     }
 
     proposals::raise(&conn).expect("first raise");
@@ -3328,6 +3350,7 @@ fn list_filters_by_kind_when_open_holds_more_than_one_kind() {
     )
     .expect("claimant series");
     let claimant_id = conn.last_insert_rowid();
+    give_a_book(&conn, claimant_id);
     conn.execute(
         "INSERT INTO series_title (series_id, title) VALUES (?1, 'Alt Title For GTNH')",
         [base_id],
@@ -3469,6 +3492,7 @@ fn list_with_no_filter_returns_every_state_and_kind_in_score_order() {
         [],
     )
     .expect("claimant series");
+    give_a_book(&conn, conn.last_insert_rowid());
     conn.execute(
         "INSERT INTO series_title (series_id, title) VALUES (?1, 'Alt Title For GTNH')",
         [base_id],
@@ -3566,6 +3590,7 @@ fn counts_by_kind_separates_kinds_and_respects_state() {
     )
     .expect("claimant series");
     let claimant_id = conn.last_insert_rowid();
+    give_a_book(&conn, claimant_id);
     conn.execute(
         "INSERT INTO series_title (series_id, title) VALUES (?1, 'Alt Title For GTNH')",
         [base_id],
@@ -6049,4 +6074,541 @@ fn a_dry_run_reads_a_paused_lone_book_as_its_derive_does() {
         ),
         "both books are reached, and each moves from standing alone into Mises"
     );
+}
+
+/// A title's runs are its series, on both sides of the dry run: the rows it
+/// counts are the runs', and what the candidate makes of them is what a derive
+/// under it would.
+#[test]
+fn a_dry_run_names_a_title_that_splits_by_its_runs() {
+    let dir = crate::tests::tempdir("proposals-reach-runs");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let run = |year: &str, volumes: &[&str]| {
+        for volume in volumes {
+            let name = format!("X-Force/X-Force {volume} ({year}).cbz");
+            crate::scan::tests::write_archive(&dir.path().join(year).join(name), 2);
+        }
+        let root = scan::add_root(&conn, &dir.path().join(year)).expect("add root");
+        scan::scan_root(&conn, &root).expect("scan");
+        derive::derive(&conn).expect("derive");
+        root
+    };
+    // A literal series is in no run, so v03 stays in X-Force.
+    conn.execute(
+        "INSERT INTO rule (ordinal, kind, pattern, match_on, set_series)
+         VALUES (100, 'regex', 'v03', 'name', 'X-Force')",
+        [],
+    )
+    .expect("writes the rule");
+    let second = run("2014", &["v01", "v02", "v03"]);
+    run("2002", &["v01"]);
+    run("2019", &["v01"]);
+    let candidate = |language: Option<&str>, key: Option<&str>| proposals::ProposedRule {
+        root_id: Some(second.id),
+        kind: "regex".to_string(),
+        pattern: r"\.cbz$".to_string(),
+        match_on: "name".to_string(),
+        set_series: None,
+        set_edition_key: key.map(str::to_string),
+        set_kind: None,
+        set_language: language.map(str::to_string),
+        note: "a candidate for one run's directory".to_string(),
+    };
+    let reached = |rule: &proposals::ProposedRule| {
+        let reach = proposals::series_reached_by(&conn, rule).expect("the dry run");
+        // By title: which run holds the older row is not what is asked here.
+        let mut series: Vec<(String, Vec<String>)> = reach
+            .series
+            .into_values()
+            .map(|series| (series.title, series.becomes.into_iter().collect()))
+            .collect();
+        series.sort();
+        (series, reach.moved_members.len())
+    };
+    let becomes = |title: &str, new: &str| (title.to_string(), vec![new.to_string()]);
+
+    assert_eq!(
+        reached(&candidate(Some("en"), None)),
+        (
+            vec![
+                becomes("X-Force", "X-Force"),
+                becomes("X-Force (2014)", "X-Force (2014)"),
+            ],
+            0
+        ),
+        "a language moves no book, and v03 stays where its rule puts it"
+    );
+    assert_eq!(
+        reached(&candidate(None, Some("colour"))),
+        (
+            vec![
+                becomes("X-Force", "X-Force"),
+                becomes("X-Force (2014)", "X-Force"),
+            ],
+            2
+        ),
+        "under a key of its own the directory repeats no volume, so it is in no run"
+    );
+}
+
+// --- a series that holds no works ---------------------------------------------
+
+/// Leaves `series` standing with nothing in it, as a fold or a split title does.
+fn empty(conn: &rusqlite::Connection, series: i64) -> Vec<i64> {
+    let works: Vec<i64> = conn
+        .prepare("SELECT id FROM work WHERE series_id = ?1")
+        .and_then(|mut stmt| stmt.query_map([series], |r| r.get(0))?.collect())
+        .expect("reads its works");
+    assert!(!works.is_empty(), "the fixture: a series that held a work");
+    conn.execute(
+        "UPDATE work SET series_id = NULL WHERE series_id = ?1",
+        [series],
+    )
+    .expect("takes its works away");
+    works
+}
+
+/// Undoes [`empty`].
+fn refill(conn: &rusqlite::Connection, series: i64, works: &[i64]) {
+    for work in works {
+        conn.execute(
+            "UPDATE work SET series_id = ?1 WHERE id = ?2",
+            [series, *work],
+        )
+        .expect("puts a work back");
+    }
+}
+
+/// What the list answers for `state`, ids ascending.
+fn listed_ids(conn: &rusqlite::Connection, state: Option<&str>) -> Vec<i64> {
+    let mut ids: Vec<i64> = proposals::list(
+        conn,
+        &proposals::Filter {
+            state: state.map(str::to_owned),
+            kind: None,
+            min_score: 0.0,
+        },
+    )
+    .expect("list")
+    .iter()
+    .map(|p| p.proposal.id)
+    .collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// How many `state` proposals of every kind the tabs count.
+fn counted(conn: &rusqlite::Connection, state: &str) -> usize {
+    proposals::counts_by_kind(conn, state, 0.0)
+        .expect("counts")
+        .values()
+        .sum()
+}
+
+/// Either side, and each way a series comes to show no book: its works went to
+/// another series, no directory holds a file of them, or no edition is left to
+/// read. The other two proposals stay, so an answer of nothing at all fails too.
+#[test]
+fn an_open_proposal_about_an_emptied_series_is_neither_listed_nor_counted() {
+    let ways = [
+        (
+            "moved",
+            "UPDATE work SET series_id = NULL WHERE series_id = ?1",
+        ),
+        (
+            "missing",
+            "UPDATE work SET missing_since = datetime('now') WHERE series_id = ?1",
+        ),
+        (
+            "without an edition",
+            "DELETE FROM edition WHERE work_id IN (SELECT id FROM work WHERE series_id = ?1)",
+        ),
+    ];
+    for side in ["subject", "target"] {
+        for (way, sql) in ways {
+            let library = library_with_three_colour_editions();
+            let conn = library.conn();
+            let open = proposals::open(&conn, 0.0).expect("open");
+            assert_eq!(open.len(), 3, "the fixture: {open:?}");
+            let about = &open[0];
+            let mut others: Vec<i64> = open[1..].iter().map(|p| p.id).collect();
+            others.sort_unstable();
+            let series = match side {
+                "subject" => about.subject_id,
+                _ => about.target_id.expect("a target"),
+            };
+
+            let changed = conn.execute(sql, [series]).expect("empties the series");
+            assert_eq!(changed, 1, "the fixture: it held one work");
+
+            let case = format!("the {side}, its works {way}");
+            assert_eq!(listed_ids(&conn, Some("open")), others, "{case}");
+            assert_eq!(listed_ids(&conn, None), others, "in every state, {case}");
+            assert_eq!(
+                proposals::open(&conn, 0.0).expect("open").len(),
+                2,
+                "what the command line lists, {case}"
+            );
+            assert_eq!(counted(&conn, "open"), 2, "{case}");
+        }
+    }
+}
+
+/// A kind that names no second series is asked on its subject alone.
+#[test]
+fn a_proposal_with_no_target_is_asked_while_its_subject_holds_works() {
+    let library = library_with_series(&["Series"]);
+    let conn = library.conn();
+    let subject = series_in(&conn, "Series");
+    let id = insert_targetless_align(&conn, subject);
+
+    assert_eq!(listed_ids(&conn, Some("open")), vec![id]);
+    assert_eq!(counted(&conn, "open"), 1, "and counted");
+
+    empty(&conn, subject);
+
+    assert_eq!(listed_ids(&conn, Some("open")), Vec::<i64>::new());
+    assert_eq!(counted(&conn, "open"), 0);
+}
+
+/// The row stands while nobody is asked, so the works bring back the same
+/// question, and one that was dismissed stays dismissed.
+#[test]
+fn it_returns_with_the_works() {
+    let library = library_with_three_colour_editions();
+    let conn = library.conn();
+    let open = proposals::open(&conn, 0.0).expect("open");
+    let (asked, dismissed) = (&open[0], &open[1]);
+    made(proposals::dismiss(&conn, dismissed.id));
+    let asked_works = empty(&conn, asked.subject_id);
+    let dismissed_works = empty(&conn, dismissed.subject_id);
+    assert_eq!(proposals::raise(&conn).expect("raise"), 0);
+    assert_eq!(
+        listed_ids(&conn, Some("open")),
+        vec![open[2].id],
+        "the fixture: neither is asked"
+    );
+
+    refill(&conn, asked.subject_id, &asked_works);
+    refill(&conn, dismissed.subject_id, &dismissed_works);
+    proposals::raise(&conn).expect("raise");
+
+    let mut back = vec![asked.id, open[2].id];
+    back.sort_unstable();
+    assert_eq!(listed_ids(&conn, Some("open")), back);
+    assert_eq!(counted(&conn, "open"), 2);
+    assert_eq!(listed_ids(&conn, Some("dismissed")), vec![dismissed.id]);
+}
+
+/// Moves `title`'s directory from one tree to another, files and times as they
+/// are.
+fn move_title(from: &crate::tests::TempDir, to: &crate::tests::TempDir, title: &str) {
+    std::fs::rename(from.path().join(title), to.path().join(title)).expect("moves its directory");
+}
+
+/// Walks the one directory again and derives, as a scan does: what it raised.
+fn rescanned(conn: &rusqlite::Connection, root: &scan::Root) -> usize {
+    scan::scan_root(conn, root).expect("rescan");
+    derive::derive(conn).expect("re-derive").raised
+}
+
+/// The same through a scan, whose files go from the disk and come back: its
+/// works stand, marked missing, while browse shows none of them.
+#[test]
+fn a_question_leaves_with_its_files_and_is_the_same_one_when_they_are_back() {
+    const COLOUR: &str = "Go-Toubun no Hanayome - Full Color Edition";
+    for (gone, dismissed) in [
+        (COLOUR, false),
+        (COLOUR, true),
+        ("Go-Toubun no Hanayome", false),
+        ("Go-Toubun no Hanayome", true),
+    ] {
+        let tree = dir_of(
+            "proposals-files-gone",
+            &["Go-Toubun no Hanayome", COLOUR, "Kaguya-sama"],
+        );
+        let aside = crate::tests::tempdir("proposals-files-aside");
+        let (library, roots) = derived_from(&[(&tree, APART)]);
+        let conn = library.conn();
+        let proposal = proposals::open(&conn, 0.0).expect("open").remove(0);
+        if dismissed {
+            made(proposals::dismiss(&conn, proposal.id));
+        }
+        let row = || {
+            proposals::lookup(&conn, proposal.id)
+                .expect("lookup")
+                .expect("the row stands")
+        };
+        let judged = row();
+        let case = format!("{gone} gone, dismissed: {dismissed}");
+        let asked = if dismissed { vec![] } else { vec![proposal.id] };
+        let refused = if dismissed { vec![proposal.id] } else { vec![] };
+        assert_eq!(listed_ids(&conn, Some("open")), asked, "{case}");
+
+        move_title(&tree, &aside, gone);
+        assert_eq!(rescanned(&conn, &roots[0]), 0, "{case}");
+
+        let missing: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM work WHERE series_id = ?1 AND missing_since IS NOT NULL",
+                [series_in(&conn, gone)],
+                |r| r.get(0),
+            )
+            .expect("count");
+        assert_eq!(missing, 1, "the fixture: a work kept, and missing: {case}");
+        assert_eq!(listed_ids(&conn, Some("open")), Vec::<i64>::new(), "{case}");
+        assert_eq!(counted(&conn, "open"), 0, "{case}");
+        assert_eq!(listed_ids(&conn, Some("dismissed")), refused, "{case}");
+        assert_eq!(row().state, judged.state, "its row is as it was: {case}");
+
+        move_title(&aside, &tree, gone);
+        assert_eq!(rescanned(&conn, &roots[0]), 0, "nothing new: {case}");
+
+        assert_eq!(listed_ids(&conn, Some("open")), asked, "back: {case}");
+        assert_eq!(counted(&conn, "open"), asked.len(), "back: {case}");
+        assert_eq!(listed_ids(&conn, Some("dismissed")), refused, "{case}");
+        assert_eq!(row(), judged, "the same question: {case}");
+    }
+}
+
+/// A pair first seen while one side's files are away has no row to return, so
+/// the derive that finds them has to raise it, though nothing else changed.
+#[test]
+fn a_pair_first_seen_with_one_side_missing_is_raised_when_its_files_are_back() {
+    const BASE: &str = "Go-Toubun no Hanayome";
+    const COLOUR: &str = "Go-Toubun no Hanayome - Full Color Edition";
+    for (away, arriving) in [(BASE, COLOUR), (COLOUR, BASE)] {
+        let tree = dir_of("proposals-first-seen", &[BASE, COLOUR, "Kaguya-sama"]);
+        let aside = crate::tests::tempdir("proposals-first-seen-aside");
+        move_title(&tree, &aside, arriving);
+        let (library, roots) = derived_from(&[(&tree, APART)]);
+        let conn = library.conn();
+        let rows = || -> i64 {
+            conn.query_row("SELECT count(*) FROM proposal", [], |r| r.get(0))
+                .expect("count")
+        };
+
+        move_title(&aside, &tree, arriving);
+        move_title(&tree, &aside, away);
+        assert_eq!(rescanned(&conn, &roots[0]), 0, "{away} is away");
+        assert_eq!(rows(), 0, "and no row while {away} is away");
+
+        move_title(&aside, &tree, away);
+        assert_eq!(rescanned(&conn, &roots[0]), 1, "{away} is back");
+
+        assert_eq!(
+            open_pairs(&conn),
+            vec![(
+                "edition-of".to_string(),
+                series_in(&conn, COLOUR),
+                Some(series_in(&conn, BASE))
+            )],
+            "{away} is back"
+        );
+    }
+}
+
+/// An accept is what empties its own subject, and the accepted list is where
+/// it is found to be undone. A dismissal is found the same way.
+#[test]
+fn an_accepted_proposal_is_listed_though_its_subject_is_empty() {
+    let library = library_with_three_colour_editions();
+    let conn = library.conn();
+    let open = proposals::open(&conn, 0.0).expect("open");
+    let (accepted, dismissed) = (&open[0], &open[1]);
+    proposals::accept(&conn, accepted.id).expect("accept");
+    derive::derive(&conn).expect("applies it");
+    let left: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM work WHERE series_id = ?1",
+            [accepted.subject_id],
+            |r| r.get(0),
+        )
+        .expect("count");
+    assert_eq!(left, 0, "the fixture: the accept emptied its subject");
+    made(proposals::dismiss(&conn, dismissed.id));
+    empty(&conn, dismissed.target_id.expect("a target"));
+
+    assert_eq!(listed_ids(&conn, Some("accepted")), vec![accepted.id]);
+    assert_eq!(counted(&conn, "accepted"), 1);
+    assert_eq!(listed_ids(&conn, Some("dismissed")), vec![dismissed.id]);
+    assert_eq!(counted(&conn, "dismissed"), 1);
+    let mut every: Vec<i64> = open.iter().map(|p| p.id).collect();
+    every.sort_unstable();
+    assert_eq!(
+        listed_ids(&conn, None),
+        every,
+        "and with no state asked for"
+    );
+}
+
+/// Undoing an applied accept opens its proposal at once, and moves no book:
+/// the derive after it does, and only then is there a series to be asked about.
+/// A rule goes three ways, and each leaves the books where it put them.
+#[test]
+fn an_undone_accept_is_asked_again_once_a_derive_brings_its_books_back() {
+    type Undo = fn(&rusqlite::Connection, i64, i64, &str);
+    let undos: [(&str, Undo); 3] = [
+        ("un-accepted", |conn, id, _, _| {
+            made(proposals::unaccept(conn, id));
+        }),
+        ("its rule deleted", |conn, id, rule, _| {
+            let deleted = rules::delete(conn, rule).expect("delete");
+            assert_eq!(deleted.reopened_proposals, vec![id]);
+        }),
+        (
+            "the rules imported without its rule",
+            |conn, id, _, before| {
+                let reopened = rules::import_json(conn, before).expect("import");
+                assert_eq!(reopened, vec![id]);
+            },
+        ),
+    ];
+    for (way, undo) in undos {
+        let library = library_with_three_colour_editions();
+        let conn = library.conn();
+        let rules_before = rules::export_json(&conn).expect("export");
+        let open = proposals::open(&conn, 0.0).expect("open");
+        let mut every: Vec<i64> = open.iter().map(|p| p.id).collect();
+        every.sort_unstable();
+        let id = open[0].id;
+        let others: Vec<i64> = every.iter().copied().filter(|one| *one != id).collect();
+        let rule = proposals::accept(&conn, id).expect("accept");
+        derive::derive(&conn).expect("applies it");
+
+        undo(&conn, id, rule, &rules_before);
+
+        assert_eq!(state_of(&conn, id), "open", "{way}");
+        assert_eq!(listed_ids(&conn, Some("open")), others, "{way}");
+        assert_eq!(counted(&conn, "open"), others.len(), "{way}");
+
+        derive::derive(&conn).expect("brings the books back");
+
+        assert_eq!(listed_ids(&conn, Some("open")), every, "{way}, derived");
+        assert_eq!(counted(&conn, "open"), every.len(), "{way}, derived");
+    }
+}
+
+/// Read off the table rather than the list, which would leave the row out
+/// whether or not one was written.
+#[test]
+fn no_proposal_is_raised_for_an_emptied_series() {
+    let rows = |conn: &rusqlite::Connection| -> i64 {
+        conn.query_row("SELECT count(*) FROM proposal", [], |r| r.get(0))
+            .expect("count")
+    };
+    for title in [
+        "Go-Toubun no Hanayome",
+        "Go-Toubun no Hanayome - Full Color Edition",
+    ] {
+        let library = library_with_three_colour_editions();
+        let conn = library.conn();
+        conn.execute("DELETE FROM proposal", [])
+            .expect("forgets what the derive raised");
+        empty(&conn, series_in(&conn, title));
+
+        assert_eq!(proposals::raise(&conn).expect("raise"), 2, "{title}");
+        assert_eq!(rows(&conn), 2, "and no row for {title}");
+    }
+    for title in ["Known", "Scanned"] {
+        let library = library_with_series(&["Known", "Scanned"]);
+        let conn = library.conn();
+        conn.execute(
+            "INSERT INTO series_title (series_id, title) VALUES (?1, 'Scanned')",
+            [series_in(&conn, "Known")],
+        )
+        .expect("a known title");
+        empty(&conn, series_in(&conn, title));
+
+        assert_eq!(proposals::raise(&conn).expect("raise"), 0, "{title}");
+        assert_eq!(rows(&conn), 0, "and no row for {title}");
+    }
+}
+
+/// Of two series that claim one title, the oldest is the target, but one with
+/// nothing in it must not keep the question about the other from being asked.
+#[test]
+fn a_known_title_is_asked_about_the_oldest_series_that_holds_works() {
+    let library = library_with_series(&["Scanned", "Emptied", "Holding", "Holding too"]);
+    let conn = library.conn();
+    let mut owners: Vec<i64> = ["Emptied", "Holding", "Holding too"]
+        .map(|title| series_in(&conn, title))
+        .to_vec();
+    owners.sort_unstable();
+    for owner in &owners {
+        conn.execute(
+            "INSERT INTO series_title (series_id, title) VALUES (?1, 'Scanned')",
+            [owner],
+        )
+        .expect("a known title");
+    }
+    empty(&conn, owners[0]);
+
+    assert_eq!(proposals::raise(&conn).expect("raise"), 1);
+
+    assert_eq!(
+        open_of_kind(&conn, "same-series"),
+        vec![(series_in(&conn, "Scanned"), Some(owners[1]))]
+    );
+}
+
+/// `raise`'s number sends a person to the inbox, and a preview's says what a
+/// save would put back in it, so neither counts a question nobody is asked.
+#[test]
+fn a_reopened_proposal_is_counted_only_where_it_is_asked() {
+    for emptied in [false, true] {
+        let library = library_with_two_suffixed_series();
+        let conn = library.conn();
+        let proposal = proposals::open(&conn, 0.0).expect("open").remove(0);
+        let rule = proposals::accept(&conn, proposal.id).expect("accept");
+        let before = proposals::states(&conn).expect("states");
+        conn.execute("DELETE FROM rule WHERE id = ?1", [rule])
+            .expect("the rule goes");
+        if emptied {
+            empty(&conn, proposal.subject_id);
+        }
+
+        let raised = proposals::raise(&conn).expect("raise");
+
+        assert_eq!(state_of(&conn, proposal.id), "open", "reopened either way");
+        let after = proposals::states(&conn).expect("states");
+        let listed = listed_ids(&conn, Some("open"));
+        assert_eq!(
+            listed.len(),
+            usize::from(!emptied),
+            "the fixture: asked unless emptied"
+        );
+        assert_eq!(raised, listed.len(), "emptied: {emptied}");
+        assert_eq!(
+            proposals::reopened_ids(&before, &after),
+            listed,
+            "emptied: {emptied}"
+        );
+    }
+}
+
+/// A rule reads files, not the inbox: it moves an emptied series' files and
+/// answers its question whether or not anybody is asked it. Left out, that
+/// series would be named as material nobody asked about, and refuse the rule.
+#[test]
+fn a_widened_rule_answers_an_open_proposal_nobody_is_asked() {
+    let library = library_with_three_colour_editions();
+    let conn = library.conn();
+    let open = proposals::open(&conn, 0.0).expect("open");
+    let mut rule = proposals::preview(&conn, open[0].id).expect("preview");
+    rule.kind = "regex".to_string();
+    rule.pattern = "^(?<series>.+) - Full Color Edition/".to_string();
+    rule.root_id = None;
+    empty(&conn, open[1].subject_id);
+    assert_eq!(
+        listed_ids(&conn, Some("open")).len(),
+        2,
+        "the fixture: one of the three is not asked"
+    );
+
+    let resolution = proposals::resolves(&conn, open[0].id, &rule).expect("resolves");
+
+    assert_eq!(resolution.also_resolves, vec![open[1].id, open[2].id]);
+    assert_eq!(resolution.collateral, Vec::<String>::new());
 }
