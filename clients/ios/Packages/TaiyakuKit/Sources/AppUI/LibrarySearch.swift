@@ -498,6 +498,18 @@ final class LibrarySearch {
         func sharesSearch(with other: Self) -> Bool {
             query == other.query && scope == other.scope && sourceVersion == other.sourceVersion
         }
+
+        /// Whether typing, deleting or correcting letters at the end leads from one query to the other. An input method
+        /// can replace the last two letters at once.
+        func continuesTyping(of other: Self) -> Bool {
+            let shared = query.commonPrefix(with: other.query).count
+            return shared > 0 && shared >= min(query.count, other.query.count) - 2
+        }
+
+        /// Whether every series that `other` found can still be shown for this one.
+        func canHoldResults(of other: Self) -> Bool {
+            scope == other.scope && membershipVersion == other.membershipVersion && sourceVersion == other.sourceVersion
+        }
     }
 
     /// Stands over the results. `group` is the one searched, where nothing else says so.
@@ -508,6 +520,8 @@ final class LibrarySearch {
     struct SourceRow: Identifiable {
         let source: Source
         let items: [Series]
+        /// The query that found `items`.
+        var query = ""
         var id: String { source.id }
     }
 
@@ -516,9 +530,20 @@ final class LibrarySearch {
         var isSearching = false
         var isIncomplete = false
         var hasUncachedMatches = false
+        /// The query that found `items`, which is the one before while the next still looks.
+        var query = ""
+        /// For each source whose row stands from an earlier query, the query that found the row.
+        var heldQueries: [String: String] = [:]
+        /// Whether this is the whole outcome of the query before, and stands while the next still looks.
+        var isHeldOutcome = false
+
+        /// Whether nothing is found yet and nothing stands from before.
+        var isBlank: Bool {
+            items.isEmpty && isSearching && !isHeldOutcome
+        }
 
         var showsInlineRefresh: Bool {
-            hasUncachedMatches && !isSearching && !items.isEmpty
+            hasUncachedMatches && !items.isEmpty
         }
 
         func sourceRows(scope: LibraryScope, sources: [Source]) -> [SourceRow]? {
@@ -526,12 +551,12 @@ final class LibrarySearch {
             let groups = Dictionary(grouping: items, by: \.sourceID)
             return sources.compactMap { source in
                 guard let matches = groups[source.id] else { return nil }
-                return SourceRow(source: source, items: matches)
+                return SourceRow(source: source, items: matches, query: heldQueries[source.id] ?? query)
             }
         }
 
-        func emptyState(query: String) -> LibraryEmptyState? {
-            guard items.isEmpty && !isSearching else { return nil }
+        func emptyState() -> LibraryEmptyState? {
+            guard items.isEmpty, !isBlank else { return nil }
             if hasUncachedMatches { return .searchNeedsRefresh }
             return isIncomplete ? .searchUnavailable(query: query) : .searchNoMatches(query: query)
         }
@@ -588,6 +613,8 @@ final class LibrarySearch {
     private var cachedResults: [Request: CachedResult] = [:]
     @ObservationIgnored private var cacheOrder: [Request] = []
     @ObservationIgnored private var generation: UInt64 = 0
+    /// The last search begun, whether or not it got as far as showing anything.
+    @ObservationIgnored private var lastRequest: Request?
 
     init(debounce: Duration = .milliseconds(250)) {
         self.debounce = debounce
@@ -628,19 +655,20 @@ final class LibrarySearch {
 
     func presentation(for request: Request) -> Presentation {
         guard !request.query.isEmpty else { return Presentation() }
-        if let currentRequest, request.sharesSearch(with: currentRequest) {
-            if request == currentRequest { return current }
-            // Detail hydration can change metadata but cannot remove a series card.
-            // Other reloads must confirm membership before showing the old hits.
-            guard request.membershipVersion == currentRequest.membershipVersion else {
-                return Presentation(isSearching: true)
-            }
-            return Presentation(items: current.items, isSearching: true)
-        }
+        if request == currentRequest { return current }
         if let cached = cachedResults[request] {
             return cached.presentation
         }
-        return Presentation(isSearching: true)
+        // The old hits stand until the new ones are in, so that the list does not empty at each letter.
+        // Detail hydration can change metadata but cannot remove a series card.
+        // Other reloads must confirm membership before showing the old hits.
+        guard let currentRequest, request.canHoldResults(of: currentRequest) else {
+            return Presentation(isSearching: true)
+        }
+        var held = current
+        held.isHeldOutcome = current.isHeldOutcome || !current.isSearching
+        held.isSearching = true
+        return held
     }
 
     func run(
@@ -651,6 +679,8 @@ final class LibrarySearch {
         guard !Task.isCancelled else { return }
         generation &+= 1
         let expected = generation
+        let isAnotherSearch = lastRequest != request
+        lastRequest = request
         if request.query.isEmpty {
             clearCache()
             currentRequest = nil
@@ -659,18 +689,13 @@ final class LibrarySearch {
             return
         }
         pruneCache(matching: request)
-        if currentRequest != request, let cached = cachedResults[request] {
+        if isAnotherSearch, let cached = cachedResults[request] {
             currentRequest = request
             current = cached.presentation
             remoteMatchesBySource = cached.remoteMatchesBySource
             return
         }
         let revalidating = currentRequest.map { request.sharesSearch(with: $0) } ?? false
-        if !revalidating {
-            currentRequest = nil
-            current = Presentation()
-            remoteMatchesBySource.removeAll()
-        }
 
         func isCurrent() -> Bool { generation == expected && !Task.isCancelled }
 
@@ -683,32 +708,69 @@ final class LibrarySearch {
         }
         guard isCurrent() else { return }
 
+        var remoteMatches = revalidating ? remoteMatchesBySource : [:]
+        func show(_ presentation: Presentation) {
+            currentRequest = request
+            current = presentation
+            remoteMatchesBySource = remoteMatches
+        }
+
         let local: CatalogWorker.Match?
         do {
-            local = try await catalogWorker.search(request, retaining: remoteMatchesBySource, load: load)
+            local = try await catalogWorker.search(request, retaining: remoteMatches, load: load)
         } catch {
             if isCurrent() {
-                currentRequest = request
-                current = Presentation(isIncomplete: true)
-                remoteMatchesBySource.removeAll()
+                remoteMatches.removeAll()
+                show(Presentation(isIncomplete: true, query: request.query))
                 removeCache(for: request)
             }
             return
         }
         guard isCurrent() else { return }
-        currentRequest = request
         guard let local else {
-            current = Presentation()
-            remoteMatchesBySource.removeAll()
+            remoteMatches.removeAll()
+            show(Presentation(query: request.query))
             removeCache(for: request)
             return
         }
 
         let lookup = local.lookup
-        current = Presentation(items: local.items, isSearching: !lookup.targets.isEmpty)
+        var next = Presentation(items: local.items, isSearching: !lookup.targets.isEmpty, query: request.query)
         guard !lookup.targets.isEmpty else {
+            show(next)
             storeCache(CachedResult(presentation: current, remoteMatchesBySource: remoteMatchesBySource), for: request)
             return
+        }
+
+        // What is known of the query before stands until there is something of this one to put in its place, unless the
+        // two have nothing to do with each other.
+        let continuesPage = currentRequest.map {
+            request.canHoldResults(of: $0) && request.continuesTyping(of: $0)
+        } ?? false
+        if continuesPage {
+            // What stands over the results goes only when this search has ended without it.
+            next.isIncomplete = current.isIncomplete
+            next.hasUncachedMatches = current.hasUncachedMatches
+        }
+        // A source that only its server can search for this query keeps its row until that server has answered, or the
+        // row would go and come back at each letter.
+        var awaited = Set(lookup.targets.map(\.sourceID)).subtracting(local.items.map(\.sourceID))
+        let before = continuesPage ? current : Presentation()
+        func page() -> Presentation {
+            var page = next
+            for item in before.items where awaited.contains(item.sourceID) {
+                page.items.append(item)
+                page.heldQueries[item.sourceID] = before.heldQueries[item.sourceID] ?? before.query
+            }
+            return page
+        }
+        // The device's own hits do not wait for the servers: each letter begins a new search, so the page would stay
+        // behind for as long as someone types.
+        if !next.items.isEmpty || !continuesPage || current.isBlank {
+            show(page())
+        } else if currentRequest == request {
+            current.isHeldOutcome = current.isHeldOutcome || !current.isSearching
+            current.isSearching = true
         }
 
         await withTaskGroup(of: (String, RemoteOutcome).self) { group in
@@ -732,21 +794,25 @@ final class LibrarySearch {
                     }
                 }
             }
+            var unanswered = lookup.targets.count
+            var isIncomplete = false
+            var hasUncachedMatches = false
             for await (sourceID, outcome) in group {
                 guard isCurrent() else {
                     group.cancelAll()
                     return
                 }
-                var updated = remoteMatchesBySource
+                unanswered -= 1
+                awaited.remove(sourceID)
                 switch outcome {
                 case .matches(let matches):
-                    updated[sourceID] = matches
+                    remoteMatches[sourceID] = matches
                 case .denied:
-                    updated.removeValue(forKey: sourceID)
+                    remoteMatches.removeValue(forKey: sourceID)
                 case .unavailable:
-                    updated[sourceID]?.isComplete = false
+                    remoteMatches[sourceID]?.isComplete = false
                 }
-                let items = await catalogWorker.items(for: local, remoteMatches: updated)
+                next.items = await catalogWorker.items(for: local, remoteMatches: remoteMatches)
                 guard isCurrent() else {
                     group.cancelAll()
                     return
@@ -754,17 +820,22 @@ final class LibrarySearch {
                 if case .matches(let matches) = outcome {
                     // Refresh can add a missing card before the next server reply.
                     // Keep its ID; the scoped catalog still decides which cards can be shown.
-                    if !matches.ids.isSubset(of: items.lazy.map(\.id)) {
-                        current.hasUncachedMatches = true
+                    if !matches.ids.isSubset(of: next.items.lazy.map(\.id)) {
+                        hasUncachedMatches = true
                     }
                 } else {
-                    current.isIncomplete = true
+                    isIncomplete = true
                 }
-                remoteMatchesBySource = updated
-                current.items = items
+                // Another server can still have hits, so nothing found so far does not empty the page.
+                if unanswered > 0, !next.items.isEmpty || current.isBlank {
+                    show(page())
+                }
             }
             guard isCurrent() else { return }
-            current.isSearching = false
+            next.isSearching = false
+            next.isIncomplete = isIncomplete
+            next.hasUncachedMatches = hasUncachedMatches
+            show(next)
             if !current.isIncomplete {
                 storeCache(CachedResult(presentation: current, remoteMatchesBySource: remoteMatchesBySource), for: request)
             } else {

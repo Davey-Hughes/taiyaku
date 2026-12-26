@@ -510,7 +510,7 @@ struct LibrarySearchTests {
         let result = search.presentation(for: request)
         #expect(result.items.map(\.id) == ["local:forest"])
         #expect(result.showsInlineRefresh)
-        #expect(result.emptyState(query: request.query) == nil)
+        #expect(result.emptyState() == nil)
 
         await search.run(request, load: { try fixture.lookup(.all) }) { _, _ in
             TaiyakuLibraryGridDTO(series: [], unfiled: [], searchVersion: searchVersion)
@@ -530,7 +530,7 @@ struct LibrarySearchTests {
         let empty = search.presentation(for: request)
         #expect(empty.items.isEmpty)
         #expect(!empty.showsInlineRefresh)
-        #expect(empty.emptyState(query: request.query) == .searchNeedsRefresh)
+        #expect(empty.emptyState() == .searchNeedsRefresh)
 
         try fixture.store.upsertCatalog(sourceID: "first", series: [
             Series(id: "first:series:999", sourceID: "first", title: "Newly indexed")
@@ -548,12 +548,12 @@ struct LibrarySearchTests {
         await recheck.value
         let result = search.presentation(for: refreshed)
         #expect(result.items.map(\.title) == ["Newly indexed"])
-        #expect(result.emptyState(query: refreshed.query) == nil)
+        #expect(result.emptyState() == nil)
 
         await search.run(refreshed, load: { try fixture.lookup(scope) }) { _, _ in
             TaiyakuLibraryGridDTO(series: [], unfiled: [], searchVersion: searchVersion)
         }
-        #expect(search.presentation(for: refreshed).emptyState(query: refreshed.query) == .searchNoMatches(query: refreshed.query))
+        #expect(search.presentation(for: refreshed).emptyState() == .searchNoMatches(query: refreshed.query))
     }
 
     @Test(arguments: [("opds", "cafe"), ("opds", "elodie"), ("opds", "habana"), ("opds", "noemie"),
@@ -740,6 +740,319 @@ struct LibrarySearchTests {
         #expect(Set(pending.items.map(\.id)) == ["first:series:1", "opds:series"])
         let refreshed = LibrarySearch.Request(query: "cafe", scope: .all, dataVersion: 1, membershipVersion: 1)
         #expect(search.presentation(for: refreshed).items.isEmpty)
+    }
+
+    /// A server's hits here have titles that the device does not match.
+    @Test func eachServersHitsJoinTheDevicesOwnAsTheyCome() async throws {
+        let fixture = try Fixture()
+        let search = LibrarySearch(debounce: .zero)
+        let before = LibrarySearch.Request(query: "cafe", scope: .all, dataVersion: 0)
+        await search.run(before, load: { try fixture.lookup(.all) }) { target, _ in
+            TaiyakuLibraryGridDTO(series: target.sourceID == "first" ? [Self.hit(1)] : [], unfiled: [])
+        }
+        let next = LibrarySearch.Request(query: "forest", scope: .all, dataVersion: 1)
+        let response = SuspendedResponse()
+        let task = Task {
+            await search.run(next, load: { try fixture.lookup(.all) }) { target, _ in
+                target.sourceID == "first"
+                    ? await response.wait() : TaiyakuLibraryGridDTO(series: [Self.hit(1)], unfiled: [])
+            }
+        }
+        await response.waitUntilRequested()
+        try await eventually("The other server's hit does not come") {
+            Set(search.presentation(for: next).items.map(\.id)) == ["second:series:1", "local:forest"]
+        }
+        let pending = search.presentation(for: next)
+        #expect(pending.isSearching)
+        #expect(pending.query == "forest")
+
+        await response.finish(with: TaiyakuLibraryGridDTO(series: [Self.hit(3)], unfiled: []))
+        await task.value
+        let result = search.presentation(for: next)
+        #expect(!result.isSearching)
+        #expect(result.query == "forest")
+        #expect(Set(result.items.map(\.id)) == ["first:series:3", "second:series:1", "local:forest"])
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func theDevicesOwnHitsDoNotWaitForAServer() async throws {
+        let fixture = try Fixture()
+        let search = LibrarySearch(debounce: .zero)
+        let before = LibrarySearch.Request(query: "cafe", scope: .all, dataVersion: 0)
+        await search.run(before, load: { try fixture.lookup(.all) }) { target, _ in
+            TaiyakuLibraryGridDTO(series: target.sourceID == "first" ? [Self.hit(1)] : [], unfiled: [])
+        }
+        let next = LibrarySearch.Request(query: "forest", scope: .all, dataVersion: 0)
+        let response = SuspendedResponse()
+        let task = Task {
+            await search.run(next, load: { try fixture.lookup(.all) }) { target, _ in
+                target.sourceID == "first" ? await response.wait() : nil
+            }
+        }
+        await response.waitUntilRequested()
+        #expect(search.presentation(for: next).query == "forest")
+        #expect(search.presentation(for: next).isSearching)
+        // What a server found for the query before is no hit for this one.
+        #expect(search.presentation(for: next).items.map(\.id) == ["local:forest"])
+        task.cancel()
+        await response.finish(with: nil)
+        await task.value
+    }
+
+    /// The first server finds a title that the device does not match, so only its answer can fill that source's row.
+    @Test(.timeLimit(.minutes(1)), arguments: [true, false])
+    func aRowThatOnlyItsServerCanFillStandsUntilThatServerAnswers(findsItAgain: Bool) async throws {
+        let fixture = try Fixture()
+        let search = LibrarySearch(debounce: .zero)
+        let before = LibrarySearch.Request(query: "fores", scope: .all, dataVersion: 0)
+        await search.run(before, load: { try fixture.lookup(.all) }) { _, _ in
+            TaiyakuLibraryGridDTO(series: [Self.hit(1)], unfiled: [])
+        }
+        let all: Set = ["first:series:1", "second:series:1", "local:forest"]
+        #expect(Set(search.presentation(for: before).items.map(\.id)) == all)
+        let next = LibrarySearch.Request(query: "forest", scope: .all, dataVersion: 0)
+        let first = SuspendedResponse()
+        let second = SuspendedResponse()
+        let task = Task {
+            await search.run(next, load: { try fixture.lookup(.all) }) { target, _ in
+                target.sourceID == "first" ? await first.wait() : await second.wait()
+            }
+        }
+        await first.waitUntilRequested()
+        await second.waitUntilRequested()
+        // The device's own hit is in without any server.
+        #expect(search.presentation(for: next).query == "forest")
+        #expect(Set(search.presentation(for: next).items.map(\.id)) == all)
+
+        await second.finish(with: TaiyakuLibraryGridDTO(series: [], unfiled: []))
+        try await eventually("The row of a server that found nothing stays") {
+            Set(search.presentation(for: next).items.map(\.id)) == ["first:series:1", "local:forest"]
+        }
+        await first.finish(with: findsItAgain ? TaiyakuLibraryGridDTO(series: [Self.hit(1)], unfiled: []) : nil)
+        await task.value
+        #expect(Set(search.presentation(for: next).items.map(\.id))
+            == (findsItAgain ? ["first:series:1", "local:forest"] : ["local:forest"]))
+    }
+
+    @Test(arguments: [("harrz", "harry", true), ("かn", "かな", true), ("harry", "h", true), ("canon", "zzz", false), ("a", "b", false),
+                      ("harry", "hobbit", false)])
+    func aCorrectedLetterContinuesTheQuery(before: String, after: String, continues: Bool) {
+        func request(_ query: String) -> LibrarySearch.Request { .init(query: query, scope: .all, dataVersion: 0) }
+        #expect(request(after).continuesTyping(of: request(before)) == continues)
+        #expect(request(before).continuesTyping(of: request(after)) == continues)
+    }
+
+    @Test(arguments: [true, false])
+    func aPageStandsWhileTheNextQueryHasNothingToShowYet(hasResults: Bool) async throws {
+        let fixture = try Fixture()
+        let search = LibrarySearch(debounce: .zero)
+        let before = LibrarySearch.Request(query: "Alternate", scope: fixture.narrowed, dataVersion: 0)
+        await search.run(before, load: { try fixture.lookup(before.scope) }) { _, _ in
+            TaiyakuLibraryGridDTO(series: hasResults ? [Self.hit(1)] : [], unfiled: [])
+        }
+        let ids = hasResults ? ["first:series:1"] : []
+        #expect(search.presentation(for: before).items.map(\.id) == ids)
+
+        let next = LibrarySearch.Request(query: "Alternate title", scope: fixture.narrowed, dataVersion: 0)
+        let response = SuspendedResponse()
+        let task = Task {
+            await search.run(next, load: { try fixture.lookup(next.scope) }) { _, _ in await response.wait() }
+        }
+        await response.waitUntilRequested()
+        let pending = search.presentation(for: next)
+        #expect(pending.isSearching)
+        #expect(!pending.isBlank)
+        #expect(pending.items.map(\.id) == ids)
+        #expect(pending.emptyState() == (hasResults ? nil : .searchNoMatches(query: "Alternate")))
+        await response.finish(with: TaiyakuLibraryGridDTO(series: [], unfiled: []))
+        await task.value
+        #expect(search.presentation(for: next).emptyState() == .searchNoMatches(query: "Alternate title"))
+    }
+
+    @Test func aPageOfAnotherQueryAltogetherDoesNotWaitForAServer() async throws {
+        let fixture = try Fixture()
+        let search = LibrarySearch(debounce: .zero)
+        let before = LibrarySearch.Request(query: "canon", scope: fixture.narrowed, dataVersion: 0)
+        await search.run(before, load: { try fixture.lookup(before.scope) }) { _, _ in nil }
+        #expect(!search.presentation(for: before).items.isEmpty)
+        let next = LibrarySearch.Request(query: "zzz", scope: fixture.narrowed, dataVersion: 0)
+        let response = SuspendedResponse()
+        let task = Task {
+            await search.run(next, load: { try fixture.lookup(next.scope) }) { _, _ in await response.wait() }
+        }
+        await response.waitUntilRequested()
+        #expect(search.presentation(for: next).isBlank)
+        #expect(search.presentation(for: next).emptyState() == nil)
+        #expect(!search.presentation(for: next).isIncomplete)
+        await response.finish(with: nil)
+        await task.value
+    }
+
+    @Test func aSearchRunAgainKeepsItsPageAndTellsThatItSearches() async throws {
+        let fixture = try Fixture()
+        let search = LibrarySearch(debounce: .zero)
+        let request = LibrarySearch.Request(query: "zz", scope: fixture.narrowed, dataVersion: 0)
+        await search.run(request, load: { try fixture.lookup(request.scope) }) { _, _ in nil }
+        #expect(search.presentation(for: request).emptyState() == .searchUnavailable(query: "zz"))
+        let response = SuspendedResponse()
+        let task = Task {
+            await search.run(request, load: { try fixture.lookup(request.scope) }) { _, _ in await response.wait() }
+        }
+        await response.waitUntilRequested()
+        #expect(search.presentation(for: request).isSearching)
+        #expect(search.presentation(for: request).emptyState() == .searchUnavailable(query: "zz"))
+        let next = LibrarySearch.Request(query: "zzz", scope: fixture.narrowed, dataVersion: 0)
+        #expect(search.presentation(for: next).emptyState() == .searchUnavailable(query: "zz"))
+
+        let nextResponse = SuspendedResponse()
+        let nextTask = Task {
+            await search.run(next, load: { try fixture.lookup(next.scope) }) { _, _ in await nextResponse.wait() }
+        }
+        await nextResponse.waitUntilRequested()
+        #expect(search.presentation(for: next).emptyState() == .searchUnavailable(query: "zz"))
+        await response.finish(with: nil)
+        await task.value
+        await nextResponse.finish(with: nil)
+        await nextTask.value
+        #expect(search.presentation(for: next).emptyState() == .searchUnavailable(query: "zzz"))
+        #expect(!search.presentation(for: next).isSearching)
+    }
+
+    @Test func aServerThatDropsTheOnlyHitsEmptiesNoPageBeforeTheOthersAnswer() async throws {
+        let fixture = try Fixture()
+        let search = LibrarySearch(debounce: .zero)
+        let request = LibrarySearch.Request(query: "standalone", scope: .all, dataVersion: 0)
+        let response = SuspendedResponse()
+        let first = SuspendedResponse()
+        let task = Task {
+            await search.run(request, load: { try fixture.lookup(.all) }) { target, _ in
+                target.sourceID == "second" ? await response.wait() : await first.wait()
+            }
+        }
+        await response.waitUntilRequested()
+        await first.waitUntilRequested()
+        await first.finish(with: TaiyakuLibraryGridDTO(series: [], unfiled: [], searchVersion: 2))
+        // Nothing shows that the answer is in, so it gets time.
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(search.presentation(for: request).items.map(\.id) == ["first:unfiled:one-shot"])
+        await response.finish(with: TaiyakuLibraryGridDTO(series: [], unfiled: [], searchVersion: 2))
+        await task.value
+        #expect(search.presentation(for: request).emptyState() == .searchNoMatches(query: "standalone"))
+    }
+
+    @Test func theFirstSearchShowsNoEmptyPageBeforeItEnds() async throws {
+        let fixture = try Fixture()
+        let search = LibrarySearch(debounce: .zero)
+        let first = LibrarySearch.Request(query: "Alternate", scope: fixture.narrowed, dataVersion: 0)
+        let response = SuspendedResponse()
+        let task = Task {
+            await search.run(first, load: { try fixture.lookup(first.scope) }) { _, _ in await response.wait() }
+        }
+        await response.waitUntilRequested()
+        #expect(search.presentation(for: first).emptyState() == nil)
+        #expect(search.presentation(for: first).isBlank)
+        let next = LibrarySearch.Request(query: "Alternate title", scope: fixture.narrowed, dataVersion: 0)
+        #expect(search.presentation(for: next).emptyState() == nil)
+        await response.finish(with: nil)
+        await task.value
+    }
+
+    @Test func whatStandsOverTheResultsGoesOnlyWhenASearchEndsWithoutIt() async throws {
+        let fixture = try Fixture()
+        let search = LibrarySearch(debounce: .zero)
+        let before = LibrarySearch.Request(query: "canon", scope: fixture.narrowed, dataVersion: 0)
+        await search.run(before, load: { try fixture.lookup(before.scope) }) { _, _ in nil }
+        #expect(search.presentation(for: before).isIncomplete)
+        let next = LibrarySearch.Request(query: "canonical", scope: fixture.narrowed, dataVersion: 0)
+        let response = SuspendedResponse()
+        let task = Task {
+            await search.run(next, load: { try fixture.lookup(next.scope) }) { _, _ in await response.wait() }
+        }
+        await response.waitUntilRequested()
+        #expect(search.presentation(for: next).query == "canonical")
+        #expect(search.presentation(for: next).isIncomplete)
+        await response.finish(with: TaiyakuLibraryGridDTO(series: [Self.hit(1)], unfiled: []))
+        await task.value
+        #expect(!search.presentation(for: next).isIncomplete)
+    }
+
+    @Test func goingBackFromAQueryThatNeverRanAsksNoServerAgain() async throws {
+        let fixture = try Fixture()
+        let search = LibrarySearch(debounce: .milliseconds(20))
+        let first = LibrarySearch.Request(query: "canon", scope: fixture.narrowed, dataVersion: 0)
+        await search.run(first, load: { try fixture.lookup(first.scope) }) { _, _ in
+            TaiyakuLibraryGridDTO(series: [Self.hit(1)], unfiled: [])
+        }
+        let next = LibrarySearch.Request(query: "canoni", scope: fixture.narrowed, dataVersion: 0)
+        let typed = Task { await search.run(next, load: { try fixture.lookup(next.scope) }) { _, _ in nil } }
+        await Task.yield()
+        typed.cancel()
+        await typed.value
+        await search.run(first, load: { try fixture.lookup(first.scope) }) { _, _ in
+            Issue.record("The server is asked again")
+            return nil
+        }
+        #expect(!search.presentation(for: first).isIncomplete)
+    }
+
+    @Test func theNextQueryNeverShowsResultsOfAnotherScopeMembershipOrSource() async throws {
+        let fixture = try Fixture()
+        let search = LibrarySearch(debounce: .zero)
+        let before = LibrarySearch.Request(query: "cafe", scope: .all, dataVersion: 0)
+        await search.run(before, load: { try fixture.lookup(.all) }) { _, _ in nil }
+        #expect(!search.presentation(for: before).items.isEmpty)
+        for next in [
+            LibrarySearch.Request(query: "forest", scope: fixture.narrowed, dataVersion: 0),
+            LibrarySearch.Request(query: "forest", scope: .all, dataVersion: 0, membershipVersion: 1),
+            LibrarySearch.Request(query: "forest", scope: .all, dataVersion: 0, sourceVersion: 1),
+        ] {
+            let pending = search.presentation(for: next)
+            #expect(pending.isSearching)
+            #expect(pending.items.isEmpty)
+        }
+    }
+
+    /// The device finds something for the next query too, so a page of it shows while the servers are still asked.
+    @Test(.timeLimit(.minutes(1)), arguments: [(1, 0), (0, 1)])
+    func noRowStandsOverFromAnotherMembershipOrSource(membershipVersion: Int, sourceVersion: Int) async throws {
+        let fixture = try Fixture()
+        let search = LibrarySearch(debounce: .zero)
+        let before = LibrarySearch.Request(query: "fores", scope: .all, dataVersion: 0)
+        await search.run(before, load: { try fixture.lookup(.all) }) { target, _ in
+            TaiyakuLibraryGridDTO(series: target.sourceID == "first" ? [Self.hit(1)] : [], unfiled: [])
+        }
+        #expect(Set(search.presentation(for: before).items.map(\.id)) == ["first:series:1", "local:forest"])
+        let next = LibrarySearch.Request(
+            query: "forest", scope: .all, dataVersion: 0, membershipVersion: membershipVersion, sourceVersion: sourceVersion
+        )
+        let response = SuspendedResponse()
+        let task = Task {
+            await search.run(next, load: { try fixture.lookup(.all) }) { target, _ in
+                target.sourceID == "first" ? await response.wait() : nil
+            }
+        }
+        await response.waitUntilRequested()
+        #expect(search.presentation(for: next).query == "forest")
+        #expect(search.presentation(for: next).items.map(\.id) == ["local:forest"])
+        await response.finish(with: nil)
+        await task.value
+    }
+
+    @Test func goingBackFromAQueryThatNeverRanKeepsTheServersHits() async throws {
+        let fixture = try Fixture()
+        let search = LibrarySearch(debounce: .milliseconds(20))
+        let first = LibrarySearch.Request(query: "Alternate title", scope: .all, dataVersion: 0)
+        // One server's failure keeps the search out of the cache.
+        await search.run(first, load: { try fixture.lookup(.all) }) { target, _ in
+            target.sourceID == "first" ? TaiyakuLibraryGridDTO(series: [Self.hit(1)], unfiled: []) : nil
+        }
+        let next = LibrarySearch.Request(query: "Alternate titles", scope: .all, dataVersion: 0)
+        let typed = Task { await search.run(next, load: { try fixture.lookup(.all) }) { _, _ in nil } }
+        await Task.yield()
+        typed.cancel()
+        await typed.value
+        await search.run(first, load: { try fixture.lookup(.all) }) { _, _ in nil }
+        #expect(search.presentation(for: first).items.map(\.id) == ["first:series:1"])
     }
 
     @Test(.timeLimit(.minutes(1)))

@@ -178,6 +178,7 @@ xcodebuild test -scheme TaiyakuKit-Package \
   -only-testing:AppUITests/DownloadFailureLabelTests \
   -only-testing:AppUITests/LibraryGroupChipTests \
   -only-testing:AppUITests/LibraryGroupRowTests \
+  -only-testing:AppUITests/LibrarySearchWindowTests \
   -only-testing:AppUITests/PullReturnTests \
   -only-testing:AppUITests/ReadingProgressSettingTests \
   -only-testing:AppUITests/ScrolledDownWindowTests \

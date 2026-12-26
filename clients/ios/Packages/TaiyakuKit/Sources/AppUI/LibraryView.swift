@@ -940,7 +940,11 @@ public struct LibraryView: View {
             placement: .navigationBarDrawer(displayMode: .always),
             prompt: "Search library"
         )
-        .background(LibrarySearchBarTextSync(text: environment.librarySearchText))
+        .background(LibrarySearchBarLink(
+            text: environment.librarySearchText,
+            searchedQuery: searchedQuery(of: request),
+            isPageBlank: environment.librarySearch.presentation(for: request).isBlank
+        ))
         .autocorrectionDisabled()
         .textInputAutocapitalization(.never)
         .toolbar {
@@ -1238,7 +1242,13 @@ public struct LibraryView: View {
                 environment.isLibraryScrolledDown = isScrolledDown
                 environment.showSavedBatches()
             }
+            .id(SearchedPageTop.contentID)
         }
+        .modifier(SearchedPageTop(
+            results: snapshot == nil
+                ? .init(query: environment.librarySearch.presentation(for: request).query, scope: request.scope) : nil,
+            isScrolledDown: { environment.isLibraryScrolledDown }
+        ))
         .background(TaiyakuTheme.surfaceGrouped.ignoresSafeArea())
         .refreshable {
             await environment.refreshCurrentScopeForPull()
@@ -1253,25 +1263,24 @@ public struct LibraryView: View {
         }
     }
 
+    /// The query that the search field tells of while it is searched. The blank page has an indicator of its own.
+    private func searchedQuery(of request: LibrarySearch.Request) -> String? {
+        let result = environment.librarySearch.presentation(for: request)
+        return result.isSearching && !result.isBlank ? request.query : nil
+    }
+
     @ViewBuilder
     private func searchResults(for request: LibrarySearch.Request) -> some View {
         let result = environment.librarySearch.presentation(for: request)
         let group = environment.searchedGroupName(in: request.scope, besidePicker: usesPadLayout)
-        if result.isSearching {
-            if result.items.isEmpty {
-                ProgressView("Searching Library…")
-                    .frame(maxWidth: .infinity)
-                    .containerRelativeFrame(.vertical) { height, _ in
-                        max(height * 0.65, 220)
-                    }
-            } else {
-                ProgressView("Searching Library…")
-                    .frame(maxWidth: .infinity)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 6)
-            }
+        if result.isBlank {
+            ProgressView("Searching Library…")
+                .frame(maxWidth: .infinity)
+                .containerRelativeFrame(.vertical) { height, _ in
+                    max(height * 0.65, 220)
+                }
         }
-        if !result.isSearching && result.isIncomplete {
+        if result.isIncomplete {
             Label("Some sources couldn’t be searched. Showing available matches.", systemImage: "exclamationmark.circle")
                 .font(.callout)
                 .foregroundStyle(.secondary)
@@ -1288,13 +1297,13 @@ public struct LibraryView: View {
         }
         if !result.items.isEmpty {
             if let rows = result.sourceRows(scope: request.scope, sources: environment.sources) {
+                // No `id` of the query here: when it changes together with the rows, the old ones stay drawn.
                 ForEach(rows) { row in
                     SourceSearchRow(row: row, columns: gridColumns) { item in
                         libraryTile(item, source: nil)
                             .accessibilityHint("Source: \(row.source.name)")
                     }
                 }
-                .id(request.query)
             } else {
                 seriesGridSection(
                     items: result.items,
@@ -1302,7 +1311,7 @@ public struct LibraryView: View {
                     isSelecting: false
                 )
             }
-        } else if let state = result.emptyState(query: request.query) {
+        } else if let state = result.emptyState() {
             emptyView(state, searchedGroup: group)
         }
     }
@@ -1864,18 +1873,26 @@ struct SourceSearchRow<Tile: View>: View {
                 }
                 .padding(.horizontal, 16)
             } else {
-                ScrollView(.horizontal) {
-                    LazyHStack(alignment: .top, spacing: spacing) {
-                        ForEach(row.items) { item in
-                            tile(item).frame(width: tileWidth)
+                ScrollViewReader { list in
+                    ScrollView(.horizontal) {
+                        LazyHStack(alignment: .top, spacing: spacing) {
+                            ForEach(row.items) { item in
+                                tile(item).frame(width: tileWidth)
+                            }
+                        }
+                        .environment(\.reservesCaptionLines, true)
+                        .scrollTargetLayout()
+                    }
+                    .contentMargins(.horizontal, 16, for: .scrollContent)
+                    .scrollTargetBehavior(.viewAligned)
+                    .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+                    .onChange(of: row.query) {
+                        // The best hits of the new query are at the start.
+                        if let first = row.items.first {
+                            list.scrollTo(first.id, anchor: .leading)
                         }
                     }
-                    .environment(\.reservesCaptionLines, true)
-                    .scrollTargetLayout()
                 }
-                .contentMargins(.horizontal, 16, for: .scrollContent)
-                .scrollTargetBehavior(.viewAligned)
-                .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
             }
         }
     }
@@ -2429,9 +2446,76 @@ struct SeriesGridTile: View {
     }
 }
 
-/// Restores a non-empty query into a freshly attached `UISearchBar` when SwiftUI mounts `.searchable` with an existing binding value.
-private struct LibrarySearchBarTextSync: UIViewControllerRepresentable {
+/// Takes a page that is scrolled down back to its top when the results of another query or another library come, because
+/// the best are there. Another answer to the same search leaves the page where it is.
+private struct SearchedPageTop: ViewModifier {
+    /// Marks the content of the scroll view.
+    static let contentID = "library-page"
+
+    struct Results: Equatable {
+        /// The query that found them, and empty while there are none.
+        let query: String
+        let scope: LibraryScope
+    }
+
+    /// What the page shows, and nil while it shows no search.
+    let results: Results?
+    let isScrolledDown: () -> Bool
+
+    func body(content: Content) -> some View {
+        ScrollViewReader { page in
+            content.onChange(of: results) {
+                if let results, !results.query.isEmpty, isScrolledDown() {
+                    page.scrollTo(Self.contentID, anchor: .top)
+                }
+            }
+        }
+    }
+}
+
+/// What Library does to its search field that `.searchable` cannot: it keeps the text, and tells that a search is slow.
+struct LibrarySearchBarLink: View {
+    /// How long a search lasts after its last letter, or after its first results on a blank page, before the field tells of
+    /// it. Most end sooner.
+    static let delay: Duration = .milliseconds(800)
+    /// How long the field goes on telling after a search has ended, so that the next letter does not make it blink.
+    static let linger: Duration = .seconds(1)
+
     let text: String
+    /// The query that waits for an answer, and nil when none does.
+    let searchedQuery: String?
+    /// Whether the page is blank and so has an indicator of its own.
+    let isPageBlank: Bool
+    @State private var isSlow = false
+
+    var body: some View {
+        LibrarySearchBarSyncer(text: text, showsIndicator: isSlow && !text.isEmpty && !isPageBlank)
+            .onChange(of: text.isEmpty || isPageBlank) {
+                // A search that is cleared ends the telling too, and so does a blank page. The next one waits its own time.
+                isSlow = false
+            }
+            .onChange(of: isSlow) {
+                // The spinner has no words of its own.
+                if isSlow, !text.isEmpty {
+                    AccessibilityNotification.Announcement("Searching Library…").post()
+                }
+            }
+            .task(id: searchedQuery) {
+                let isSearching = searchedQuery != nil
+                guard isSlow != isSearching else { return }
+                try? await Task.sleep(for: isSearching ? Self.delay : Self.linger)
+                if !Task.isCancelled {
+                    isSlow = isSearching
+                }
+            }
+    }
+}
+
+/// Restores a non-empty query into a freshly attached `UISearchBar` when SwiftUI mounts `.searchable` with an existing
+/// binding value, and puts a loading indicator in place of the bar's magnifying glass.
+private struct LibrarySearchBarSyncer: UIViewControllerRepresentable {
+    let text: String
+    let showsIndicator: Bool
 
     func makeUIViewController(context: Context) -> Controller {
         Controller(queryText: text)
@@ -2440,6 +2524,29 @@ private struct LibrarySearchBarTextSync: UIViewControllerRepresentable {
     func updateUIViewController(_ uiViewController: Controller, context: Context) {
         uiViewController.queryText = text
         uiViewController.handleTextUpdate()
+        uiViewController.showIndicator(showsIndicator)
+    }
+
+    /// Takes exactly the magnifying glass's room, so that the text beside it does not move.
+    private final class Indicator: UIView {
+        let glass: UIView?
+        private let spinner = UIActivityIndicatorView(style: .medium)
+
+        init(inPlaceOf glass: UIView?) {
+            self.glass = glass
+            super.init(frame: CGRect(origin: .zero, size: glass?.bounds.size ?? CGSize(width: 20, height: 20)))
+            spinner.center = CGPoint(x: bounds.midX, y: bounds.midY)
+            spinner.startAnimating()
+            addSubview(spinner)
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) {
+            fatalError("init(coder:) has not been implemented")
+        }
+
+        override var intrinsicContentSize: CGSize { bounds.size }
+        override func sizeThatFits(_ size: CGSize) -> CGSize { bounds.size }
     }
 
     @MainActor
@@ -2447,6 +2554,7 @@ private struct LibrarySearchBarTextSync: UIViewControllerRepresentable {
         var queryText: String
         private var lastSyncedText: String?
         private var pendingAppearanceSync = true
+        private var showsIndicator = false
 
         init(queryText: String) {
             self.queryText = queryText
@@ -2490,9 +2598,21 @@ private struct LibrarySearchBarTextSync: UIViewControllerRepresentable {
             }
         }
 
+        func showIndicator(_ isShown: Bool) {
+            showsIndicator = isShown
+            guard let field = findSearchBar()?.searchTextField else { return }
+            let indicator = field.leftView as? Indicator
+            if isShown, indicator == nil {
+                field.leftView = Indicator(inPlaceOf: field.leftView)
+            } else if !isShown, let indicator {
+                field.leftView = indicator.glass
+            }
+        }
+
         private func syncOnAppear() {
             guard view.window != nil, let searchBar = findSearchBar() else { return }
             pendingAppearanceSync = false
+            showIndicator(showsIndicator)
             let isEditing = searchBar.isFirstResponder || searchBar.searchTextField.isFirstResponder
             let hasMarkedText = searchBar.searchTextField.markedTextRange != nil
             if let target = LibrarySearchBarSync.targetText(
