@@ -208,6 +208,44 @@ struct TaiyakuBookPolicyTests {
         #expect(reset.showFurigana == BookReaderPreferences.default.showFurigana)
         #expect(reset.editionViewMode == .interlinear)
         #expect(reset.hideInterlinearTranslation == true)
+        #expect(reset.pairedViewMode == .interlinear)
+        #expect(reset.showsReadingLine)
+
+        // The view used last has to survive a reset made from a single edition.
+        var single = customized
+        single.editionViewMode = .oneEdition
+        single.showsReadingLine = false
+        let resetFromSingle = TaiyakuBookPolicy.preferencesAfterReset(single)
+        #expect(resetFromSingle.pairedViewMode == .interlinear)
+        #expect(resetFromSingle.showsReadingLine)
+    }
+
+    @Test func testPickingACompanionOpensThePairedViewFromOneEdition() {
+        let pick = TaiyakuBookPolicy.viewModeAfterPickingCompanion
+        #expect(pick(.oneEdition, .interlinear) == .interlinear)
+        #expect(pick(.oneEdition, .compare) == .compare)
+        #expect(pick(.compare, .interlinear) == .compare)
+    }
+
+    @Test func testReadingLineShowsInTheMenuAndOnAnUncoveredPage() {
+        for isEnabled in [true, false] {
+            for showsSearchStepper in [true, false] {
+                for showsEndOfVolume in [true, false] {
+                    func shows(menu: Bool) -> Bool {
+                        TaiyakuBookPolicy.showsReadingLine(
+                            isEnabled: isEnabled,
+                            isMenuOpen: menu,
+                            showsSearchStepper: showsSearchStepper,
+                            showsEndOfVolume: showsEndOfVolume
+                        )
+                    }
+                    let inputs = "enabled=\(isEnabled) stepper=\(showsSearchStepper) banner=\(showsEndOfVolume)"
+                    #expect(shows(menu: true), "\(inputs)")
+                    let isBare = isEnabled && !showsSearchStepper && !showsEndOfVolume
+                    #expect(shows(menu: false) == isBare, "\(inputs)")
+                }
+            }
+        }
     }
 
     @Test func testFallbackReasonMessages() {

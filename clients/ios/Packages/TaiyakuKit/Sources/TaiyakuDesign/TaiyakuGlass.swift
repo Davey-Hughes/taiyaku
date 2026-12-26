@@ -53,9 +53,21 @@ public struct TaiyakuGlassGroup<Content: View>: View {
 
 public extension View {
     /// Applies a Liquid Glass surface on iOS 26+ with material-and-stroke fallbacks on iOS 17–18.
-    @ViewBuilder
     func taiyakuGlassSurface<S: InsettableShape>(
         in shape: S,
+        role: TaiyakuGlassSurfaceRole = .regularChrome,
+        interactive: Bool = false,
+        tint: Color? = nil
+    ) -> some View {
+        taiyakuGlassSurface(in: shape, touches: shape, role: role, interactive: interactive, tint: tint)
+    }
+
+    /// The same surface, taking touches in a shape of its own. No control in the glass gets a touch outside
+    /// that shape, so it has to reach past the glass where the controls do.
+    @ViewBuilder
+    func taiyakuGlassSurface<S: InsettableShape, T: Shape>(
+        in shape: S,
+        touches: T,
         role: TaiyakuGlassSurfaceRole = .regularChrome,
         interactive: Bool = false,
         tint: Color? = nil
@@ -65,7 +77,12 @@ public extension View {
             let effectiveTint = tint ?? (role.usesClearGlass ? TaiyakuPalette.ink.opacity(role.clampedTintOpacity) : nil)
             let tinted = effectiveTint.map { base.tint($0) } ?? base
             let configured = interactive ? tinted.interactive() : tinted
+            // Glass takes no touches of its own. Without the shape they can go to what lies below, even on
+            // a button in the glass. The surfaces for older systems have the shape too, so that touches do
+            // the same there. Where the glass has no control the shape is not enough: a tap on a title
+            // can still go to a page below, and one beside a button can press it, unless a gesture takes it.
             self.glassEffect(configured, in: shape)
+                .contentShape(touches)
         } else {
             switch role {
             case .mediaOverlay:
@@ -81,6 +98,7 @@ public extension View {
                             .clipShape(shape)
                             .allowsHitTesting(false)
                     )
+                    .contentShape(touches)
             case .regularChrome:
                 self
                     .background {
@@ -96,6 +114,7 @@ public extension View {
                                 .allowsHitTesting(false)
                         }
                     }
+                    .contentShape(touches)
             }
         }
     }

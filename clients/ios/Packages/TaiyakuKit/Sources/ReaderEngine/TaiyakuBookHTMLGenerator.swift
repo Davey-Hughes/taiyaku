@@ -526,9 +526,10 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
             isVertical: false,
             mode: 'oneEdition'
           };
-          // The place the reader last went to, by a turn or a jump. A paged book is laid out around it: a page
+          // The place the reader last went to, by a turn, a scroll or a jump. The book is laid out around it: a page
           // begins with other text at each size, so a place read from the page of the last layout would lie a
-          // little nearer to the book's start each time. For a scrolling book each relayout reads it anew.
+          // little nearer to the book's start each time. So would one read from a scrolling book, which shows a
+          // little of the text before its place.
           var savedAnchor = null;
           var revealed = {};
 
@@ -669,11 +670,12 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
             return pages;
           }
 
-          function computeMetrics() {
+          function computeMetrics(position) {
             var ax = makeAxis();
             if (!ax.isPaged) {
               var maxScroll = ax.maxScroll();
-              var cur = ax.readingOffset();
+              // A scroll view that has moved on says where: the web page learns of it later.
+              var cur = typeof position === 'number' ? position : ax.readingOffset();
               var progress = maxScroll > 0 ? Math.min(1, Math.max(0, cur / maxScroll)) : 0;
               return { pageCount: 1, currentPage: 0, progress: progress, maxScroll: maxScroll, isRTL: ax.isRTLAxis };
             }
@@ -829,7 +831,7 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
 
           function computeAnchor(position) {
             var ax = makeAxis();
-            var metrics = computeMetrics();
+            var metrics = computeMetrics(position);
             var from = typeof position === 'number'
               ? (ax.isPaged ? position * ax.w : position)
               : (ax.isPaged ? metrics.currentPage * ax.w : ax.readingOffset());
@@ -866,10 +868,10 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
             return computeMetrics();
           }
 
-          // Reads the place of a page that the reader has turned to, or of the one on screen after a jump, and
-          // keeps it. `computeAnchor` only reads.
-          function savePlace(page) {
-            savedAnchor = computeAnchor(page);
+          // Reads the place of a page that the reader has turned to, of an offset that they have scrolled to, or of
+          // what is on screen after a jump, and keeps it. `computeAnchor` only reads.
+          function savePlace(position) {
+            savedAnchor = computeAnchor(position);
             return savedAnchor;
           }
 
@@ -1190,6 +1192,10 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
             noteSelection: noteSelection,
             handleTapAt: handleTapAt
           };
+
+          // The page hears of a key before WebKit scrolls for it, because it could prevent that. So the reader can
+          // tell such a scroll from one that nobody asked for.
+          window.addEventListener('keydown', function() { post('key'); }, true);
 
           function notifyLoaded() {
             syncPagedWidth();

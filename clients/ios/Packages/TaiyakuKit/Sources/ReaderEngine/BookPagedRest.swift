@@ -23,6 +23,10 @@ public enum BookPagedRest {
     /// width and the run after that ends within one more; the second page is for one that a finger catches in
     /// flight and drags on or back.
     public static let swipeReach = 2
+    /// How often a scroll view that leaves the page a document opened at, or in a scrolling book the place, is brought
+    /// back to it. WebKit sets the offset to 0 once for a new document. Something that sets it again and again gets
+    /// its way, or the two would go on moving the book for ever.
+    public static let landingReturns = 3
 
     /// The nearest of the places a paging scroll view rests at: each whole width from the left that
     /// lies within the content, and the content's end.
@@ -69,6 +73,13 @@ public enum BookPagedRest {
     /// change of size it can go on counting from where the scroll view stood before.
     public static func isInReachOfASwipe(page: Int, currentPage: Int) -> Bool {
         abs(page - currentPage) <= swipeReach
+    }
+
+    /// Whether a scroll view that nobody is known to have moved, and that rests at `page`, is to go back to the
+    /// page that the document opened at. A key or an assistive technology moves it by one page and need not tell
+    /// the reader, so a page next to the reader's is left alone.
+    public static func isAstray(page: Int, currentPage: Int) -> Bool {
+        abs(page - currentPage) > 1
     }
 
     /// `true` for a pull that asks for the next volume, `false` for the previous one, `nil` for neither.

@@ -665,6 +665,37 @@ extension ReaderOnScreenTests {
             #expect(styleCalls == 1)
         }
 
+        @Test("Picking the companion already shown leaves the document and its highlight alone")
+        func pickingTheShownCompanionDoesNotReload() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant, layout: .scroll)
+            let controller = reader.controller
+            var picked: [String] = []
+            controller.onCompanionEditionChange = { picked.append($0) }
+            let window = show(controller)
+            defer {
+                controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady && controller.isDocumentReadyForTesting }
+            let fromOneEdition = controller.documentLoadCount
+
+            controller.selectCompanionEdition("ja")
+            controller.setEditionViewMode(.compare)
+            #expect(controller.documentLoadCount == fromOneEdition + 1)
+            try await wait {
+                controller.isDocumentReadyForTesting && controller.currentSnapshot.effectiveViewMode == .compare
+            }
+            try await light(sentence: 0, in: reader)
+            picked.removeAll()
+
+            controller.selectCompanionEdition("ja")
+            #expect(controller.documentLoadCount == fromOneEdition + 1)
+            #expect(controller.currentSnapshot.hasHighlightedSentencePair)
+            #expect(await litSentences(in: reader)?.isEmpty == false)
+            #expect(picked == ["ja"])
+        }
+
         @Test("Leaving compare mode via applyPreferences or updateBookDocument clears sentence highlight")
         func testLeavingCompareClearsSentenceHighlight() async throws {
             let (book, editions) = makeSampleBook()
@@ -1427,26 +1458,8 @@ extension ReaderOnScreenTests {
             #expect(!reader.isAnimating(reader.web))
         }
 
-        @Test("The reader is ready only once the scroll view stands at the saved place")
-        func readyWaitsForTheScrollView() async throws {
-            let (book, editions) = makeSampleBook()
-            let locator = BookLocator(chapterIndex: 0, chapterProgress: 0, bookProgress: 0.6, blockIndex: 9)
-            let reader = PagedBook(book, editions, .instant, openingAt: locator)
-            let window = show(reader.controller)
-            defer {
-                reader.controller.cleanup()
-                window.isHidden = true
-            }
-            try await wait { reader.isReady }
-
-            // The web page scrolls to the place first and the scroll view follows with WebKit's next commit.
-            // A turn made in between is undone when the scroll view moves.
-            #expect(reader.page > 0)
-            #expect(reader.pageOnScreenWhenReady == reader.page)
-        }
-
-        /// Keeps the web page busy, each time it has scrolled to a block, for longer than the reader waits for
-        /// one paint: the commit that moves the scroll view cannot come before the page is free.
+        /// Keeps the web page busy for half a second, each time it has scrolled to a block: the commit that moves the
+        /// scroll view cannot come before the page is free.
         private var slowAfterScrolling: WKUserScript {
             WKUserScript(
                 source: """
@@ -1471,14 +1484,30 @@ extension ReaderOnScreenTests {
             let locator = BookLocator(chapterIndex: 0, chapterProgress: 0, bookProgress: 0.6, blockIndex: 9)
             let reader = PagedBook(book, editions, .instant, openingAt: locator)
             reader.controller.loadViewIfNeeded()
-            try #require(reader.web).configuration.userContentController.addUserScript(slowAfterScrolling)
+            let web = try #require(reader.web)
+            web.configuration.userContentController.addUserScript(slowAfterScrolling)
+            object_setClass(web, WebViewWithAHeldPaint.self)
+            // The web page scrolls to the place first and the scroll view follows with one of WebKit's next commits. A
+            // turn made in between is undone when the scroll view moves.
+            // The first paint is answered at once, while the page is busy. A reader that asked only for a paint would
+            // be ready with it, and would put the scroll view at the page itself.
+            var hadFollowed: Bool?
+            var wasReady: Bool?
+            WebViewWithAHeldPaint.holdTheNext = { paint in
+                hadFollowed = reader.pageOnScreen == reader.page
+                paint()
+                wasReady = reader.controller.isDocumentReadyForTesting
+            }
             let window = show(reader.controller)
             defer {
+                WebViewWithAHeldPaint.holdTheNext = nil
                 reader.controller.cleanup()
                 window.isHidden = true
             }
             try await wait { reader.isReady }
 
+            try #require(hadFollowed == false)
+            #expect(wasReady == false)
             #expect(reader.page > 0)
             #expect(reader.pageOnScreenWhenReady == reader.page)
         }
@@ -3518,6 +3547,60 @@ extension ReaderOnScreenTests {
             try await expectTheRelayoutEndsAtAPage(reader)
         }
 
+        /// Takes the place of a web view's class, so it can have no stored properties of its own.
+        private final class WebViewWithAHeldPaint: TaiyakuBookWebView {
+            static var paintsAskedFor = 0
+            static var holdTheNext: ((_ paint: @escaping @MainActor () -> Void) -> Void)?
+
+            override func takeSnapshot(
+                with snapshotConfiguration: WKSnapshotConfiguration?,
+                completionHandler: @escaping @MainActor (UIImage?, (any Error)?) -> Void
+            ) {
+                Self.paintsAskedFor += 1
+                guard let hold = Self.holdTheNext else {
+                    super.takeSnapshot(with: snapshotConfiguration, completionHandler: completionHandler)
+                    return
+                }
+                Self.holdTheNext = nil
+                hold { completionHandler(nil, nil) }
+            }
+        }
+
+        @Test("A relayout overtaken by another asks for no more paints")
+        func overtakenRelayoutStopsWaiting() async throws {
+            let (book, editions) = makeSampleBook()
+            let reader = PagedBook(book, editions, .instant)
+            let window = show(reader.controller)
+            defer {
+                WebViewWithAHeldPaint.holdTheNext = nil
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            _ = try await open(reader, atPage: 3)
+            object_setClass(try #require(reader.web), WebViewWithAHeldPaint.self)
+            func setFontSize(_ size: Double) {
+                var preferences = reader.controller.preferences
+                preferences.fontSize = size
+                reader.controller.applyPreferences(preferences)
+            }
+            var paintsAskedForAgain: Int?
+            WebViewWithAHeldPaint.holdTheNext = { paint in
+                DispatchQueue.main.async {
+                    setFontSize(36)
+                    // Away from the page, or the first relayout's wait would be over by itself.
+                    reader.leaveInFlight(by: 1)
+                    let before = WebViewWithAHeldPaint.paintsAskedFor
+                    paint()
+                    paintsAskedForAgain = WebViewWithAHeldPaint.paintsAskedFor - before
+                }
+            }
+
+            setFontSize(40)
+            try await wait { paintsAskedForAgain != nil }
+            #expect(paintsAskedForAgain == 0)
+            try await expectTheRelayoutEndsAtAPage(reader)
+        }
+
         @Test("A relayout that begins during another one is waited for")
         func relayoutDuringAnother() async throws {
             let (book, editions) = makeSampleBook()
@@ -3754,6 +3837,312 @@ extension ReaderOnScreenTests {
             #expect(reader.standsAtItsPage)
             try await expectOnScreen(10, in: reader)
             try expectAMoveIsPutBack(reader)
+        }
+
+        /// Every way that a document is loaded.
+        enum Load: CaseIterable {
+            case opening, swap, companionPick, editionChange, newCopy, restartedWebProcess
+        }
+
+        /// The sample with a third edition, the English one again, so that another companion can be picked.
+        private func makeBookOfThreeEditions() throws -> (TaiyakuBookDocument, [Edition]) {
+            let (book, editions) = makeSampleBook()
+            var texts = book.editions
+            texts["fr"] = try #require(texts["en"])
+            let one = book.alignments[0]
+            let links = TaiyakuBookAlignment(to: "fr", links: one.links, sentences: one.sentences)
+            return (
+                TaiyakuBookDocument(title: book.title, hub: book.hub, editions: texts, alignments: [one, links]),
+                editions + [
+                    Edition(
+                        id: "v1:fr",
+                        key: "fr",
+                        label: "French",
+                        pageCount: editions[0].pageCount,
+                        isDefault: false,
+                        mediaKind: .epub,
+                        downloadState: .completed(localPath: "/tmp/fr.epub", byteSize: 10),
+                        volumeID: "v1"
+                    ),
+                ]
+            )
+        }
+
+        /// The block in the middle of the sample at which `openInTheMiddle` opens it.
+        private static let middle = 7
+
+        /// Opens a paged book in the middle, has `load` load a document, and waits until the scroll view stands at the
+        /// reader's page in it. Nothing has moved the book since.
+        private func openInTheMiddle(
+            after load: Load = .opening,
+            sourceLocation: SourceLocation = #_sourceLocation
+        ) async throws -> (PagedBook, UIWindow) {
+            let (book, editions) = try makeBookOfThreeEditions()
+            let reader = PagedBook(
+                book,
+                editions,
+                .instant,
+                openingAt: BookLocator(chapterIndex: 0, chapterProgress: 0, bookProgress: 0.5, blockIndex: Self.middle),
+                comparedWith: load == .editionChange ? nil : "ja"
+            )
+            let window = show(reader.controller)
+            let controller = reader.controller
+            try await wait(sourceLocation: sourceLocation) { reader.isReady }
+            let loads = controller.documentLoadCount
+            switch load {
+            case .opening: break
+            case .swap: controller.swapEditions()
+            case .companionPick: controller.selectCompanionEdition("fr")
+            case .editionChange: controller.selectActiveEdition("ja")
+            case .newCopy: controller.updateBookDocument(book, editions: editions, isOffline: false)
+            case .restartedWebProcess:
+                controller.webViewWebContentProcessDidTerminate(try #require(reader.web))
+            }
+            try #require(
+                controller.documentLoadCount == loads + (load == .opening ? 0 : 1),
+                sourceLocation: sourceLocation
+            )
+            try await wait(sourceLocation: sourceLocation) {
+                controller.isDocumentReadyForTesting && reader.hasItsWidth && reader.standsAtItsPage
+            }
+            // Two pages from either end, so that the cover is not a page next to the reader's.
+            try #require(reader.page > 1, sourceLocation: sourceLocation)
+            try #require(reader.page < controller.currentSnapshot.pageCount - 2, sourceLocation: sourceLocation)
+            return (reader, window)
+        }
+
+        /// Sets the scroll view to `offsetX` without a finger, as WebKit sets it to 0 for a new document.
+        private func moveScrollView(of reader: PagedBook, toOffsetX offsetX: CGFloat) throws {
+            try #require(reader.web).scrollView.contentOffset = CGPoint(x: offsetX, y: 0)
+        }
+
+        @Test("A page set to the start after a load goes back to the reader's", arguments: Load.allCases)
+        func aPageSetToTheStartAfterALoad(_ load: Load) async throws {
+            let (reader, window) = try await openInTheMiddle(after: load)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            let page = reader.page
+
+            try moveScrollView(of: reader, toOffsetX: 0)
+
+            #expect(reader.standsAtItsPage, "at \(reader.pageOnScreen), not \(page)")
+            #expect(reader.page == page)
+            try await expectOnScreen(Self.middle, in: reader)
+            #expect(reader.reports.allSatisfy { $0.bookLocator?.blockIndex == Self.middle })
+        }
+
+        @Test("After a change of text size, a page set to the start goes back to the reader's new page")
+        func aPageSetToTheStartAfterARelayout() async throws {
+            let (reader, window) = try await openInTheMiddle(after: .swap)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            let old = reader.page
+            // Larger text, so that the reader's page lies further from the start than before.
+            try begin(.fontSize, of: reader, in: window, fontSize: 40)
+            try await expectTheRelayoutEndsAtAPage(reader)
+            try await wait { !reader.controller.isOffsetUnsettledForTesting }
+            try #require(reader.page > old)
+            let page = reader.page
+
+            try moveScrollView(of: reader, toOffsetX: 0)
+
+            #expect(reader.standsAtItsPage, "at \(reader.pageOnScreen), not \(page)")
+            #expect(reader.page == page)
+            try await expectOnScreen(Self.middle, in: reader)
+        }
+
+        @Test("A page set to the start goes back to where the slider was let go during the load")
+        func aPageSetToTheStartAfterTheSlider() async throws {
+            let (reader, window) = try await openInTheMiddle()
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            reader.controller.swapEditions()
+            reader.controller.scrubToBookProgress(0.8)
+            try #require(!reader.controller.isDocumentReadyForTesting)
+            try await wait {
+                reader.controller.isDocumentReadyForTesting && reader.hasItsWidth && reader.standsAtItsPage
+            }
+            let page = reader.page
+            let block = reader.controller.currentSnapshot.blockIndex
+            try #require(block > Self.middle && page > 1)
+
+            try moveScrollView(of: reader, toOffsetX: 0)
+
+            #expect(reader.standsAtItsPage, "at \(reader.pageOnScreen), not \(page)")
+            #expect(reader.page == page)
+            #expect(reader.reports.last?.bookLocator?.blockIndex == block)
+        }
+
+        /// The reader's own moves.
+        enum OwnMove: CaseIterable {
+            case drag, tap, jump, searchHit, scrubber, back
+        }
+
+        @Test("Once the reader has moved the book, nothing takes it back to where it opened", arguments: OwnMove.allCases)
+        func aMoveOfTheReadersEndsTheHold(_ move: OwnMove) async throws {
+            let (reader, window) = try await openInTheMiddle(after: .swap)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            let controller = reader.controller
+            let page = reader.page
+            switch move {
+            case .drag:
+                reader.beginDrag()
+                reader.endDrag(toPage: page + 1)
+            case .tap:
+                reader.tap(forward: true)
+            case .jump:
+                controller.navigateToBlock(11)
+            case .searchHit:
+                controller.navigateToSearchHit(TaiyakuBookSearchHit(
+                    id: "hit",
+                    editionKey: "ja",
+                    blockIndex: 11,
+                    utf16Start: 0,
+                    utf16End: 3,
+                    excerpt: "hit",
+                    matchRangeInExcerpt: 0..<3
+                ))
+            case .scrubber:
+                controller.scrubToBookProgress(0.8)
+            case .back:
+                controller.navigateToBlock(11, recordBackStack: true)
+                try await wait { reader.page != page }
+                // The jump has ended the hold, and a load at its place begins another.
+                controller.webViewWebContentProcessDidTerminate(try #require(reader.web))
+                try await wait {
+                    controller.isDocumentReadyForTesting && reader.hasItsWidth && reader.standsAtItsPage
+                }
+                try #require(reader.page > page)
+                controller.navigateBack()
+                try await wait { reader.page == page }
+            }
+            if move != .back {
+                try await wait { reader.page != page }
+            }
+            try await wait { !controller.isOffsetUnsettledForTesting && reader.standsAtItsPage }
+            let landed = reader.page
+            // The rule for a move that is nobody's still holds, so the scroll view goes to a page's place.
+            try moveScrollView(of: reader, toOffsetX: 0)
+
+            #expect(reader.pageOnScreen == 0, "taken back to \(reader.pageOnScreen)")
+            #expect(reader.page == landed)
+        }
+
+        @Test("A page that runs on after a flick is not brought back")
+        func aRunAfterALoadIsLeft() async throws {
+            let (reader, window) = try await openInTheMiddle(after: .swap)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            let scrollView = StagedScrollView()
+            scrollView.contentOffset.x = 0
+            scrollView.isRunningOn = true
+
+            reader.controller.scrollViewDidScroll(scrollView)
+
+            #expect(scrollView.contentOffset.x == 0)
+        }
+
+        @Test("Moves of one page without a finger are left alone after a load", arguments: [1, -1])
+        func movesOfOnePageAreLeft(_ step: Int) async throws {
+            let (reader, window) = try await openInTheMiddle(after: .swap)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            let page = reader.page
+
+            try moveScrollView(of: reader, toOffsetX: reader.offsetX(ofPage: page + step))
+            #expect(reader.pageOnScreen == page + step)
+            try moveScrollView(of: reader, toOffsetX: reader.offsetX(ofPage: page + 2 * step))
+            #expect(reader.pageOnScreen == page + 2 * step)
+        }
+
+        @Test("A page that a key or an assistive technology may have moved is left alone", arguments: [true, false])
+        func aMoveByAKeyOrAssistanceIsLeft(_ isKey: Bool) async throws {
+            let (reader, window) = try await openInTheMiddle(after: .swap)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            if isKey {
+                // The page's message comes before this answer.
+                _ = await reader.controller.evaluateBridgeJSForTesting(
+                    "document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Home', bubbles: true }))"
+                )
+            } else {
+                reader.controller.canAssistanceScroll = { true }
+            }
+
+            try moveScrollView(of: reader, toOffsetX: 0)
+
+            #expect(reader.pageOnScreen == 0)
+        }
+
+        @Test("The reader gives in to something that sets the page to the start again and again")
+        func theReaderGivesIn() async throws {
+            let (reader, window) = try await openInTheMiddle()
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            let page = reader.page
+            var returns = 0
+            for _ in 0..<10 {
+                try moveScrollView(of: reader, toOffsetX: 0)
+                guard reader.standsAtItsPage else { break }
+                returns += 1
+            }
+
+            // WebKit may have used one up for the document itself.
+            #expect((1...BookPagedRest.landingReturns).contains(returns), "\(returns) times")
+            #expect(reader.pageOnScreen == 0)
+            #expect(reader.page == page)
+            #expect(reader.reports.allSatisfy { $0.bookLocator?.blockIndex == Self.middle })
+            // The next turn is counted from the reader's page, not from the one on screen.
+            reader.controller.turnToNextPage()
+            #expect(reader.page == page + 1)
+            #expect(reader.standsAtItsPage)
+        }
+
+        @Test("A paged document is not open before it has been painted")
+        func openingWaitsForAPaint() async throws {
+            let (reader, window) = try await openInTheMiddle()
+            defer {
+                WebViewWithAHeldPaint.holdTheNext = nil
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            object_setClass(try #require(reader.web), WebViewWithAHeldPaint.self)
+            var paint: (@MainActor () -> Void)?
+            var askedAt = 0.0
+            WebViewWithAHeldPaint.holdTheNext = {
+                paint = $0
+                askedAt = ProcessInfo.processInfo.systemUptime
+            }
+
+            reader.controller.swapEditions()
+            try await wait { paint != nil }
+            // Longer than a turn waits for a paint, and shorter than the second that an opening waits at most.
+            try await Task.sleep(for: .milliseconds(400))
+            let isReady = reader.controller.isDocumentReadyForTesting
+            let waited = ProcessInfo.processInfo.systemUptime - askedAt
+            #expect(!isReady || waited >= 1, "ready within \(waited) s without a paint")
+
+            paint?()
+            try await wait { reader.controller.isDocumentReadyForTesting }
+            try await expectTheRelayoutEndsAtAPage(reader)
+            try await expectOnScreen(Self.middle, in: reader)
         }
 
         @Test("A scrolling book is left alone")

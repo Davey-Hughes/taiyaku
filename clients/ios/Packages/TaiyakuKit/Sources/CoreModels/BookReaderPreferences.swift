@@ -369,8 +369,20 @@ public struct BookReaderPreferences: Sendable, Hashable, Codable {
     public var overridePublisherColors: Bool
     public var writingDirection: BookWritingDirection
     public var showFurigana: Bool
-    public var editionViewMode: BookEditionViewMode
+    public var editionViewMode: BookEditionViewMode {
+        didSet {
+            if editionViewMode != .oneEdition { pairedViewMode = editionViewMode }
+        }
+    }
     public var hideInterlinearTranslation: Bool
+    /// Whether chapter and progress stay on screen while reading.
+    public var showsReadingLine: Bool
+    /// The paired view used last, which picking a companion from a single edition opens.
+    public var pairedViewMode: BookEditionViewMode {
+        didSet {
+            if pairedViewMode == .oneEdition { pairedViewMode = oldValue }
+        }
+    }
 
     public static let `default` = BookReaderPreferences()
 
@@ -388,7 +400,8 @@ public struct BookReaderPreferences: Sendable, Hashable, Codable {
         writingDirection: BookWritingDirection = .auto,
         showFurigana: Bool = true,
         editionViewMode: BookEditionViewMode = .oneEdition,
-        hideInterlinearTranslation: Bool = false
+        hideInterlinearTranslation: Bool = false,
+        showsReadingLine: Bool = true
     ) {
         self.theme = theme
         self.fontFamily = fontFamily
@@ -404,6 +417,9 @@ public struct BookReaderPreferences: Sendable, Hashable, Codable {
         self.showFurigana = showFurigana
         self.editionViewMode = editionViewMode
         self.hideInterlinearTranslation = hideInterlinearTranslation
+        self.showsReadingLine = showsReadingLine
+        // Property observers do not run during initialisation.
+        self.pairedViewMode = editionViewMode == .oneEdition ? .compare : editionViewMode
     }
 
     public init(from decoder: Decoder) throws {
@@ -424,6 +440,10 @@ public struct BookReaderPreferences: Sendable, Hashable, Codable {
         self.showFurigana = try container.decodeIfPresent(Bool.self, forKey: .showFurigana) ?? true
         self.editionViewMode = try container.decodeIfPresent(BookEditionViewMode.self, forKey: .editionViewMode) ?? .oneEdition
         self.hideInterlinearTranslation = try container.decodeIfPresent(Bool.self, forKey: .hideInterlinearTranslation) ?? false
+        self.showsReadingLine = try container.decodeIfPresent(Bool.self, forKey: .showsReadingLine) ?? true
+        let storedPaired = try container.decodeIfPresent(BookEditionViewMode.self, forKey: .pairedViewMode) ?? .compare
+        let paired = editionViewMode == .oneEdition ? storedPaired : editionViewMode
+        self.pairedViewMode = paired == .oneEdition ? .compare : paired
     }
 
     private static func clamp(_ value: Double, to range: ClosedRange<Double>, fallback: Double) -> Double {

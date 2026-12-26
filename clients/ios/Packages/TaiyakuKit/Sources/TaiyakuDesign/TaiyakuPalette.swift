@@ -46,6 +46,8 @@ public enum TaiyakuChromeMetrics: Sendable {
     public static let regularBottomFloatMargin: CGFloat = 12
     public static let compactBottomFloatMargin: CGFloat = 20
     public static let hudCornerRadius: CGFloat = 24
+    public static let hudContentInset: CGFloat = 16
+    public static let hudBottomPadding: CGFloat = 12
     public static let sidebarMinWidth: CGFloat = 200
     public static let sidebarIdealWidth: CGFloat = 268
     public static let sidebarMaxWidth: CGFloat = 292

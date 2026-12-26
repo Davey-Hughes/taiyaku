@@ -6,6 +6,7 @@ import SwiftUI
 import Testing
 import UIKit
 @testable import ReaderEngine
+@testable import TaiyakuAPI
 
 extension ReaderOnScreenTests {
     /// Lays the readers out on the smallest iPhone that runs iOS 17, at every text size.
@@ -45,7 +46,7 @@ extension ReaderOnScreenTests {
         }
 
         private func editions(_ mediaKind: MediaKind) -> [Edition] {
-            [("raw", "Raw"), ("en", "English, Second Printing")].map { key, label in
+            [("raw", "Japanese"), ("en", "English, Second Printing")].map { key, label in
                 Edition(
                     id: "v1:\(key)", key: key, label: label, pageCount: 1_200, isDefault: key == "en",
                     mediaKind: mediaKind, volumeID: "v1"
@@ -138,7 +139,8 @@ extension ReaderOnScreenTests {
             model: Model,
             offer: ServerPositionOffer,
             toggleBars: () -> Void,
-            showNotice: () -> Void
+            showNotice: () -> Void,
+            pill: () -> CGRect? = { nil }
         ) async throws {
             var withOffer: [String: [CGRect]] = [:]
             var offerFrames: [String: CGRect] = [:]
@@ -173,7 +175,10 @@ extension ReaderOnScreenTests {
                     model.offer = offer
                     try await settle(hosting)
                     let after = surfaces(in: hosting.view)
+                    // The offer can move the edition pill, which it does not add.
+                    let pill = pill()
                     let added = Self.added(to: before, in: after)
+                        .filter { surface in pill.map { !Self.isSame($0, surface) } ?? true }
                     // In the top bar the offer also leaves the edition picker, to its right, another width.
                     let frame = try #require(added.min { $0.minX < $1.minX }, "\(name)")
                     withOffer[name] = after
@@ -182,6 +187,10 @@ extension ReaderOnScreenTests {
                     #expect(hosting.view.bounds.contains(frame), "\(name): \(frame)")
                     for other in after where !Self.isSame(other, frame) {
                         #expect(!other.intersects(frame), "\(name): \(other) under \(frame)")
+                    }
+                    if hasBars, let pill {
+                        // Beside the offer the pill would take the width that its text needs.
+                        #expect(pill.minY >= frame.maxY || pill.maxY <= frame.minY, "\(name): \(pill) beside \(frame)")
                     }
                     // With all the height it wants, an offer this wide would be no taller, so no text is cut off.
                     let unconfined = ServerPositionOfferPill(offer: offer, isOverMedia: true)
@@ -240,7 +249,7 @@ extension ReaderOnScreenTests {
                 model: model,
                 offer: offer(isFinished: isFinished),
                 toggleBars: { reader.onToggleHUD?() },
-                showNotice: { reader.onNotice?("Could not load 'Raw'. Check your connection.") }
+                showNotice: { reader.onNotice?("Could not load 'Japanese'. Check your connection.") }
             )
         }
 
@@ -272,7 +281,7 @@ extension ReaderOnScreenTests {
                 model: model,
                 offer: crossEditionOffer,
                 toggleBars: { reader.onToggleHUD?() },
-                showNotice: { reader.onNotice?("Could not load 'Raw'. Check your connection.") }
+                showNotice: { reader.onNotice?("Could not load 'Japanese'. Check your connection.") }
             )
         }
 
@@ -308,6 +317,109 @@ extension ReaderOnScreenTests {
                 toggleBars: { reader.onToggleHUD?() },
                 showNotice: { reader.onNotice?("End of book") }
             )
+        }
+
+        /// The `/book` reader in Compare, with its edition pill.
+        private func withCompareReader(
+            size: CGSize,
+            check: @MainActor (
+                UIViewController, TaiyakuBookReaderViewController, Model, _ pill: @MainActor () -> CGRect?
+            ) async throws -> Void
+        ) async throws {
+            let editions = [("en", "English"), ("raw", "Japanese")].map { key, label in
+                Edition(
+                    id: "v1:\(key)", key: key, label: label, pageCount: 1_200, isDefault: key == "en", mediaKind: .epub,
+                    downloadState: .completed(localPath: "/tmp/\(key).epub", byteSize: 10), volumeID: "v1"
+                )
+            }
+            let volume = Volume(
+                id: "v1", sourceID: "s1", seriesID: "ser1", title: "Book", mediaKind: .epub, editions: editions
+            )
+            let text = String(repeating: "Readable prose sentence for the offer. ", count: 16)
+            let blocks = (0..<14).map { _ in
+                TaiyakuBookBlock(text: text, heading: false, sentences: [[0, text.utf16.count]])
+            }
+            let book = TaiyakuBookDocument(
+                title: "Book",
+                hub: "en",
+                editions: [
+                    "en": TaiyakuBookEdition(label: "English", language: "en", blocks: blocks, documentStarts: [0]),
+                    "raw": TaiyakuBookEdition(label: "Japanese", language: "ja", blocks: blocks, documentStarts: [0]),
+                ],
+                alignments: []
+            )
+            var preferences = BookReaderPreferences.default
+            preferences.editionViewMode = .compare
+            let model = Model()
+            var pill: CGRect?
+            var isReady = false
+            let view = Host(model: model) { offer in
+                TaiyakuBookReaderView(
+                    volume: volume,
+                    book: book,
+                    editions: editions,
+                    activeEditionKey: "en",
+                    initialCompanionEditionKey: "raw",
+                    initialPreferences: preferences,
+                    serverPositionOffer: offer,
+                    imageLoader: { _, _, _ in nil },
+                    onFirstContentReady: { isReady = true }
+                )
+            }
+            .onPreferenceChange(EditionPairPillFrameKey.self) { frame in
+                MainActor.assumeIsolated { pill = frame }
+            }
+            let (window, hosting) = show(view, size: size)
+            defer { window.isHidden = true }
+            for _ in 0..<400 where !isReady { try await Task.sleep(for: .milliseconds(25)) }
+            try #require(isReady)
+            try await settle(hosting)
+            let reader = try #require(controller(TaiyakuBookReaderViewController.self, in: hosting))
+            defer { reader.cleanup() }
+            try await check(hosting, reader, model) { pill }
+        }
+
+        @Test(arguments: [portrait, landscape])
+        func offerIsClearOfTheEditionPill(size: CGSize) async throws {
+            try await withCompareReader(size: size) { hosting, reader, model, pill in
+                try await checkEveryTextSize(
+                    hosting,
+                    model: model,
+                    offer: offer(
+                        BookLocator(chapterIndex: 0, chapterProgress: 0.5, bookProgress: 0.75),
+                        isFinished: true
+                    ),
+                    toggleBars: { reader.onToggleHUD?() },
+                    showNotice: { reader.onNotice?("Could not load 'Japanese'. Check your connection.") },
+                    pill: pill
+                )
+            }
+        }
+
+        /// A window this short has no room for the offer between the bars, so it goes in the top one.
+        @Test("The edition pill leaves the buttons' row to an offer in the top bar")
+        func offerInTheTopBarMovesTheEditionPillDown() async throws {
+            try await withCompareReader(size: CGSize(width: 900, height: 200)) { hosting, reader, model, pill in
+                reader.onToggleHUD?()
+                try await settle(hosting)
+                let before = surfaces(in: hosting.view)
+                let inRow = try #require(pill())
+                #expect(inRow.minY < 20, "pill=\(inRow)")
+
+                model.offer = offer(
+                    BookLocator(chapterIndex: 0, chapterProgress: 0.5, bookProgress: 0.75),
+                    isFinished: true
+                )
+                try await settle(hosting)
+                let below = try #require(pill())
+                let frame = try #require(
+                    Self.added(to: before, in: surfaces(in: hosting.view))
+                        .filter { !Self.isSame($0, below) }
+                        .min { $0.minX < $1.minX }
+                )
+                #expect(frame.minY < 20, "The offer is not in the top bar: \(frame)")
+                #expect(below.minY >= frame.maxY, "pill=\(below) offer=\(frame)")
+            }
         }
 
         @Test
@@ -458,7 +570,7 @@ extension ReaderOnScreenTests {
         @Test
         func mangaFirstMountConsumesReconciledTargetWithoutSnapBack() async throws {
             let comicEd = Edition(
-                id: "v1:raw", key: "raw", label: "Raw", pageCount: 20, isDefault: true, mediaKind: .comic, volumeID: "v1"
+                id: "v1:raw", key: "raw", label: "Japanese", pageCount: 20, isDefault: true, mediaKind: .comic, volumeID: "v1"
             )
             let volume = Volume(
                 id: "v1", sourceID: "s1", seriesID: "ser1", title: "Mixed", mediaKind: .comic, editions: [comicEd]
@@ -509,7 +621,7 @@ extension ReaderOnScreenTests {
             // (target.pageIndex == 0, target.landAtEnd == true) must mount on the comic's last page immediately.
             do {
                 let unhydratedEd = Edition(
-                    id: "v1:raw", key: "raw", label: "Raw", pageCount: 0, isDefault: true, mediaKind: .comic, volumeID: "v1"
+                    id: "v1:raw", key: "raw", label: "Japanese", pageCount: 0, isDefault: true, mediaKind: .comic, volumeID: "v1"
                 )
                 let target = ReconciledReaderTarget(
                     editionKey: "raw",

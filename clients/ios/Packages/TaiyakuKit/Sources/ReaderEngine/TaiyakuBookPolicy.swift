@@ -46,6 +46,26 @@ public enum TaiyakuBookPolicy: Sendable {
         return preferred
     }
 
+    /// The view mode once a companion is picked: one edition has no companion to show, so the pick
+    /// opens the paired view.
+    public static func viewModeAfterPickingCompanion(
+        current: BookEditionViewMode,
+        paired: BookEditionViewMode
+    ) -> BookEditionViewMode {
+        current == .oneEdition ? paired : current
+    }
+
+    /// Whether chapter and progress are on screen. The open menu always has them; on the bare page
+    /// anything drawn over them takes their place.
+    public static func showsReadingLine(
+        isEnabled: Bool,
+        isMenuOpen: Bool,
+        showsSearchStepper: Bool,
+        showsEndOfVolume: Bool
+    ) -> Bool {
+        isMenuOpen || (isEnabled && !showsSearchStepper && !showsEndOfVolume)
+    }
+
     /// Returns `true` only in `.compare` mode when the viewport is at least `wideViewportMinWidth`.
     public static func usesSideBySideColumns(
         mode: BookEditionViewMode,
@@ -130,11 +150,12 @@ public enum TaiyakuBookPolicy: Sendable {
     }
 
     /// Resets appearance, typography, layout, and direction preferences while preserving the
-    /// edition presentation mode and interlinear reveal preference.
+    /// edition presentation mode, the paired view and the interlinear reveal preference.
     public static func preferencesAfterReset(_ current: BookReaderPreferences) -> BookReaderPreferences {
         var reset = BookReaderPreferences.default
         reset.editionViewMode = current.editionViewMode
         reset.hideInterlinearTranslation = current.hideInterlinearTranslation
+        reset.pairedViewMode = current.pairedViewMode
         return reset
     }
 

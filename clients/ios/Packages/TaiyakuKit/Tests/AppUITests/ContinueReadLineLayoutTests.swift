@@ -4,6 +4,7 @@ import Storage
 import SwiftUI
 import TaiyakuDesign
 import Testing
+import TestSupport
 import UIKit
 @testable import AppUI
 
@@ -643,45 +644,6 @@ final class Stage {
 
     private static func segmentedControl(in view: UIView) -> UISegmentedControl? {
         (view as? UISegmentedControl) ?? view.subviews.lazy.compactMap(segmentedControl).first
-    }
-}
-
-/// Has SwiftUI build its accessibility tree, as it does for VoiceOver or a UI test. No public call asks for it.
-@MainActor
-struct AccessibilityAutomation {
-    private typealias Get = @convention(c) () -> Int32
-    private typealias Set = @convention(c) (Int32) -> Void
-
-    /// Tests of several suites can need the tree at once. The first turns it on, and the last puts the switch back.
-    private static var users = 0
-    private static var before: Int32 = 0
-
-    private let set: Set
-
-    init() throws {
-        let library = try #require(dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW))
-        let get = try unsafeBitCast(#require(dlsym(library, "_AXSAutomationEnabled")), to: Get.self)
-        set = try unsafeBitCast(#require(dlsym(library, "_AXSSetAutomationEnabled")), to: Set.self)
-        if Self.users == 0 {
-            Self.before = get()
-        }
-        Self.users += 1
-        set(1)
-    }
-
-    /// The switch belongs to the simulator, and outlives the test.
-    func end() {
-        Self.users -= 1
-        if Self.users == 0 {
-            set(Self.before)
-        }
-    }
-
-    /// The elements that VoiceOver can reach from `object`.
-    static func elements(in object: NSObject) -> [NSObject] {
-        guard !object.isAccessibilityElement else { return [object] }
-        let children = object.accessibilityElements ?? (object as? UIView)?.subviews ?? []
-        return children.compactMap { $0 as? NSObject }.flatMap(elements)
     }
 }
 #endif
