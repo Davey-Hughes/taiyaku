@@ -238,9 +238,9 @@ final class FirstReadBatchStore {
             series: batch.map(\.series),
             volumes: volumes,
             sourceID: sourceID,
-            libraries: Array(Dictionary(
-                batch.flatMap(\.libraries).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first }
-            ).values),
+            // Also those without a series yet, so that one can be chosen in Library, which has it read next. They are the
+            // same for each series, because the crawl finds all of them before it reads one.
+            libraries: batch.first?.sourceLibraries ?? [],
             seriesLibraryIDs: Dictionary(
                 batch.map { ($0.series.id, Set($0.libraries.map(\.id))) }, uniquingKeysWith: { $0.union($1) }
             )

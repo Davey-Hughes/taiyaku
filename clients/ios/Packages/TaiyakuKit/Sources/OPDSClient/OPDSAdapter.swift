@@ -231,13 +231,19 @@ public struct OPDSAdapter: Sendable {
     ///   of the books handed over, but a book can be in another series there, if only a list read later names its
     ///   series. The index can then lack a series, and its ID, that was handed over. It can also have more books or
     ///   libraries for one.
+    /// - Parameter libraryToReadFirst: Called before each library, with requests for others under way. Returns the ID of
+    ///   the one to read next, or `nil` for the next one in catalog order. The index is the same for any order, unless a
+    ///   limit ends the crawl early or a list fails. Only `feedCount` and `seriesCount` can be higher, if two libraries
+    ///   link to one list in different ways. A series of two libraries is handed over as the one read first names it, and
+    ///   the index can have it under another name and ID.
     public func buildLibraryIndex(
         rootURL: URL,
         sourceID: String,
         authHeader: SourceAuthorization?,
         awaitForeground: @escaping @Sendable () async throws -> Int = { 0 },
         reportProgress: @escaping @Sendable (OPDSCrawlProgress) -> Void = { _ in },
-        seriesFinished: (@Sendable (OPDSFinishedSeries) -> Void)? = nil
+        seriesFinished: (@Sendable (OPDSFinishedSeries) -> Void)? = nil,
+        libraryToReadFirst: @escaping @Sendable () async -> String? = { nil }
     ) async throws -> OPDSLibraryIndex {
         var state = CrawlState(traffic: CrawlTraffic(
             maxRequestsToALinkedServer: Self.maxRequestsToALinkedServer,
@@ -295,14 +301,20 @@ public struct OPDSAdapter: Sendable {
                 hubURLKeys: discovered.hubURLKeys,
                 state: &state
             )
-            try await crawl(
+            let earlyRead = try await crawl(
                 discovered.targets,
                 depth: discovered.depth,
                 parentSeriesContext: nil,
                 parentFeedURLKeys: [],
                 authHeader: authHeader,
+                libraryToReadFirst: libraryToReadFirst,
                 state: &state
             )
+            if let earlyRead {
+                try await crawlInCatalogOrder(
+                    from: earlyRead, depth: discovered.depth, authHeader: authHeader, state: &state
+                )
+            }
             // A list that is still to be read can have the series that the next check looks for.
             try await readUnansweredAgain(authHeader: authHeader, state: &state)
             // When libraries only expose flat books (e.g. BookLore), crawl deferred root series hubs
@@ -694,6 +706,10 @@ public struct OPDSAdapter: Sendable {
         private(set) var round = Round()
         /// How many feeds were asked for when `readUnansweredAgain` last ended.
         private var feedCountAfterReadingAgain: Int?
+        private var keepsAnswers = false
+        /// What each list and page gave since the first library that was read early, also a failure, for
+        /// `crawlInCatalogOrder`. That takes each out as it comes to the list, which costs no request then.
+        private var keptAnswers: [String: Result<OPDSFeed, any Error>] = [:]
 
         init(traffic: CrawlTraffic) {
             self.traffic = traffic
@@ -733,8 +749,57 @@ public struct OPDSAdapter: Sendable {
             guard !visitedURLs.contains(key) else { return false }
             noteVisited(key)
             reservedURLs.insert(key)
-            claims.add(url)
+            if !hasKeptAnswer(from: url) { claims.add(url) }
             return true
+        }
+
+        /// Undoes `reserve` for these lists of the outermost level, which are then the only ones that can have claims.
+        mutating func takeBackReservations(of lists: [URL]) {
+            for key in lists.map(OPDSAdapter.canonicalURLKey) {
+                reservedURLs.remove(key)
+                takeBackVisit(of: key)
+            }
+            claims = Claims()
+        }
+
+        mutating func startKeepingAnswers() {
+            keepsAnswers = true
+        }
+
+        mutating func keep(_ answer: Result<OPDSFeed, any Error>, from url: URL) {
+            if keepsAnswers { keptAnswers[OPDSAdapter.canonicalURLKey(url)] = answer }
+        }
+
+        func hasKeptAnswer(from url: URL) -> Bool {
+            !keptAnswers.isEmpty && keptAnswers[OPDSAdapter.canonicalURLKey(url)] != nil
+        }
+
+        mutating func takeKeptAnswer(from url: URL) -> Result<OPDSFeed, any Error>? {
+            guard !keptAnswers.isEmpty else { return nil }
+            let key = OPDSAdapter.canonicalURLKey(url)
+            guard let answer = keptAnswers.removeValue(forKey: key) else { return nil }
+            reservedURLs.remove(key)
+            return answer
+        }
+
+        mutating func dropKeptAnswers() {
+            keptAnswers = [:]
+        }
+
+        /// Takes back all that was recorded since `start`. What the servers were asked for stays counted, and what is
+        /// known of them stays known.
+        mutating func goBack(to start: CrawlState) {
+            var state = start
+            state.keptAnswers = keptAnswers
+            state.handover = handover
+            state.fetchedFeedCount = fetchedFeedCount
+            state.requestedURLs = requestedURLs
+            state.requestCountByHost = requestCountByHost
+            state.serversAtLimit = serversAtLimit
+            // Nothing else tells that a list was refused whose kept answer is that refusal.
+            state.serversKeptForLists = serversKeptForLists
+            state.unansweredInARow = unansweredInARow
+            self = state
         }
 
         /// For a reserved list whose turn has come, whether or not its server is asked for it.
@@ -1262,14 +1327,21 @@ public struct OPDSAdapter: Sendable {
         while let pageURL = nextURL, !state.visitedURLs.contains(Self.canonicalURLKey(pageURL)) {
             // First, because with the answers that this waits for the crawl can give up on the server.
             try await requests.makeRoomForAPage(in: &group, state: &state)
-            guard pagesFetched < maxPagesPerFeed, state.fetchedFeedCount + state.claims.count < maxFeeds else {
+            let isWithinLimit = state.hasKeptAnswer(from: pageURL)
+                || state.fetchedFeedCount + state.claims.count < maxFeeds
+            guard pagesFetched < maxPagesPerFeed, isWithinLimit else {
                 state.leaveBeyondLimit([Self.canonicalURLKey(pageURL)])
                 break
             }
             let pageKey = Self.canonicalURLKey(pageURL)
             state.noteVisited(pageKey)
             let result: Result<OPDSFeed, any Error>
-            if state.hasGivenUp(on: pageURL) {
+            if let answer = state.takeKeptAnswer(from: pageURL) {
+                // Nothing here waits for a request, which would end with the crawl.
+                try Task.checkCancellation()
+                pagesFetched += 1
+                result = answer
+            } else if state.hasGivenUp(on: pageURL) {
                 result = .failure(ServerGivenUp())
             } else {
                 if state.isAtLimit(pageURL) || !state.leavesRoom(for: state.claims, askingFor: pageURL) {
@@ -1281,6 +1353,7 @@ public struct OPDSAdapter: Sendable {
                 result = try await requests.page(at: pageURL, in: &group, state: &state)
                 state.noteAnswer(result, from: pageURL)
             }
+            state.keep(result, from: pageURL)
             // Read by itself, a page is judged without the others. That makes no difference after pages that link to
             // nothing, nor for the links in a list of series, where each is one. Only a group that is a shelf can then
             // be read, which the links of the other pages would rule out. After a group it does make a difference,
@@ -1328,34 +1401,86 @@ public struct OPDSAdapter: Sendable {
         }
     }
 
+    /// Where a crawl came to read the first library out of catalog order.
+    private struct EarlyRead {
+        /// As it was before that, with none of these libraries reserved.
+        let state: CrawlState
+        /// Those that were still to be read, in catalog order.
+        let libraries: [NavigationTarget]
+    }
+
+    /// Goes through the libraries again from where the first was read early, now in catalog order and with the answers
+    /// kept since then. The first list that leads to a book decides on its series, cover and libraries, so only this makes
+    /// the index the same for any order of reading.
+    private func crawlInCatalogOrder(
+        from earlyRead: EarlyRead,
+        depth: Int,
+        authHeader: SourceAuthorization?,
+        state: inout CrawlState
+    ) async throws {
+        state.goBack(to: earlyRead.state)
+        // The handover still has to know which series is open, or a part of one that is read again later would pass for
+        // the whole of it.
+        let seriesFinished = state.handover?.seriesFinished
+        state.handover?.seriesFinished = { _ in }
+        state.traffic.progress.setSilent(true)
+        try await crawl(
+            earlyRead.libraries,
+            depth: depth,
+            parentSeriesContext: nil,
+            parentFeedURLKeys: [],
+            authHeader: authHeader,
+            state: &state
+        )
+        state.traffic.progress.setSilent(false)
+        if let seriesFinished { state.handover?.seriesFinished = seriesFinished }
+        state.dropKeptAnswers()
+    }
+
+    /// - Parameter libraryToReadFirst: As in `buildLibraryIndex`, for the level of the libraries.
+    /// - Returns: Where the first library was read out of catalog order, or `nil` if none was.
+    @discardableResult
     private func crawl(
         _ children: [NavigationTarget],
         depth: Int,
         parentSeriesContext: SeriesContext?,
         parentFeedURLKeys: [String],
         authHeader: SourceAuthorization?,
+        libraryToReadFirst: (@Sendable () async -> String?)? = nil,
         state: inout CrawlState
-    ) async throws {
+    ) async throws -> EarlyRead? {
         state.traffic.progress.noteEndOfFinding()
         guard !children.isEmpty else {
-            return
+            return nil
         }
         guard depth < maxDepth else {
             state.leaveBeyondLimit(children.map { Self.canonicalURLKey($0.url) })
-            return
+            return nil
         }
 
-        try await withThrowingTaskGroup(of: LevelRequests.Answer.self) { group in
+        return try await withThrowingTaskGroup(of: LevelRequests.Answer.self) { group in
             // All of them before the first is asked for, so that no link in one reads a later one under another name.
             var requests = LevelRequests(lists: children, adapter: self, authHeader: authHeader, state: &state)
-            for index in children.indices {
+            var earlyRead: EarlyRead?
+            var unread = Array(children.indices)
+            while !unread.isEmpty {
                 try Task.checkCancellation()
-                let target = children[index]
+                var place = 0
+                if let wanted = await libraryToReadFirst?() {
+                    place = unread.firstIndex { children[$0].activeLibraryID == wanted } ?? 0
+                }
+                if place > 0, earlyRead == nil {
+                    earlyRead = requests.makeEarlyRead(unread: unread, state: state)
+                    state.startKeepingAnswers()
+                }
+                let target = children[unread[place]]
+                let index = unread.remove(at: place)
                 let targetKey = Self.canonicalURLKey(target.url)
                 let childSeriesContext = target.namesSeries ? target.seriesContext ?? parentSeriesContext : nil
                 var list = target
                 list.seriesContext = childSeriesContext
                 let result = try await requests.list(at: index, in: &group, state: &state)
+                if let result { state.keep(result, from: target.url) }
                 if let result,
                    state.keepIfUnanswered(list, depth: depth, parentFeedURLKeys: parentFeedURLKeys, result: result)
                 {
@@ -1435,6 +1560,7 @@ public struct OPDSAdapter: Sendable {
                 state.markFeedRecorded(childFeedKeys)
                 if isOutermostSeries { handOverOpenSeries(state: &state) }
             }
+            return earlyRead
         }
     }
 
@@ -1452,7 +1578,8 @@ public struct OPDSAdapter: Sendable {
         handover.seriesFinished(OPDSFinishedSeries(
             series: series,
             volumes: found.volumes,
-            libraries: handover.libraries.filter { libraryIDs.contains($0.id) }
+            libraries: handover.libraries.filter { libraryIDs.contains($0.id) },
+            sourceLibraries: handover.libraries
         ))
     }
 
@@ -1524,8 +1651,8 @@ public struct OPDSAdapter: Sendable {
         return groups
     }
 
-    /// The requests of one level of the crawl: for its lists, in their order, and beside those for the next pages of
-    /// the list that is being recorded. They keep to `maxCrawlConcurrency` together.
+    /// The requests of one level of the crawl: for its lists, in their order except for one that is wanted first, and
+    /// beside those for the next pages of the list that is being recorded. They keep to `maxCrawlConcurrency` together.
     private struct LevelRequests {
         typealias Answer = (index: Int?, result: Result<OPDSFeed, any Error>)
         typealias Group = ThrowingTaskGroup<Answer, any Error>
@@ -1537,7 +1664,8 @@ public struct OPDSAdapter: Sendable {
         private let reserved: Set<Int>
         /// What the levels above are still to ask for, which goes before the lists of this one.
         private let claimsAbove: Claims
-        private var nextIndex = 0
+        /// The indices of the reserved lists that are still to be asked for, in the order of asking.
+        private var waiting: ArraySlice<Int>
         private var underWay = 0
         /// By index, until the list is recorded.
         private var results: [Int: Result<OPDSFeed, any Error>] = [:]
@@ -1566,6 +1694,14 @@ public struct OPDSAdapter: Sendable {
                 }
             }
             self.reserved = reserved
+            waiting = lists.indices.filter(reserved.contains)[...]
+        }
+
+        /// - Parameter unread: The indices of the lists that were not read yet.
+        func makeEarlyRead(unread: [Int], state: CrawlState) -> EarlyRead {
+            var state = state
+            state.takeBackReservations(of: unread.filter(reserved.contains).map { lists[$0].url })
+            return EarlyRead(state: state, libraries: unread.map { lists[$0] })
         }
 
         /// Waits for a list and asks for those after it meanwhile. Returns `nil` for one that was visited before or
@@ -1577,6 +1713,16 @@ public struct OPDSAdapter: Sendable {
             state: inout CrawlState
         ) async throws -> Result<OPDSFeed, any Error>? {
             guard reserved.contains(index) else { return nil }
+            if let answer = state.takeKeptAnswer(from: lists[index].url) {
+                // Left there, it would be asked for beside the next list that has no kept answer.
+                if waiting.first == index { waiting.removeFirst() }
+                return answer
+            }
+            // In their own order, a list whose turn has come has none before it that waits.
+            if let next = waiting.first, next < index, let place = waiting.firstIndex(of: index) {
+                waiting.remove(at: place)
+                waiting.insert(index, at: waiting.startIndex)
+            }
             while true {
                 askForLists(in: &group, state: &state)
                 if let result = results.removeValue(forKey: index) { return result }
@@ -1617,15 +1763,15 @@ public struct OPDSAdapter: Sendable {
 
         /// One whose server was given up on, or has no request left for it, gets that as its result.
         private mutating func askForLists(in group: inout Group, state: inout CrawlState) {
-            while underWay < OPDSAdapter.maxCrawlConcurrency, nextIndex < lists.count {
-                let index = nextIndex
-                guard reserved.contains(index) else {
-                    nextIndex += 1
+            while underWay < OPDSAdapter.maxCrawlConcurrency, let index = waiting.first {
+                let list = lists[index]
+                // `list(at:)` takes the answer when the turn of the list comes, also beyond the limit.
+                if state.hasKeptAnswer(from: list.url) {
+                    waiting.removeFirst()
                     continue
                 }
                 guard state.fetchedFeedCount + claimsAbove.count < adapter.maxFeeds else { return }
-                nextIndex += 1
-                let list = lists[index]
+                waiting.removeFirst()
                 state.takeUpReservation(of: list.url)
                 if state.hasGivenUp(on: list.url) {
                     results[index] = .failure(ServerGivenUp())
@@ -1674,10 +1820,10 @@ public struct OPDSAdapter: Sendable {
 
         /// For when nothing is under way any more that could give back its place within `maxFeeds`.
         private mutating func cutOffTheRest(state: inout CrawlState) {
-            for index in nextIndex..<lists.count where reserved.contains(index) {
+            for index in waiting where !state.hasKeptAnswer(from: lists[index].url) {
                 state.cutOffReservation(of: lists[index].url)
             }
-            nextIndex = lists.count
+            waiting = []
         }
     }
 

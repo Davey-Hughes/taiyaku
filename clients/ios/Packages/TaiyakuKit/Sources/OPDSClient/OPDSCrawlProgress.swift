@@ -51,6 +51,7 @@ final class CrawlProgressCounter: Sendable {
         var libraryNames: [String: String] = [:]
         var isReadingLastLists = false
         var isWaitingForServer = false
+        var isSilent = false
         var reported: OPDSCrawlProgress?
 
         var progress: OPDSCrawlProgress {
@@ -138,6 +139,12 @@ final class CrawlProgressCounter: Sendable {
         update { if !$0.series.isEmpty { $0.isReadingLastLists = true } }
     }
 
+    /// For lists that the crawl goes through a second time. It goes on counting, and tells the result at the end if that
+    /// is another one.
+    func setSilent(_ isSilent: Bool) {
+        update { $0.isSilent = isSilent }
+    }
+
     func noteAnswer() {
         update { $0.isWaitingForServer = false }
     }
@@ -152,7 +159,7 @@ final class CrawlProgressCounter: Sendable {
         counts.withLock { [report] in
             change(&$0)
             let progress = $0.progress
-            guard progress != $0.reported else { return }
+            guard !$0.isSilent, progress != $0.reported else { return }
             $0.reported = progress
             report(progress)
         }
