@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::SystemTime;
 
+use crate::LeftOut;
+
 const DEFAULT_INDEX_CAPACITY: usize = 128;
 const MAX_POOLED_HANDLES: usize = 32;
 const MAX_HANDLES_PER_ARCHIVE: usize = 2;
@@ -191,6 +193,9 @@ enum CacheEntry {
         entries: Arc<[(String, usize)]>,
     },
     Dir {
+        /// [`LeftOut::rule`] of what the listing leaves out: an edited exclude
+        /// pattern moves no directory's stamp.
+        rule: Option<Arc<str>>,
         dirs: Vec<DirStamp>,
         paths: Arc<[PathBuf]>,
     },
@@ -296,10 +301,17 @@ impl ArchiveIndexCache {
         built
     }
 
-    pub(crate) fn dir_paths(&mut self, root: &Path) -> Result<Arc<[PathBuf]>, String> {
+    pub(crate) fn dir_paths(
+        &mut self,
+        root: &Path,
+        left_out: Option<&LeftOut>,
+    ) -> Result<Arc<[PathBuf]>, String> {
+        let asked = left_out.map(LeftOut::rule);
         let hit = match self.entries.get(root) {
-            Some((CacheEntry::Dir { dirs, paths }, _))
-                if !dirs.is_empty() && dirs.iter().all(DirStamp::matches) =>
+            Some((CacheEntry::Dir { rule, dirs, paths }, _))
+                if rule.as_ref() == asked
+                    && !dirs.is_empty()
+                    && dirs.iter().all(DirStamp::matches) =>
             {
                 Some(Arc::clone(paths))
             }
@@ -314,13 +326,12 @@ impl ArchiveIndexCache {
         let mut dirs: Vec<DirStamp> = Vec::new();
         let mut unstamped = false;
         let built: Arc<[PathBuf]> =
-            crate::pages::directory_page_paths_walked(
-                root,
-                &mut |dir| match DirStamp::capture(dir) {
+            crate::pages::directory_page_paths_walked(root, left_out, &mut |dir| {
+                match DirStamp::capture(dir) {
                     Some(stamp) => dirs.push(stamp),
                     None => unstamped = true,
-                },
-            )?
+                }
+            })?
             .into();
         // A directory without a stamp could change unseen, so a listing that
         // walked one is served once and not kept.
@@ -328,6 +339,7 @@ impl ArchiveIndexCache {
             self.insert(
                 root.to_path_buf(),
                 CacheEntry::Dir {
+                    rule: asked.cloned(),
                     dirs,
                     paths: Arc::clone(&built),
                 },
@@ -397,11 +409,14 @@ pub(crate) fn zip_page_entries(
     guard.zip_entries(path, stamp, zip)
 }
 
-pub(crate) fn dir_page_paths(root: &Path) -> Result<Arc<[PathBuf]>, String> {
+pub(crate) fn dir_page_paths(
+    root: &Path,
+    left_out: Option<&LeftOut>,
+) -> Result<Arc<[PathBuf]>, String> {
     let mut guard = INDEX_CACHE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.dir_paths(root)
+    guard.dir_paths(root, left_out)
 }
 
 pub(crate) type ZipEntries = Arc<[(String, usize)]>;

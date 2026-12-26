@@ -1822,7 +1822,7 @@ fn directory_walk_calls_back_before_opening_each_directory() {
     #[cfg(unix)]
     std::os::unix::fs::symlink(".", replacement.join("loop")).unwrap();
     let mut visited = Vec::new();
-    let pages = directory_page_paths_walked(&root, &mut |path| {
+    let pages = directory_page_paths_walked(&root, None, &mut |path| {
         visited.push(path.to_path_buf());
         if path == root {
             loose_files(&dir, "work", &["chapter/old.jpg"]);
@@ -1851,7 +1851,7 @@ fn a_link_back_up_a_directory_works_tree_adds_no_page() {
         std::os::unix::fs::symlink(target, work.join("ch1/part/loop")).unwrap();
 
         let mut visited = Vec::new();
-        let listed = directory_page_paths_walked(&work, &mut |path| {
+        let listed = directory_page_paths_walked(&work, None, &mut |path| {
             visited.push(path.to_path_buf());
         });
         assert_eq!(
@@ -1883,7 +1883,10 @@ fn a_link_above_a_directory_work_brings_in_no_other_volume() {
     std::os::unix::fs::symlink(&work, &alias).unwrap();
 
     for root in [work, alias] {
-        assert_eq!(directory_page_paths(&root), Ok(vec![root.join("001.jpg")]));
+        assert_eq!(
+            directory_page_paths(&root, None),
+            Ok(vec![root.join("001.jpg")])
+        );
     }
 }
 
@@ -1899,7 +1902,7 @@ fn directories_that_link_to_each_other_are_each_walked_through_the_other_once() 
 
     let pages = ["a/001.jpg", "a/x/002.jpg", "b/002.jpg", "b/y/001.jpg"];
     assert_eq!(
-        directory_page_paths(&work),
+        directory_page_paths(&work, None),
         Ok(pages.map(|page| work.join(page)).to_vec())
     );
 }
@@ -1916,7 +1919,7 @@ fn a_directory_two_links_name_is_walked_through_both() {
         std::os::unix::fs::symlink(&shared, work.join(chapter).join("shared")).unwrap();
     }
 
-    let listed = directory_page_paths(&work);
+    let listed = directory_page_paths(&work, None);
     let pages = [
         "ch1/000.jpg",
         "ch1/shared/001.jpg",
@@ -1961,6 +1964,56 @@ fn hot_reads_follow_an_edit_inside_a_nested_directory() {
     assert_eq!(first.bytes, b"new 0");
     let past = member_page(&work, 1).unwrap_err();
     assert!(past.contains("no page 1"), "{past}");
+}
+
+/// A rule leaving out whatever is named `name`.
+fn leaving_out(name: &'static str) -> LeftOut {
+    LeftOut::new(name, move |path, _| {
+        path.file_name().is_some_and(|last| last == name)
+    })
+}
+
+/// Every reader of a directory passes over what its rule covers, a directory
+/// whose pages would sort first and a page beside the book's own, so the book
+/// reads as it would without them (O987).
+#[test]
+fn every_reader_of_a_directory_passes_over_what_is_left_out() {
+    let dir = TempDir::new("left-out");
+    let (bare, held) = (dir.join("bare"), dir.join("held"));
+    for work in [&bare, &held] {
+        std::fs::create_dir_all(work).unwrap();
+        std::fs::write(work.join("01.jpg"), b"one").unwrap();
+        std::fs::write(work.join("02.jpg"), b"two").unwrap();
+    }
+    std::fs::create_dir_all(held.join("00 extras")).unwrap();
+    std::fs::write(held.join("00 extras/00.jpg"), b"an extra").unwrap();
+    let rule = leaving_out("00 extras");
+    let at = MemberAt::new(&held, Some(&rule));
+
+    assert_eq!(member_page_names(at).unwrap(), ["01.jpg", "02.jpg"]);
+    assert_eq!(member_cover(at).unwrap().unwrap().bytes, b"one");
+    assert_eq!(member_page(at, 1).unwrap().bytes, b"two");
+    assert!(member_page(at, 2).is_err(), "no page past the book's own");
+    assert_eq!(member_digest(at).unwrap(), member_digest(&bare).unwrap());
+    assert_eq!(member_page_sizes(at).unwrap(), [3, 3]);
+    assert_eq!(
+        member_page_entries(at).unwrap(),
+        member_page_entries(&bare).unwrap()
+    );
+    let mut visited = Vec::new();
+    for_each_member_page(at, &mut |entry, _| {
+        visited.push(entry.name.clone());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(visited, ["01.jpg", "02.jpg"]);
+
+    let last = leaving_out("02.jpg");
+    assert_eq!(
+        member_page_names(MemberAt::new(&bare, Some(&last))).unwrap(),
+        ["01.jpg"],
+        "a page file is left out as a directory is"
+    );
 }
 
 /// The cross-client page rules (docs/contracts/archive-pages.json): the iOS client

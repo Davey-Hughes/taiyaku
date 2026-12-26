@@ -57,12 +57,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension as _};
 use taiyaku_read::{CountFailure, DirId, PageSizes, is_symlink_loop};
 
 use crate::layout::Layout;
+use crate::left_out::{PassedOver, passed_over};
 use crate::progress::{Outcome, Step, Unwatched, Watch};
 
 // --- roots ---------------------------------------------------------------
@@ -1731,12 +1733,20 @@ fn carry_reading(
     // A folder this walk outdates counts as changed: the walk stores the new
     // count, so no later walk sees the two differ and the digest would stay.
     let outdated: bool = tx.query_row(
-        "SELECT kind, pages, sha256 IS NOT NULL FROM scan_entry
+        "SELECT kind, pages, sha256 IS NOT NULL, layout FROM scan_entry
           WHERE root_id = ?1 AND rel_path = ?2",
         rusqlite::params![from, rel_path],
         |r| {
             let is_dir = r.get::<_, String>(0)? == Kind::Dir.as_str();
-            Ok(digest_outdated(is_dir, r.get(2)?, r.get(1)?, seen))
+            let layout: Option<String> = r.get(3)?;
+            let left_out = layout.as_deref().and_then(LeftOutMark::from_column);
+            Ok(digest_outdated(
+                is_dir,
+                r.get(2)?,
+                r.get(1)?,
+                left_out,
+                seen,
+            ))
         },
     )?;
     let same = "NOT ?5 AND o.size = n.size AND o.mtime = n.mtime";
@@ -1748,6 +1758,7 @@ fn carry_reading(
             "UPDATE scan_entry AS n
                 SET sha256 = CASE WHEN {same} THEN o.sha256 END,
                     pages = CASE WHEN {short} THEN o.pages ELSE n.pages END,
+                    layout = CASE WHEN {short} THEN o.layout ELSE n.layout END,
                     held_sha256 = CASE WHEN {holds} THEN o.sha256 ELSE o.held_sha256 END,
                     held_format = CASE WHEN {holds} THEN o.format ELSE o.held_format END,
                     held_pages = CASE WHEN {holds} THEN o.pages ELSE o.held_pages END,
@@ -2565,7 +2576,7 @@ impl Excluder {
 
     /// Whether `rel_path` itself is excluded. The walk's question, asked
     /// about a child before it is counted or descended into.
-    fn excludes(&self, rel_path: &str, is_dir: bool) -> bool {
+    pub(crate) fn excludes(&self, rel_path: &str, is_dir: bool) -> bool {
         matches!(
             self.gitignore.matched(rel_path, is_dir),
             ignore::Match::Ignore(_)
@@ -3594,13 +3605,9 @@ fn scan_root_inner(
     // directory's to scan, by its rules, so this walk does not descend into
     // it.
     let all = roots(conn)?;
-    let nested: HashSet<PathBuf> = all
-        .iter()
-        .filter(|other| crate::reach::nested_in(&other.path, &root.path).is_some())
-        .map(|other| other.path.clone())
-        .collect();
+    let nested = crate::left_out::nested_under(&all, root);
     let (measured, mut walk) = measure(&root.path, 0, &excluder, &nested, watch)?;
-    let mut seen = flatten(&measured);
+    let mut seen = flatten(&measured, crate::left_out::rule_of(root, &nested)?.as_ref());
     // Every filesystem operation an entry might need — `sniff`, `member_pages`
     // — happens below, before `BEGIN`. `held_for` is one query rather than one
     // per entry, and both it and the resolving below run outside any
@@ -3854,6 +3861,9 @@ struct Seen {
     /// `dir_state`. See the module doc for what this does and does not
     /// license skipping.
     entry_count: Option<i64>,
+    /// Directories of pages only: what the walk passed over in it, and the rule
+    /// it walked by, where it has one.
+    left_out: Option<(Option<LeftOutMark>, Arc<str>)>,
     /// Whether `pages` counts all this entry holds: false for a directory with
     /// one beneath it that could not be listed. Such a total, at a size and mtime
     /// that did not move, leaves the count of a folder that holds a digest as it
@@ -3921,7 +3931,9 @@ fn due(held: Option<Held>, seen: &Seen) -> Due {
 const TOUCH: &str = "UPDATE scan_entry
     SET last_seen = datetime('now'),
         pages = CASE WHEN ?4 AND sha256 IS NOT NULL THEN pages
-                     ELSE COALESCE(?3, pages) END
+                     ELSE COALESCE(?3, pages) END,
+        layout = CASE WHEN kind = 'file' OR (?4 AND sha256 IS NOT NULL)
+                      THEN layout ELSE ?5 END
   WHERE root_id = ?1 AND rel_path = ?2";
 
 /// Run a statement the scan's write transaction runs once for every entry.
@@ -3998,7 +4010,13 @@ fn record(
             each_entry(
                 conn,
                 TOUCH,
-                rusqlite::params![root.id, seen.rel_path, dir_pages(seen), !seen.listed_whole],
+                rusqlite::params![
+                    root.id,
+                    seen.rel_path,
+                    dir_pages(seen),
+                    !seen.listed_whole,
+                    left_out_column(seen),
+                ],
             )
             .map_err(|e| format!("touching {}: {e}", seen.rel_path))?;
         }
@@ -4168,7 +4186,11 @@ fn format_of(root: &Root, seen: &Seen) -> Result<Option<&'static str>, String> {
 /// `Err` as [`format_of`] gives it.
 fn resolve(root: &Root, seen: &Seen) -> Result<(Resolved, Option<String>), String> {
     let format = format_of(root, seen)?;
-    Ok(facts_of(format, pages_of(root, seen, format)))
+    let (mut facts, uncounted) = facts_of(format, pages_of(root, seen, format));
+    if let Kind::Dir = seen.kind {
+        facts.layout = left_out_column(seen);
+    }
+    Ok((facts, uncounted))
 }
 
 /// The facts `count` gives the row of an entry in `format`, and the line the
@@ -4379,8 +4401,9 @@ struct Resolved {
     /// `None` for a count to take again at the next scan.
     counted_by: Option<String>,
     /// A PDF's or an archive's layout, read with its count, as
-    /// [`Layout::to_column`] writes it; `None` for any other entry, for a count
-    /// that failed and for page sizes to read again at the next scan.
+    /// [`Layout::to_column`] writes it, or a directory's [`left_out_column`];
+    /// `None` for any other entry, for a count that failed and for page sizes
+    /// to read again at the next scan.
     layout: Option<String>,
     /// The resolved archive entry name of an EPUB's raster cover image, if any.
     cover_entry: Option<String>,
@@ -4413,25 +4436,37 @@ struct Held {
     pages: Option<i64>,
     /// Whether the row holds a digest.
     digested: bool,
+    /// What the walk behind a directory's row passed over in it.
+    left_out: Option<LeftOutMark>,
 }
 
 impl Held {
     /// [`digest_outdated`], of this row.
     fn digest_outdated_by(self, seen: &Seen) -> bool {
-        digest_outdated(self.is_dir, self.digested, self.pages, seen)
+        digest_outdated(self.is_dir, self.digested, self.pages, self.left_out, seen)
     }
 }
 
 /// Whether a folder's digest hashed another list of pages than the walk counts
-/// now under a stamp that did not move, as a reader taking in more names or a
-/// page added beneath it leaves: no read hashes to that digest, so no
-/// fingerprint could be stored under it, and a folder of just the pages it
-/// hashed would pass for this one. The count is stored as the digest goes, so
-/// one walk settles it. A total short of a directory the walk could not list
-/// says nothing of the pages, and the derive could not take the digest again
-/// while that directory stays unreadable.
-fn digest_outdated(is_dir: bool, digested: bool, pages: Option<i64>, seen: &Seen) -> bool {
-    is_dir && digested && seen.listed_whole && seen.pages.map(i64::from) != pages
+/// now under a stamp that did not move, as a reader taking in more names, a
+/// page added beneath it or an exclude pattern edited leaves: no read hashes to
+/// that digest, so no fingerprint could be stored under it, and a directory of
+/// just the pages it hashed would pass for this one. The count and the mark are
+/// stored as the digest goes, so one walk settles it. A total short of a
+/// directory the walk could not list says nothing of the pages, and the derive
+/// could not take the digest again while that directory stays unreadable.
+fn digest_outdated(
+    is_dir: bool,
+    digested: bool,
+    pages: Option<i64>,
+    left_out: Option<LeftOutMark>,
+    seen: &Seen,
+) -> bool {
+    is_dir
+        && digested
+        && seen.listed_whole
+        && (seen.pages.map(i64::from) != pages
+            || seen.left_out.as_ref().and_then(|(mark, _)| *mark) != left_out)
 }
 
 /// What [`Held`] this root already holds, by `rel_path`.
@@ -4443,10 +4478,13 @@ fn digest_outdated(is_dir: bool, digested: bool, pages: Option<i64>, seen: &Seen
 /// two differ.
 fn held_for(conn: &Connection, root_id: i64) -> Result<HashMap<String, Held>, String> {
     let mut stmt = conn
-        .prepare(
-            "SELECT rel_path, size, mtime, kind, format, counted_by, pages, sha256 IS NOT NULL
-               FROM scan_entry WHERE root_id = ?1",
-        )
+        .prepare(&format!(
+            "SELECT rel_path, size, mtime, kind, format, counted_by, pages,
+                        sha256 IS NOT NULL,
+                        CASE kind WHEN 'dir' THEN substr(layout, 1, {}) END
+                   FROM scan_entry WHERE root_id = ?1",
+            LeftOutMark::LEN
+        ))
         .map_err(|e| format!("reading what this directory held: {e}"))?;
     let rows = stmt
         .query_map([root_id], |r| {
@@ -4463,6 +4501,10 @@ fn held_for(conn: &Connection, root_id: i64) -> Result<HashMap<String, Held>, St
                         != r.get::<_, Option<String>>(5)?,
                     pages: r.get(6)?,
                     digested: r.get(7)?,
+                    left_out: r
+                        .get::<_, Option<String>>(8)?
+                        .as_deref()
+                        .and_then(LeftOutMark::from_column),
                 },
             ))
         })
@@ -4821,8 +4863,78 @@ struct Measured {
     mtime: i64,
     pages: Option<u32>,
     entry_count: Option<i64>,
+    left_out: Option<LeftOutMark>,
     listed_whole: bool,
     children: Vec<Measured>,
+}
+
+/// Which directories and page files the walk passed over in a directory and
+/// beneath it, as one number that differs where they do.
+///
+/// A directory's row keeps it in `layout`, before the walk's rule
+/// ([`crate::left_out::recorded`]). A digest beside another mark, or none, hashed
+/// other pages though the count may agree (O987), and pages are cached under it.
+/// Two rules under one mark passed over the same pages, so it alone is compared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LeftOutMark(u64);
+
+impl LeftOutMark {
+    const PREFIX: &str = "left-out:";
+    /// How much of a column comes before the rule: the mark and its colon.
+    const LEN: usize = Self::PREFIX.len() + 17;
+
+    /// The mark of a directory whose own entries `names` were passed over and
+    /// whose directories `marked` have marks of their own; `None` where nothing
+    /// was, here or beneath.
+    fn of(mut names: Vec<String>, marked: &[(String, Self)]) -> Option<Self> {
+        use sha2::{Digest as _, Sha256};
+        if names.is_empty() && marked.is_empty() {
+            return None;
+        }
+        names.sort();
+        let mut hasher = Sha256::new();
+        for name in &names {
+            hasher.update(name);
+            hasher.update([0]);
+        }
+        // An empty name parts the two lists, so a name here is never one there.
+        hasher.update([0]);
+        for (name, mark) in marked {
+            hasher.update(name);
+            hasher.update([0]);
+            hasher.update(mark.0.to_le_bytes());
+        }
+        let hash = hasher.finalize();
+        Some(Self(
+            hash.iter()
+                .take(8)
+                .fold(0, |mark, byte| (mark << 8) | u64::from(*byte)),
+        ))
+    }
+
+    /// The column of a directory walked by `rule`, `mark` empty where the walk
+    /// passed over nothing in it.
+    pub(crate) fn column(mark: Option<Self>, rule: &str) -> String {
+        let mark = mark.map(|mark| format!("{:016x}", mark.0));
+        format!("{}{}:{rule}", Self::PREFIX, mark.unwrap_or_default())
+    }
+
+    fn from_column(column: &str) -> Option<Self> {
+        let (mark, _) = column.strip_prefix(Self::PREFIX)?.split_once(':')?;
+        Some(Self(u64::from_str_radix(mark, 16).ok()?))
+    }
+
+    /// The rule a column [`Self::column`] wrote holds.
+    pub(crate) fn rule_in(column: &str) -> Option<&str> {
+        let (_, rule) = column.strip_prefix(Self::PREFIX)?.split_once(':')?;
+        Some(rule)
+    }
+}
+
+/// What a directory's row holds in `layout` for `seen`: there, so the rule a
+/// digest was taken by is held, moved and dropped with that digest.
+fn left_out_column(seen: &Seen) -> Option<String> {
+    (seen.left_out.as_ref()).map(|(mark, rule)| LeftOutMark::column(*mark, rule))
 }
 
 /// Why one call to [`measure_dir`] did not produce a [`Measured`].
@@ -4994,6 +5106,7 @@ fn measure_dir(
     let mut entry_count = 0i64;
     let mut dir_entries = Vec::new();
     let mut file_entries = Vec::new();
+    let mut left_out = Vec::new();
     for entry in entries {
         let child_path = entry.path();
         let file_name = child_path.file_name().unwrap_or_default();
@@ -5035,32 +5148,19 @@ fn measure_dir(
         // or opened. It also gives git's own rule for free — a file whose
         // parent directory is excluded cannot be re-included, because the
         // walk never reaches it.
-        if excluder.excludes(&child_rel, is_dir) {
-            if is_dir {
-                walk.excluded_dirs.push(child_rel);
-            } else {
-                walk.excluded_files += 1;
+        //
+        // Spec §4: a nested directory scans its files by its own rules, once.
+        if let Some(why) = passed_over(excluder, nested, &child_rel, &child_path, is_dir) {
+            if is_dir || taiyaku_read::is_page_name(&name) {
+                left_out.push(name);
+            }
+            match why {
+                PassedOver::Excluded if is_dir => walk.excluded_dirs.push(child_rel),
+                PassedOver::Excluded => walk.excluded_files += 1,
+                PassedOver::Nested => walk.skipped.push(child_rel),
+                PassedOver::LinkToNested => walk.aliases.push(child_rel),
             }
             continue;
-        }
-        // Spec §4: a nested directory scans its files by its own rules, once.
-        // A symlink is compared by its target, so a link to a nested directory
-        // does not read its files back under this one's rules. After the
-        // exclusion, so a directory this one's patterns exclude is reported
-        // as excluded, as reach treats it.
-        if is_dir && !nested.is_empty() {
-            if listed.is_some_and(|kind| kind.is_symlink()) {
-                if child_path
-                    .canonicalize()
-                    .is_ok_and(|target| nested.contains(&target))
-                {
-                    walk.aliases.push(child_rel);
-                    continue;
-                }
-            } else if nested.contains(&child_path) {
-                walk.skipped.push(child_rel);
-                continue;
-            }
         }
         // A row's path is text, and a name that is not UTF-8 has only a lossy
         // spelling, which opens nothing and which two names can share: the
@@ -5101,6 +5201,7 @@ fn measure_dir(
     // would be one book of all their pages. The row's path opens nothing, so
     // the derive makes no work of it.
     let mut stand_ins: Vec<Measured> = Vec::new();
+    let mut marked = Vec::new();
     for (child_rel, child_path, named) in dir_entries {
         match measure_dir(
             &child_path,
@@ -5116,6 +5217,11 @@ fn measure_dir(
                     pages += child_pages;
                 }
                 listed_whole &= child.listed_whole;
+                // Of a directory given no row too: the reader lists its pages.
+                if let Some(mark) = child.left_out {
+                    let name = child.rel_path.rsplit('/').next().unwrap_or_default();
+                    marked.push((name.to_string(), mark));
+                }
                 // Walked for its pages, which the reader lists and the total
                 // above must agree with; the paths beneath it are lossy too.
                 if named {
@@ -5142,6 +5248,7 @@ fn measure_dir(
         }
     }
     walk.ancestors.pop();
+    let left_out = LeftOutMark::of(left_out, &marked);
     for (child_rel, child_path) in file_entries {
         match std::fs::metadata(&child_path) {
             Ok(child_meta) => {
@@ -5179,6 +5286,7 @@ fn measure_dir(
         mtime: mtime_secs(&meta),
         pages: Some(pages),
         entry_count: Some(entry_count),
+        left_out,
         listed_whole,
         children,
     })
@@ -5237,6 +5345,7 @@ fn measure_file(meta: &std::fs::Metadata, rel_path: String) -> Option<Measured> 
         mtime: mtime_secs(meta),
         pages: None,
         entry_count: None,
+        left_out: None,
         listed_whole: true,
         children: Vec::new(),
     })
@@ -5264,13 +5373,14 @@ pub(crate) fn mtime_secs(meta: &std::fs::Metadata) -> i64 {
 
 /// Walk a measured tree into the flat, root-first order [`scan_root`]'s
 /// recording loop consumes.
-fn flatten(measured: &Measured) -> Vec<Seen> {
+/// `rule` is the one the walk passed entries over by.
+fn flatten(measured: &Measured, rule: Option<&Arc<str>>) -> Vec<Seen> {
     let mut seen = Vec::new();
-    flatten_into(measured, &mut seen);
+    flatten_into(measured, rule, &mut seen);
     seen
 }
 
-fn flatten_into(measured: &Measured, seen: &mut Vec<Seen>) {
+fn flatten_into(measured: &Measured, rule: Option<&Arc<str>>, seen: &mut Vec<Seen>) {
     seen.push(Seen {
         rel_path: measured.rel_path.clone(),
         kind: measured.kind,
@@ -5278,10 +5388,15 @@ fn flatten_into(measured: &Measured, seen: &mut Vec<Seen>) {
         mtime: measured.mtime,
         pages: measured.pages,
         entry_count: measured.entry_count,
+        left_out: rule
+            .filter(|_| {
+                measured.left_out.is_some() || measured.pages.is_some_and(|pages| pages > 0)
+            })
+            .map(|rule| (measured.left_out, Arc::clone(rule))),
         listed_whole: measured.listed_whole,
     });
     for child in &measured.children {
-        flatten_into(child, seen);
+        flatten_into(child, rule, seen);
     }
 }
 

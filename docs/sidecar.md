@@ -313,6 +313,14 @@ detect it. These rules are therefore part of the format:
    whose basename begins with `.` are excluded. `pages` counts exactly these,
    so a `ComicInfo.xml` neither counts nor shifts the numbering.
 
+A member that is a directory of images in a library directory is the files that
+the library directory's scan takes in. A page file or a directory beneath it
+that an exclude pattern covers, and a library directory nested in it, are not
+entries of the member: they are in neither `pages` nor `sha256`, and shift no
+number. An edited pattern counts once a scan has walked by it and the book has
+been written again from that scan. `taiyaku align` is given paths and knows no
+patterns, so it takes in every page beneath such a directory.
+
 Natural order, precisely enough to reimplement: split each path into runs of
 ASCII digits and runs of everything else. A digit run is compared as a number,
 and takes a following `.` plus digits into the number so `005.5` reads as one

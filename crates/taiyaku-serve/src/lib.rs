@@ -368,6 +368,35 @@ impl ServeState {
         Err(no_work(id))
     }
 
+    /// What the scan left out of the member at `path` with the digest `sha256`
+    /// ([`taiyaku_library::left_out::of_member`]): a page of a directory of
+    /// images is numbered without it (O987). A file is asked nothing of the store.
+    ///
+    /// Read on the pool (O42), so no page waits behind a scan's writes; never
+    /// call it holding the library's connection or another of the pool's.
+    pub(crate) fn left_out(
+        &self,
+        path: &std::path::Path,
+        sha256: &str,
+    ) -> Result<Option<taiyaku_read::LeftOut>, String> {
+        if !path.is_dir() {
+            return Ok(None);
+        }
+        // Bound first, so the pool has its connection back before the refresh.
+        let taken = taiyaku_library::left_out::of_member(&self.library.read(), path, sha256)?;
+        match taken {
+            taiyaku_library::left_out::Taken::By(left_out) => Ok(left_out),
+            // The registry names a digest the store has replaced, and a page
+            // read by another rule would be kept under that digest. Read again
+            // now, so whoever asks next is answered by the new one.
+            taiyaku_library::left_out::Taken::Replaced if self.works.is_live() => {
+                let _ = self.works.refresh_if_moved(&self.library);
+                Err("a scan has read this book again".to_string())
+            }
+            taiyaku_library::left_out::Taken::Replaced => Ok(None),
+        }
+    }
+
     /// Locate `index` in `view` and pass its member and within-member offset
     /// to `read`.
     fn read_member<T>(
@@ -409,7 +438,8 @@ impl ServeState {
         index: u32,
     ) -> Result<ServedPage, String> {
         Self::read_member(view, index, |root, member, within| {
-            self.source.page(root, member, within)
+            let left_out = self.left_out(&root.join(&member.path), &member.sha256)?;
+            self.source.page(root, member, left_out.as_ref(), within)
         })
     }
 
@@ -421,7 +451,8 @@ impl ServeState {
     ) -> Result<Option<ServedPage>, String> {
         let first = view.page_to_full(0)?;
         Self::read_member(view, first, |root, member, _| {
-            self.source.cover(root, member)
+            let left_out = self.left_out(&root.join(&member.path), &member.sha256)?;
+            self.source.cover(root, member, left_out.as_ref())
         })
     }
 }

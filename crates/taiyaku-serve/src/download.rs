@@ -145,6 +145,7 @@ use axum::{
 };
 use bytes::Bytes;
 use taiyaku_library::import::volume_text;
+use taiyaku_read::MemberAt;
 
 use crate::fingerprint_pass::Pass;
 use crate::{ServeState, cbz};
@@ -500,7 +501,7 @@ enum Shape {
         plan: cbz::Plan,
         /// Each member's absolute path, in order. The metadata document is
         /// entry 0 and is not a member.
-        members: Vec<std::path::PathBuf>,
+        members: Vec<(std::path::PathBuf, Option<taiyaku_read::LeftOut>)>,
         comic_info: Vec<u8>,
         /// [`generated_tag`]'s `ETag` for the zip.
         tag: String,
@@ -934,9 +935,15 @@ fn prepare(
     // data of a page among them that declares no CRC32, and of every entry of a
     // solid RAR.
     let mut described: Vec<taiyaku_read::PageEntry> = Vec::new();
-    for path in &paths {
-        let entries = taiyaku_read::member_page_entries(path).map_err(|why| unreadable(&why))?;
+    let mut members = Vec::new();
+    for (member, path) in found.members.iter().zip(paths) {
+        let left_out = state
+            .left_out(&path, &member.sha256)
+            .map_err(|why| unreadable(&why))?;
+        let entries = taiyaku_read::member_page_entries(MemberAt::new(&path, left_out.as_ref()))
+            .map_err(|why| unreadable(&why))?;
         described.extend(entries);
+        members.push((path, left_out));
     }
     if described.is_empty() {
         return Err(crate::routes::not_found(format!(
@@ -998,8 +1005,8 @@ fn prepare(
     let stamped: Vec<(&str, Vec<u8>)> = found
         .members
         .iter()
-        .zip(&paths)
-        .map(|(member, path)| {
+        .zip(&members)
+        .map(|(member, (path, _))| {
             let meta = std::fs::metadata(path)
                 .ok()
                 .filter(std::fs::Metadata::is_file);
@@ -1013,7 +1020,7 @@ fn prepare(
     Ok((
         Shape::Generated {
             plan,
-            members: paths,
+            members,
             comic_info,
             tag,
         },
@@ -1220,7 +1227,7 @@ fn passthrough(
 /// The generated zip, produced from zero and clipped to `[from, upto)`.
 fn generated(
     plan: &cbz::Plan,
-    members: &[std::path::PathBuf],
+    members: &[(std::path::PathBuf, Option<taiyaku_read::LeftOut>)],
     comic_info: &[u8],
     from: u64,
     upto: u64,
@@ -1283,14 +1290,15 @@ fn generated(
     at += comic_info.len() as u64;
     index += 1;
 
-    for path in members {
+    for (path, left_out) in members {
         // The plan is authoritative about names and lengths; the member is
         // asked only for bytes. A mismatch means the archive changed since
         // `prepare` listed it, and continuing would produce a file whose own
         // directory lies.
         let mut failed: Option<String> = None;
         let mut gone = false;
-        let visited = taiyaku_read::for_each_member_page(path, &mut |entry, bytes| {
+        let member = MemberAt::new(path, left_out.as_ref());
+        let visited = taiyaku_read::for_each_member_page(member, &mut |entry, bytes| {
             let planned = plan
                 .entries()
                 .get(index)

@@ -36,8 +36,8 @@ fn each_member_is_served_by_whichever_source_has_it() {
         )),
     );
 
-    let from_stump = composite.page(&root, &edition.members[0], 0).unwrap();
-    let from_disk = composite.page(&root, &edition.members[1], 0).unwrap();
+    let from_stump = composite.page(&root, &edition.members[0], None, 0).unwrap();
+    let from_disk = composite.page(&root, &edition.members[1], None, 0).unwrap();
 
     assert_eq!(from_stump.bytes, png_bytes(b"from-stump"));
     assert_eq!(
@@ -79,13 +79,13 @@ fn a_member_is_served_from_disk_until_its_resolution_lands() {
     let side = StumpSide::new(Arc::new(fake), Resolutions::new(), Duration::from_secs(30));
     let composite = CompositeSource::new(LocalLibrary, Some(side.clone()));
 
-    let before = composite.page(&root, &edition.members[0], 0).unwrap();
+    let before = composite.page(&root, &edition.members[0], None, 0).unwrap();
 
     let mut resolved = Resolutions::new();
     resolved.insert(edition.members[0].sha256.clone(), Some("book-1".into()));
     side.learn(resolved);
 
-    let after = composite.page(&root, &edition.members[0], 0).unwrap();
+    let after = composite.page(&root, &edition.members[0], None, 0).unwrap();
 
     assert_eq!(
         before.bytes, b"a1.jpg",
@@ -109,7 +109,7 @@ fn with_no_stump_every_member_is_local() {
     let edition = sidecar.editions["raw"].clone();
 
     let composite = CompositeSource::new(LocalLibrary, None);
-    let page = composite.page(&root, &edition.members[0], 0).unwrap();
+    let page = composite.page(&root, &edition.members[0], None, 0).unwrap();
 
     assert_eq!(page.bytes, b"a1.jpg");
 }
@@ -137,7 +137,7 @@ fn a_stump_failure_falls_back_to_disk_rather_than_failing() {
             Duration::from_secs(30),
         )),
     );
-    let page = composite.page(&root, &edition.members[0], 0).unwrap();
+    let page = composite.page(&root, &edition.members[0], None, 0).unwrap();
 
     assert_eq!(page.bytes, b"a1.jpg", "disk answers when stump cannot");
 }
@@ -168,8 +168,8 @@ fn a_transport_failure_latches_the_cooldown_so_a_second_request_skips_the_networ
         )),
     );
 
-    let first = composite.page(&root, &edition.members[0], 0).unwrap();
-    let second = composite.page(&root, &edition.members[0], 0).unwrap();
+    let first = composite.page(&root, &edition.members[0], None, 0).unwrap();
+    let second = composite.page(&root, &edition.members[0], None, 0).unwrap();
 
     let requests = fake.requests();
     assert_eq!(first.bytes, b"a1.jpg", "first request falls back to disk");
@@ -205,8 +205,8 @@ fn a_zero_cooldown_expires_immediately_so_every_request_retries() {
         Some(StumpSide::new(fake.clone(), resolutions, Duration::ZERO)),
     );
 
-    composite.page(&root, &edition.members[0], 0).unwrap();
-    composite.page(&root, &edition.members[0], 0).unwrap();
+    composite.page(&root, &edition.members[0], None, 0).unwrap();
+    composite.page(&root, &edition.members[0], None, 0).unwrap();
 
     let requests = fake.requests();
     assert_eq!(
@@ -241,8 +241,8 @@ fn a_404_does_not_latch_the_cooldown() {
         )),
     );
 
-    composite.page(&root, &edition.members[0], 0).unwrap();
-    composite.page(&root, &edition.members[0], 0).unwrap();
+    composite.page(&root, &edition.members[0], None, 0).unwrap();
+    composite.page(&root, &edition.members[0], None, 0).unwrap();
 
     let requests = fake.requests();
     assert_eq!(
@@ -285,7 +285,7 @@ fn a_response_that_does_not_sniff_as_an_image_falls_back_to_disk_rather_than_bei
         )),
     );
 
-    let page = composite.page(&root, &edition.members[0], 0).unwrap();
+    let page = composite.page(&root, &edition.members[0], None, 0).unwrap();
 
     assert_eq!(
         page.bytes, b"a1.jpg",
@@ -322,8 +322,8 @@ fn a_response_that_does_not_sniff_as_an_image_does_not_latch_the_cooldown() {
         )),
     );
 
-    composite.page(&root, &edition.members[0], 0).unwrap();
-    composite.page(&root, &edition.members[0], 0).unwrap();
+    composite.page(&root, &edition.members[0], None, 0).unwrap();
+    composite.page(&root, &edition.members[0], None, 0).unwrap();
 
     let requests = fake.requests();
     assert_eq!(
@@ -361,13 +361,13 @@ fn a_recovered_stump_clears_the_latch_and_is_served_from_again() {
         Some(StumpSide::new(fake.clone(), resolutions, Duration::ZERO)),
     );
 
-    let first = composite.page(&root, &edition.members[0], 0).unwrap();
+    let first = composite.page(&root, &edition.members[0], None, 0).unwrap();
     assert_eq!(
         first.bytes, b"a1.jpg",
         "the failing member falls back to disk"
     );
 
-    let second = composite.page(&root, &edition.members[1], 0).unwrap();
+    let second = composite.page(&root, &edition.members[1], None, 0).unwrap();
 
     let latch_clear = composite
         .stump
@@ -458,19 +458,19 @@ fn composite_source_cover_delegates_to_stump_or_local_cover() {
     );
 
     let stump_cover = composite
-        .cover(&root, &cbz_member)
+        .cover(&root, &cbz_member, None)
         .expect("stump cover")
         .expect("some");
     assert_eq!(stump_cover.bytes, png_bytes(b"from-stump"));
 
     let epub_cover = composite
-        .cover(&root, &covered_epub)
+        .cover(&root, &covered_epub, None)
         .expect("epub cover")
         .expect("some");
     assert_eq!(epub_cover.bytes, cover_blue);
 
     let epub_none = composite
-        .cover(&root, &coverless_epub)
+        .cover(&root, &coverless_epub, None)
         .expect("coverless epub cover");
     assert!(epub_none.is_none());
 }

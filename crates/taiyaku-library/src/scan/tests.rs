@@ -883,7 +883,7 @@ fn a_files_modification_time_reaches_its_scan_entry() {
         walk.unreadable
     );
 
-    let entries = flatten(&measured);
+    let entries = flatten(&measured, None);
     let member = entries
         .iter()
         .find(|seen| seen.rel_path.ends_with("Series - v01"))
@@ -14570,6 +14570,7 @@ fn seen_at(root: &Root, rel_path: &str) -> Seen {
         mtime: mtime_secs(&meta),
         pages: None,
         entry_count: None,
+        left_out: None,
         listed_whole: true,
     }
 }
@@ -15421,6 +15422,289 @@ pub(crate) fn holds_a_page_it_was_not_counted_with(conn: &Connection, root: &Roo
         rusqlite::params![size, mtime, root.id, folder],
     )
     .expect("records the stamp");
+}
+
+/// [`root_excluding`], with `patterns` in the store too.
+fn stored_excluding(conn: &Connection, path: &Path, patterns: &str) -> Root {
+    let root = root_excluding(conn, path, patterns);
+    excludes_from_now(conn, &root, patterns)
+}
+
+/// `root` once `patterns` are the store's for it.
+fn excludes_from_now(conn: &Connection, root: &Root, patterns: &str) -> Root {
+    conn.execute(
+        "UPDATE root SET exclude_globs = ?1 WHERE id = ?2",
+        rusqlite::params![patterns, root.id],
+    )
+    .expect("sets the patterns");
+    Root {
+        exclude_globs: Some(patterns.to_string()),
+        ..root.clone()
+    }
+}
+
+/// What an exclude pattern covers inside a book that is a directory of images is
+/// no part of the book: neither a directory of pages nor a page of its own
+/// reaches the digest, as neither reaches the count (O987).
+#[test]
+fn a_directory_books_digest_reads_only_the_pages_its_patterns_leave() {
+    let tree = crate::tests::tempdir("scan-excluded-inside-a-book");
+    let book = tree.path().join(SHORT_FOLDER);
+    write_pages(&book, 6);
+    let own = taiyaku_read::member_digest(&book).expect("hashes the book's own pages");
+    write_pages(&book.join("000 extras"), 6);
+    std::fs::write(book.join("credits.jpg"), b"a page of its own, excluded").expect("write");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = stored_excluding(&conn, tree.path(), "000 extras/\ncredits.jpg");
+
+    scan_root(&conn, &root).expect("walks it");
+    crate::derive::derive(&conn).expect("derives");
+
+    let pages: i64 = conn
+        .query_row(
+            "SELECT pages FROM scan_entry WHERE root_id = ?1 AND rel_path = ?2",
+            rusqlite::params![root.id, SHORT_FOLDER],
+            |r| r.get(0),
+        )
+        .expect("the book's row");
+    assert_eq!(pages, 6, "the walk counts the book's own pages");
+    assert_eq!(
+        digest_at(&conn, &root, SHORT_FOLDER).as_deref(),
+        Some(own.as_str()),
+        "and the digest hashes the same six"
+    );
+}
+
+/// Swapping one excluded page for another moves neither the book's count nor
+/// its stamp, and its digest is taken again all the same, whether the pages lie
+/// in the book's own directory or in one beneath it.
+#[test]
+fn a_directory_books_digest_follows_a_pattern_that_leaves_its_count() {
+    for within in ["", "ch1/"] {
+        let tree = crate::tests::tempdir("scan-pattern-swapped");
+        let book = tree.path().join(SHORT_FOLDER);
+        write_pages(&book, 3);
+        write_pages(&book.join("ch1"), 3);
+        let library = Library::open_in_memory().expect("open");
+        let conn = library.conn();
+        let pattern = |page: &str| format!("/{SHORT_FOLDER}/{within}{page}");
+        let root = stored_excluding(&conn, tree.path(), &pattern("000.jpg"));
+        scan_root(&conn, &root).expect("walks it");
+        crate::derive::derive(&conn).expect("derives");
+        let first = digest_at(&conn, &root, SHORT_FOLDER).expect("the first digest");
+
+        let root = excludes_from_now(&conn, &root, &pattern("001.jpg"));
+        scan_root(&conn, &root).expect("walks it again");
+        crate::derive::derive(&conn).expect("derives again");
+
+        let second = digest_at(&conn, &root, SHORT_FOLDER).expect("the second digest");
+        assert_ne!(second, first, "{within}: the digest of the pages left now");
+        let settled = scan_root(&conn, &root).expect("walks it a third time");
+        assert_eq!(settled.updated, 0, "{within}: and one walk settles it");
+    }
+}
+
+/// A directory in the book whose name is not UTF-8 has no row, and the reader
+/// lists its pages all the same: one the patterns cover in there is left out of
+/// the digest as it is of the count.
+#[test]
+fn an_excluded_page_under_a_name_that_is_not_utf8_is_left_out_of_the_digest() {
+    let tree = crate::tests::tempdir("scan-excluded-not-utf8");
+    let book = tree.path().join(SHORT_FOLDER);
+    write_pages(&book, 3);
+    let own = taiyaku_read::member_digest(&book).expect("hashes the book's own pages");
+    let Some(chapter) = not_utf8(
+        &book,
+        b"c\xff",
+        "an_excluded_page_under_a_name_that_is_not_utf8_is_left_out_of_the_digest",
+    ) else {
+        return;
+    };
+    write_pages(&chapter, 1);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = stored_excluding(&conn, tree.path(), &format!("/{SHORT_FOLDER}/c*/000.jpg"));
+
+    scan_root(&conn, &root).expect("walks it");
+    crate::derive::derive(&conn).expect("derives");
+
+    assert_eq!(count_at(&conn, root.id, SHORT_FOLDER).0, Some(3));
+    assert_eq!(digest_at(&conn, &root, SHORT_FOLDER), Some(own));
+}
+
+/// A pattern edited before the book was ever hashed is the one its digest is
+/// taken under, so the scan after that has no digest to take again.
+#[test]
+fn a_directory_book_hashed_after_its_patterns_changed_is_hashed_once() {
+    let tree = crate::tests::tempdir("scan-pattern-before-hash");
+    write_pages(&tree.path().join(SHORT_FOLDER), 3);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = stored_excluding(&conn, tree.path(), "000.jpg");
+    scan_root(&conn, &root).expect("walks it");
+    let root = excludes_from_now(&conn, &root, "001.jpg");
+    scan_root(&conn, &root).expect("walks it under the new pattern");
+    crate::derive::derive(&conn).expect("derives");
+    let digest = digest_at(&conn, &root, SHORT_FOLDER);
+    assert!(digest.is_some(), "hashed");
+
+    let settled = scan_root(&conn, &root).expect("walks it again");
+
+    assert_eq!(settled.updated, 0);
+    assert_eq!(digest_at(&conn, &root, SHORT_FOLDER), digest);
+}
+
+/// A pattern edited between a walk and the hash that follows it says nothing of
+/// the pages that walk counted: they are hashed as walked, so a digest cannot
+/// stand under a mark it was not taken by once the edit is undone (O987).
+#[test]
+fn a_directory_book_is_hashed_by_the_patterns_it_was_walked_under() {
+    let tree = crate::tests::tempdir("scan-pattern-after-walk");
+    let book = tree.path().join(SHORT_FOLDER);
+    write_pages(&book, 3);
+    let own = {
+        let bare = tree.path().join("bare");
+        write_pages(&bare, 3);
+        for page in ["001.jpg", "002.jpg"] {
+            std::fs::copy(book.join(page), bare.join(page)).expect("copies a page");
+        }
+        std::fs::remove_file(bare.join("000.jpg")).expect("drops the excluded page");
+        let digest = taiyaku_read::member_digest(&bare).expect("hashes the two pages");
+        std::fs::remove_dir_all(&bare).expect("leaves the book alone in the tree");
+        digest
+    };
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let walked = stored_excluding(&conn, tree.path(), "000.jpg");
+    scan_root(&conn, &walked).expect("walks it");
+    excludes_from_now(&conn, &walked, "001.jpg");
+
+    crate::derive::derive(&conn).expect("derives with no walk of the edit");
+
+    assert_eq!(digest_at(&conn, &walked, SHORT_FOLDER), Some(own));
+}
+
+/// A book with an excluded directory of pages in it, as an earlier scan recorded
+/// it: the count is its own pages', the digest is over the excluded ones too and
+/// no mark says so. A reader is on it, and it was picked and named by hand. The
+/// first scan takes the digest again, once. The reader keeps the place and the
+/// note, each at the number it had; the note says its page may be another now,
+/// as the anchor names the digest gone (O244). The hand-given title and series
+/// stay. The pick stays stored, though it names a digest no file has.
+#[test]
+fn a_book_digested_with_its_excluded_pages_keeps_its_reader_when_it_is_digested_again() {
+    let tree = crate::tests::tempdir("scan-digested-with-excluded");
+    let book = tree.path().join(SHORT_FOLDER);
+    write_pages(&book, 6);
+    let own = taiyaku_read::member_digest(&book).expect("hashes the book's own pages");
+    write_pages(&book.join("000 extras"), 6);
+    let whole = taiyaku_read::member_digest(&book).expect("hashes every page in it");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    conn.execute(
+        "INSERT INTO rule (ordinal, kind, pattern, match_on, set_series)
+         VALUES (50, 'prefix', 'S/', 'path', 'By Hand')",
+        [],
+    )
+    .expect("a series set by hand");
+    let root = stored_excluding(&conn, tree.path(), "000 extras/");
+    scan_root(&conn, &root).expect("walks it");
+    crate::derive::derive(&conn).expect("derives");
+    let work = work_of(&conn, &root.path.join(SHORT_FOLDER));
+    conn.execute(
+        "UPDATE scan_entry SET sha256 = ?1, layout = NULL
+          WHERE root_id = ?2 AND rel_path = ?3",
+        rusqlite::params![whole, root.id, SHORT_FOLDER],
+    )
+    .expect("the earlier digest");
+    conn.execute("UPDATE member SET sha256 = ?1", [&whole])
+        .expect("on the member too");
+    let doc = crate::project::sidecar(&conn, work).expect("projects the work");
+    conn.execute(
+        "UPDATE work SET content_key = ?1 WHERE id = ?2",
+        rusqlite::params![crate::identity::content_key(&doc).expect("a key"), work],
+    )
+    .expect("and in the work's key");
+    let edition = doc.hub.clone();
+    let place = crate::Progress {
+        edition: edition.clone(),
+        slot: 4,
+    };
+    crate::state::put_progress(&conn, work, 1, &place).expect("a place");
+    let note = crate::Note {
+        id: "n".to_string(),
+        edition: edition.clone(),
+        slot: 3,
+        region: None,
+        text: None,
+        color: None,
+        body: "a note".to_string(),
+        created: "2026-08-14T10:00:00Z".to_string(),
+        updated: "2026-08-14T10:00:00Z".to_string(),
+        stale: false,
+        at: None,
+    };
+    let notes = crate::Notes {
+        taiyaku_notes: crate::NOTES_VERSION,
+        work: "S".to_string(),
+        notes: vec![note],
+    };
+    crate::state::put_notes(&conn, work, 1, &notes).expect("a note");
+    let mut titled = crate::librarydoc::of(&conn, work).expect("projects the work");
+    titled.title = Some("S, by hand".to_string());
+    crate::librarydoc::apply(&conn, work, &titled).expect("a title by hand");
+    crate::copies::put_pick(&conn, &whole, None, &[]).expect("a pick");
+
+    let report = scan_root(&conn, &root).expect("the first scan");
+    crate::derive::derive(&conn).expect("derives");
+
+    assert_eq!(report.updated, 1, "read as a changed book is");
+    assert_eq!(
+        digest_at(&conn, &root, SHORT_FOLDER),
+        Some(own.clone()),
+        "the digest of its own pages"
+    );
+    assert_eq!(work_of(&conn, &root.path.join(SHORT_FOLDER)), work);
+    let places = crate::state::progress(&conn, work, 1).expect("reads the place");
+    assert_eq!(
+        (places.iter())
+            .map(|p| (p.edition.as_str(), p.slot))
+            .collect::<Vec<_>>(),
+        [(edition.as_str(), 4)]
+    );
+    let held = crate::state::notes(&conn, work, 1).expect("reads the note");
+    assert_eq!(
+        (held.notes.iter())
+            .map(|n| (n.slot, n.body.as_str(), n.stale))
+            .collect::<Vec<_>>(),
+        [(3, "a note", true)]
+    );
+    let by_hand: (Option<String>, String) = conn
+        .query_row(
+            "SELECT w.title_hand, s.sort_title FROM work w JOIN series s ON s.id = w.series_id
+              WHERE w.id = ?1",
+            [work],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("the title and the series");
+    assert_eq!(
+        by_hand,
+        (Some("S, by hand".to_string()), "By Hand".to_string())
+    );
+    assert_eq!(
+        crate::copies::picks(&conn)
+            .expect("reads the picks")
+            .into_keys()
+            .collect::<Vec<_>>(),
+        [whole]
+    );
+
+    rewritten_so_a_hash_would_show(&root.path.join(SHORT_FOLDER), "000.jpg", &own);
+    let settled = scan_root(&conn, &root).expect("the second scan");
+    crate::derive::derive(&conn).expect("derives again");
+    assert_eq!(settled.updated, 0, "and nothing is taken a third time");
+    assert_eq!(digest_at(&conn, &root, SHORT_FOLDER), Some(own));
 }
 
 /// `page` of `dir` rewritten in place, which moves no stamp of the folder's, so
@@ -17208,7 +17492,7 @@ fn a_walk_stats_a_file_once_and_a_page_image_never() {
     std::os::unix::fs::symlink("v01.cbz", dir.join("Series").join("v03.cbz")).expect("links");
     std::os::unix::fs::symlink("v02", dir.join("Series").join("v04")).expect("links");
 
-    let measured = flatten(&walk(&dir));
+    let measured = flatten(&walk(&dir), None);
     let found: Vec<(&str, Option<u32>)> = measured
         .iter()
         .map(|entry| (entry.rel_path.as_str(), entry.pages))

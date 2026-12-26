@@ -12,9 +12,13 @@ fn a_source_serves_one_member_at_an_offset_within_it() {
     let sidecar = work.sidecar();
     let edition = sidecar.editions.get("raw").unwrap();
 
-    let first = LocalLibrary.page(&root, &edition.members[0], 0).unwrap();
-    let second_member = LocalLibrary.page(&root, &edition.members[1], 0).unwrap();
-    let past_end = LocalLibrary.page(&root, &edition.members[1], 9);
+    let first = LocalLibrary
+        .page(&root, &edition.members[0], None, 0)
+        .unwrap();
+    let second_member = LocalLibrary
+        .page(&root, &edition.members[1], None, 0)
+        .unwrap();
+    let past_end = LocalLibrary.page(&root, &edition.members[1], None, 9);
 
     assert_eq!(first.bytes, b"a1.jpg");
     assert_eq!(
@@ -46,7 +50,7 @@ fn a_page_past_the_end_of_a_zip_says_the_member_may_have_been_replaced() {
     crate::test_support::work(&tmp);
 
     let past_end = LocalLibrary
-        .page(&tmp, &member("c1.cbz", 7), 7)
+        .page(&tmp, &member("c1.cbz", 7), None, 7)
         .expect_err("the zip holds two pages");
 
     assert!(
@@ -77,7 +81,7 @@ fn a_rar_page_error_blames_a_replaced_file_only_in_a_build_that_reads_rar() {
 
     if !taiyaku_read::Format::Rar.is_readable() {
         let refused = LocalLibrary
-            .page(&tmp, &volume, 0)
+            .page(&tmp, &volume, None, 0)
             .expect_err("this build reads no RAR");
         assert!(
             refused.contains("built without the rar-libarchive feature"),
@@ -90,10 +94,10 @@ fn a_rar_page_error_blames_a_replaced_file_only_in_a_build_that_reads_rar() {
         return;
     }
     LocalLibrary
-        .page(&tmp, &volume, 0)
+        .page(&tmp, &volume, None, 0)
         .expect("this build reads the RAR's first page");
     let past_end = LocalLibrary
-        .page(&tmp, &volume, pages)
+        .page(&tmp, &volume, None, pages)
         .expect_err("past the RAR's last page");
     assert!(
         past_end.contains(&format!(
@@ -356,25 +360,25 @@ fn local_library_cover_sniffs_container_and_distinguishes_coverless_epub() {
     let _ = taiyaku_read::test_support::cbz_pages(&tmp, "misnamed-comic.epub", 2, 0);
 
     let covered = LocalLibrary
-        .cover(&tmp, &member("covered.epub", 1))
+        .cover(&tmp, &member("covered.epub", 1), None)
         .expect("covered epub succeeds")
         .expect("covered epub has cover");
     assert_eq!(covered.content_type, "image/jpeg");
     assert_eq!(covered.bytes, cover_blue);
 
     let coverless = LocalLibrary
-        .cover(&tmp, &member("coverless.epub", 1))
+        .cover(&tmp, &member("coverless.epub", 1), None)
         .expect("coverless epub succeeds");
     assert!(coverless.is_none(), "coverless epub returns Ok(None)");
 
     let misnamed_book = LocalLibrary
-        .cover(&tmp, &member("misnamed-book.zip", 1))
+        .cover(&tmp, &member("misnamed-book.zip", 1), None)
         .expect("misnamed book succeeds")
         .expect("misnamed book has OPF cover");
     assert_eq!(misnamed_book.bytes, cover_blue);
 
     let misnamed_comic = LocalLibrary
-        .cover(&tmp, &member("misnamed-comic.epub", 2))
+        .cover(&tmp, &member("misnamed-comic.epub", 2), None)
         .expect("misnamed comic succeeds")
         .expect("misnamed comic has page 0");
     assert_eq!(misnamed_comic.content_type, "image/png");

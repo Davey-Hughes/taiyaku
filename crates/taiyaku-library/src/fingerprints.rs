@@ -17,9 +17,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension};
-use taiyaku_read::Format;
+use taiyaku_read::{Format, LeftOut, MemberAt};
 
-use crate::{derive, reach, scan, schedule};
+use crate::{derive, left_out, reach, scan, schedule};
 
 /// How much of a file's content a pass read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +81,22 @@ pub struct Unit {
     pub size: i64,
     /// `scan_entry.mtime`.
     pub mtime: i64,
+    /// What a directory holds that is no part of its book.
+    pub left_out: Option<LeftOut>,
+}
+
+impl Unit {
+    /// The unit as its pages are read.
+    #[must_use]
+    pub fn member(&self) -> MemberAt<'_> {
+        MemberAt::new(&self.path, self.left_out.as_ref())
+    }
+
+    /// The `layout` of the directory's row as the unit was listed: a digest
+    /// read by it says nothing of a row a walk has since written another in.
+    fn read_by(&self) -> Option<&str> {
+        self.left_out.as_ref().map(|left_out| &**left_out.rule())
+    }
 }
 
 /// Which directories' files are matched by content, and which libraries say so.
@@ -103,7 +119,7 @@ const STALE: &str =
 /// keyed by. The `signatures` parameters from `?{first}` hold
 /// [`paged_signatures`]: a read numbers a zip's or a RAR's pages as this reader
 /// counts them, so a pass settles the row; a PDF has no row. Not a directory,
-/// whose walk leaves out pages its read takes in, nor a count another reader
+/// which has no signature, nor a count another reader
 /// took, nor a row with no prints: no read would bring those to the entry's
 /// count, and each would be read again by every pass.
 fn numbers_other_pages(first: usize, signatures: usize) -> String {
@@ -165,10 +181,10 @@ pub fn due(conn: &Connection, version: u32, build: Option<&str>) -> Result<Vec<U
     let failed = |e: rusqlite::Error| format!("listing the files due a fingerprint: {e}");
     let _snapshot = crate::one_snapshot(conn).map_err(failed)?;
     let covered = coverage(conn)?.roots;
-    let paths: HashMap<i64, PathBuf> = scan::roots(conn)?
-        .into_iter()
+    let all = scan::roots(conn)?;
+    let paths: HashMap<i64, &Path> = (all.iter())
         .filter(|root| covered.contains(&root.id))
-        .map(|root| (root.id, root.path))
+        .map(|root| (root.id, root.path.as_path()))
         .collect();
     let settled: HashSet<String> = conn
         .prepare(&format!(
@@ -221,7 +237,9 @@ pub fn due(conn: &Connection, version: u32, build: Option<&str>) -> Result<Vec<U
 
     let mut units = Vec::new();
     let mut stamps = conn
-        .prepare("SELECT rel_path, size, mtime, first_seen FROM scan_entry WHERE root_id = ?1")
+        .prepare(
+            "SELECT rel_path, size, mtime, first_seen, layout FROM scan_entry WHERE root_id = ?1",
+        )
         .map_err(failed)?;
     for (root_id, claims) in &mut wanted {
         let mut rows = stamps.query([*root_id]).map_err(failed)?;
@@ -231,13 +249,16 @@ pub fn due(conn: &Connection, version: u32, build: Option<&str>) -> Result<Vec<U
                 continue;
             };
             let first_seen: String = row.get(3).map_err(failed)?;
+            let is_dir = claimed.format.as_deref() == Format::Dir.token();
+            let layout: Option<String> = row.get(4).map_err(failed)?;
             units.push((
                 first_seen,
                 Unit {
                     root_id: *root_id,
                     path: paths[root_id].join(&rel_path),
                     rel_path,
-                    folder: claimed.format.as_deref() == Format::Dir.token(),
+                    folder: is_dir,
+                    left_out: left_out::recorded(layout.as_deref().filter(|_| is_dir))?,
                     sha256: claimed.sha256,
                     size: row.get(1).map_err(failed)?,
                     mtime: row.get(2).map_err(failed)?,
@@ -360,8 +381,16 @@ pub fn record_digest(conn: &Connection, unit: &Unit, sha256: &str) -> Result<boo
     conn.execute(
         "UPDATE scan_entry SET sha256 = ?3
           WHERE root_id = ?1 AND rel_path = ?2 AND sha256 IS NULL AND size = ?4 AND mtime = ?5
+            AND (kind = 'file' OR layout IS ?6)
             AND EXISTS (SELECT 1 FROM root WHERE id = ?1 AND paused_at IS NULL)",
-        rusqlite::params![unit.root_id, unit.rel_path, sha256, unit.size, unit.mtime],
+        rusqlite::params![
+            unit.root_id,
+            unit.rel_path,
+            sha256,
+            unit.size,
+            unit.mtime,
+            unit.read_by()
+        ],
     )
     .map(|written| written > 0)
     .map_err(|e| format!("recording the digest of {}: {e}", unit.rel_path))
@@ -369,11 +398,12 @@ pub fn record_digest(conn: &Connection, unit: &Unit, sha256: &str) -> Result<boo
 
 /// Replace `held`, the digest `unit`'s entry holds, with `sha256`, the digest
 /// two reads of its pages agree on (O898), and say whether it was written.
-/// Only where the entry still holds `held`, its size and mtime are still the
-/// unit's, and its directory is not paused (O320, frozen), all asked in the
-/// one statement that writes. `held` is held as a walk holds the reading it
-/// clears, so a pause before the next derive still reads the works by the
-/// reading they were written from; a reading held already is the works'.
+/// Only where the entry still holds `held`, its size and mtime and what a scan
+/// left out of it are still the unit's, and its library directory is not paused
+/// (O320, frozen), all asked in the one statement that writes. `held` is held
+/// as a walk holds the reading it clears, so a pause before the next derive
+/// still reads the works by the reading they were written from; a reading held
+/// already is the works'.
 ///
 /// # Errors
 ///
@@ -394,6 +424,7 @@ pub fn retake_digest(
                 held_title = CASE WHEN held_sha256 IS NULL THEN title ELSE held_title END,
                 held_layout = CASE WHEN held_sha256 IS NULL THEN layout ELSE held_layout END
           WHERE root_id = ?1 AND rel_path = ?2 AND sha256 = ?4 AND size = ?5 AND mtime = ?6
+            AND (kind = 'file' OR layout IS ?7)
             AND EXISTS (SELECT 1 FROM root WHERE id = ?1 AND paused_at IS NULL)",
         rusqlite::params![
             unit.root_id,
@@ -401,7 +432,8 @@ pub fn retake_digest(
             sha256,
             held,
             unit.size,
-            unit.mtime
+            unit.mtime,
+            unit.read_by()
         ],
     )
     .map(|written| written > 0)

@@ -258,6 +258,7 @@ fn scanned(tree: &Path, rel_path: &str) -> (Unit, String) {
         sha256: Some(digest.clone()),
         size,
         mtime,
+        left_out: None,
     };
     (unit, digest)
 }
@@ -804,7 +805,7 @@ fn a_folder_that_gains_a_page_during_its_read_is_read_no_further() {
     let added = print_page(96, 128, [6, 3, 2, 5], 99);
     let mut asked = Vec::new();
     let walked = walk(
-        &folder,
+        (&folder).into(),
         26,
         Border::default(),
         &LargePages::new(LARGE_PAGE_BYTES),
@@ -1061,7 +1062,7 @@ fn an_entry_that_does_not_decode_is_in_no_run() {
     let tree = TempDir::new("read-unit-strip-undecoded-walk");
     let rel_path = plant(&tree, false, entries.clone());
     let walked = walk(
-        &tree.join(rel_path),
+        (&tree.join(rel_path)).into(),
         24,
         Border::default(),
         &LargePages::new(LARGE_PAGE_BYTES),
@@ -1281,7 +1282,7 @@ fn a_page_of_another_size_ends_the_second_walk() {
         let folder = tree.join(plant(&tree, true, strip_fixture_pages()));
         let large = LargePages::new(LARGE_PAGE_BYTES);
         let first = walk(
-            &folder,
+            (&folder).into(),
             24,
             Border::default(),
             &large,
@@ -1292,7 +1293,7 @@ fn a_page_of_another_size_ends_the_second_walk() {
         let units = fingerprint::units(24, &fingerprint::tight_strip_runs(&first.sizes));
         let second = |folder: &Path| {
             walk_joined(
-                folder,
+                folder.into(),
                 &first,
                 &units,
                 Border::default(),

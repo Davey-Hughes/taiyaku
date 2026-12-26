@@ -13,6 +13,7 @@ mod book;
 mod chapter_name;
 mod format;
 mod index_cache;
+mod left_out;
 mod naming;
 mod orientation;
 mod page_height;
@@ -32,6 +33,7 @@ pub use chapter_name::{
 };
 pub use format::{Format, sniff};
 pub use index_cache::FileStamp;
+pub use left_out::{LeftOut, MemberAt};
 pub use naming::{
     chapter_number, chapter_number_from, digit_run_cmp, natural_cmp, part_number, title_end,
     volume_number, volume_number_marked, volume_range_marked,

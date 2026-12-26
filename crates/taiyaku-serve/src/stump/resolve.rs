@@ -237,7 +237,7 @@ fn resolve_member(
     // touched — so it is wrapped the same way as the filesystem errors
     // above rather than being allowed to abandon the run.
     let ours = LocalLibrary
-        .page(root, member, 0)
+        .page(root, member, None, 0)
         .map_err(|e| ResolveError {
             message: e,
             transport: false,

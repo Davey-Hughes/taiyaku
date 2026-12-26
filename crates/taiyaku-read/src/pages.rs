@@ -18,6 +18,7 @@ use std::{
 
 use crate::format::Format;
 use crate::index_cache::{FileStamp, HeldZip};
+use crate::left_out::{LeftOut, MemberAt};
 use crate::naming::natural_cmp;
 use crate::page_height::archive_page_sizes;
 #[cfg(rar)]
@@ -255,8 +256,11 @@ fn skipped(path: &Path) -> String {
 }
 
 /// The paths of a directory's pages, in reading order, without reading them.
-pub(crate) fn directory_page_paths(root: &Path) -> Result<Vec<PathBuf>, String> {
-    directory_page_paths_walked(root, &mut |_| {})
+pub(crate) fn directory_page_paths(
+    root: &Path,
+    left_out: Option<&LeftOut>,
+) -> Result<Vec<PathBuf>, String> {
+    directory_page_paths_walked(root, left_out, &mut |_| {})
 }
 
 /// [`directory_page_paths`], showing `on_dir` each directory it walks, the
@@ -267,9 +271,10 @@ pub(crate) fn directory_page_paths(root: &Path) -> Result<Vec<PathBuf>, String> 
 /// the changed directory as the one that was listed.
 pub(crate) fn directory_page_paths_walked(
     root: &Path,
+    left_out: Option<&LeftOut>,
     on_dir: &mut dyn FnMut(&Path),
 ) -> Result<Vec<PathBuf>, String> {
-    let mut found: Vec<PathBuf> = directory_walk(root, on_dir)?
+    let mut found: Vec<PathBuf> = directory_walk(root, left_out, on_dir)?
         .into_iter()
         .filter(|path| is_page_name(&path.to_string_lossy()))
         .collect();
@@ -278,9 +283,9 @@ pub(crate) fn directory_page_paths_walked(
 }
 
 /// Every file under a directory, in no order, less dotfiles and whatever sits
-/// in a dot-directory.
-fn directory_files(root: &Path) -> Result<Vec<PathBuf>, String> {
-    directory_walk(root, &mut |_| {})
+/// in a dot-directory, and less what `left_out` covers.
+fn directory_files(root: &Path, left_out: Option<&LeftOut>) -> Result<Vec<PathBuf>, String> {
+    directory_walk(root, left_out, &mut |_| {})
 }
 
 /// [`directory_files`], showing `on_dir` each directory before it is read.
@@ -289,7 +294,11 @@ fn directory_files(root: &Path) -> Result<Vec<PathBuf>, String> {
 /// directory or sits in it: it leads back to pages the walk lists anyway or to
 /// other books, and two of them would double the paths at every level. Any
 /// other link is followed, so a directory two links name is listed under each.
-fn directory_walk(root: &Path, on_dir: &mut dyn FnMut(&Path)) -> Result<Vec<PathBuf>, String> {
+fn directory_walk(
+    root: &Path,
+    left_out: Option<&LeftOut>,
+    on_dir: &mut dyn FnMut(&Path),
+) -> Result<Vec<PathBuf>, String> {
     let mut found: Vec<PathBuf> = Vec::new();
     // Each directory with the ids of those above it, which its siblings share.
     let mut pending: Vec<(PathBuf, Rc<[DirId]>)> = vec![(root.to_path_buf(), ids_above(root))];
@@ -309,8 +318,13 @@ fn directory_walk(root: &Path, on_dir: &mut dyn FnMut(&Path)) -> Result<Vec<Path
             if base.starts_with('.') {
                 continue;
             }
-            match std::fs::metadata(&path) {
-                Ok(meta) if meta.is_dir() => {
+            let meta = std::fs::metadata(&path);
+            let is_dir = meta.as_ref().is_ok_and(std::fs::Metadata::is_dir);
+            if left_out.is_some_and(|left_out| left_out.covers(&path, is_dir)) {
+                continue;
+            }
+            match meta {
+                Ok(meta) if is_dir => {
                     let is_loop =
                         DirId::of(&path, &meta).is_ok_and(|child| ancestors.contains(&child));
                     if !is_loop {
@@ -337,7 +351,7 @@ fn dir_id(path: &Path) -> Option<DirId> {
 }
 
 fn read_directory(root: &Path) -> Result<Vec<Page>, String> {
-    directory_page_paths(root)?
+    directory_page_paths(root, None)?
         .into_iter()
         .map(|path| {
             let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -662,9 +676,10 @@ fn page_count(n: usize) -> u32 {
 /// corrupt cbz — if it parses as neither a zip archive nor a RAR archive the
 /// backend can list, or if it is a PDF that needs a password, does not parse,
 /// or has no pages.
-pub fn member_page_names(path: &Path) -> Result<Vec<String>, String> {
+pub fn member_page_names<'a>(member: impl Into<MemberAt<'a>>) -> Result<Vec<String>, String> {
+    let MemberAt { path, left_out } = member.into();
     if path.is_dir() {
-        Ok(directory_page_paths(path)?
+        Ok(directory_page_paths(path, left_out)?
             .iter()
             .map(|p| {
                 p.strip_prefix(path)
@@ -689,10 +704,11 @@ pub fn member_page_names(path: &Path) -> Result<Vec<String>, String> {
 ///
 /// Returns an error if `path` cannot be sniffed or read, or if a non-EPUB
 /// member has no page 0.
-pub fn member_cover(path: &Path) -> Result<Option<Page>, String> {
-    match crate::format::sniff(path)? {
-        Format::EpubReflow => crate::book::epub_cover(path),
-        _ => member_page(path, 0).map(Some),
+pub fn member_cover<'a>(member: impl Into<MemberAt<'a>>) -> Result<Option<Page>, String> {
+    let member = member.into();
+    match crate::format::sniff(member.path)? {
+        Format::EpubReflow => crate::book::epub_cover(member.path),
+        _ => member_page(member, 0).map(Some),
     }
 }
 
@@ -721,10 +737,11 @@ pub fn member_cover(path: &Path) -> Result<Option<Page>, String> {
 /// a PDF's page is refused alone: its images declare more pixels than the
 /// cap, it nests what it draws too deeply to measure, or the backend cannot
 /// read or draw it.
-pub fn member_page(path: &Path, index: u32) -> Result<Page, String> {
+pub fn member_page<'a>(member: impl Into<MemberAt<'a>>, index: u32) -> Result<Page, String> {
+    let MemberAt { path, left_out } = member.into();
     let i = index as usize;
     if path.is_dir() {
-        let paths = crate::index_cache::dir_page_paths(path)?;
+        let paths = crate::index_cache::dir_page_paths(path, left_out)?;
         let page = paths
             .get(i)
             .ok_or_else(|| format!("{}: no page {index}", path.display()))?;
@@ -979,8 +996,8 @@ pub(crate) fn read_entry(
 /// nothing, because this reads pages directly rather than through
 /// `read_member`'s emptiness check. For a single file, returns an error if
 /// it cannot be read.
-pub fn member_digest(path: &Path) -> Result<String, String> {
-    member_digest_guarded(path, &mut |_, _, read| read())
+pub fn member_digest<'a>(member: impl Into<MemberAt<'a>>) -> Result<String, String> {
+    member_digest_guarded(member, &mut |_, _, read| read())
 }
 
 /// What [`member_digest_guarded`] runs each of a folder's pages through: the
@@ -1006,11 +1023,15 @@ pub type PageGuard<'a> = dyn FnMut(&Path, Option<u64>, &mut dyn FnMut() -> Resul
 /// As [`member_digest`], and whatever `guard` returns for a page; a page
 /// `guard` returns from without reading is an error, since its bytes would be
 /// missing from the digest.
-pub fn member_digest_guarded(path: &Path, guard: &mut PageGuard<'_>) -> Result<String, String> {
+pub fn member_digest_guarded<'a>(
+    member: impl Into<MemberAt<'a>>,
+    guard: &mut PageGuard<'_>,
+) -> Result<String, String> {
     use sha2::{Digest, Sha256};
+    let MemberAt { path, left_out } = member.into();
     let mut hasher = Sha256::new();
     if path.is_dir() {
-        for page in directory_page_paths(path)? {
+        for page in directory_page_paths(path, left_out)? {
             let failed = |e: std::io::Error| format!("{}: {e}", page.display());
             let mut file = File::open(&page).map_err(failed)?;
             let size = file.metadata().ok().map(|meta| meta.len());
@@ -1236,9 +1257,10 @@ fn pdf_stamp(path: &Path) -> Option<FileStamp> {
 /// parses as neither a zip archive nor a RAR archive the backend can list, or
 /// if a listed entry cannot be looked up again by name. Every PDF is refused:
 /// its pages are drawn, not stored, so none has a stored size to sign.
-pub fn member_page_sizes(path: &Path) -> Result<Vec<u64>, String> {
+pub fn member_page_sizes<'a>(member: impl Into<MemberAt<'a>>) -> Result<Vec<u64>, String> {
+    let MemberAt { path, left_out } = member.into();
     if path.is_dir() {
-        return directory_page_paths(path)?
+        return directory_page_paths(path, left_out)?
             .iter()
             .map(|page| {
                 std::fs::metadata(page)
@@ -1344,9 +1366,10 @@ fn directory_page_entry(member: &Path, page: &Path) -> Result<(PageEntry, Vec<u8
 /// no CRC32 cannot be read or does not match the BLAKE2 hash it declares in
 /// its place. A PDF's pages are drawn to be described, so a PDF is refused
 /// as [`member_page`] refuses the file, or at the first page it refuses.
-pub fn member_page_entries(path: &Path) -> Result<Vec<PageEntry>, String> {
+pub fn member_page_entries<'a>(member: impl Into<MemberAt<'a>>) -> Result<Vec<PageEntry>, String> {
+    let MemberAt { path, left_out } = member.into();
     if path.is_dir() {
-        return directory_page_paths(path)?
+        return directory_page_paths(path, left_out)?
             .iter()
             .map(|page| directory_page_entry(path, page).map(|(entry, _bytes)| entry))
             .collect();
@@ -1414,9 +1437,13 @@ type PageVisitor<'a> = dyn FnMut(&PageEntry, &[u8]) -> Result<(), String> + 'a;
 ///
 /// The errors of [`member_page_entries`], plus whatever `f` returns, plus — for
 /// an archive — an entry that does not decode or runs past its declared size.
-pub fn for_each_member_page(path: &Path, f: &mut PageVisitor<'_>) -> Result<(), String> {
+pub fn for_each_member_page<'a>(
+    member: impl Into<MemberAt<'a>>,
+    f: &mut PageVisitor<'_>,
+) -> Result<(), String> {
+    let MemberAt { path, left_out } = member.into();
     if path.is_dir() {
-        for page in directory_page_paths(path)? {
+        for page in directory_page_paths(path, left_out)? {
             let (entry, bytes) = directory_page_entry(path, &page)?;
             f(&entry, &bytes)?;
         }
@@ -1568,9 +1595,10 @@ pub fn member_entry(path: &Path, name: &str) -> Result<Option<Vec<u8>>, String> 
 /// As [`member_page_names`]: a directory that cannot be listed, or an archive
 /// that cannot be opened, is a container this crate does not read, or parses
 /// as neither a zip archive nor a RAR archive the backend can list.
-pub fn member_unread_entries(path: &Path) -> Result<Vec<String>, String> {
+pub fn member_unread_entries<'a>(member: impl Into<MemberAt<'a>>) -> Result<Vec<String>, String> {
+    let MemberAt { path, left_out } = member.into();
     let mut unread: Vec<String> = if path.is_dir() {
-        directory_files(path)?
+        directory_files(path, left_out)?
             .iter()
             .filter(|file| !is_page_name(&file.to_string_lossy()))
             .map(|file| {

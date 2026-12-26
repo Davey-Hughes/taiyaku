@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use taiyaku_core::Member;
+use taiyaku_read::LeftOut;
 
 use crate::stump::cache::Resolutions;
 use crate::stump::{api, http::Transport};
@@ -219,18 +220,29 @@ impl CompositeSource {
 }
 
 impl PageSource for CompositeSource {
-    fn page(&self, root: &Path, member: &Member, within: u32) -> Result<ServedPage, String> {
+    fn page(
+        &self,
+        root: &Path,
+        member: &Member,
+        left_out: Option<&LeftOut>,
+        within: u32,
+    ) -> Result<ServedPage, String> {
         if let Some(page) = self.stump_page(member, within) {
             return Ok(page);
         }
-        self.local.page(root, member, within)
+        self.local.page(root, member, left_out, within)
     }
 
-    fn cover(&self, root: &Path, member: &Member) -> Result<Option<ServedPage>, String> {
+    fn cover(
+        &self,
+        root: &Path,
+        member: &Member,
+        left_out: Option<&LeftOut>,
+    ) -> Result<Option<ServedPage>, String> {
         if let Some(page) = self.stump_page(member, 0) {
             return Ok(Some(page));
         }
-        self.local.cover(root, member)
+        self.local.cover(root, member, left_out)
     }
 }
 

@@ -925,23 +925,25 @@ impl crate::PageSource for GatedSource {
         &self,
         root: &std::path::Path,
         member: &taiyaku_core::Member,
+        left_out: Option<&taiyaku_read::LeftOut>,
         within: u32,
     ) -> Result<crate::ServedPage, String> {
         if member.path == self.member && within == self.within {
             self.gate.wait();
         }
-        crate::PageSource::page(&crate::LocalLibrary, root, member, within)
+        crate::PageSource::page(&crate::LocalLibrary, root, member, left_out, within)
     }
 
     fn cover(
         &self,
         root: &std::path::Path,
         member: &taiyaku_core::Member,
+        left_out: Option<&taiyaku_read::LeftOut>,
     ) -> Result<Option<crate::ServedPage>, String> {
         if member.path == self.member && self.within == 0 {
             self.gate.wait();
         }
-        crate::PageSource::cover(&crate::LocalLibrary, root, member)
+        crate::PageSource::cover(&crate::LocalLibrary, root, member, left_out)
     }
 }
 
@@ -1137,25 +1139,27 @@ impl crate::PageSource for CountingSource {
         &self,
         root: &std::path::Path,
         member: &taiyaku_core::Member,
+        left_out: Option<&taiyaku_read::LeftOut>,
         within: u32,
     ) -> Result<crate::ServedPage, String> {
         self.reads
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push((member.path.clone(), within));
-        crate::PageSource::page(&crate::LocalLibrary, root, member, within)
+        crate::PageSource::page(&crate::LocalLibrary, root, member, left_out, within)
     }
 
     fn cover(
         &self,
         root: &std::path::Path,
         member: &taiyaku_core::Member,
+        left_out: Option<&taiyaku_read::LeftOut>,
     ) -> Result<Option<crate::ServedPage>, String> {
         self.reads
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push((member.path.clone(), 0));
-        crate::PageSource::cover(&crate::LocalLibrary, root, member)
+        crate::PageSource::cover(&crate::LocalLibrary, root, member, left_out)
     }
 }
 
@@ -1823,6 +1827,7 @@ impl crate::PageSource for PagesWaitOnTheLibrary {
         &self,
         _root: &std::path::Path,
         _member: &taiyaku_core::Member,
+        _left_out: Option<&taiyaku_read::LeftOut>,
         _within: u32,
     ) -> Result<crate::ServedPage, String> {
         drop(self.library.conn());
@@ -1836,8 +1841,9 @@ impl crate::PageSource for PagesWaitOnTheLibrary {
         &self,
         root: &std::path::Path,
         member: &taiyaku_core::Member,
+        left_out: Option<&taiyaku_read::LeftOut>,
     ) -> Result<Option<crate::ServedPage>, String> {
-        self.page(root, member, 0).map(Some)
+        self.page(root, member, left_out, 0).map(Some)
     }
 }
 
@@ -5211,6 +5217,15 @@ pub(crate) fn router_over_scanned_tree(
     fixture: &Fixture,
     tree: &std::path::Path,
 ) -> (axum::Router, std::sync::Arc<ServeState>) {
+    router_over_scanned_tree_excluding(fixture, tree, None)
+}
+
+/// [`router_over_scanned_tree`], its directory's exclude patterns `patterns`.
+pub(crate) fn router_over_scanned_tree_excluding(
+    fixture: &Fixture,
+    tree: &std::path::Path,
+    patterns: Option<&str>,
+) -> (axum::Router, std::sync::Arc<ServeState>) {
     let db_dir = fixture.path().join("db");
     std::fs::create_dir_all(&db_dir).expect("creates the database directory");
     let library = taiyaku_library::Library::open(&db_dir.join("library.db"))
@@ -5218,7 +5233,13 @@ pub(crate) fn router_over_scanned_tree(
     seed_fixture_account(&library);
     {
         let conn = library.conn();
-        let root = taiyaku_library::scan::add_root(&conn, tree).expect("adds the root");
+        let mut root = taiyaku_library::scan::add_root(&conn, tree).expect("adds the root");
+        conn.execute(
+            "UPDATE root SET exclude_globs = ?1 WHERE id = ?2",
+            rusqlite::params![patterns, root.id],
+        )
+        .expect("sets the patterns");
+        root.exclude_globs = patterns.map(str::to_string);
         taiyaku_library::scan::scan_root(&conn, &root).expect("scans the tree");
         taiyaku_library::derive::derive(&conn).expect("derives the library");
     }

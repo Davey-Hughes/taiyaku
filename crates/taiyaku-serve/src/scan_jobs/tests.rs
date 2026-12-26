@@ -2543,12 +2543,15 @@ fn a_scan_job_hashes_a_series_in_every_directory_before_the_next() {
             let (_, place) = bound
                 .split_once(" WHERE root_id = ")
                 .unwrap_or_else(|| panic!("a directory in {bound}"));
-            let (root_id, rel_path) = place
-                .split_once(" AND rel_path = ")
+            let (root_id, rest) = place
+                .split_once(" AND rel_path = '")
                 .unwrap_or_else(|| panic!("a path in {bound}"));
+            let (rel_path, _) = rest
+                .split_once('\'')
+                .unwrap_or_else(|| panic!("the end of a path in {bound}"));
             (
                 root_id.parse().expect("a directory id"),
-                rel_path.trim_matches('\'').to_string(),
+                rel_path.to_string(),
             )
         })
         .collect();

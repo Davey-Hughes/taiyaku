@@ -7989,6 +7989,87 @@ fn two_copies_of_a_pdf_volume_are_both_measured() {
     );
 }
 
+/// Every directory walked again with `patterns` as its exclude patterns.
+fn excluding(conn: &Connection, patterns: &str) {
+    conn.execute("UPDATE root SET exclude_globs = ?1", [patterns])
+        .expect("sets the patterns");
+    for root in scan::roots(conn).expect("lists") {
+        scan::scan_root(conn, &root).expect("walks it by them");
+    }
+}
+
+/// A digest hashed by patterns another process has since replaced in the row is
+/// not written beside theirs, where every later scan would find it settled: the
+/// directory is hashed again by the ones there now.
+#[test]
+fn a_directory_walked_again_as_it_is_hashed_is_hashed_again() {
+    let tree = crate::tests::tempdir("derive-digest-guard");
+    let book = tree.path().join("P/P v01");
+    crate::scan::tests::write_pages(&book, 1);
+    let own = taiyaku_read::member_digest(&book).expect("hashes its own page");
+    crate::scan::tests::write_pages(&book.join("omake"), 2);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, tree.path(), None);
+    let entry = derive::Entry {
+        rel_path: "P/P v01".to_string(),
+        format: Some("dir".to_string()),
+        pages: None,
+        sha256: None,
+        title: None,
+        size: 0,
+        layout: None,
+    };
+    let mut hashed = Vec::new();
+
+    let kept = derive::hash_and_keep(&conn, &root, &entry, |member| {
+        let digest = taiyaku_read::member_digest(member).expect("hashes it");
+        if hashed.is_empty() {
+            excluding(&conn, "omake/");
+        }
+        hashed.push(digest.clone());
+        Some(digest)
+    });
+
+    assert_eq!(kept, Ok(Some(own.clone())));
+    assert_eq!(hashed.len(), 2, "whole first, then by the edit");
+    assert_eq!(digest_at(&conn, root.id, &entry.rel_path), Some(own));
+
+    conn.execute("DELETE FROM scan_entry", [])
+        .expect("forgets it");
+    let gone = derive::hash_and_keep(&conn, &root, &entry, |_| Some("a digest".to_string()));
+    assert_eq!(gone, Ok(Some("a digest".to_string())), "no row");
+}
+
+/// A directory copy is as high as its own pages, not as the taller and more
+/// numerous ones an exclude pattern keeps out of it (O987).
+#[test]
+fn a_directory_copys_height_leaves_out_its_excluded_pages() {
+    use taiyaku_read::test_support::print_page;
+    let one = crate::tests::tempdir("derive-height-excluded-one");
+    let two = crate::tests::tempdir("derive-height-excluded-two");
+    let book = one.path().join("P/P v01");
+    std::fs::create_dir_all(book.join("omake")).expect("mkdir");
+    for (at, height) in [160, 160, 240, 240, 240].into_iter().enumerate() {
+        let within = if height == 240 { "omake/" } else { "" };
+        let page = print_page(96, height, [0; 4], u32::try_from(at).expect("small"));
+        std::fs::write(book.join(format!("{within}{at}.png")), page).expect("writes a page");
+    }
+    std::fs::create_dir_all(two.path().join("P")).expect("mkdir");
+    write_archive(&two.path().join("P/P v01.cbz"), 2);
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let root = scanned_root(&conn, one.path(), None);
+    scanned_root(&conn, two.path(), None);
+    excluding(&conn, "omake/");
+
+    derive::derive(&conn).expect("derives");
+
+    let digest = digest_at(&conn, root.id, "P/P v01").expect("the directory's digest");
+    let heights = crate::copies::heights(&conn).expect("reads the heights");
+    assert_eq!(heights.get(&digest), Some(&Some(160)));
+}
+
 /// The RAR fixtures, each copied into `series` as a volume of it named `.cbz`,
 /// as most RARs are, in the fixtures' order: `(fixture, rel_path)`.
 fn rar_volumes(
@@ -15552,7 +15633,8 @@ fn a_derive_cancelled_before_the_tail_raises_and_marks_nothing() {
 }
 
 /// A folder member's bytes to hash are those of the page files its digest
-/// reads: not the directory's own size, and not a file that is no page.
+/// reads: not the directory's own size, not a file that is no page, and not a
+/// page an exclude pattern covers.
 #[test]
 fn a_folder_members_bytes_to_hash_are_its_page_files_sizes() {
     let tree = crate::tests::tempdir("derive-watched-folder");
@@ -15562,11 +15644,14 @@ fn a_folder_members_bytes_to_hash_are_its_page_files_sizes() {
         std::fs::write(folder.join(name), vec![b'p'; size]).expect("writes a page");
     }
     std::fs::write(folder.join("notes.txt"), vec![b'n'; 500]).expect("writes a file");
+    std::fs::create_dir(folder.join("omake")).expect("mkdir");
+    std::fs::write(folder.join("omake/004.jpg"), vec![b'p'; 4000]).expect("writes a page");
     let archive = tree.path().join("Gamma").join("Gamma v02.cbz");
     write_archive(&archive, 2);
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
     scanned_root(&conn, tree.path(), None);
+    excluding(&conn, "omake/");
     let [archived] = sizes_of(&[archive])[..] else {
         panic!("one size")
     };

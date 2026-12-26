@@ -13,6 +13,7 @@ use std::path::Path;
 use zip::result::ZipError;
 
 use crate::format::Format;
+use crate::left_out::MemberAt;
 use crate::orientation::{read_orientation, turns_a_quarter};
 use crate::pages::{self, Archive};
 
@@ -32,9 +33,14 @@ use crate::pages::{self, Archive};
 /// or a format whose pages this crate does not list; or if a page it lists
 /// does not open, as one gone between the listing and its read, or the
 /// system fails a read of it or of its archive.
-pub fn median_page_height(path: &Path, format: Format) -> Result<Option<u32>, String> {
+pub fn median_page_height<'a>(
+    member: impl Into<MemberAt<'a>>,
+    format: Format,
+) -> Result<Option<u32>, String> {
+    let member = member.into();
+    let path = member.path;
     let mut heights = match format {
-        Format::Dir => directory_heights(path)?,
+        Format::Dir => directory_heights(member)?,
         Format::Zip | Format::Rar => archive_heights(path)?,
         #[cfg(pdf)]
         Format::Pdf => archive_heights(path)?,
@@ -53,9 +59,9 @@ pub fn median_page_height(path: &Path, format: Format) -> Result<Option<u32>, St
 
 /// The heights of a folder's pages whose header reads. A page file opens
 /// seekable, so the parser jumps straight to its dimensions.
-fn directory_heights(path: &Path) -> Result<Vec<u32>, String> {
+fn directory_heights(member: MemberAt<'_>) -> Result<Vec<u32>, String> {
     let mut heights = Vec::new();
-    for page in pages::directory_page_paths(path)? {
+    for page in pages::directory_page_paths(member.path, member.left_out)? {
         let unread = |e: io::Error| format!("{}: {e}", page.display());
         let file = File::open(&page).map_err(unread)?;
         let size = size_of(BufReader::new(file)).map_err(unread)?;

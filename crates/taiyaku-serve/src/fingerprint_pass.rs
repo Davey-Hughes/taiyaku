@@ -1120,7 +1120,7 @@ impl Reading<'_> {
         let hash = || {
             self.settings.hashing(&unit.path);
             let digest = if unit.folder {
-                taiyaku_read::member_digest_guarded(&unit.path, &mut |page, size, read| {
+                taiyaku_read::member_digest_guarded(unit.member(), &mut |page, size, read| {
                     self.large.run(page_size(size), || {
                         self.settings.reading_page(page);
                         let read = read();
@@ -1129,7 +1129,7 @@ impl Reading<'_> {
                     })
                 })
             } else {
-                taiyaku_read::member_digest(&unit.path)
+                taiyaku_read::member_digest(unit.member())
             };
             if digest.is_ok() {
                 self.settings.hashed(&unit.path);

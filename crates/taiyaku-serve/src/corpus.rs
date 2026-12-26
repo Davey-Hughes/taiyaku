@@ -243,7 +243,7 @@ fn stump_and_local_serve_the_same_bytes_for_the_same_member() {
             };
             for within in 0..member.pages {
                 let ours = LocalLibrary
-                    .page(dir, member, within)
+                    .page(dir, member, None, within)
                     .unwrap_or_else(|e| panic!("{} page {within}: {e}", member.path));
                 let theirs = crate::stump::api::page_bytes(&transport, id, within)
                     .map_err(|e| e.message)
