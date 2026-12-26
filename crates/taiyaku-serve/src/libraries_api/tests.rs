@@ -2157,17 +2157,38 @@ async fn a_library_with_an_unscanned_second_dir(
     )
 }
 
-/// Polls the library's status route until it says nothing is running, and
-/// fails the test if the scan outlasts the ceiling.
-async fn until_the_library_scan_ends(router: &axum::Router, id: i64) -> serde_json::Value {
-    for _ in 0..400 {
-        let status = get_json(router, &format!("/api/library/libraries/{id}/scan")).await;
-        if status["running"] == false {
-            return status;
+/// Asks `uri` until `holds` is true of the answer, and returns that answer;
+/// fails as `what` once [`test_support::SETTLE`] has passed.
+async fn until_answered(
+    router: &axum::Router,
+    uri: &str,
+    what: &str,
+    holds: impl Fn(&serde_json::Value) -> bool,
+) -> serde_json::Value {
+    let deadline = std::time::Instant::now() + test_support::SETTLE;
+    loop {
+        let answer = get_json(router, uri).await;
+        if holds(&answer) {
+            return answer;
         }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what}: not within {:?}, and the last answer was {answer}",
+            test_support::SETTLE
+        );
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
-    panic!("the library's scan did not end within ten seconds");
+}
+
+/// The library's scan status once it says nothing is running.
+async fn until_the_library_scan_ends(router: &axum::Router, id: i64) -> serde_json::Value {
+    until_answered(
+        router,
+        &the_scan_of(id),
+        "the library's scan ends",
+        |status| status["running"] == false,
+    )
+    .await
 }
 
 fn a_scan_running_on(state: &crate::ServeState, dir: i64) {
@@ -3805,17 +3826,16 @@ async fn the_whole_flow_over_a_file_backed_store() {
     }
 }
 
-/// Polls a directory's own status route until it says nothing is running, and
-/// answers it; fails the test if the scan outlasts the ceiling.
+/// A directory's own scan status once it says nothing is running and has a
+/// report.
 async fn until_the_dirs_scan_ends(router: &axum::Router, dir: i64) -> serde_json::Value {
-    for _ in 0..400 {
-        let status = get_json(router, &a_dirs_scan(dir)).await;
-        if status["running"] == false && !status["report"].is_null() {
-            return status;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    panic!("the directory's scan did not end within ten seconds");
+    until_answered(
+        router,
+        &a_dirs_scan(dir),
+        "the directory's scan ends",
+        |status| status["running"] == false && !status["report"].is_null(),
+    )
+    .await
 }
 
 /// A directory scanned through its own route, in a library of two directories, is
@@ -6649,23 +6669,21 @@ async fn a_library_scan_queued_behind_the_job_lock_reads_waiting_on_each_directo
 }
 
 /// The feed an administrator is sent once it lists two jobs, each naming its
-/// libraries, which a job does once its task has read them; the last answer,
-/// for the caller's assertion to show, if that outlasts the ceiling.
+/// libraries, which a job does once its task has read them.
 async fn until_the_feed_names_two_jobs(router: &axum::Router) -> serde_json::Value {
-    let mut fed = serde_json::Value::Null;
-    for _ in 0..400 {
-        fed = get_json(router, "/api/library/scans").await;
-        let jobs = fed["jobs"].as_array().expect("a jobs array");
-        if jobs.len() == 2
-            && jobs
-                .iter()
-                .all(|job| job["libraries"] != serde_json::json!([]))
-        {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    fed
+    until_answered(
+        router,
+        "/api/library/scans",
+        "the feed lists two jobs that name their libraries",
+        |fed| {
+            let jobs = fed["jobs"].as_array().expect("a jobs array");
+            jobs.len() == 2
+                && jobs
+                    .iter()
+                    .all(|job| job["libraries"] != serde_json::json!([]))
+        },
+    )
+    .await
 }
 
 /// Each job `fed` lists, in its order: the ids of the libraries it holds, its

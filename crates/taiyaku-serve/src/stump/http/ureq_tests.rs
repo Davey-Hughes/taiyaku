@@ -1,5 +1,6 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::*;
 
@@ -208,4 +209,286 @@ fn a_reply_with_no_content_type_falls_back_to_octet_stream() {
     let (_, content_type, _) = t.get_bytes("/x").expect("answered");
 
     assert_eq!(content_type, "application/octet-stream");
+}
+
+/// What [`serve_connections`] does with a request it has read.
+enum Does {
+    Answer,
+    /// Closes the connection with no answer, as a request meets that crosses
+    /// the instance's own close.
+    Close,
+    /// Neither answers nor closes, as a path that has gone silent looks.
+    Nothing,
+}
+
+/// A loopback server that keeps each connection open and does `on(c, r)` with
+/// request `r` of connection `c`, both counted from 0, answering `body`. It
+/// counts the connections it accepts.
+///
+/// The accept loop outlives the test, parked in `accept` until the process
+/// ends: a test cannot say how many connections a transport will open, which
+/// is the thing counted.
+fn serve_connections(
+    body: &'static [u8],
+    on: fn(usize, usize) -> Does,
+) -> (String, std::sync::Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+    let port = listener.local_addr().unwrap().port();
+    let accepted = std::sync::Arc::new(AtomicUsize::new(0));
+    let counted = std::sync::Arc::clone(&accepted);
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            // Counted before the first reply, so a request that has been
+            // answered is one whose connection is in the count.
+            let connection = counted.fetch_add(1, Ordering::SeqCst);
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = 0;
+                while let Some(length) = next_request(&mut reader) {
+                    let mut sent = vec![0u8; length];
+                    if reader.read_exact(&mut sent).is_err() {
+                        return;
+                    }
+                    match on(connection, request) {
+                        Does::Answer => {}
+                        Does::Close => return,
+                        Does::Nothing => continue,
+                    }
+                    request += 1;
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 X\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(body);
+                    let _ = stream.flush();
+                }
+            });
+        }
+    });
+
+    (format!("http://127.0.0.1:{port}"), accepted)
+}
+
+/// The next request's head read off `reader`, as its body's length; `None`
+/// once the client has closed the connection.
+fn next_request(reader: &mut BufReader<TcpStream>) -> Option<usize> {
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        if line.trim_end().is_empty() {
+            return Some(length);
+        }
+        if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = v.trim().parse().unwrap_or(0);
+        }
+    }
+}
+
+/// One transport is one agent, so a page fetched after another travels the
+/// connection the first left open: a reader turning pages through Stump pays
+/// the TCP and TLS handshakes once, not once a page. `ureq`'s free functions
+/// each run on an agent of their own, whose connection closes with it.
+///
+/// Counted at the server, as connections accepted, not timed.
+#[test]
+fn requests_after_the_first_reuse_its_connection() {
+    let (base, accepted) = serve_connections(b"page", |_, _| Does::Answer);
+    let t = UreqTransport::new(base, "k");
+
+    for page in 1..=3 {
+        let (status, _, bytes) = t
+            .get_bytes(&format!("/api/book/1/page/{page}"))
+            .expect("answered");
+        assert_eq!((status, bytes.as_slice()), (200, b"page".as_slice()));
+    }
+    let reply = t
+        .post_json("/api/graphql", r#"{"query":"x"}"#)
+        .expect("answered");
+    assert_eq!(reply, b"page".to_vec());
+
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        1,
+        "three page fetches and a query opened a connection apiece"
+    );
+}
+
+/// A connection the instance closes as a request reaches it is no sign that
+/// the instance is down: the request is sent again on a connection of its own.
+/// Without that a page fetched after a pause is a transport failure, which
+/// sends every page to disk for `composite::DOWN_COOLDOWN`, and a query lost
+/// so ends the resolving of its work.
+#[test]
+fn a_request_lost_with_its_pooled_connection_is_sent_again_on_a_new_one() {
+    let first_answers_once = |connection, request| match (connection, request) {
+        (0, 1) => Does::Close,
+        _ => Does::Answer,
+    };
+
+    let (base, accepted) = serve_connections(b"page", first_answers_once);
+    let t = UreqTransport::new(base, "k");
+    t.get_bytes("/api/book/1/page/1").expect("answered");
+    let (status, _, bytes) = t.get_bytes("/api/book/1/page/2").expect("sent again");
+    assert_eq!((status, bytes.as_slice()), (200, b"page".as_slice()));
+    assert_eq!(accepted.load(Ordering::SeqCst), 2, "a page");
+
+    let (base, accepted) = serve_connections(b"page", first_answers_once);
+    let t = UreqTransport::new(base, "k");
+    t.get_bytes("/api/book/1/page/1").expect("answered");
+    let reply = t
+        .post_json("/api/graphql", r#"{"query":"x"}"#)
+        .expect("sent again");
+    assert_eq!(reply, b"page".to_vec());
+    assert_eq!(accepted.load(Ordering::SeqCst), 2, "a query");
+}
+
+/// The second connection is the last: an instance that drops every one is
+/// down, and the caller is told so.
+#[test]
+fn a_request_is_sent_again_only_once() {
+    let (base, accepted) = serve_connections(b"page", |_, _| Does::Close);
+    let t = UreqTransport::new(base, "k");
+
+    let lost = t.get_bytes("/api/book/1/page/1");
+
+    assert!(lost.is_err(), "nothing was answered: {lost:?}");
+    assert_eq!(accepted.load(Ordering::SeqCst), 2);
+}
+
+/// Makes `t`'s shared agent older by `by`, as that much time would.
+fn grow_older(t: &UreqTransport, by: Duration) {
+    let mut shared = t.shared.lock().unwrap();
+    shared.made = shared.made.checked_sub(by).expect("an instant");
+}
+
+/// A server whose first connection answers one request and then nothing more,
+/// and is never closed, so a second request on it waits out its whole timeout.
+fn serve_going_silent() -> (String, std::sync::Arc<AtomicUsize>) {
+    serve_connections(b"page", |connection, request| match (connection, request) {
+        (0, 1) => Does::Nothing,
+        _ => Does::Answer,
+    })
+}
+
+/// After a pause of [`MAX_AGENT_AGE`] a request opens a connection of its own.
+#[test]
+fn a_request_after_a_long_pause_takes_no_pooled_connection() {
+    let (base, accepted) = serve_going_silent();
+    let t = UreqTransport::new(base, "k");
+    t.get_bytes("/api/book/1/page/1").expect("answered");
+
+    grow_older(&t, MAX_AGENT_AGE);
+    let (status, _, bytes) = t
+        .get_bytes("/api/book/1/page/2")
+        .expect("answered on a connection of its own");
+
+    assert_eq!((status, bytes.as_slice()), (200, b"page".as_slice()));
+    assert_eq!(accepted.load(Ordering::SeqCst), 2);
+}
+
+/// Nor does one that arrives right behind it. The second here is sent once the
+/// first has begun and before it has reached a pool, which is where `ureq`
+/// looks the host up.
+#[test]
+fn a_request_behind_the_first_after_a_long_pause_takes_no_pooled_connection() {
+    let (base, _) = serve_going_silent();
+    let t = UreqTransport::new(base, "k");
+    t.get_bytes("/api/book/1/page/1").expect("answered");
+
+    grow_older(&t, MAX_AGENT_AGE);
+    let first = t.answered(Duration::from_secs(GET_TIMEOUT_SECONDS), |agent, _| {
+        t.get_bytes("/api/book/1/page/3")
+            .expect("the second is answered on a connection opened since the pause");
+        agent.get(t.url("/api/book/1/page/2")).call()
+    });
+
+    assert_eq!(first.expect("the first is answered").status(), 200);
+}
+
+/// The agent that replaces an old one is shared as the old one was: the first
+/// request on it opens a connection and the later ones travel it.
+#[test]
+fn requests_after_a_replacement_share_the_new_agents_connection() {
+    let (base, accepted) = serve_connections(b"page", |_, _| Does::Answer);
+    let t = UreqTransport::new(base, "k");
+    t.get_bytes("/api/book/1/page/1").expect("answered");
+
+    grow_older(&t, MAX_AGENT_AGE);
+    for page in 2..=4 {
+        t.get_bytes(&format!("/api/book/1/page/{page}"))
+            .expect("answered");
+    }
+
+    assert_eq!(accepted.load(Ordering::SeqCst), 2);
+}
+
+/// Requests that keep coming do not keep an old agent: no two here are
+/// [`MAX_AGENT_AGE`] apart, and the last still opens a connection of its own.
+#[test]
+fn steady_requests_do_not_keep_an_old_agents_pool() {
+    let (base, accepted) = serve_connections(b"page", |_, _| Does::Answer);
+    let t = UreqTransport::new(base, "k");
+    t.get_bytes("/api/book/1/page/1").expect("answered");
+
+    for page in 2..=4 {
+        grow_older(&t, MAX_AGENT_AGE / 3);
+        t.get_bytes(&format!("/api/book/1/page/{page}"))
+            .expect("answered");
+    }
+
+    assert_eq!(accepted.load(Ordering::SeqCst), 2);
+}
+
+/// The connection a lost request is sent again on is not another of the pool's:
+/// two were left open here, and the instance closes each as a request reaches it.
+#[test]
+fn a_request_sent_again_takes_no_pooled_connection() {
+    let (base, accepted) =
+        serve_connections(b"page", |connection, request| match (connection, request) {
+            (0 | 1, 1) => Does::Close,
+            _ => Does::Answer,
+        });
+    let t = UreqTransport::new(base, "k");
+    // The first answer's body is not read before the second request is sent, so
+    // its connection is not in the pool and the second opens another.
+    let first = t.answered(Duration::from_secs(GET_TIMEOUT_SECONDS), |agent, _| {
+        let first = agent.get(t.url("/api/book/1/page/1")).call();
+        t.get_bytes("/api/book/1/page/2").expect("answered");
+        first
+    });
+    let body = first.expect("answered").body_mut().read_to_vec();
+    assert_eq!(body.expect("read"), b"page".to_vec());
+    assert_eq!(accepted.load(Ordering::SeqCst), 2, "both are left open");
+
+    let (status, _, bytes) = t.get_bytes("/api/book/1/page/3").expect("sent again");
+
+    assert_eq!((status, bytes.as_slice()), (200, b"page".as_slice()));
+    assert_eq!(accepted.load(Ordering::SeqCst), 3);
+}
+
+/// Sent twice, a request still has the one timeout: `composite::DOWN_COOLDOWN`
+/// is set against it. The second attempt has what the first left.
+#[test]
+fn a_request_sent_again_has_only_the_time_that_is_left() {
+    let t = UreqTransport::new("http://127.0.0.1:1", "k");
+    let whole = Duration::from_secs(GET_TIMEOUT_SECONDS);
+    let spent = Duration::from_millis(20);
+    let given = std::cell::RefCell::new(Vec::new());
+
+    let lost = t.answered(whole, |_, timeout| {
+        given.borrow_mut().push(timeout);
+        std::thread::sleep(spent);
+        Err(ureq::Error::Io(std::io::ErrorKind::ConnectionReset.into()))
+    });
+
+    assert!(lost.is_err());
+    let given = given.into_inner();
+    assert_eq!((given.len(), given[0]), (2, whole));
+    assert!(given[1] <= whole.checked_sub(spent).unwrap(), "{given:?}");
 }

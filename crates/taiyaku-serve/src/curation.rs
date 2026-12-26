@@ -536,17 +536,13 @@ pub(crate) async fn resolution(
     // set — `list`'s reasoning about the async worker, on the route that does
     // that most often rather than the one that does most per call.
     let resolved = tokio::task::spawn_blocking(move || {
-        let conn = state.library.conn();
-        present(&conn, id)?;
-        let resolution = proposals::resolves(&conn, id, &rule).map_err(NoAnswer::Failed)?;
-        Ok::<_, NoAnswer>(serde_json::json!({
-            "also_resolves": resolution.also_resolves,
-            "collateral": resolution.collateral,
-            "targets_reached": resolution.targets_reached,
-            "entries_matched": resolution.entries_matched,
-            "subject_reached": resolution.subject_reached,
-            "works_moved": resolution.works_moved,
-        }))
+        // **`working()`, not `conn()`**, as [`detail`] reads and for its
+        // reason: the sweep is the whole library's, it writes nothing, and
+        // the shared `Mutex<Connection>` held across it stalls every write
+        // and every request made with an API key, once for each pause in the
+        // form's typing.
+        let conn = state.library.working().map_err(NoAnswer::Failed)?;
+        dry_run(&conn, id, &rule)
     })
     .await;
 
@@ -555,6 +551,36 @@ pub(crate) async fn resolution(
         Ok(Err(no_answer)) => no_answer.into_response(),
         Err(why) => panicked("resolving a candidate rule", &why),
     }
+}
+
+/// [`resolution`]'s body for `rule` against proposal `id`, read on `conn`.
+///
+/// **One snapshot for the whole answer** ([`taiyaku_library::one_snapshot`]),
+/// as [`expanded`] takes one. `conn` is the route's own, so [`accept`],
+/// [`dismiss`] and the other writes on the shared connection are not kept out
+/// while this reads. One committing between two of its statements would pair
+/// halves of two states: a row [`present`] found and
+/// [`proposals::resolves`] did not, a 500 for a 404, or a sweep through one
+/// rule set counted against the open proposals of another.
+fn dry_run(
+    conn: &rusqlite::Connection,
+    id: i64,
+    rule: &ProposedRule,
+) -> Result<serde_json::Value, NoAnswer> {
+    // A read transaction: it keeps no writer out, and holds the WAL's
+    // checkpoint back only for the length of the sweep.
+    let _snapshot = taiyaku_library::one_snapshot(conn)
+        .map_err(|e| NoAnswer::Failed(format!("starting a dry run of proposal {id}: {e}")))?;
+    present(conn, id)?;
+    let resolution = proposals::resolves(conn, id, rule).map_err(NoAnswer::Failed)?;
+    Ok(serde_json::json!({
+        "also_resolves": resolution.also_resolves,
+        "collateral": resolution.collateral,
+        "targets_reached": resolution.targets_reached,
+        "entries_matched": resolution.entries_matched,
+        "subject_reached": resolution.subject_reached,
+        "works_moved": resolution.works_moved,
+    }))
 }
 
 /// `POST /api/library/proposals/{id}/accept` — write exactly the rule in the

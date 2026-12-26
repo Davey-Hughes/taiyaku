@@ -5318,6 +5318,107 @@ fn continue_merges_next_volumes_by_time_before_its_cap() {
     );
 }
 
+/// A history longer than either cap: Done's twenty-four volumes finished an
+/// hour apart on the 2nd, Ongoing's twenty-two part read an hour apart on the
+/// 3rd, 01:00 to 22:00, Alpha 1 finished at 05:30 before Alpha 2 arrived at
+/// 07:30, and Beta 1 at 14:30 after Beta 2 arrived at 12:30. Read and
+/// Continue are what listing every position and cutting afterwards gives,
+/// each card is the one a listing of its work gives, and the editions of the
+/// ten works past a cap are never read.
+#[test]
+fn home_caps_a_history_longer_than_its_lists_without_making_the_cards_past_a_cap() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut volumes: Vec<(&str, u32)> = (1..=24).map(|v| ("Done", v)).collect();
+    volumes.extend((1..=22).map(|v| ("Ongoing", v)));
+    volumes.extend([("Alpha", 1), ("Alpha", 2), ("Beta", 1), ("Beta", 2)]);
+    let s = shelves(&[volumes.as_slice()]);
+    let mut conn = s.library.conn();
+    let done: Vec<i64> = (1..=24).map(|v| work_in(&conn, "Done", v)).collect();
+    for (hour, work) in (0..).zip(&done) {
+        position_at(&conn, *work, true, &format!("2026-08-02 {hour:02}:00:00"));
+    }
+    let ongoing: Vec<i64> = (1..=22).map(|v| work_in(&conn, "Ongoing", v)).collect();
+    for (hour, work) in (1..).zip(&ongoing) {
+        position_at(&conn, *work, false, &format!("2026-08-03 {hour:02}:00:00"));
+    }
+    let (alpha_1, alpha_2) = (work_in(&conn, "Alpha", 1), work_in(&conn, "Alpha", 2));
+    let (beta_1, beta_2) = (work_in(&conn, "Beta", 1), work_in(&conn, "Beta", 2));
+    position_at(&conn, alpha_1, true, "2026-08-03 05:30:00");
+    arrived(&conn, alpha_2, "2026-08-03 07:30:00");
+    position_at(&conn, beta_1, true, "2026-08-03 14:30:00");
+    arrived(&conn, beta_2, "2026-08-03 12:30:00");
+
+    let edition_rows = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&edition_rows);
+    conn.trace_v2(
+        TraceEventCodes::SQLITE_TRACE_ROW,
+        Some(move |event: TraceEvent<'_>| {
+            if let TraceEvent::Row(stmt) = event
+                && stmt.sql().contains("FROM edition e")
+                && stmt.sql().contains("GROUP BY e.id")
+            {
+                counted.fetch_add(1, Ordering::Relaxed);
+            }
+        }),
+    )
+    .expect("counts the rows of the edition listing");
+    let home = home(&conn, &Access::Every, 1, None).expect("reads home");
+    conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+        .expect("clears the trace");
+
+    // Beta 1, Alpha 1, then Done 24 to 7.
+    let mut read = vec![beta_1, alpha_1];
+    read.extend(done[6..].iter().rev());
+    assert_eq!(
+        card_ids(&home.read),
+        read,
+        "the twenty newest finished, and Done 6 to 1 past the cap"
+    );
+    // Ongoing 22 to 15, Beta 2, Ongoing 14 to 8, Alpha 2, Ongoing 7 to 5.
+    let mut continuing: Vec<i64> = ongoing[14..].iter().rev().copied().collect();
+    continuing.push(beta_2);
+    continuing.extend(ongoing[7..14].iter().rev());
+    continuing.push(alpha_2);
+    continuing.extend(ongoing[4..7].iter().rev());
+    assert_eq!(
+        card_ids(&home.continuing),
+        continuing,
+        "Beta 2 by 14:30, Alpha 2 by 07:30, and Ongoing 4 to 1 past the cap"
+    );
+
+    let listed: Vec<i64> = read.iter().chain(&continuing).copied().collect();
+    let wanted = serde_json::to_string(&listed).expect("encodes the ids");
+    let cards: HashMap<i64, WorkCard> = works_of(
+        &conn,
+        &Access::Every,
+        &Access::Every,
+        1,
+        WorkQuery {
+            predicate: "w.id IN (SELECT value FROM json_each(?))",
+            extra: &[&wanted],
+            order: "w.id",
+        },
+        None,
+    )
+    .expect("lists the forty works")
+    .into_iter()
+    .map(|card| (card.id, card))
+    .collect();
+    for card in home.read.iter().chain(&home.continuing) {
+        assert_eq!(Some(card), cards.get(&card.id), "work {}'s card", card.id);
+    }
+    assert_eq!(
+        edition_rows.load(Ordering::Relaxed),
+        60,
+        "the fixture gives each work one edition, so one row for each card \
+         of Read, Continue and Added, twenty apiece, and none for the ten \
+         works past a cap; the listing above is not traced"
+    );
+}
+
 /// Alpha 1 finished at 05:30, and Alpha's entry, whose c002 was first seen at
 /// 12:30, after c001 and the read: the entry merges with Ongoing's twenty
 /// volumes, read an hour apart from 01:00 to 20:00, by c002's arrival, and
