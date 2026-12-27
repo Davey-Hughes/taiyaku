@@ -129,6 +129,7 @@ private struct TaiyakuBookReaderRepresentable: UIViewControllerRepresentable {
     let initialLocator: BookLocator?
     let preferences: BookReaderPreferences
     let isSystemChromeVisible: Bool
+    let isMenuOpen: Bool
     let reconciledTarget: ReconciledReaderTarget?
     let positionProbe: ReaderPositionProbe?
     let imageLoader: TaiyakuBookImageLoader
@@ -175,12 +176,14 @@ private struct TaiyakuBookReaderRepresentable: UIViewControllerRepresentable {
 
         bindCallbacks(on: controller, coordinator: context.coordinator)
         controller.setSystemChromeVisible(isSystemChromeVisible)
+        controller.isMenuOpen = isMenuOpen
         return controller
     }
 
     func updateUIViewController(_ uiViewController: TaiyakuBookReaderViewController, context: Context) {
         bindCallbacks(on: uiViewController, coordinator: context.coordinator)
         uiViewController.setSystemChromeVisible(isSystemChromeVisible)
+        uiViewController.isMenuOpen = isMenuOpen
         uiViewController.applyPreferences(preferences)
 
         if context.coordinator.lastBook != book
@@ -434,7 +437,8 @@ public struct TaiyakuBookReaderView: View {
             isActiveJapanese: isActiveJapanese,
             showsFuriganaToggle: showsFurigana,
             canGoBack: false,
-            hasHighlightedSentencePair: false
+            hasHighlightedSentencePair: false,
+            isHighlightMatchModeOn: false
         )
         _bridge = State(initialValue: TaiyakuBookReaderBridge(initialSnapshot: initialSnapshot))
         _preferences = State(initialValue: initialPreferences)
@@ -455,11 +459,14 @@ public struct TaiyakuBookReaderView: View {
         nonmutating set { bridge.showAppearanceSheet = newValue }
     }
 
-    private var showSearchStepperPill: Bool {
-        !bridge.showHUD
-            && !showSearchPanel
-            && !endOfVolume.isVisible
-            && searchController.hasActiveHighlight
+    private var bottomPill: BookBottomPill? {
+        TaiyakuBookPolicy.bottomPill(
+            isMenuOpen: bridge.showHUD,
+            isPanelOpen: showSearchPanel || showAppearanceSheet,
+            showsEndOfVolume: endOfVolume.isVisible,
+            isHighlightMatchModeOn: bridge.snapshot.isHighlightMatchModeOn,
+            hasSearchMatch: searchController.hasActiveHighlight
+        )
     }
 
     private var showSystemChrome: Bool {
@@ -742,6 +749,7 @@ public struct TaiyakuBookReaderView: View {
                 initialLocator: initialLocator,
                 preferences: preferences,
                 isSystemChromeVisible: showSystemChrome,
+                isMenuOpen: bridge.showHUD,
                 reconciledTarget: reconciledTarget,
                 positionProbe: positionProbe,
                 imageLoader: imageLoader,
@@ -816,14 +824,14 @@ public struct TaiyakuBookReaderView: View {
             if TaiyakuBookPolicy.showsReadingLine(
                 isEnabled: preferences.showsReadingLine,
                 isMenuOpen: bridge.showHUD,
-                showsSearchStepper: showSearchStepperPill,
+                bottomPill: bottomPill,
                 showsEndOfVolume: endOfVolume.isVisible
             ) {
                 readingLine
                     .transition(.opacity)
             }
 
-            if showSearchStepperPill, let stepperLabel = searchController.stepperLabel {
+            if bottomPill == .searchStepper, let stepperLabel = searchController.stepperLabel {
                 VStack {
                     Spacer()
                     BookSearchStepperPill(
@@ -856,6 +864,8 @@ public struct TaiyakuBookReaderView: View {
                 .ignoresSafeArea(edges: .bottom)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
+
+            highlightMatchPill
 
             VolumeBoundaryBannerOverlay(
                 state: endOfVolume.bannerState,
@@ -925,6 +935,34 @@ public struct TaiyakuBookReaderView: View {
                 .transition(.move(edge: .trailing).combined(with: .opacity))
             }
         }
+    }
+
+    // MARK: - Highlight Match Pill
+
+    /// Nil while the pill does not show.
+    private var standingHighlightMatchPill: BookHighlightMatchPill? {
+        guard bottomPill == .highlightMatch else { return nil }
+        return BookHighlightMatchPill(isPadLayout: usesSidePanel) {
+            bridge.controller?.endHighlightMatchMode()
+        }
+    }
+
+    /// In a layer with an animation of its own. The chapter's name makes room at once when the pill comes, so the pill
+    /// can slide in. It takes the room back at once when the pill goes, so the pill is not animated then: on its way out
+    /// it could stand over the name.
+    private var highlightMatchPill: some View {
+        ZStack {
+            if let pill = standingHighlightMatchPill {
+                StandingHighlightMatchPill(
+                    pill: pill,
+                    title: scrubChapterLabel,
+                    readout: preferences.showsReadingLine ? scrubPositionReadout : nil,
+                    isRegularWidth: usesSidePanel
+                )
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(bottomPill == .highlightMatch ? .easeOut(duration: 0.14) : nil, value: bottomPill)
     }
 
     // MARK: - Search Panel & Shortcuts
@@ -1104,7 +1142,8 @@ public struct TaiyakuBookReaderView: View {
             readout: scrubPositionReadout,
             isRegularWidth: usesSidePanel,
             isMenuOpen: bridge.showHUD,
-            theme: preferences.theme
+            theme: preferences.theme,
+            pill: standingHighlightMatchPill
         )
     }
 

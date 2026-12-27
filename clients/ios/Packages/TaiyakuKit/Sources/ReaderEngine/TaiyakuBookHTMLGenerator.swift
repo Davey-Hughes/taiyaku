@@ -1101,6 +1101,71 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
             selectionNoted = hasSelectionOnPage();
           }
 
+          // The sentence that a tap beside the text of `block` counts for: between two of its lines, or between two
+          // sentences of one, the finger is on the block's own box, which no sentence covers. The tap is for the
+          // nearest line within half a line's height, which reaches into the room that a reading takes above its
+          // line. Where that line ends short of the tap, the line on the other side counts, unless the tap is level
+          // with the first: the blank rest of a line is off the text.
+          function sentenceBeside(block, clientX, clientY) {
+            // A block that runs over a column or a page has a box in each. Text in another box lies level with this
+            // one and is not beside the tap.
+            var box = null;
+            var boxes = block.getClientRects();
+            for (var b = 0; b < boxes.length && !box; b++) {
+              if (clientX >= boxes[b].left && clientX <= boxes[b].right && clientY >= boxes[b].top && clientY <= boxes[b].bottom) {
+                box = boxes[b];
+              }
+            }
+            if (!box) { return null; }
+            var pieces = [];
+            var sentences = block.querySelectorAll('[data-sentence]');
+            for (var s = 0; s < sentences.length; s++) {
+              var rects = sentences[s].getClientRects();
+              for (var r = 0; r < rects.length; r++) {
+                var center = (rects[r].left + rects[r].right) / 2;
+                if (center < box.left || center > box.right) { continue; }
+                pieces.push({ rect: rects[r], sentence: sentences[s] });
+              }
+            }
+            // Lines set tighter than their text is high overlap. A tap in two of them is for the one whose middle is
+            // nearer.
+            var line = null;
+            var reach = (parseFloat(window.getComputedStyle(block).lineHeight) || 0) / 2;
+            var lineOff = reach;
+            var fromMiddle = Infinity;
+            for (var i = 0; i < pieces.length; i++) {
+              var off = Math.max(0, pieces[i].rect.top - clientY, clientY - pieces[i].rect.bottom);
+              var middle = (pieces[i].rect.top + pieces[i].rect.bottom) / 2;
+              if (off < lineOff || (off === lineOff && Math.abs(clientY - middle) < fromMiddle)) {
+                line = middle;
+                lineOff = off;
+                fromMiddle = Math.abs(clientY - middle);
+              }
+            }
+            if (line === null) { return null; }
+            var before = null, beforeGap = Infinity;
+            var after = null, afterGap = Infinity;
+            for (var p = 0; p < pieces.length; p++) {
+              var piece = pieces[p].rect;
+              if (line < piece.top || line > piece.bottom) { continue; }
+              if (clientX < piece.left) {
+                if (piece.left - clientX < afterGap) { after = pieces[p].sentence; afterGap = piece.left - clientX; }
+              } else if (clientX > piece.right) {
+                if (clientX - piece.right < beforeGap) { before = pieces[p].sentence; beforeGap = clientX - piece.right; }
+              } else {
+                return pieces[p].sentence;
+              }
+            }
+            if (before && after) { return beforeGap <= afterGap ? before : after; }
+            if (lineOff === 0) { return null; }
+            for (var o = 0; o < pieces.length; o++) {
+              var other = pieces[o].rect;
+              var otherOff = Math.max(other.top - clientY, clientY - other.bottom);
+              if (otherOff < reach && clientX >= other.left && clientX <= other.right) { return pieces[o].sentence; }
+            }
+            return null;
+          }
+
           function handleTapAt(clientX, clientY, isHold) {
             var wasSelected = selectionNoted;
             selectionNoted = false;
@@ -1160,6 +1225,12 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
               };
             }
             var sentence = target.closest ? target.closest('[data-sentence]') : null;
+            // Not `[data-block]`, which a row of Compare editions has too, with the text of both editions in it. A
+            // vertical book's lines are columns, which these measures do not fit.
+            if (!sentence && !state.isVertical && target.closest) {
+              var textBlock = target.closest('p[data-block], h2[data-block]');
+              if (textBlock) { sentence = sentenceBeside(textBlock, clientX, clientY); }
+            }
             if (sentence) {
               var sentIdx = parseInt(sentence.getAttribute('data-sentence'), 10);
               var blockEl = sentence.closest ? sentence.closest('[data-block]') : null;

@@ -180,7 +180,7 @@ final class Probe: NSObject {
         func list(_ part: (Down) -> Int) -> String { latest.map { String(part($0)) }.joined(separator: ",") }
         return [
             "page=\(snapshot.pageIndex) onScreen=\(pageOnScreen) off=\(String(format: "%.2f", offPage)) slid=\(String(format: "%.2f", slid)) covers=\(covers)",
-            "pages=\(snapshot.pageCount) block=\(snapshot.blockIndex) lit=\(snapshot.hasHighlightedSentencePair ? 1 : 0) resizing=\(resizedAt == nil ? 0 : 1) layouts=\(laidOut.count) layoutTime=\(laidOut.time) laidOutAt=\(laidOut.page)",
+            "pages=\(snapshot.pageCount) block=\(snapshot.blockIndex) lit=\(snapshot.hasHighlightedSentencePair ? 1 : 0) mode=\(snapshot.isHighlightMatchModeOn ? 1 : 0) resizing=\(resizedAt == nil ? 0 : 1) layouts=\(laidOut.count) layoutTime=\(laidOut.time) laidOutAt=\(laidOut.page)",
             "firstBlock=\(looked.map { String($0.block) } ?? "") lookedAt=\(looked.map { String($0.page) } ?? "")",
             "next=\(asks.next) previous=\(asks.previous) otherAsks=\(asks.otherwise) pastEnd=\(String(format: "%.1f", watcher.pastEnd)) letGoAt=\(String(format: "%.3f", watcher.letGoAt))",
             "reduceMotion=\(UIAccessibility.isReduceMotionEnabled ? 1 : 0) strays=\(watcher.strays) keys=\(keys) downs=\(downs.count) touches=\(touchesBegan) doubleTaps=\(doubleTaps) lines=\(lines)",
@@ -343,6 +343,9 @@ final class Probe: NSObject {
         for (name, block) in [("first-page", 0), ("last-page", Self.blockCount - 1), ("opening-page", Self.openingBlock)] {
             on(name) { [weak self] in self?.controller.navigateToBlock(block) }
         }
+        // As a followed link does, which starts no highlight match mode.
+        on("lit-landing") { [weak self] in self?.controller.navigateToBlock(Self.openingBlock, highlight: true) }
+        on("end-mode") { [weak self] in self?.controller.endHighlightMatchMode() }
         on("look") { [weak self] in self?.look() }
         for (name, less) in [("full-width", 0.0), ("narrower-by-200", 200), ("narrower-by-360", 360)] {
             on(name) { [weak self] in self?.resize(to: size.width - less) }

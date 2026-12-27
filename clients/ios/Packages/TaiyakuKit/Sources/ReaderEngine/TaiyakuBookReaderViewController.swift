@@ -39,6 +39,7 @@ public struct TaiyakuBookSnapshot: Sendable, Equatable {
     public let showsFuriganaToggle: Bool
     public let canGoBack: Bool
     public let hasHighlightedSentencePair: Bool
+    public let isHighlightMatchModeOn: Bool
 
     public init(
         bookTitle: String,
@@ -61,7 +62,8 @@ public struct TaiyakuBookSnapshot: Sendable, Equatable {
         isActiveJapanese: Bool,
         showsFuriganaToggle: Bool,
         canGoBack: Bool,
-        hasHighlightedSentencePair: Bool
+        hasHighlightedSentencePair: Bool,
+        isHighlightMatchModeOn: Bool
     ) {
         self.bookTitle = bookTitle
         self.activeEditionKey = activeEditionKey
@@ -84,6 +86,7 @@ public struct TaiyakuBookSnapshot: Sendable, Equatable {
         self.showsFuriganaToggle = showsFuriganaToggle
         self.canGoBack = canGoBack
         self.hasHighlightedSentencePair = hasHighlightedSentencePair
+        self.isHighlightMatchModeOn = isHighlightMatchModeOn
     }
 }
 
@@ -123,6 +126,8 @@ public struct TaiyakuBookTapContext: Sendable, Equatable {
     public let layoutMode: BookLayoutMode
     public let isRTL: Bool
     public let hasHighlightedSentencePair: Bool
+    public let isHighlightMatchModeOn: Bool
+    public let isMenuOpen: Bool
     public let hideInterlinearTranslation: Bool
     public let hit: TaiyakuBookTapHit
 
@@ -133,6 +138,8 @@ public struct TaiyakuBookTapContext: Sendable, Equatable {
         layoutMode: BookLayoutMode,
         isRTL: Bool,
         hasHighlightedSentencePair: Bool,
+        isHighlightMatchModeOn: Bool = false,
+        isMenuOpen: Bool = false,
         hideInterlinearTranslation: Bool = false,
         hit: TaiyakuBookTapHit
     ) {
@@ -142,6 +149,8 @@ public struct TaiyakuBookTapContext: Sendable, Equatable {
         self.layoutMode = layoutMode
         self.isRTL = isRTL
         self.hasHighlightedSentencePair = hasHighlightedSentencePair
+        self.isHighlightMatchModeOn = isHighlightMatchModeOn
+        self.isMenuOpen = isMenuOpen
         self.hideInterlinearTranslation = hideInterlinearTranslation
         self.hit = hit
     }
@@ -154,12 +163,14 @@ public enum TaiyakuBookTapDecision: Sendable, Equatable {
     case openExternalURL(URL)
     case openFigure(editionKey: String, imageIndex: Int, alt: String)
     case toggleInterlinearReveal(sentenceIndex: Int)
+    case lightSentencePair(editionKey: String, sentenceIndex: Int)
     case clearSentenceHighlight
     case none
 }
 
 /// Pure-Swift tap decision engine for `/book` reading modes: links, figures and hidden interlinear lines
-/// take their own taps, and every other tap goes by its place on the page.
+/// take their own taps, in the highlight match mode a sentence does too while the menu is closed, and every other tap
+/// goes by its place on the page.
 public enum TaiyakuBookTapRouter: Sendable {
     /// A touch held this long on text, a link or margin is a hold and not a tap: the finger is choosing a word. It is
     /// UIKit's default for a long press. `TouchDownRecorder.longestTap` is another limit, for telling a tap made
@@ -187,7 +198,12 @@ public enum TaiyakuBookTapRouter: Sendable {
         case .page(hasSelection: true):
             return .none
 
-        case .sentence, .page(hasSelection: false):
+        case let .sentence(editionKey, _, sentenceIndex):
+            // Text can fill the page between the menu's bars, and a tap there has to close the menu.
+            guard context.isHighlightMatchModeOn, !context.isMenuOpen else { return zoneDecision(for: context) }
+            return .lightSentencePair(editionKey: editionKey, sentenceIndex: sentenceIndex)
+
+        case .page(hasSelection: false):
             return zoneDecision(for: context)
         }
     }
@@ -198,7 +214,9 @@ public enum TaiyakuBookTapRouter: Sendable {
     }
 
     private static func zoneDecision(for context: TaiyakuBookTapContext) -> TaiyakuBookTapDecision {
-        let middle: TaiyakuBookTapDecision = context.hasHighlightedSentencePair ? .clearSentenceHighlight : .toggleHUD
+        // In the mode a pair is lit nearly all the time, and putting it out first would leave the menu two taps away.
+        let putsLightOut = context.hasHighlightedSentencePair && !context.isHighlightMatchModeOn
+        let middle: TaiyakuBookTapDecision = putsLightOut ? .clearSentenceHighlight : .toggleHUD
         guard context.layoutMode == .paged else {
             return middle
         }
@@ -321,6 +339,9 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     private var hasNetworkBlock = false
     private var networkBlockTask: Task<Void, Never>?
     private var isSystemChromeVisible = false
+    /// Apart from `isSystemChromeVisible`, which a docked search panel sets as well: with that open, and no menu, a tap
+    /// on a sentence still lights it in the highlight match mode.
+    var isMenuOpen = false
 
     private var activeCharStarts: [Int] = [0]
     private var activeSentenceStarts: [Int] = [0]
@@ -332,6 +353,12 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     private var currentScrollMaxOffset: Double?
     private var currentScrollProgress: Double = 0.0
     private var currentSentenceHighlight: TaiyakuBookSentenceRef?
+    /// Whether one tap on a sentence lights it and its match. A state of its own and not the light's: a tap's page
+    /// turn, a jump and a new document put the light out and leave the mode on.
+    private var isHighlightMatchModeOn = false
+    /// Goes up with every Highlight match, every search result that opens and every end of the mode by its ✕, so that the
+    /// web page's answer to a Highlight match is dropped when one of them has come since.
+    private var highlightMatchRequest: UInt64 = 0
     private var backStack: [TaiyakuBookAnchor] = []
     private var progressReportGate = BookProgressReportGate()
     private var lastTurnBeganUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
@@ -492,7 +519,8 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             isActiveJapanese: isActiveJapanese,
             showsFuriganaToggle: showsFurigana,
             canGoBack: !backStack.isEmpty,
-            hasHighlightedSentencePair: currentSentenceHighlight != nil
+            hasHighlightedSentencePair: currentSentenceHighlight != nil,
+            isHighlightMatchModeOn: isHighlightMatchModeOn
         )
     }
 
@@ -654,7 +682,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
 
         let hadHighlight = currentSentenceHighlight != nil
         if nextEffective != .compare {
-            currentSentenceHighlight = nil
+            putOutSentenceHighlight()
         }
 
         let needsReload = nextEffective != previousEffective
@@ -686,15 +714,6 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             && !(hadHighlight && nextEffective != .compare)
         {
             return
-        }
-
-        if hadHighlight && nextEffective != .compare && isDocumentReady {
-            webView.evaluateJavaScript(
-                "window.__taiyakuBookBridge && window.__taiyakuBookBridge.clearSentenceHighlight()",
-                in: nil,
-                in: Self.bridgeWorld,
-                completionHandler: nil
-            )
         }
 
         if hideTranslationChanged && nextEffective == .interlinear && isDocumentReady {
@@ -850,7 +869,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         rebuildActiveIndices()
         refreshCompanionSelection()
         if effectiveViewMode() != .compare {
-            currentSentenceHighlight = nil
+            putOutSentenceHighlight()
         }
         currentAnchor = TaiyakuBookAnchor(
             editionKey: activeEditionKey,
@@ -958,6 +977,8 @@ public final class TaiyakuBookReaderViewController: UIViewController {
                 onNotice?("Download this edition to view this search result.")
                 return
             }
+            highlightMatchRequest &+= 1
+            leaveHighlightMatchMode()
             dropWaitingScrub()
             if recordBackStack {
                 pushBackStack(currentAnchor)
@@ -983,6 +1004,8 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             return
         }
 
+        highlightMatchRequest &+= 1
+        leaveHighlightMatchMode()
         dropWaitingScrub()
         if recordBackStack {
             pushBackStack(currentAnchor)
@@ -1003,6 +1026,15 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             return
         }
         applySearchHitJS(hit, emitProgress: true)
+    }
+
+    /// Ends the mode that Highlight match starts, and puts the light out. With the mode off it does nothing, and the
+    /// light of a landing stays.
+    public func endHighlightMatchMode() {
+        guard isHighlightMatchModeOn else { return }
+        highlightMatchRequest &+= 1
+        leaveHighlightMatchMode()
+        emitSnapshot()
     }
 
     public func clearSearchHighlight() {
@@ -2234,6 +2266,8 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             layoutMode: preferences.layoutMode,
             isRTL: isVerticalMode(effectiveMode: effectiveMode),
             hasHighlightedSentencePair: currentSentenceHighlight != nil,
+            isHighlightMatchModeOn: isHighlightMatchModeOn,
+            isMenuOpen: isMenuOpen,
             hideInterlinearTranslation: preferences.hideInterlinearTranslation,
             hit: hit
         )
@@ -2315,6 +2349,9 @@ public final class TaiyakuBookReaderViewController: UIViewController {
                 completionHandler: nil
             )
 
+        case let .lightSentencePair(editionKey, sentenceIndex):
+            highlightSentencePair(editionKey: editionKey, sentenceIndex: sentenceIndex)
+
         case .clearSentenceHighlight:
             clearSentenceHighlight()
 
@@ -2375,15 +2412,22 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     private func highlightSelectedMatch() {
         guard !isCleanedUp, isDocumentReady else { return }
         let expectedGeneration = documentGeneration
+        highlightMatchRequest &+= 1
+        let request = highlightMatchRequest
         let js = "window.__taiyakuBookBridge && window.__taiyakuBookBridge.takeSelectedSentence()"
         webView.evaluateJavaScript(js, in: nil, in: Self.bridgeWorld) { [weak self] result in
             guard let self, self.documentGeneration == expectedGeneration, !self.isCleanedUp,
+                  self.highlightMatchRequest == request,
                   case let .success(value) = result,
                   let sentence = value as? [String: Any],
                   let editionKey = sentence["edition"] as? String,
                   let sentenceIndex = (sentence["sentenceIndex"] as? NSNumber)?.intValue
             else {
                 return
+            }
+            // Here and not in `highlightSentencePair`, which also lights the landing of a jump.
+            if self.effectiveViewMode() == .compare {
+                self.isHighlightMatchModeOn = true
             }
             self.highlightSentencePair(editionKey: editionKey, sentenceIndex: sentenceIndex)
         }
@@ -2425,6 +2469,13 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             completionHandler: nil
         )
         currentSentenceHighlight = nil
+    }
+
+    /// For a caller that tells of the new state itself.
+    private func leaveHighlightMatchMode() {
+        guard isHighlightMatchModeOn else { return }
+        isHighlightMatchModeOn = false
+        putOutSentenceHighlight()
     }
 
     /// The end of a finger's drag on a paged book, with the scroll view about to run to `targetOffsetX`.
@@ -2773,6 +2824,10 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     }
 
     private func emitSnapshot() {
+        // Every change of view, and of the editions that allow it, is told of here.
+        if effectiveViewMode() != .compare {
+            leaveHighlightMatchMode()
+        }
         onStateChange?(currentSnapshot)
     }
 

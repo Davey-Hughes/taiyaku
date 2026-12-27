@@ -188,6 +188,7 @@ let package = Package(
                 "CoreModels",
                 "ArchiveReader",
                 "TaiyakuAPI",
+                "TaiyakuDesign",
                 "TestSupport",
                 .product(name: "ZIPFoundation", package: "ZIPFoundation"),
             ]

@@ -869,6 +869,112 @@ struct TaiyakuBookHTMLGeneratorTests {
         #expect(jsError == nil, "JS exception: \(jsError ?? "")")
     }
 
+    @Test func testBridgeTapBesideASentenceCountsForItAndOffTheTextForNone() {
+        let script = TaiyakuBookHTMLGenerator.makeBridgeScript()
+        let context = JSContext()!
+        var jsError: String?
+        context.exceptionHandler = { _, exc in
+            jsError = exc?.toString()
+        }
+        context.evaluateScript("""
+        var window = this;
+        function rect(left, right, top, bottom) {
+          return { left: left, right: right, top: top, bottom: bottom, width: right - left, height: bottom - top };
+        }
+        // A paragraph that runs over three columns, with lines 30 high and text 20 high.
+        var sentences = [];
+        var paragraph = {
+          getAttribute: function(k) { return k === 'data-block' ? '2' : (k === 'data-edition' ? 'en' : null); },
+          getClientRects: function() { return [rect(10, 390, 100, 200), rect(410, 790, 100, 200), rect(810, 1190, 100, 200)]; },
+          querySelectorAll: function(sel) { return sel === '[data-sentence]' ? sentences : []; }
+        };
+        function sentence(index, pieces) {
+          return {
+            getAttribute: function(k) { return k === 'data-sentence' ? String(index) : null; },
+            getClientRects: function() { return pieces; },
+            closest: function(sel) { return sel === '[data-block]' ? paragraph : null; }
+          };
+        }
+        sentences.push(
+          sentence(0, [rect(20, 200, 105, 125)]),
+          sentence(1, [rect(220, 300, 105, 125), rect(20, 100, 135, 155)]),
+          sentence(2, [rect(420, 500, 135, 155)]),
+          // Further down than a line's height puts it, as under a reading.
+          sentence(3, [rect(20, 140, 180, 200)]),
+          // Two lines that overlap, as where they are set tighter than their text is high.
+          sentence(4, [rect(820, 900, 105, 125)]),
+          sentence(5, [rect(920, 1000, 105, 125)]),
+          sentence(6, [rect(820, 900, 120, 140)])
+        );
+        var target = {
+          tagName: 'P',
+          getAttribute: function() { return null; },
+          closest: function(sel) { return sel === 'p[data-block], h2[data-block]' ? paragraph : null; }
+        };
+        var document = {
+          readyState: 'loading',
+          documentElement: { scrollWidth: 400, scrollHeight: 800, appendChild: function() {} },
+          body: { scrollWidth: 400, scrollHeight: 800, appendChild: function() {}, getAttribute: function() { return null; }, setAttribute: function() {}, removeAttribute: function() {}, querySelectorAll: function() { return []; } },
+          head: { appendChild: function() {} },
+          getElementById: function() { return null; },
+          querySelectorAll: function() { return []; },
+          elementFromPoint: function() { return target; },
+          createElement: function() { return { setAttribute: function() {}, style: {} }; }
+        };
+        window.innerWidth = 400;
+        window.innerHeight = 800;
+        window.scrollX = 0;
+        window.scrollY = 0;
+        window.scrollTo = function() {};
+        window.addEventListener = function() {};
+        window.getSelection = function() { return null; };
+        window.getComputedStyle = function() { return { direction: 'ltr', lineHeight: '30px' }; };
+        window.webkit = { messageHandlers: { taiyakuBookEngine: { postMessage: function() {} } } };
+        """)
+        context.evaluateScript(script)
+
+        /// The sentence that a tap is answered with, or the kind of an answer without one.
+        func tap(_ x: Int, _ y: Int, isHold: Bool = false) -> String {
+            context.evaluateScript("""
+            (function() {
+              var hit = window.__taiyakuBookBridge.handleTapAt(\(x), \(y), \(isHold));
+              return hit.kind === 'sentence' ? hit.edition + ':' + hit.blockIndex + ':' + hit.sentenceIndex : hit.kind;
+            })()
+            """)?.toString() ?? ""
+        }
+
+        // Between two sentences of a line, the nearer one.
+        #expect(tap(205, 115) == "en:2:0")
+        #expect(tap(215, 115) == "en:2:1")
+        // Between two lines, the nearer one.
+        #expect(tap(50, 128) == "en:2:0")
+        #expect(tap(50, 132) == "en:2:1")
+        // Past a line's end, with text level with the tap in the next column only.
+        #expect(tap(150, 145) == "page")
+        // Just above or below a line that ends short of the tap: for the line on the other side, if that is as near as
+        // a nearest line has to be.
+        #expect(tap(150, 131) == "en:2:0")
+        #expect(tap(120, 166) == "en:2:3")
+        #expect(tap(120, 157) == "page")
+        // Level with the blank rest of a line, also where the line above is near, and below the last line past its end.
+        #expect(tap(150, 137) == "page")
+        #expect(tap(600, 157) == "page")
+        // In a room between lines that is taller than their leading.
+        #expect(tap(50, 165) == "en:2:1")
+        #expect(tap(50, 170) == "en:2:3")
+        // Where two lines overlap, the one whose middle is nearer: between two sentences of the upper one here.
+        #expect(tap(905, 122) == "en:2:4")
+        // Before the start of a line, and more than half a line below the last one.
+        #expect(tap(15, 115) == "page")
+        #expect(tap(430, 190) == "page")
+        // A hold does nothing here either.
+        #expect(tap(205, 115, isHold: true) == "page")
+
+        context.evaluateScript("window.__taiyakuBookBridge.prepare({ isVertical: true });")
+        #expect(tap(205, 115) == "page")
+        #expect(jsError == nil, "JS exception: \(jsError ?? "")")
+    }
+
     @Test func testVerticalPagedAndScrollFigureCSSUsesHorizontalWidthAsBlockLimit() {
         let viewport = BookViewportMetrics(width: 390, height: 844, topInset: 52, bottomInset: 44)
         let pagedPrefs = BookReaderPreferences(marginSize: .normal, layoutMode: .paged)

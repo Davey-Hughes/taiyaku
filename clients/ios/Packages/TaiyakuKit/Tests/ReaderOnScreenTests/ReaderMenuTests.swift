@@ -43,6 +43,9 @@ extension ReaderOnScreenTests {
             var shares: [Double?] = []
             var pill: CGRect?
             var title: CGRect?
+            /// Where the row's own title stands, and the highlight match mode's pill.
+            var chapter: CGRect?
+            var matchPill: CGRect?
             var hidesStatusBar: Bool?
         }
 
@@ -88,6 +91,76 @@ extension ReaderOnScreenTests {
             #expect(shown.log.shares.last == 1)
             shown.toggleMenu()
             try await wait { shown.log.marks.last?.isEmpty == true }
+        }
+
+        @Test("In the highlight match mode the line stays, with the pill beside the chapter's name", arguments: Screen.allCases)
+        func theLineStaysInTheHighlightMatchMode(screen: Screen) async throws {
+            let chapter = String(repeating: "A Chapter With A Very Long Name ", count: 8)
+            let shown = try await open(
+                .book,
+                isComparing: true,
+                isAligned: true,
+                editions: [TestEdition(key: "en", label: "English", chapters: [0: chapter]), german],
+                size: screen.size
+            )
+            defer { shown.close() }
+            let controller = try #require(child(TaiyakuBookReaderViewController.self, of: shown.hosting))
+            let before = try #require(shown.log.marks.last)
+            try #require(before.count == 1, "\(before)")
+            let wholeName = try #require(shown.log.chapter)
+            #expect(shown.log.matchPill == nil)
+
+            // The mark belongs to the row as a whole. It does not tell that the texts in the row are replaced when the
+            // pill comes and goes, nor whether they blink then.
+            func expectTheLineInPlace(_ context: String, sourceLocation: SourceLocation = #_sourceLocation) {
+                // An empty log means that nothing about the row changed.
+                #expect(
+                    shown.log.marks.allSatisfy { $0 == before },
+                    "\(context): before=\(before) then=\(shown.log.marks)",
+                    sourceLocation: sourceLocation
+                )
+                shown.log.marks.removeAll()
+            }
+
+            shown.log.marks.removeAll()
+            try await startTheHighlightMatchMode(in: shown)
+            expectTheLineInPlace("start")
+            let pill = try #require(shown.log.matchPill)
+            // The words on an iPad, a symbol on a phone.
+            #expect(screen == .pad ? pill.width > 120 : pill.width < 80, "pill=\(pill)")
+            let name = try #require(shown.log.chapter)
+            #expect(pill.minX - name.maxX >= 7.5, "name=\(name) pill=\(pill)")
+
+            shown.toggleMenu()
+            try await wait { shown.log.matchPill == nil }
+            try await Task.sleep(for: .milliseconds(400))
+            expectTheLineInPlace("menu")
+            #expect(shown.log.chapter == wholeName)
+
+            shown.toggleMenu()
+            try await wait { shown.log.matchPill != nil }
+            try await Task.sleep(for: .milliseconds(400))
+            expectTheLineInPlace("menu closed")
+            #expect(shown.log.chapter == name)
+
+            controller.endHighlightMatchMode()
+            try await wait { shown.log.matchPill == nil }
+            try await Task.sleep(for: .milliseconds(400))
+            expectTheLineInPlace("end")
+            #expect(shown.log.chapter == wholeName)
+        }
+
+        @Test("With the switch off the highlight match mode's pill stands alone in the middle")
+        func theMatchPillStandsAlone() async throws {
+            // So narrow that the progress would push the pill aside.
+            let size = CGSize(width: 320, height: 568)
+            let shown = try await open(.book, showsReadingLine: false, isComparing: true, isAligned: true, size: size)
+            defer { shown.close() }
+            shown.hosting.traitOverrides.preferredContentSizeCategory = .accessibilityExtraExtraExtraLarge
+            try await startTheHighlightMatchMode(in: shown)
+            let pill = try #require(shown.log.matchPill)
+            #expect(abs(pill.midX - size.width / 2) <= 0.5, "pill=\(pill)")
+            #expect(shown.log.marks.last?.isEmpty != false, "\(shown.log.marks)")
         }
 
         @Test("The menu fades out over the page, not behind it", arguments: Reader.allCases)
@@ -689,6 +762,29 @@ extension ReaderOnScreenTests {
             )
         }
 
+        /// Without it the compared pages have no sentence to select. Each block has one.
+        private func oneToOne(_ first: TestEdition, _ second: TestEdition) -> TaiyakuBookAlignment {
+            let pairs = (0..<min(first.blockCount, second.blockCount)).map { [$0, $0 + 1, $0, $0 + 1] }
+            return TaiyakuBookAlignment(to: second.key, links: pairs, sentences: pairs)
+        }
+
+        /// Selects a few letters of the first sentence and chooses Highlight match, and returns once the pill stands.
+        private func startTheHighlightMatchMode(in shown: Shown) async throws {
+            let controller = try #require(child(TaiyakuBookReaderViewController.self, of: shown.hosting))
+            let isSelected = try await shown.web.evaluateJavaScript("""
+                (function() {
+                    var sentence = document.querySelector('[data-edition] [data-sentence]');
+                    var text = document.createTreeWalker(sentence, NodeFilter.SHOW_TEXT).nextNode();
+                    getSelection().setBaseAndExtent(text, 2, text, 6);
+                    return !getSelection().isCollapsed;
+                })()
+                """) as? Bool
+            try #require(isSelected == true)
+            controller.highlightSelectedMatchForTesting()
+            try await wait { controller.currentSnapshot.isHighlightMatchModeOn && shown.log.matchPill != nil }
+            try await Task.sleep(for: .milliseconds(400))
+        }
+
         private func topButtons(
             _ reader: Reader,
             in shown: Shown,
@@ -741,6 +837,7 @@ extension ReaderOnScreenTests {
             _ reader: Reader,
             showsReadingLine: Bool = true,
             isComparing: Bool = false,
+            isAligned: Bool = false,
             editions testEditions: [TestEdition]? = nil,
             archive: EPUBArchive? = nil,
             size: CGSize = CGSize(width: 1024, height: 768),
@@ -792,7 +889,7 @@ extension ReaderOnScreenTests {
                         title: "Book",
                         hub: firstKey,
                         editions: Dictionary(uniqueKeysWithValues: bookEditions),
-                        alignments: []
+                        alignments: isAligned ? [oneToOne(testEditions[0], testEditions[1])] : []
                     ),
                     editions: editions,
                     activeEditionKey: firstKey,
@@ -824,6 +921,12 @@ extension ReaderOnScreenTests {
                 }
                 .onPreferenceChange(ReaderTitleCapsuleFrameKey.self) { frame in
                     MainActor.assumeIsolated { log.title = frame }
+                }
+                .onPreferenceChange(ReadingLineTitleFrameKey.self) { frame in
+                    MainActor.assumeIsolated { log.chapter = frame }
+                }
+                .onPreferenceChange(BookHighlightMatchPillFrameKey.self) { frame in
+                    MainActor.assumeIsolated { log.matchPill = frame }
                 })
             hosting.traitOverrides.horizontalSizeClass = isCompact ?? (size.width <= 600) ? .compact : .regular
             hosting.traitOverrides.verticalSizeClass = .regular

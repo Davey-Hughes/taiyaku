@@ -15,6 +15,8 @@ struct TaiyakuBookInteractionTests {
         _ layoutMode: BookLayoutMode = .paged,
         isRTL: Bool = false,
         isLit: Bool,
+        isInTheMode: Bool = false,
+        isMenuOpen: Bool = false,
         _ hit: TaiyakuBookTapHit
     ) -> TaiyakuBookTapDecision {
         TaiyakuBookTapRouter.decide(TaiyakuBookTapContext(
@@ -24,6 +26,8 @@ struct TaiyakuBookInteractionTests {
             layoutMode: layoutMode,
             isRTL: isRTL,
             hasHighlightedSentencePair: isLit,
+            isHighlightMatchModeOn: isInTheMode,
+            isMenuOpen: isMenuOpen,
             hit: hit
         ))
     }
@@ -50,6 +54,66 @@ struct TaiyakuBookInteractionTests {
         for (x, isRTL) in [(80.0, false), (512, false), (900, false), (80, true), (512, true), (900, true)] {
             #expect(decide(x: x, mode, .scroll, isRTL: isRTL, isLit: true, hit) == .clearSentenceHighlight)
             #expect(decide(x: x, mode, .scroll, isRTL: isRTL, isLit: false, hit) == .toggleHUD)
+        }
+    }
+
+    @Test(arguments: [BookLayoutMode.paged, .scroll], [false, true])
+    func modeLightsATappedSentence(_ layout: BookLayoutMode, _ isLit: Bool) {
+        for x in [80.0, 512, 900] {
+            #expect(
+                decide(x: x, .compare, layout, isLit: isLit, isInTheMode: true, Self.sentence)
+                    == .lightSentencePair(editionKey: "ja", sentenceIndex: 5),
+                "at \(x)"
+            )
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func modeLeavesTapsOffTheTextAlone(_ isLit: Bool) {
+        #expect(decide(x: 900, .compare, isLit: isLit, isInTheMode: true, Self.margin) == .turnPage(forward: true))
+        #expect(decide(x: 80, .compare, isLit: isLit, isInTheMode: true, Self.margin) == .turnPage(forward: false))
+        #expect(decide(x: 512, .compare, isLit: isLit, isInTheMode: true, Self.margin) == .toggleHUD)
+        for x in [80.0, 512, 900] {
+            #expect(decide(x: x, .compare, .scroll, isLit: isLit, isInTheMode: true, Self.margin) == .toggleHUD, "at \(x)")
+        }
+    }
+
+    @Test(arguments: [BookLayoutMode.paged, .scroll], [false, true])
+    func modeLeavesSentencesToTheMenuWhileItIsOpen(_ layout: BookLayoutMode, _ isLit: Bool) {
+        let byPlace: [(Double, TaiyakuBookTapDecision)] = [
+            (80, .turnPage(forward: false)), (512, .toggleHUD), (900, .turnPage(forward: true)),
+        ]
+        for (x, decision) in byPlace {
+            #expect(
+                decide(x: x, .compare, layout, isLit: isLit, isInTheMode: true, isMenuOpen: true, Self.sentence)
+                    == (layout == .paged ? decision : .toggleHUD),
+                "at \(x)"
+            )
+        }
+    }
+
+    @Test(arguments: [BookLayoutMode.paged, .scroll], [false, true])
+    func modeLeavesLinksFiguresAndSelectionsAlone(_ layout: BookLayoutMode, _ isLit: Bool) {
+        let kept: [(TaiyakuBookTapHit, TaiyakuBookTapDecision)] = [
+            (
+                .linkInternal(editionKey: "en", blockIndex: 4, isNote: false),
+                .followInternalLink(editionKey: "en", blockIndex: 4, isNote: false)
+            ),
+            (
+                .image(editionKey: "ja", imageIndex: 2, alt: "Map", isFullPage: false),
+                .openFigure(editionKey: "ja", imageIndex: 2, alt: "Map")
+            ),
+            (.page(hasSelection: true), .none),
+        ]
+        for (hit, decision) in kept {
+            for x in [80.0, 512, 900] {
+                for isInTheMode in [false, true] {
+                    #expect(
+                        decide(x: x, .compare, layout, isLit: isLit, isInTheMode: isInTheMode, hit) == decision,
+                        "\(hit) at \(x)"
+                    )
+                }
+            }
         }
     }
 

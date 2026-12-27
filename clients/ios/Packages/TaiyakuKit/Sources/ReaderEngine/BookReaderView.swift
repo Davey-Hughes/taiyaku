@@ -637,7 +637,7 @@ public struct BookReaderView: View {
             if TaiyakuBookPolicy.showsReadingLine(
                 isEnabled: preferences.showsReadingLine,
                 isMenuOpen: bridge.showHUD,
-                showsSearchStepper: showSearchStepperPill,
+                bottomPill: showSearchStepperPill ? .searchStepper : nil,
                 showsEndOfVolume: endOfVolume.isVisible
             ) {
                 readingLine

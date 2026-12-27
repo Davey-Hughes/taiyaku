@@ -2,6 +2,12 @@ import CoreModels
 import Foundation
 import TaiyakuAPI
 
+/// What can stand at the bottom of the bare page. The stepper takes the place of chapter and progress, and the pill of
+/// the highlight match mode stands between them.
+enum BookBottomPill {
+    case highlightMatch, searchStepper
+}
+
 /// Pure-Swift gating, companion resolution, layout policy, and reset rules
 /// for the `/book`-backed EPUB reader.
 public enum TaiyakuBookPolicy: Sendable {
@@ -56,14 +62,29 @@ public enum TaiyakuBookPolicy: Sendable {
     }
 
     /// Whether chapter and progress are on screen. The open menu always has them; on the bare page
-    /// anything drawn over them takes their place.
-    public static func showsReadingLine(
+    /// anything drawn over them takes their place. The highlight match mode's pill is not: the row keeps room for it.
+    static func showsReadingLine(
         isEnabled: Bool,
         isMenuOpen: Bool,
-        showsSearchStepper: Bool,
+        bottomPill: BookBottomPill?,
         showsEndOfVolume: Bool
     ) -> Bool {
-        isMenuOpen || (isEnabled && !showsSearchStepper && !showsEndOfVolume)
+        isMenuOpen || (isEnabled && bottomPill != .searchStepper && !showsEndOfVolume)
+    }
+
+    /// The one pill at the bottom of the page. The menu, a panel (the search or the text settings) and the
+    /// end-of-volume banner take its place. The highlight match mode goes before the search: its pill is the only
+    /// way to see that the mode is on and to end it, and the search is as it was once the mode is over.
+    static func bottomPill(
+        isMenuOpen: Bool,
+        isPanelOpen: Bool,
+        showsEndOfVolume: Bool,
+        isHighlightMatchModeOn: Bool,
+        hasSearchMatch: Bool
+    ) -> BookBottomPill? {
+        guard !isMenuOpen, !isPanelOpen, !showsEndOfVolume else { return nil }
+        if isHighlightMatchModeOn { return .highlightMatch }
+        return hasSearchMatch ? .searchStepper : nil
     }
 
     /// Returns `true` only in `.compare` mode when the viewport is at least `wideViewportMinWidth`.

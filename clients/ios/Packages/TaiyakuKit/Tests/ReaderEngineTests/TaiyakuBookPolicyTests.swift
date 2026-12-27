@@ -229,22 +229,45 @@ struct TaiyakuBookPolicyTests {
 
     @Test func testReadingLineShowsInTheMenuAndOnAnUncoveredPage() {
         for isEnabled in [true, false] {
-            for showsSearchStepper in [true, false] {
+            for bottomPill in [nil, .highlightMatch, .searchStepper] as [BookBottomPill?] {
                 for showsEndOfVolume in [true, false] {
                     func shows(menu: Bool) -> Bool {
                         TaiyakuBookPolicy.showsReadingLine(
                             isEnabled: isEnabled,
                             isMenuOpen: menu,
-                            showsSearchStepper: showsSearchStepper,
+                            bottomPill: bottomPill,
                             showsEndOfVolume: showsEndOfVolume
                         )
                     }
-                    let inputs = "enabled=\(isEnabled) stepper=\(showsSearchStepper) banner=\(showsEndOfVolume)"
+                    let inputs = "enabled=\(isEnabled) pill=\(String(describing: bottomPill)) banner=\(showsEndOfVolume)"
                     #expect(shows(menu: true), "\(inputs)")
-                    let isBare = isEnabled && !showsSearchStepper && !showsEndOfVolume
-                    #expect(shows(menu: false) == isBare, "\(inputs)")
+                    // The line stands beside the highlight match mode's pill, and gives way to the stepper.
+                    let isUncovered = isEnabled && bottomPill != .searchStepper && !showsEndOfVolume
+                    #expect(shows(menu: false) == isUncovered, "\(inputs)")
                 }
             }
+        }
+    }
+
+    @Test func testOnePillStandsAtTheBottom() {
+        for inputs in 0..<32 {
+            func isOn(_ bit: Int) -> Bool { inputs & (1 << bit) != 0 }
+            let (menu, panel, banner, mode, match) = (isOn(0), isOn(1), isOn(2), isOn(3), isOn(4))
+            let expected: BookBottomPill? = if menu || panel || banner {
+                nil
+            } else if mode {
+                .highlightMatch
+            } else {
+                match ? .searchStepper : nil
+            }
+            let pill = TaiyakuBookPolicy.bottomPill(
+                isMenuOpen: menu,
+                isPanelOpen: panel,
+                showsEndOfVolume: banner,
+                isHighlightMatchModeOn: mode,
+                hasSearchMatch: match
+            )
+            #expect(pill == expected, "menu=\(menu) panel=\(panel) banner=\(banner) mode=\(mode) match=\(match)")
         }
     }
 

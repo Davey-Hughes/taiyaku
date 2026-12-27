@@ -10,27 +10,28 @@ struct ReadingLine: View {
 
     let title: String
     let readout: String
+    /// The pill that stands in the row. The row only keeps its room: `StandingHighlightMatchPill` draws it.
+    var pill: BookHighlightMatchPill?
 
     @Namespace private var identity
 
     var body: some View {
-        HStack {
-            Text(title)
-                .font(.caption)
-                .lineLimit(1)
-                .contentTransition(.identity)
-                .background {
-                    GeometryReader { proxy in
-                        Color.clear.preference(key: ReadingLineTitleFrameKey.self, value: proxy.frame(in: .global))
-                    }
+        Group {
+            if let pill {
+                ReadingLineWithPill {
+                    measuredName
+                    pill.face
+                        .hidden()
+                        .accessibilityHidden(true)
+                    progress
                 }
-            Spacer()
-            Text(readout)
-                .font(.caption.weight(.medium).monospacedDigit())
-                .lineLimit(1)
-                .contentTransition(.identity)
-                .fixedSize(horizontal: true, vertical: false)
-                .layoutPriority(1)
+            } else {
+                HStack {
+                    measuredName
+                    Spacer()
+                    progress
+                }
+            }
         }
         .dynamicTypeSize(...Self.largestTypeSize)
         .transaction { $0.animation = nil }
@@ -42,6 +43,60 @@ struct ReadingLine: View {
                 )
             }
         }
+    }
+
+    private var measuredName: some View {
+        name.background {
+            GeometryReader { proxy in
+                Color.clear.preference(key: ReadingLineTitleFrameKey.self, value: proxy.frame(in: .global))
+            }
+        }
+    }
+
+    fileprivate var name: some View {
+        Text(title)
+            .font(.caption)
+            .lineLimit(1)
+            .contentTransition(.identity)
+    }
+
+    fileprivate var progress: some View {
+        Text(readout)
+            .font(.caption.weight(.medium).monospacedDigit())
+            .lineLimit(1)
+            .contentTransition(.identity)
+            .fixedSize(horizontal: true, vertical: false)
+            .layoutPriority(1)
+    }
+}
+
+/// The row of the chapter's name, a pill and the progress, in this order. The pill stands in the middle, and further
+/// left only where the progress needs the room. The name has what is left. The row is as high as its text, so that the
+/// pill, which is higher, does not move it.
+private struct ReadingLineWithPill: Layout {
+    /// Between the pill and the text on either side.
+    private static let gap: CGFloat = 8
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        return CGSize(
+            width: proposal.width ?? sizes.map(\.width).reduce(2 * Self.gap, +),
+            height: max(sizes[0].height, sizes[2].height)
+        )
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let (name, pill, progress) = (subviews[0], subviews[1], subviews[2])
+        let pillWidth = pill.sizeThatFits(.unspecified).width
+        let progressStart = bounds.maxX - progress.sizeThatFits(.unspecified).width
+        let pillStart = min(bounds.midX - pillWidth / 2, progressStart - Self.gap - pillWidth)
+        name.place(
+            at: CGPoint(x: bounds.minX, y: bounds.midY),
+            anchor: .leading,
+            proposal: ProposedViewSize(width: max(0, pillStart - Self.gap - bounds.minX), height: nil)
+        )
+        pill.place(at: CGPoint(x: pillStart, y: bounds.midY), anchor: .leading, proposal: .unspecified)
+        progress.place(at: CGPoint(x: progressStart, y: bounds.midY), anchor: .leading, proposal: .unspecified)
     }
 }
 
@@ -77,12 +132,51 @@ struct StandingReadingLine: View {
     let isRegularWidth: Bool
     let isMenuOpen: Bool
     let theme: BookTheme
+    var pill: BookHighlightMatchPill?
 
     var body: some View {
+        ReadingLine(title: title, readout: readout, pill: pill)
+            .modifier(ReadingLineInk(theme: theme, menuShare: isMenuOpen ? 1 : 0))
+            .modifier(ReadingLinePlace(isRegularWidth: isRegularWidth))
+            .allowsHitTesting(false)
+    }
+}
+
+/// The highlight match mode's pill, in the room that `StandingReadingLine` keeps for it. It has a layer of its own,
+/// because the line takes no taps and stays while the pill comes and goes.
+struct StandingHighlightMatchPill: View {
+    let pill: BookHighlightMatchPill
+    let title: String
+    /// Nil where chapter and progress are not shown: the pill then gives way to nothing.
+    let readout: String?
+    let isRegularWidth: Bool
+
+    var body: some View {
+        // The line's text gives the pill the line's height and the progress its room. The pill alone goes by a space, so
+        // that its height on the page does not hang on the name, which can be empty.
+        let line = ReadingLine(title: readout == nil ? " " : title, readout: readout ?? "")
+        ReadingLineWithPill {
+            line.name
+                .hidden()
+                .accessibilityHidden(true)
+            pill
+            line.progress
+                .hidden()
+                .accessibilityHidden(true)
+        }
+        .dynamicTypeSize(...ReadingLine.largestTypeSize)
+        .modifier(ReadingLinePlace(isRegularWidth: isRegularWidth))
+    }
+}
+
+/// Where the row stands at the bottom of the screen: where the menu's bar leaves room for it.
+private struct ReadingLinePlace: ViewModifier {
+    let isRegularWidth: Bool
+
+    func body(content: Content) -> some View {
         VStack {
             Spacer()
-            ReadingLine(title: title, readout: readout)
-                .modifier(ReadingLineInk(theme: theme, menuShare: isMenuOpen ? 1 : 0))
+            content
                 .padding(
                     .horizontal,
                     TaiyakuChromeMetrics.horizontalFloatMargin + TaiyakuChromeMetrics.hudContentInset
@@ -95,7 +189,6 @@ struct StandingReadingLine: View {
         }
         .frame(minWidth: 0, maxWidth: .infinity)
         .ignoresSafeArea(edges: .bottom)
-        .allowsHitTesting(false)
     }
 }
 

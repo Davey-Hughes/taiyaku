@@ -111,6 +111,9 @@ final class TouchTests: XCTestCase {
         let probe = try ProbeRun(edition: "ja", comparedWith: "en", blocks: 300)
         let right = probe.at(0.9, 0.5)
         probe.highlightMatch()
+        probe.tapsInTheMode()
+        // The steps after this one tap words at the edge for another page.
+        probe.endTheMode()
         probe.step("8 taps on the right", expect: 8) { for _ in 0..<8 { right.tap() } }
         probe.paced("6 still taps 250 ms apart", count: 6, gap: 0.25, from: right)
         probe.tapWhileAPairIsLit()
@@ -549,9 +552,19 @@ private final class ProbeRun {
         at(0.6, 0.5).press(forDuration: 0.8)
         print("HOLD the first hold opens \(app.menuItems["Copy"].waitForExistence(timeout: 2) ? "a" : "no") menu")
         for (name, word) in steps {
-            // Between the tap zones and below the text, a tap drops the selection and puts a highlight out.
+            // Between the tap zones and below the text, a tap drops the selection.
             at(0.5, 0.95).tap()
+            endTheMode()
             highlightMatch(name, holding: word)
+        }
+    }
+
+    /// Ends the highlight match mode, if it is on, and with it the light. With the mode off the light of a landing stays,
+    /// so only the mode is waited for.
+    func endTheMode() {
+        tell("end-mode")
+        if wait({ $0["mode"] == [0] }) == nil {
+            failures.append("the highlight match mode did not end")
         }
     }
 
@@ -571,21 +584,45 @@ private final class ProbeRun {
             if hasHighlight { highlight.tap() }
         }
         guard let after else { return }
-        let isLit = after["lit"] == [1]
-        guard !(hasCopy && hasHighlight && isLit && !wasLit) else { return }
-        let found = "Copy \(hasCopy ? "appears" : "does not appear"), Highlight match \(hasHighlight ? "appears" : "does not appear"), a sentence \(wasLit ? "was lit before the step" : isLit ? "is lit" : "is not lit")"
+        let isLit = after["lit"] == [1], isOn = after["mode"] == [1]
+        guard !(hasCopy && hasHighlight && isLit && isOn && !wasLit) else { return }
+        let found = "Copy \(hasCopy ? "appears" : "does not appear"), Highlight match \(hasHighlight ? "appears" : "does not appear"), a sentence \(wasLit ? "was lit before the step" : isLit ? "is lit" : "is not lit"), the mode is \(isOn ? "on" : "off")"
         print("STEP \(name): \(found)  <-- FAILS")
         failures.append("\(name): \(found)")
     }
 
-    /// A tap for the next page on the page that the book opens at, with a pair lit there.
+    /// Taps for the next page on the page that the book opens at, in the mode that Highlight match starts: on a
+    /// sentence, on a screen of 1032 by 1376 points, and in the outer margin.
+    func tapsInTheMode() {
+        let steps = [("a tap on a sentence at the page's edge in the mode", at(0.9, 0.546), pages: 0, lit: 1.0),
+                     ("a tap in the margin at the page's edge in the mode", at(0.99, 0.5), pages: 1, lit: 0.0)]
+        guard steps.contains(where: { isPicked($0.0, required: true) }) else { return }
+        let highlight = app.menuItems["Highlight match"]
+        holdAWordOnTheOpeningPage()
+        // Without the steps before these, this can be the simulator's first hold, which opens no menu.
+        if !highlight.waitForExistence(timeout: 2) { holdAWordOnTheOpeningPage() }
+        if highlight.waitForExistence(timeout: 2) { highlight.tap() }
+        let isReady = wait({ $0["lit"] == [1] }) != nil
+        for (name, point, pages, lit) in steps where isPicked(name, required: true) {
+            guard isReady else {
+                print("STEP \(name): NOT SENT, no pair was lit")
+                failures.append("\(name): not sent, no pair was lit")
+                continue
+            }
+            guard let after = step(name, expect: pages, { point.tap() }), after["lit"] != [lit] || after["mode"] != [1] else { continue }
+            let found = "a sentence \(after["lit"] == [1] ? "is" : "is not") lit, the mode is \(after["mode"] == [1] ? "on" : "off")"
+            print("STEP \(name): \(found)  <-- FAILS")
+            failures.append("\(name): \(found)")
+        }
+    }
+
+    /// A tap for the next page on the page that the book opens at, with a pair lit there and the mode off.
     func tapWhileAPairIsLit() {
         let name = "a tap on the right while a pair is lit"
         guard isPicked(name, required: true) else { return }
-        holdAWordOnTheOpeningPage()
-        let highlight = app.menuItems["Highlight match"]
-        if highlight.waitForExistence(timeout: 2) { highlight.tap() }
-        guard wait({ $0["lit"] == [1] }) != nil else {
+        tell("lit-landing")
+        _ = wait(isSettled)
+        guard wait({ $0["lit"] == [1] && $0["mode"] == [0] }) != nil else {
             print("STEP \(name): NOT SENT, no pair was lit")
             failures.append("\(name): not sent, no pair was lit")
             return
@@ -618,7 +655,7 @@ private final class ProbeRun {
     private func holdAWordOnTheOpeningPage() {
         tell("opening-page")
         _ = wait(isSettled)
-        // Drops a selection and puts a highlight out.
+        // Drops a selection.
         at(0.5, 0.95).tap()
         at(0.63, 0.259).press(forDuration: 0.8)
     }
