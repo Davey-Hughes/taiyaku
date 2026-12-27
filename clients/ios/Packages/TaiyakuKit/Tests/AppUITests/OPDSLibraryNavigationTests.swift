@@ -230,6 +230,53 @@ struct OPDSLibraryNavigationTests {
         #expect(environment.isSidebarSectionExpanded(for: source.id) == true)
     }
 
+    /// The sidebar has no row for a source's only library, just one for the source.
+    @Test func aSourcesRowStandsForItsOnlyLibraryAndTheOpenPageStays() async throws {
+        let server = CatalogServer()
+        let environment = AppEnvironment(
+            database: try DatabaseManager.inMemory(),
+            userDefaults: InMemoryUserDefaults(suiteName: "taiyaku.test.\(UUID().uuidString)"),
+            urlSession: CatalogServer.session()
+        )
+        let source = try await environment.saveSource(
+            kind: .opds,
+            name: "Example Komga",
+            baseURL: server.url("/opds/v2/catalog"),
+            sourceCredentials: .basic(username: "reader", password: "secret")
+        )
+        let entries = [
+            (title: "Comics", href: "/opds/v2/libraries/comics"),
+            (title: "Manga", href: "/opds/v2/libraries/manga"),
+        ]
+        server["/opds/v2/catalog"] = .feed(Self.librariesHub(entries: entries))
+        server["/opds/v2/libraries/comics"] = .feed(Self.seriesFeed(title: "Comics", items: [
+            ("Saga", "/opds/v2/series/saga"),
+        ]))
+        server["/opds/v2/libraries/manga"] = .feed(Self.seriesFeed(title: "Manga", items: [
+            ("One Piece", "/opds/v2/series/one-piece"),
+        ]))
+        server["/opds/v2/series/saga"] = .feed(Self.booksFeed(seriesTitle: "Saga", seriesID: "series-saga", bookID: "saga-1", bookTitle: "Saga 1"))
+        server["/opds/v2/series/one-piece"] = .feed(Self.booksFeed(seriesTitle: "One Piece", seriesID: "series-op", bookID: "op-1", bookTitle: "One Piece 1"))
+        try await environment.refreshSource(source)
+
+        let comics = try #require(environment.opdsLibraries(for: source.id).first { $0.name == "Comics" })
+        let library = SidebarDestination.library(.opdsLibrary(sourceID: source.id, libraryID: comics.id))
+        environment.selectedDestination = library
+        environment.searchAllLibraries = true
+
+        // Manga goes with the second complete crawl without it.
+        server["/opds/v2/catalog"] = .feed(Self.librariesHub(entries: Array(entries.prefix(1))))
+        try await environment.refreshSource(source)
+        #expect(environment.opdsLibraries(for: source.id).count == 2)
+        #expect(environment.selectedSidebarRow == library)
+
+        try await environment.refreshSource(source)
+        #expect(environment.opdsLibraries(for: source.id).map(\.id) == [comics.id])
+        #expect(environment.selectedSidebarRow == .library(.source(sourceID: source.id)))
+        #expect(environment.selectedDestination == library)
+        #expect(environment.searchAllLibraries)
+    }
+
     @Test func chipsFollowTheArrangement() {
         let home = Source(id: "home", kind: .taiyaku, name: "Home")
         let local = Source(id: "local", kind: .local, name: "On Device")

@@ -1838,6 +1838,32 @@ struct LibraryGroupRowTests {
         }
     }
 
+    @Test func aSourcesRowIsSelectedWhenOnlyTheOpenLibraryIsLeft() async throws {
+        let sidebar = try await Sidebar(besidesOPDS: true)
+        defer { sidebar.close() }
+        let environment = sidebar.environment
+        let comics = try #require(environment.opdsLibraries.first)
+        let page = SidebarDestination.library(.opdsLibrary(sourceID: comics.sourceID, libraryID: comics.id))
+        environment.selectedDestination = page
+        try await sidebar.settle(rows: 7)
+        #expect(sidebar.selectedRows == [5])
+
+        try environment.catalogStore.finishCompleteCrawl(
+            sourceID: comics.sourceID,
+            goneVolumeIDs: [],
+            openVolumeIDs: [],
+            crawledLibraryIDs: [comics.id],
+            crawledSeriesIDs: []
+        )
+        environment.reloadFromStore()
+
+        // Comics Feed's own row stands in place of its section.
+        try await sidebar.settle(rows: 6)
+        try await eventually("The row of Comics Feed is not selected") { sidebar.selectedRows == [5] }
+        // The list can write its selection back, which would close a series that is open on the page.
+        #expect(environment.selectedDestination == page)
+    }
+
     /// The app in a window as wide as an iPad's, whose one server has Volumes and Raw in the group Manga, and
     /// Literature after it. Comics Feed, an OPDS source with Comics and Zines, can stand below the server.
     @MainActor

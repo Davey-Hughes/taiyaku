@@ -11333,7 +11333,7 @@ public struct RootNavigationView: View {
 
     private var sidebarSelectionBinding: Binding<SidebarDestination?> {
         Binding(
-            get: { environment.selectedDestination },
+            get: { environment.selectedSidebarRow },
             set: { next in
                 if let next {
                     environment.selectedDestination = next

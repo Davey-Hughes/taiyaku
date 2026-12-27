@@ -192,6 +192,14 @@ extension AppEnvironment {
         )
     }
 
+    /// The sidebar's selected row. A source's only library has no row, and the source's own row stands for it.
+    var selectedSidebarRow: SidebarDestination {
+        guard case .library(.opdsLibrary(let sourceID, _)) = selectedDestination,
+              opdsLibraries(for: sourceID).count < 2
+        else { return selectedDestination }
+        return .library(.source(sourceID: sourceID))
+    }
+
     public func isLibraryGroupCollapsed(_ group: TaiyakuLibraryGroup) -> Bool {
         libraryGroupCollapse.isCollapsed(
             group, userID: directionCoordinator.verifiedUserID(forSourceID: group.sourceID)
