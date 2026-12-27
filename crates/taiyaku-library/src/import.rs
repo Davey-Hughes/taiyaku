@@ -561,15 +561,19 @@ pub(crate) fn find_by_key(conn: &Connection, key: &str) -> Result<Option<i64>, S
     .map_err(|e| format!("looking up a work by content key: {e}"))
 }
 
+/// The work a document was imported from, by its path. The plan test of
+/// `work_by_sidecar_path` reads this and [`CLEAR_SIDECAR_PATH`].
+pub(crate) const WORK_AT_SIDECAR_PATH: &str = "SELECT id FROM work WHERE sidecar_path = ?1";
+
+/// Takes a document's path from every work but one.
+pub(crate) const CLEAR_SIDECAR_PATH: &str =
+    "UPDATE work SET sidecar_path = NULL WHERE sidecar_path = ?1 AND id != ?2";
+
 fn find_by_path(conn: &Connection, path: &Path) -> Result<Option<i64>, String> {
     let text = path.to_string_lossy();
-    conn.query_row(
-        "SELECT id FROM work WHERE sidecar_path = ?1",
-        [text.as_ref()],
-        |row| row.get(0),
-    )
-    .optional()
-    .map_err(|e| format!("looking up a work by sidecar path: {e}"))
+    conn.query_row(WORK_AT_SIDECAR_PATH, [text.as_ref()], |row| row.get(0))
+        .optional()
+        .map_err(|e| format!("looking up a work by sidecar path: {e}"))
 }
 
 /// If some work other than `work_id` still has `sidecar_path` set to `path`,
@@ -579,7 +583,7 @@ fn find_by_path(conn: &Connection, path: &Path) -> Result<Option<i64>, String> {
 fn clear_stale_path_claim(conn: &Connection, work_id: i64, path: &Path) -> Result<(), String> {
     let text = path.to_string_lossy();
     conn.execute(
-        "UPDATE work SET sidecar_path = NULL WHERE sidecar_path = ?1 AND id != ?2",
+        CLEAR_SIDECAR_PATH,
         rusqlite::params![text.as_ref(), work_id],
     )
     .map_err(|e| format!("clearing a stale sidecar path claim on `{text}`: {e}"))?;

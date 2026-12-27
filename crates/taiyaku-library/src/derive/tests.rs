@@ -16855,7 +16855,11 @@ fn a_reading_migration_27_held_is_dropped_by_the_derive_that_writes_its_work() {
     write_archive(&tree.path().join(PART2), 4);
     with_the_old_seeds(&conn);
     conn.execute_batch(&format!(
-        "DROP INDEX scan_entry_by_block_starts;
+        "DROP INDEX member_by_path;
+         DROP INDEX series_title_by_title;
+         DROP INDEX work_by_sidecar_path;
+         DROP INDEX alignment_by_work;
+         DROP INDEX scan_entry_by_block_starts;
          ALTER TABLE member DROP COLUMN block_starts;
          ALTER TABLE scan_entry DROP COLUMN block_starts;
          DROP INDEX work_between_address;
@@ -22882,4 +22886,184 @@ fn the_block_offsets_refresh_looks_each_digest_up_by_index() {
             "{plan:?}"
         );
     }
+}
+
+/// A group standing alone finds its row by its files' paths on every derive,
+/// so each probe must start from the members at the path. Asked of each
+/// `work` row in turn it reads every work, with no early stop behind its
+/// `ORDER BY`, and a derive reads the whole table once per file standing alone.
+#[test]
+fn a_held_works_path_probes_start_from_the_members_at_the_path() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let (in_hub, in_any) = super::held_by_path_statements();
+    for sql in [in_hub, in_any] {
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .expect("plans");
+        let asked = rusqlite::params![None::<i64>, "/r/a.cbz", None::<f64>, false, false, false];
+        let plan: Vec<String> = stmt
+            .query_map(asked, |r| r.get(3))
+            .expect("reads the plan")
+            .collect::<Result<_, _>>()
+            .expect("plan rows");
+        assert!(
+            plan.iter().any(|step| step.starts_with("SEARCH member ")
+                && step.contains("USING INDEX member_by_path (path=?)")),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|step| step.starts_with("SCAN ")),
+            "{plan:?}"
+        );
+    }
+}
+
+/// [`super::held_by_path_statements`]' two questions as they read asked of
+/// each `work` row in turn, which is what the probes must go on answering.
+fn path_probes_asked_of_each_work() -> [String; 2] {
+    let held_first = super::HELD_FIRST;
+    ["AND edition.key = work.hub", ""].map(|in_hub| {
+        format!(
+            "SELECT work.id, work.hub, work.content_key,
+                    CASE WHEN work.chapter_entry = 1 THEN work.entry_libraries END,
+                    CASE WHEN work.between_volume IS NOT NULL THEN work.between_order END,
+                    CASE WHEN work.between_volume IS NOT NULL THEN work.between_extra END,
+                    CASE WHEN work.between_volume IS NOT NULL THEN work.between_end END,
+                    CASE WHEN work.between_volume IS NOT NULL THEN work.entry_libraries END
+               FROM work
+              WHERE (?4 OR work.series_id IS ?1 OR work.series_id IS NULL)
+                AND work.volume IS ?3 AND (?5 OR work.chapter_entry = 0)
+                AND (?6 OR work.between_volume IS NULL)
+                AND EXISTS (SELECT 1 FROM edition
+                              JOIN member ON member.edition_id = edition.id
+                             WHERE edition.work_id = work.id {in_hub}
+                               AND member.path = ?2)
+              ORDER BY {held_first}, work.id"
+        )
+    })
+}
+
+/// Works of every kind the path probes tell apart, several holding
+/// `/r/a.cbz`: two standing alone with it in their hub, the older held by no
+/// directory; a volume-less work of a series with it outside its hub; a
+/// chapter entry and a between-volume work with it in theirs. Two volumes of
+/// two series share `/r/c.cbz`, and one work holds `/r/f.cbz` twice.
+fn works_sharing_paths(conn: &Connection) {
+    conn.execute_batch(
+        "INSERT INTO root (id, path) VALUES (1, '/r');
+         INSERT INTO series (id, sort_title) VALUES (1, 'S'), (2, 'T');
+         INSERT INTO work (id, content_key, slug, title, reading, hub, series_id, volume)
+         VALUES (1, 'k1', 'w1', 'W1', 'rtl', 'raw', NULL, NULL),
+                (2, 'k2', 'w2', 'W2', 'rtl', 'raw', NULL, NULL),
+                (3, 'k3', 'w3', 'W3', 'rtl', 'en', 1, NULL),
+                (4, 'k4', 'w4', 'W4', 'rtl', 'raw', 1, 1.0),
+                (5, 'k5', 'w5', 'W5', 'rtl', 'raw', 2, 1.0),
+                (8, 'k8', 'w8', 'W8', 'rtl', 'raw', NULL, NULL);
+         INSERT INTO work (id, content_key, slug, title, reading, hub, series_id,
+                           chapter_entry, entry_libraries)
+         VALUES (6, 'k6', 'w6', 'W6', 'rtl', 'raw', 1, 1, '1');
+         INSERT INTO work (id, content_key, slug, title, reading, hub, series_id,
+                           between_volume, between_side, between_order, entry_libraries)
+         VALUES (7, 'k7', 'w7', 'W7', 'rtl', 'raw', 1, 1.0, 1, 1.5, '1');
+         INSERT INTO edition (id, work_id, key, label)
+         VALUES (10, 1, 'raw', 'Raw'), (20, 2, 'raw', 'Raw'), (21, 2, 'en', 'English'),
+                (30, 3, 'en', 'English'), (31, 3, 'raw', 'Raw'), (40, 4, 'raw', 'Raw'),
+                (50, 5, 'raw', 'Raw'), (60, 6, 'raw', 'Raw'), (70, 7, 'raw', 'Raw'),
+                (80, 8, 'raw', 'Raw');
+         INSERT INTO member (edition_id, ordinal, path, sha256, pages, root_id)
+         VALUES (10, 0, '/r/a.cbz', 'a', 3, NULL),
+                (20, 0, '/r/a.cbz', 'a', 3, 1), (21, 0, '/r/a.en.cbz', 'a-en', 3, 1),
+                (30, 0, '/r/b.en.cbz', 'b-en', 3, 1),
+                (31, 0, '/r/b.cbz', 'b', 3, 1), (31, 1, '/r/a.cbz', 'a', 3, 1),
+                (40, 0, '/r/c.cbz', 'c', 3, 1), (50, 0, '/r/c.cbz', 'c', 3, 1),
+                (60, 0, '/r/d/ch1.cbz', 'd', 3, 1), (60, 1, '/r/a.cbz', 'a', 3, 1),
+                (70, 0, '/r/e.cbz', 'e', 3, 1), (70, 1, '/r/a.cbz', 'a', 3, 1),
+                (80, 0, '/r/f.cbz', 'f', 3, 1), (80, 1, '/r/f.cbz', 'f', 3, 1);",
+    )
+    .expect("the works, their editions and their files");
+}
+
+/// Starting from the members at the path changes how the probes read and
+/// nothing of what they answer: over every series, volume and kind of group a
+/// probe is asked for, each returns the rows, whole and in the order, that
+/// the same question returns asked of each `work` row.
+#[test]
+fn a_held_works_path_probes_read_the_rows_asking_each_work_reads() {
+    type Rows = Vec<Vec<rusqlite::types::Value>>;
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    works_sharing_paths(&conn);
+    let rows = |sql: &str, asked: &[&dyn rusqlite::ToSql]| -> Rows {
+        let mut stmt = conn.prepare_cached(sql).expect("prepares");
+        let width = stmt.column_count();
+        stmt.query_map(asked, |row| (0..width).map(|at| row.get(at)).collect())
+            .expect("asks")
+            .collect::<Result<_, _>>()
+            .expect("rows")
+    };
+    let ids = |rows: &Rows| -> Vec<rusqlite::types::Value> {
+        rows.iter().map(|row| row[0].clone()).collect()
+    };
+    let (in_hub, in_any) = super::held_by_path_statements();
+    let [each_in_hub, each_in_any] = path_probes_asked_of_each_work();
+    let alone: [&dyn rusqlite::ToSql; 6] = [
+        &None::<i64>,
+        &"/r/a.cbz",
+        &None::<f64>,
+        &false,
+        &false,
+        &false,
+    ];
+    assert_eq!(
+        ids(&rows(&in_hub, &alone)),
+        [2.into(), 1.into()],
+        "the row a directory holds first, then the older"
+    );
+    let in_a_series: [&dyn rusqlite::ToSql; 6] = [
+        &Some(1_i64),
+        &"/r/a.cbz",
+        &None::<f64>,
+        &false,
+        &true,
+        &true,
+    ];
+    assert_eq!(
+        ids(&rows(&in_any, &in_a_series)),
+        [2.into(), 3.into(), 6.into(), 7.into(), 1.into()],
+        "every kind of row, a path outside its hub included"
+    );
+
+    let paths = [
+        "/r/a.cbz",
+        "/r/a.en.cbz",
+        "/r/b.cbz",
+        "/r/c.cbz",
+        "/r/d/ch1.cbz",
+        "/r/e.cbz",
+        "/r/f.cbz",
+        "/r/held-by-none.cbz",
+    ];
+    let mut found = 0;
+    for series in [None, Some(1_i64), Some(2)] {
+        for path in paths {
+            for volume in [None, Some(1.0_f64), Some(2.0)] {
+                for flags in 0..8_u8 {
+                    let (any, entry, between) = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
+                    let asked: [&dyn rusqlite::ToSql; 6] =
+                        [&series, &path, &volume, &any, &entry, &between];
+                    for (probe, each) in [(&in_hub, &each_in_hub), (&in_any, &each_in_any)] {
+                        let read = rows(probe, &asked);
+                        assert_eq!(
+                            read,
+                            rows(each, &asked),
+                            "series {series:?}, `{path}`, volume {volume:?}, flags {flags:03b}"
+                        );
+                        found += read.len();
+                    }
+                }
+            }
+        }
+    }
+    assert!(found > 100, "the probes found rows to compare: {found}");
 }

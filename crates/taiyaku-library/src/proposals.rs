@@ -1657,9 +1657,9 @@ fn series_reached_by(conn: &Connection, rule: &ProposedRule) -> Result<Reach, St
 /// How many `work` rows hold at least one of `members` — the works whose
 /// series [`Reach::moved_members`] says would change.
 ///
-/// **One scan of `member`, not one query per path.** There is no index on
-/// `member.path`, so a lookup per path would be a table scan per path; the
-/// intersection is done in memory instead, on the same interactive path
+/// **One scan of `member`, not one query per path.** A rule can move most of
+/// the library, and the scan costs the same however many paths it moves; the
+/// intersection is done in memory, on the same interactive path
 /// [`series_reached_by`]'s own memo exists for.
 fn works_moved(
     conn: &Connection,
@@ -2779,8 +2779,8 @@ impl EditionOfSignals {
 /// Read §6's signals for the pair `(subject_id, target_id)`.
 ///
 /// [`raise_edition_of`] arrives here having already matched the same prefix
-/// in memory: that is the pair filter for its loop over every ordered pair
-/// of series, which must not cost four queries per non-pair. The suffix it
+/// in memory ([`edition_of_pairs`]): that is its pair filter over the
+/// series, which must not cost four queries per non-pair. The suffix it
 /// keeps is the same string this recomputes from the same two rows; the
 /// *signals* are read here only.
 fn edition_of_signals(
@@ -2812,51 +2812,79 @@ fn edition_of_signals(
 /// volume count between the two series.
 fn raise_edition_of(conn: &Connection, series: &[SeriesRow]) -> Result<usize, String> {
     let mut newly_open = 0;
-    for base in series {
-        let prefix = format!("{} - ", base.sort_title);
-        for suffixed in series {
-            if suffixed.id == base.id {
-                continue;
-            }
-            let Some(suffix) = suffixed.sort_title.strip_prefix(prefix.as_str()) else {
-                continue;
-            };
-            if suffix.is_empty() {
-                continue;
-            }
-            let signals = edition_of_signals(conn, suffixed.id, base.id)?;
-            let reason = format!(
-                "\"{}\" may be the \"{suffix}\" edition of \"{}\" — {}; {}",
-                suffixed.sort_title,
-                base.sort_title,
-                signals.vocabulary_phrase(),
-                signals.volume_signal().0,
-            );
-            newly_open += insert_proposal(
-                conn,
-                KIND_EDITION_OF,
-                suffixed.id,
-                Some(base.id),
-                signals.score(),
-                &reason,
-            )?;
-        }
+    for (base, suffixed, suffix) in edition_of_pairs(series) {
+        let signals = edition_of_signals(conn, suffixed.id, base.id)?;
+        let reason = format!(
+            "\"{}\" may be the \"{suffix}\" edition of \"{}\" — {}; {}",
+            suffixed.sort_title,
+            base.sort_title,
+            signals.vocabulary_phrase(),
+            signals.volume_signal().0,
+        );
+        newly_open += insert_proposal(
+            conn,
+            KIND_EDITION_OF,
+            suffixed.id,
+            Some(base.id),
+            signals.score(),
+            &reason,
+        )?;
     }
     Ok(newly_open)
+}
+
+/// Each `(base, suffixed, suffix)` where `suffixed`'s `sort_title` is
+/// `base`'s, `" - "` and a suffix that is not empty: bases in `series`' order
+/// and under each its suffixed series in that order, which is the order a
+/// first raise numbers their proposals in.
+///
+/// **One run of the sorted titles per base.** Ordered by bytes, as `str`
+/// compares, the titles starting with a prefix stand together from the first
+/// not below it; trying every pair costs the square of the series per raise.
+fn edition_of_pairs(series: &[SeriesRow]) -> Vec<(&SeriesRow, &SeriesRow, &str)> {
+    let mut by_title: Vec<usize> = (0..series.len()).collect();
+    by_title.sort_unstable_by(|&a, &b| series[a].sort_title.cmp(&series[b].sort_title));
+    let mut pairs = Vec::new();
+    for base in series {
+        let prefix = format!("{} - ", base.sort_title);
+        let from = by_title.partition_point(|&at| series[at].sort_title < prefix);
+        let mut run: Vec<usize> = by_title[from..]
+            .iter()
+            .copied()
+            .take_while(|&at| series[at].sort_title.starts_with(&prefix))
+            .collect();
+        run.sort_unstable();
+        for suffixed in run.into_iter().map(|at| &series[at]) {
+            let suffix = &suffixed.sort_title[prefix.len()..];
+            if suffixed.id != base.id && !suffix.is_empty() {
+                pairs.push((base, suffixed, suffix));
+            }
+        }
+    }
+    pairs
+}
+
+/// The oldest series but `?2` that holds the title `?1` and shows a book. An
+/// owner that shows none is passed over, or it would hide the question about a
+/// younger one that does.
+///
+/// Asked once per series each time proposals are raised, so it must seek the
+/// title (`series_title_by_title`): the primary key leads with `series_id`, and
+/// reading every title for each series costs the square of the series.
+fn title_owner_statement() -> String {
+    format!(
+        "SELECT st.series_id FROM series_title st \
+          WHERE st.title = ?1 AND st.series_id != ?2 AND {} \
+          ORDER BY st.series_id LIMIT 1",
+        crate::browse::series_shown("st.series_id")
+    )
 }
 
 /// §5's second use of `series_title`: a series whose own `sort_title` equals
 /// some *other* series' known title joins that series, wherever its files
 /// are.
 fn raise_same_series(conn: &Connection, series: &[SeriesRow]) -> Result<usize, String> {
-    // An owner that shows no book is passed over, or it would hide the
-    // question about a younger one that does.
-    let owned_by = format!(
-        "SELECT st.series_id FROM series_title st \
-          WHERE st.title = ?1 AND st.series_id != ?2 AND {} \
-          ORDER BY st.series_id LIMIT 1",
-        crate::browse::series_shown("st.series_id")
-    );
+    let owned_by = title_owner_statement();
     let mut newly_open = 0;
     for candidate in series {
         // `ORDER BY series_id` before `LIMIT 1`: two different series can

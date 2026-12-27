@@ -787,6 +787,19 @@ fn next_key(key: &str, taken: &BTreeSet<String>) -> String {
 /// A stored member's digest and path, and whether its work is the group's own.
 type StoredMember = ((String, String), bool);
 
+/// The works holding any of the files named by their digests or their paths,
+/// each with whether it stands at an address by its files alone.
+pub(crate) const WORKS_HOLDING_FILES: &str = "SELECT DISTINCT w.id,
+        w.series_id_hand IS NULL AND w.volume_hand IS NULL
+        AND s.sort_title IS ?3 AND w.volume IS ?4 AND w.volume_end IS ?5
+   FROM member m
+   JOIN edition e ON e.id = m.edition_id
+   JOIN work w ON w.id = e.work_id
+   LEFT JOIN series s ON s.id = w.series_id
+  WHERE m.sha256 IN (SELECT value FROM json_each(?1))
+     OR m.path IN (SELECT value FROM json_each(?2))
+  ORDER BY w.id";
+
 /// What the works holding one of a set's files store (the files `group` shows
 /// under `key`, and `apart` the copies leaving as editions): the keys holding
 /// none of the set's files, which no copy takes, as readers' rows may wait there
@@ -843,8 +856,8 @@ fn stored_keys(
             own().flat_map(Candidate::paths).collect(),
         )
     };
-    // One read of the members for the whole set, as `member.path` has no index
-    // and one for each file would read them all each time.
+    // One read for the whole set, so a work holding several of its files comes
+    // back once.
     let listed = |named: Vec<&str>| {
         serde_json::to_string(&named)
             .map_err(|e| format!("naming the files beside edition `{key}`: {e}"))
@@ -857,18 +870,7 @@ fn stored_keys(
     // or a series an admin gave it is not theirs. A work whose content another
     // group now has counts too, which `held_work` would pass over (O971).
     let holding: Vec<(i64, bool)> = conn
-        .prepare_cached(
-            "SELECT DISTINCT w.id,
-                    w.series_id_hand IS NULL AND w.volume_hand IS NULL
-                    AND s.sort_title IS ?3 AND w.volume IS ?4 AND w.volume_end IS ?5
-               FROM member m
-               JOIN edition e ON e.id = m.edition_id
-               JOIN work w ON w.id = e.work_id
-               LEFT JOIN series s ON s.id = w.series_id
-              WHERE m.sha256 IN (SELECT value FROM json_each(?1))
-                 OR m.path IN (SELECT value FROM json_each(?2))
-              ORDER BY w.id",
-        )
+        .prepare_cached(WORKS_HOLDING_FILES)
         .and_then(|mut works| {
             let [digests, paths] = named;
             let at = rusqlite::params![digests, paths, group.series, group.volume, group.through];

@@ -1900,8 +1900,8 @@ fn migration_20_adds_missing_since_leaving_existing_works_present() {
 /// The version and the migration count are one fact, and this is the refusal
 /// that depends on it staying true.
 #[test]
-fn the_schema_version_is_fifty_six() {
-    assert_eq!(SCHEMA_VERSION, 56);
+fn the_schema_version_is_fifty_seven() {
+    assert_eq!(SCHEMA_VERSION, 57);
     assert_eq!(
         MIGRATIONS.len(),
         SCHEMA_VERSION as usize,
@@ -6746,4 +6746,128 @@ fn migration_54_adds_between_volume_columns_and_address_index() {
         ),
         [[r#"Text("work_between_address")"#]]
     );
+}
+
+/// What `EXPLAIN QUERY PLAN` says of `sql`, one step each, its parameters
+/// left unbound.
+fn plan_of(conn: &Connection, sql: &str) -> Vec<String> {
+    conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .expect(sql)
+        .raw_query()
+        .mapped(|row| row.get(3))
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .expect(sql)
+}
+
+/// Whether `plan` seeks `table` (under the name the statement gives it) through
+/// `index` on `columns`, and nowhere reads the whole of it.
+fn seeks(plan: &[String], table: &str, index: &str, columns: &str) -> bool {
+    plan.iter().any(|step| {
+        step.starts_with(&format!("SEARCH {table} USING "))
+            && step.contains(&format!("INDEX {index} ({columns})"))
+    }) && !plan
+        .iter()
+        .any(|step| step.split_whitespace().take(2).eq(["SCAN", table]))
+}
+
+/// A migrated store with foreign keys on, as `Library::open` sets them.
+fn migrated() -> Connection {
+    let conn = Connection::open_in_memory().expect("in-memory connection");
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("foreign keys on");
+    migrate(&conn).expect("migrates");
+    conn
+}
+
+/// The shapes `alignment` is read in by its work: one work's rows
+/// (`project.rs`'s `alignments_for`), the delete ahead of a document's rows
+/// (`import::replace_alignments`), the cascade from a deleted work, and the
+/// "does this work hold one" `browse.rs`'s `aligned_clause` asks once per work
+/// a grid or list shows. A scan of the table for the last makes a listing of
+/// every work cost the table once per work.
+#[test]
+fn a_works_alignments_are_found_by_index() {
+    let conn = migrated();
+    let every = crate::account::Access::Every;
+    let aligned = crate::browse::aligned_clause(&every, &every);
+    let listed = format!("SELECT w.id, {aligned} FROM work w");
+    let mut scanned = Vec::new();
+    for (sql, named) in [
+        (
+            "SELECT id, from_key, to_key FROM alignment WHERE work_id = 7 ORDER BY id",
+            "alignment",
+        ),
+        ("DELETE FROM alignment WHERE work_id = 7", "alignment"),
+        ("DELETE FROM work WHERE id = 7", "alignment"),
+        (listed.as_str(), "a"),
+    ] {
+        let plan = plan_of(&conn, sql);
+        if !seeks(&plan, named, "alignment_by_work", "work_id=?") {
+            scanned.push((sql, plan));
+        }
+    }
+    assert!(scanned.is_empty(), "{scanned:#?}");
+}
+
+/// The two statements a document's import asks `work` by its path in
+/// (`import::find_by_path`, `import::clear_stale_path_claim`): a scan of `work`
+/// for either makes importing a directory of documents cost the table per
+/// document. A work with no document takes no room in the index.
+#[test]
+fn a_work_is_found_by_its_sidecar_path_by_index() {
+    let conn = migrated();
+    let mut scanned = Vec::new();
+    for sql in [
+        crate::import::WORK_AT_SIDECAR_PATH,
+        crate::import::CLEAR_SIDECAR_PATH,
+    ] {
+        let plan = plan_of(&conn, sql);
+        if !seeks(&plan, "work", "work_by_sidecar_path", "sidecar_path=?") {
+            scanned.push((sql, plan));
+        }
+    }
+    assert!(scanned.is_empty(), "{scanned:#?}");
+    assert_eq!(
+        rows_of(
+            &conn,
+            "SELECT partial FROM pragma_index_list('work') WHERE name = 'work_by_sidecar_path'"
+        ),
+        [["Integer(1)"]],
+        "holds only the works that name a document"
+    );
+}
+
+/// `librarydoc.rs`'s two lookups of the series holding a title, by the title
+/// alone. Each keeps the lowest `series_id`, which the index's second column
+/// hands back first, with no sort.
+/// `proposals::tests::a_titles_owner_is_found_by_index` holds the raise's own.
+#[test]
+fn the_series_holding_a_title_is_found_by_index() {
+    let conn = migrated();
+    let mut scanned = Vec::new();
+    for sql in [
+        crate::librarydoc::SERIES_WITH_TITLE,
+        crate::librarydoc::OTHER_SERIES_WITH_TITLE,
+    ] {
+        let plan = plan_of(&conn, sql);
+        if !seeks(&plan, "series_title", "series_title_by_title", "title=?")
+            || plan.iter().any(|step| step.contains("TEMP B-TREE"))
+        {
+            scanned.push((sql, plan));
+        }
+    }
+    assert!(scanned.is_empty(), "{scanned:#?}");
+}
+
+/// The works holding one of a copy set's files by its digest or its path, as
+/// `derive/copy_sets.rs`'s `stored_keys` asks: two seeks, where either half
+/// without an index makes it a scan of `member` per set.
+/// `derive::tests::a_held_works_path_probes_start_from_the_members_at_the_path`
+/// holds the two probes of `derive::held_by_path_statements`.
+#[test]
+fn the_works_holding_a_copy_sets_files_are_found_by_index() {
+    let conn = migrated();
+    let plan = plan_of(&conn, crate::derive::WORKS_HOLDING_FILES);
+    assert!(seeks(&plan, "m", "member_by_path", "path=?"), "{plan:#?}");
+    assert!(seeks(&plan, "m", "member_by_sha", "sha256=?"), "{plan:#?}");
 }

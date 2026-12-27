@@ -6212,29 +6212,14 @@ fn probed_work(
     // hold the row's files, and only the part holding the hub's may keep it,
     // or the two write over one row in turn.
     let is_between_group = group.between.is_some();
+    let (in_hub, in_any) = held_by_path_statements();
     for path in group.paths() {
         // In the group's series or in none, and in any for a group in none, at
         // its own volume: a book leaving or joining a series on the derive its
         // bytes change is found by nothing else, as no content key names its
         // row then.
         let rows = conn
-            .prepare_cached(&format!(
-                "SELECT work.id, work.hub, work.content_key,
-                        CASE WHEN work.chapter_entry = 1 THEN work.entry_libraries END,
-                        CASE WHEN work.between_volume IS NOT NULL THEN work.between_order END,
-                        CASE WHEN work.between_volume IS NOT NULL THEN work.between_extra END,
-                        CASE WHEN work.between_volume IS NOT NULL THEN work.between_end END,
-                        CASE WHEN work.between_volume IS NOT NULL THEN work.entry_libraries END
-                   FROM work
-                  WHERE (?4 OR work.series_id IS ?1 OR work.series_id IS NULL)
-                    AND work.volume IS ?3 AND (?5 OR work.chapter_entry = 0)
-                    AND (?6 OR work.between_volume IS NULL)
-                    AND EXISTS (SELECT 1 FROM edition
-                                  JOIN member ON member.edition_id = edition.id
-                                 WHERE edition.work_id = work.id AND edition.key = work.hub
-                                   AND member.path = ?2)
-                  ORDER BY {HELD_FIRST}, work.id"
-            ))
+            .prepare_cached(&in_hub)
             .and_then(|mut stmt| {
                 let params = rusqlite::params![
                     series,
@@ -6262,24 +6247,7 @@ fn probed_work(
     // with the reader's position, notes and pins. A row another group holds a
     // file of is left to neither, as giving it to one would be a guess.
     let failed = |e: rusqlite::Error| format!("looking up a work this group's files are on: {e}");
-    let mut on = conn
-        .prepare_cached(&format!(
-            "SELECT work.id, work.hub, work.content_key,
-                    CASE WHEN work.chapter_entry = 1 THEN work.entry_libraries END,
-                    CASE WHEN work.between_volume IS NOT NULL THEN work.between_order END,
-                    CASE WHEN work.between_volume IS NOT NULL THEN work.between_extra END,
-                    CASE WHEN work.between_volume IS NOT NULL THEN work.between_end END,
-                    CASE WHEN work.between_volume IS NOT NULL THEN work.entry_libraries END
-               FROM work
-              WHERE (?4 OR work.series_id IS ?1 OR work.series_id IS NULL)
-                AND work.volume IS ?3 AND (?5 OR work.chapter_entry = 0)
-                AND (?6 OR work.between_volume IS NULL)
-                AND EXISTS (SELECT 1 FROM edition
-                              JOIN member ON member.edition_id = edition.id
-                             WHERE edition.work_id = work.id AND member.path = ?2)
-              ORDER BY {HELD_FIRST}, work.id"
-        ))
-        .map_err(failed)?;
+    let mut on = conn.prepare_cached(&in_any).map_err(failed)?;
     let mut files = conn
         .prepare_cached(
             "SELECT member.path FROM member JOIN edition ON edition.id = member.edition_id
@@ -6684,6 +6652,45 @@ fn holders_of<'p>(files: &[RowFile], placed: &'p Placed, entry: bool) -> BTreeSe
 /// Whether two groups are in two series of one title ([`runs::of_one_title`]).
 fn of_one_title(a: &GroupKey, b: &GroupKey) -> bool {
     matches!((&a.0, &b.0), (Some(a), Some(b)) if runs::of_one_title(a, b))
+}
+
+/// [`probed_work`]'s two reads of the rows holding the path `?2`: in the row's
+/// hub edition, then in any edition.
+///
+/// **Each starts from the members at the path** (`member_by_path`) and reads
+/// those members' rows. Asked of each `work` row in turn, "does an edition of
+/// this row hold the path" reads every work for each path asked, with no early
+/// stop behind the `ORDER BY`.
+fn held_by_path_statements() -> (String, String) {
+    let rows = |holding: &str| {
+        format!(
+            "SELECT work.id, work.hub, work.content_key,
+                    CASE WHEN work.chapter_entry = 1 THEN work.entry_libraries END,
+                    CASE WHEN work.between_volume IS NOT NULL THEN work.between_order END,
+                    CASE WHEN work.between_volume IS NOT NULL THEN work.between_extra END,
+                    CASE WHEN work.between_volume IS NOT NULL THEN work.between_end END,
+                    CASE WHEN work.between_volume IS NOT NULL THEN work.entry_libraries END
+               FROM work
+              WHERE (?4 OR work.series_id IS ?1 OR work.series_id IS NULL)
+                AND work.volume IS ?3 AND (?5 OR work.chapter_entry = 0)
+                AND (?6 OR work.between_volume IS NULL)
+                AND {holding}
+              ORDER BY {HELD_FIRST}, work.id"
+        )
+    };
+    (
+        rows(
+            "work.id IN (SELECT edition.work_id FROM member
+                           JOIN edition ON edition.id = member.edition_id
+                           JOIN work hub_of ON hub_of.id = edition.work_id
+                          WHERE member.path = ?2 AND edition.key = hub_of.hub)",
+        ),
+        rows(
+            "work.id IN (SELECT edition.work_id FROM member
+                           JOIN edition ON edition.id = member.edition_id
+                          WHERE member.path = ?2)",
+        ),
+    )
 }
 
 /// A hand number can hide a work from its file-derived address. Treat a
@@ -8156,6 +8163,8 @@ pub(crate) fn rel_paths_by_series(
 pub use fill::{Cadence, derive_filling, derive_filling_at};
 
 mod copy_sets;
+#[cfg(test)]
+pub(crate) use copy_sets::WORKS_HOLDING_FILES;
 mod fill;
 mod joins;
 mod placement;

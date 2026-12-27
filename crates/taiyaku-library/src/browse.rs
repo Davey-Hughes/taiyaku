@@ -810,7 +810,7 @@ fn pair_bound<'a>(access: &'a Access, account: &'a Access) -> impl Iterator<Item
 /// Requires `w` in scope, and contributes [`pair_bound`]'s values. The
 /// correlation `a.work_id = w.id` is written first so those values still bind
 /// ahead of whatever the caller's own statement carries.
-fn aligned_clause(access: &Access, account: &Access) -> String {
+pub(crate) fn aligned_clause(access: &Access, account: &Access) -> String {
     let pair = pair_clause(access, account);
     format!("EXISTS (SELECT 1 FROM alignment a WHERE a.work_id = w.id AND {pair})")
 }

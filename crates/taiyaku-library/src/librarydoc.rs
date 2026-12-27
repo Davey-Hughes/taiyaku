@@ -1009,6 +1009,15 @@ fn forget_orphaned_series(conn: &Connection, series_id: Option<i64>) -> Result<(
     Ok(())
 }
 
+/// The oldest series holding a title. The plan test of `series_title_by_title`
+/// reads this and [`OTHER_SERIES_WITH_TITLE`].
+pub(crate) const SERIES_WITH_TITLE: &str =
+    "SELECT series_id FROM series_title WHERE title = ?1 ORDER BY series_id LIMIT 1";
+
+/// A series holding a title, other than the one named.
+pub(crate) const OTHER_SERIES_WITH_TITLE: &str =
+    "SELECT series_id FROM series_title WHERE title = ?1 AND series_id != ?2";
+
 /// The `series_id` of an existing series sharing any of `titles`, if one
 /// already holds a matching `series_title` row — first match in document
 /// order, so re-applying the same document always resolves to the series it
@@ -1020,11 +1029,7 @@ fn forget_orphaned_series(conn: &Connection, series_id: Option<i64>) -> Result<(
 fn find_series_by_title(conn: &Connection, titles: &[SeriesTitle]) -> Result<Option<i64>, String> {
     for title in titles {
         let found: Option<i64> = conn
-            .query_row(
-                "SELECT series_id FROM series_title WHERE title = ?1 ORDER BY series_id LIMIT 1",
-                [&title.title],
-                |row| row.get(0),
-            )
+            .query_row(SERIES_WITH_TITLE, [&title.title], |row| row.get(0))
             .optional()
             .map_err(|e| format!("looking up series title `{}`: {e}", title.title))?;
         if let Some(id) = found {
@@ -1124,7 +1129,7 @@ pub fn set_series_titles(
     for title in titles {
         let collision: Option<i64> = tx
             .query_row(
-                "SELECT series_id FROM series_title WHERE title = ?1 AND series_id != ?2",
+                OTHER_SERIES_WITH_TITLE,
                 params![title.title, series_id],
                 |row| row.get(0),
             )

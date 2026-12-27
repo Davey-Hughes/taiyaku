@@ -6612,3 +6612,136 @@ fn a_widened_rule_answers_an_open_proposal_nobody_is_asked() {
     assert_eq!(resolution.also_resolves, vec![open[1].id, open[2].id]);
     assert_eq!(resolution.collateral, Vec::<String>::new());
 }
+
+/// `raise` proposes each series whose title is another's, `" - "` and a
+/// suffix, base by base in id order and under each base its suffixed series in
+/// id order: a proposal's id is its place in that order. Held here against the
+/// plain reading of that sentence, every ordered pair of series, over titles
+/// that sit on its edges and three hundred built from a few pieces, so that
+/// many share a prefix and some a whole title.
+///
+/// Bare rows, for the reason
+/// `library_where_two_series_claim_one_title` gives.
+#[test]
+fn raise_proposes_each_edition_of_pair_in_series_order() {
+    let mut titles: Vec<String> = [
+        "Beta - Color",
+        "Alpha",
+        "Alpha - Zeta",
+        "Alpha - Deluxe",
+        "Alpha - Deluxe - Vol",
+        "Beta",
+        "Alpha - ",
+        "Alpha -Deluxe",
+        "Alpha  - Deluxe",
+        "Alpha!",
+        "Alpha -",
+        "alpha - Deluxe",
+        "Beta",
+        "Beta - Color",
+        "五等分の花嫁 - Full Color",
+        "五等分の花嫁",
+        "",
+        " - ",
+        " -  - x",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    let pieces = ["A", "B", " - ", " - ", "-", " ", "é"];
+    let mut state: u32 = 0x2545_f491;
+    let mut below = |limit: usize| {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        state as usize % limit
+    };
+    for _ in 0..300 {
+        let length = 1 + below(5);
+        titles.push((0..length).map(|_| pieces[below(pieces.len())]).collect());
+    }
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let series: Vec<(i64, &String)> = titles
+        .iter()
+        .map(|title| {
+            conn.execute("INSERT INTO series (sort_title) VALUES (?1)", [title])
+                .expect("series");
+            let id = conn.last_insert_rowid();
+            give_a_book(&conn, id);
+            (id, title)
+        })
+        .collect();
+    let mut expected = Vec::new();
+    for (base, title) in &series {
+        let prefix = format!("{title} - ");
+        for (suffixed, other) in &series {
+            if suffixed != base
+                && other
+                    .strip_prefix(&prefix)
+                    .is_some_and(|suffix| !suffix.is_empty())
+            {
+                expected.push((*suffixed, *base));
+            }
+        }
+    }
+    let (alpha, zeta, deluxe, volume) = (series[1].0, series[2].0, series[3].0, series[4].0);
+    assert_eq!(
+        expected
+            .iter()
+            .filter(|(_, base)| *base == alpha)
+            .collect::<Vec<_>>(),
+        [&(zeta, alpha), &(deluxe, alpha), &(volume, alpha)],
+        "the fixture holds a base whose suffixed series are not in title order"
+    );
+
+    let newly_open = proposals::raise(&conn).expect("raise");
+
+    let raised: Vec<(i64, i64)> = conn
+        .prepare("SELECT subject_id, target_id FROM proposal WHERE kind = 'edition-of' ORDER BY id")
+        .expect("prepares")
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .expect("reads")
+        .collect::<Result<_, _>>()
+        .expect("rows");
+    assert_eq!(raised, expected);
+    assert_eq!(newly_open, expected.len());
+    let reason: String = conn
+        .query_row(
+            "SELECT reason FROM proposal WHERE subject_id = ?1 AND target_id = ?2",
+            [volume, alpha],
+            |row| row.get(0),
+        )
+        .expect("the proposal of the series two suffixes deep");
+    assert!(
+        reason.starts_with(
+            "\"Alpha - Deluxe - Vol\" may be the \"Deluxe - Vol\" edition of \"Alpha\""
+        ),
+        "{reason}"
+    );
+}
+
+/// The raise asks which other series holds a series' title once per series, so
+/// that must be a seek by the title, with no sort to find the oldest: reading
+/// every title each time costs the square of the series.
+#[test]
+fn a_titles_owner_is_found_by_index() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let sql = super::title_owner_statement();
+    let plan: Vec<String> = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .expect("plans")
+        .query_map(rusqlite::params!["A Title", 7], |row| row.get(3))
+        .expect("reads the plan")
+        .collect::<Result<_, _>>()
+        .expect("plan rows");
+    assert!(
+        plan.iter().any(|step| step.starts_with("SEARCH st ")
+            && step.contains("INDEX series_title_by_title (title=?)")),
+        "{plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|step| step.contains("TEMP B-TREE")),
+        "{plan:?}"
+    );
+}
