@@ -354,7 +354,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     private var currentScrollProgress: Double = 0.0
     private var currentSentenceHighlight: TaiyakuBookSentenceRef?
     /// Whether one tap on a sentence lights it and its match. A state of its own and not the light's: a tap's page
-    /// turn, a jump and a new document put the light out and leave the mode on.
+    /// turn, a jump, an exchange of the sides and a new document put the light out and leave the mode on.
     private var isHighlightMatchModeOn = false
     /// Goes up with every Highlight match, every search result that opens and every end of the mode by its ✕, so that the
     /// web page's answer to a Highlight match is dropped when one of them has come since.
@@ -375,8 +375,10 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     private var placeOffset: Double?
 
     private var currentDocumentURL: URL?
-    /// What the document asked for last has been given, by its HTML or by a style pass before it was ready.
+    /// What the document asked for last has been given, by its HTML or by a later style pass.
     private var givenStyle: (css: String, metrics: BookViewportMetrics, hidesTranslation: Bool)?
+    /// How the document asked for last is laid out. A change of either loads another one.
+    private var documentLayout: (isPaged: Bool, isVertical: Bool)?
     private var pendingNavigationAnchor: TaiyakuBookAnchor?
     private var pendingSearchHit: TaiyakuBookSearchHit?
     private var hasActiveSearchHighlight = false
@@ -385,6 +387,20 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     private var documentGeneration: UInt64 = 0
     private var lastHandledReadyGeneration: UInt64?
     private var isDocumentReady = false
+    /// The two editions that the document on screen compares, once it has been prepared. Nil in every other view.
+    private var loadedPair: Set<String>?
+    /// Whether the reader's place is what the page shows while its sides are exchanged. A jump asked for meanwhile is
+    /// somewhere else. Only looked at while the document is not ready.
+    private var pageHoldsThePlace = false
+    /// The place in the edition before the last change of editions, and the place in the new one that the change came
+    /// to. A mapped place is no way back: it is the start of a sentence, which can be on the page before.
+    private var wayBack: (left: TaiyakuBookAnchor, landed: TaiyakuBookAnchor)?
+    /// Whether the page is known to show `currentAnchor`. It is not until the place of a turn has been read, nor where
+    /// the page has no text of the active edition: the place is then pages away, and going back to it would leave the
+    /// page. A place gone back to counts as shown before its page has opened, for the reader left it on the page.
+    private var placeIsOnPage = true
+    /// Where a tap's step through a scrolling book takes the scroll view, until its place is read.
+    private var unreadStep: CGPoint?
     /// While the web page is asked to scroll or to lay itself out, and in scroll layout during a step as
     /// well. A tap's turn of a page is `isPageTransitioning` instead: the rule that keeps a paged book at a
     /// page sleeps through the first and stays awake through the second.
@@ -429,6 +445,17 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     private var paintWait: TimeInterval = 0.18
     /// The cover on its way out, fading or sliding.
     private var leavingPageCover: UIView?
+    /// Stands over the web view from a change of editions, or from a load, until the reader is ready again. Unlike
+    /// `pageCover`, which a turn lays and lifts.
+    private var editionPicture: BookEditionPicture?
+    /// The size of the view when a load, or an exchange of the sides, began to wait until the page in view has been
+    /// painted at its place. That page is in view until the wait is over. Nil while neither waits.
+    private var awaitedPageSize: CGSize?
+    /// The edition in the first column of the document on screen, once the web page has done all it has been asked for.
+    /// Nil until the document has been prepared.
+    private var firstEditionOnPage: String?
+    /// The load asked for last. One that it replaces fails too.
+    private var documentNavigation: WKNavigation?
     private var hasStartedInitialLoad = false
     /// How many documents have been asked for; tests read it to tell a reload from a redraw.
     private(set) var documentLoadCount = 0
@@ -628,6 +655,9 @@ public final class TaiyakuBookReaderViewController: UIViewController {
 
     public override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        if let editionPicture, editionPicture.frame.size != view.bounds.size {
+            liftEditionPicture()
+        }
         guard !isCleanedUp, view.bounds.width >= 200, view.bounds.height >= 200 else { return }
         webView.frame = view.bounds
         // Outside a window the safe area is still zero, and the top inset recorded then is kept.
@@ -771,14 +801,17 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         else {
             return
         }
+        // The companion trades places with the active edition. The rule for a missing companion would take the next
+        // edition instead, which the page does not hold.
+        if effectiveViewMode() == .compare, editionKey == companionEditionKey {
+            pendingHighlightLanding = highlightLanding
+            swapEditions()
+            return
+        }
         markUserNavigationBegan()
 
-        let mappedBlock = TaiyakuBookEngine.counterpart(
-            in: book,
-            from: activeEditionKey,
-            to: editionKey,
-            blockIndex: currentAnchor.blockIndex
-        )
+        let left = currentAnchor
+        let place = place(inOtherEdition: editionKey)
         let previousCompanion = companionEditionKey
         activeEditionKey = editionKey
         rebuildActiveIndices()
@@ -787,16 +820,12 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             onCompanionEditionChange?(nextCompanion)
         }
 
-        currentAnchor = TaiyakuBookAnchor(
-            editionKey: activeEditionKey,
-            blockIndex: Self.clampBlockIndex(mappedBlock, blockCount: activeBlockCount),
-            charOffsetInBlock: 0
-        )
+        currentAnchor = place
         currentSentenceHighlight = nil
         pendingHighlightLanding = highlightLanding
         progressReportGate.reset()
         emitSnapshot()
-        reloadAtTheReadersPlace()
+        showActiveEdition(comingFrom: left)
     }
 
     public func selectCompanionEdition(_ editionKey: String) {
@@ -828,27 +857,266 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         }
         markUserNavigationBegan()
         let oldActive = activeEditionKey
-        let mappedBlock = TaiyakuBookEngine.counterpart(
-            in: book,
-            from: oldActive,
-            to: oldCompanion,
-            blockIndex: currentAnchor.blockIndex
-        )
+        let left = currentAnchor
+        let place = place(inOtherEdition: oldCompanion)
         activeEditionKey = oldCompanion
         companionEditionKey = oldActive
         preferredCompanionEditionKey = oldActive
         rebuildActiveIndices()
 
-        currentAnchor = TaiyakuBookAnchor(
-            editionKey: activeEditionKey,
-            blockIndex: Self.clampBlockIndex(mappedBlock, blockCount: activeBlockCount),
-            charOffsetInBlock: 0
-        )
+        currentAnchor = place
         currentSentenceHighlight = nil
         progressReportGate.reset()
         onCompanionEditionChange?(oldActive)
         emitSnapshot()
-        reloadAtTheReadersPlace()
+        showActiveEdition(comingFrom: left)
+    }
+
+    /// Where another edition opens: at the place the reader left there, if they have not moved since, or else at the
+    /// sentence that matches the one they are at.
+    private func place(inOtherEdition editionKey: String) -> TaiyakuBookAnchor {
+        if let wayBack, wayBack.left.editionKey == editionKey, wayBack.landed == currentAnchor {
+            return wayBack.left
+        }
+        return counterpart(of: currentAnchor, in: editionKey)
+    }
+
+    private func counterpart(of anchor: TaiyakuBookAnchor, in editionKey: String) -> TaiyakuBookAnchor {
+        let place = TaiyakuBookEngine.counterpartPlace(
+            in: book,
+            from: anchor.editionKey,
+            to: editionKey,
+            blockIndex: anchor.blockIndex,
+            utf16Offset: anchor.charOffsetInBlock
+        )
+        return TaiyakuBookAnchor(
+            editionKey: editionKey,
+            blockIndex: Self.clampBlockIndex(place.blockIndex, blockCount: book.editions[editionKey]?.blocks.count ?? 0),
+            charOffsetInBlock: place.utf16Offset
+        )
+    }
+
+    /// Shows the edition that has just become the active one, at `currentAnchor`.
+    ///
+    /// A Compare page that holds both editions already has its sides exchanged and is not loaded anew. Until the web
+    /// page has answered, the reader is as little ready as during a load, so what is asked for meanwhile takes the
+    /// same way.
+    ///
+    /// - Parameter left: The reader's place in the edition before.
+    private func showActiveEdition(comingFrom left: TaiyakuBookAnchor) {
+        let goesBack = wayBack.map { $0.left == currentAnchor && $0.landed == left } ?? false
+        wayBack = placeIsOnPage ? (left, currentAnchor) : nil
+        placeIsOnPage = goesBack
+        guard effectiveViewMode() == .compare, let companionEditionKey,
+              loadedPair == [activeEditionKey, companionEditionKey]
+        else {
+            reloadAtTheReadersPlace()
+            return
+        }
+        // A scroll view that runs on would carry the page away from the place that is about to be read.
+        let scrollView = webView.scrollView
+        if let unreadStep {
+            scrollView.setContentOffset(unreadStep, animated: false)
+        } else if preferences.layoutMode == .scroll, scrollView.isDecelerating {
+            scrollView.setContentOffset(scrollView.contentOffset, animated: false)
+        }
+        let hasEndedASlide = endSlide()
+        readUnreadScroll()
+        let unanswered = unreadScroll
+        let unseenOffset = unseenOffset
+        // Laid out for another width than the view has, the page is on its way to a new layout, and its scroll offset
+        // says nothing. In a document that is still being opened it can be anywhere.
+        let hasItsWidth = givenStyle.map { abs($0.metrics.width - Double(webView.bounds.width)) <= 1 } ?? false
+        let holdsThePlace = hasItsWidth && (isDocumentReady || pageHoldsThePlace)
+        let isPaintUnderWay = hasEndedASlide || pageCover != nil || isRelayingOut || isProgrammaticScroll
+        beginOpening(at: currentAnchor, suppressProgressEmit: false)
+        // The document says "ready" once for its load and once when it is prepared, and the second can still be on
+        // its way. No load is under way that it could stand for.
+        lastHandledReadyGeneration = documentGeneration
+        unreadScroll = unanswered
+        pageHoldsThePlace = holdsThePlace
+        // A load that replaces the exchange before then makes its picture of the same page.
+        awaitedPageSize = holdsThePlace && isPaintUnderWay ? webView.bounds.size : nil
+        showExchangedSides(
+            ofPageInView: holdsThePlace,
+            unseenOffset: unseenOffset,
+            waitingForAPaint: isPaintUnderWay
+        ) { [weak self] in
+            self?.exchangeSides(unseenOffset: unseenOffset, goesBack: goesBack)
+        }
+    }
+
+    /// Lays a picture of the page as it will be once its sides are exchanged, then runs `exchange`.
+    ///
+    /// The web page is asked where its columns stand before it is asked to exchange them, because from then on it
+    /// answers nothing until it has laid out the whole book.
+    ///
+    /// - Parameters:
+    ///   - isPageInView: Whether the page on screen is the one to exchange. A document that is still being opened, or
+    ///     laid out for another width, shows some other page.
+    ///   - unseenOffset: Where the page is to stand for the answer, if the web page may not know it. Columns of a page
+    ///     that is still sliding are somewhere else.
+    ///   - waitsForAPaint: Whether what is on screen is about to change, by a turn or a new style just asked for.
+    private func showExchangedSides(
+        ofPageInView isPageInView: Bool,
+        unseenOffset: CGPoint?,
+        waitingForAPaint waitsForAPaint: Bool,
+        then exchange: @escaping @MainActor () -> Void
+    ) {
+        if let editionPicture {
+            // The web page is busy with the exchange that this one undoes, and the picture has both halves.
+            editionPicture.exchangeHalves()
+            exchange()
+            return
+        }
+        // Swapped back before the web page has been asked to exchange anything, the page is right as it is.
+        guard isPageInView, firstEditionOnPage != activeEditionKey else {
+            exchange()
+            return
+        }
+        let expectedGeneration = documentGeneration
+        let size = webView.bounds.size
+        isProgrammaticScroll = true
+        webView.evaluateJavaScript(
+            """
+            \(Self.scrollScript(to: unseenOffset))
+            window.__taiyakuBookBridge && window.__taiyakuBookBridge.sidesOnScreen()
+            """,
+            in: nil,
+            in: Self.bridgeWorld
+        ) { [weak self] result in
+            guard let self, self.documentGeneration == expectedGeneration, !self.isCleanedUp else { return }
+            let answer = try? result.get()
+            let hasAnswered = answer != nil
+            let sides = Self.sides(from: answer)
+            let layAndExchange: @MainActor () -> Void = { [weak self] in
+                guard let self, self.documentGeneration == expectedGeneration, !self.isCleanedUp else { return }
+                if hasAnswered, self.webView.bounds.size == size {
+                    self.layEditionPicture(self.pictureOfThePage(with: sides))
+                }
+                exchange()
+            }
+            if waitsForAPaint {
+                self.webView.afterPaintCommit(fallbackWorld: Self.bridgeWorld, layAndExchange)
+            } else {
+                layAndExchange()
+            }
+        }
+    }
+
+    /// Tells the web page where the scroll view has taken it.
+    private static func scrollScript(to unseenOffset: CGPoint?) -> String {
+        unseenOffset.map { "window.scrollTo(\($0.x), \($0.y));" } ?? ""
+    }
+
+    /// Reads the answer of `sidesOnScreen`, which is null where the columns are not side by side.
+    private static func sides(from answer: Any?) -> [ClosedRange<CGFloat>] {
+        (answer as? [[String: Any]] ?? []).compactMap { side in
+            guard let x = (side["x"] as? NSNumber)?.doubleValue,
+                  let width = (side["width"] as? NSNumber)?.doubleValue,
+                  x.isFinite, width.isFinite, width > 0
+            else {
+                return nil
+            }
+            return CGFloat(x)...CGFloat(x + width)
+        }
+    }
+
+    /// The page with its columns exchanged or, without two of them, as it is.
+    private func pictureOfThePage(with sides: [ClosedRange<CGFloat>]) -> BookEditionPicture? {
+        guard sides.count == 2 else { return .unchanged(of: webView, background: pageColor) }
+        return .exchanged(of: webView, sides: (sides[0], sides[1]), background: pageColor)
+    }
+
+    private var pageColor: UIColor {
+        Self.color(fromHex: preferences.theme.backgroundHex)
+    }
+
+    /// Lays `picture` over the page and under everything that a view around the reader shows over it. No other one may
+    /// be there.
+    private func layEditionPicture(_ picture: BookEditionPicture?) {
+        guard let picture else { return }
+        // The picture gets no touch of a finger that is down already, and its drag would move the page unseen.
+        if preferences.layoutMode == .paged {
+            voidSwipe()
+        } else {
+            endDrag()
+        }
+        view.insertSubview(picture, aboveSubview: webView)
+        editionPicture = picture
+    }
+
+    private func liftEditionPicture() {
+        editionPicture?.removeFromSuperview()
+        editionPicture = nil
+    }
+
+    /// Where the scroll view has taken the page, if the web page may not have been told yet.
+    private var unseenOffset: CGPoint? {
+        guard isDocumentReady else { return nil }
+        guard preferences.layoutMode == .paged else { return unreadScroll.map { CGPoint(x: 0, y: $0) } ?? unreadStep }
+        return isOffsetUnsettled ? nil : CGPoint(x: pagedOffsetX(forPage: currentPageIndex), y: 0)
+    }
+
+    /// Has the web page put the active edition first, and goes on as with a document that has been prepared.
+    ///
+    /// The page stays where it is, and the place in the active edition is read from it, unless the reader comes back to
+    /// a page that has not changed. Where the page shows no text of that edition, the place stays the counterpart of the
+    /// old one: the web page would answer with the next text, which can be many pages on, or with the start of the book.
+    ///
+    /// - Parameters:
+    ///   - unseenOffset: Where the page is to stand for the exchange, if the web page may not know it.
+    ///   - goesBack: Whether the reader comes back to a place they left. In pages, the text of stacked rows may have
+    ///     moved to another page since, so the page of that place is opened. Side by side the page has not moved.
+    private func exchangeSides(unseenOffset: CGPoint?, goesBack: Bool) {
+        awaitedPageSize = nil
+        let expectedGeneration = documentGeneration
+        let edition = Self.jsStringLiteral(activeEditionKey)
+        let language = book.editions[activeEditionKey]?.language.map(Self.jsStringLiteral) ?? "null"
+        let place = currentAnchor
+        let placeLeft = goesBack
+            ? "{ editionKey: \(edition), blockIndex: \(place.blockIndex), charOffsetInBlock: \(place.charOffsetInBlock) }"
+            : "null"
+        let js = """
+        (function () {
+          var bridge = window.__taiyakuBookBridge;
+          if (!bridge) { return null; }
+          \(Self.scrollScript(to: unseenOffset))
+          return bridge.putFirst(\(edition), \(language), \(placeLeft));
+        })()
+        """
+        isProgrammaticScroll = true
+        firstEditionOnPage = activeEditionKey
+        webView.evaluateJavaScript(js, in: nil, in: Self.bridgeWorld) { [weak self] result in
+            guard let self, self.documentGeneration == expectedGeneration, !self.isCleanedUp else { return }
+            guard case let .success(value) = result, let dict = value as? [String: Any] else {
+                self.reloadDocument(
+                    targetAnchor: self.currentAnchor,
+                    suppressProgressEmit: self.suppressNextProgressEmit
+                )
+                return
+            }
+            self.updateMetrics(from: dict)
+            let isSideBySide = TaiyakuBookPolicy.usesSideBySideColumns(
+                mode: .compare,
+                viewportWidth: self.givenStyle?.metrics.width ?? 0
+            )
+            let returnsToItsPage = goesBack && self.preferences.layoutMode == .paged && !isSideBySide
+            guard self.pageHoldsThePlace, self.pendingSearchHit == nil, !returnsToItsPage else {
+                self.openDocument()
+                return
+            }
+            self.placeIsOnPage = dict["isOnPage"] as? Bool ?? false
+            if self.placeIsOnPage {
+                // The answer is the first text of the page, and the place left can stand further down on it.
+                if !goesBack || dict["isUnmoved"] as? Bool != true {
+                    self.currentAnchor = self.anchor(from: dict)
+                }
+                self.pendingNavigationAnchor = self.currentAnchor
+                self.wayBack?.landed = self.currentAnchor
+            }
+            self.finishOpeningOnceTheScrollViewFollows(at: self.currentAnchor)
+        }
     }
 
     public func updateBookDocument(
@@ -868,6 +1136,8 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         }
         rebuildActiveIndices()
         refreshCompanionSelection()
+        // The same block can hold other text in the new copy.
+        wayBack = nil
         if effectiveViewMode() != .compare {
             putOutSentenceHighlight()
         }
@@ -891,6 +1161,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         dropWaitingScrub()
         cancelScrollAnchorSync()
         clearSearchHighlightIfNeeded()
+        wayBack = nil
         if recordBackStack {
             pushBackStack(currentAnchor)
         }
@@ -907,6 +1178,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
 
         guard isDocumentReady else {
             pendingNavigationAnchor = currentAnchor
+            pageHoldsThePlace = false
             pendingHighlightLanding = highlight
             // The load may be one that saves nothing, but a place the reader asked for is saved.
             suppressNextProgressEmit = false
@@ -928,6 +1200,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
                selectableEditions.contains(where: { $0.key == previous.editionKey })
             {
                 dropWaitingScrub()
+                wayBack = nil
                 let previousCompanion = companionEditionKey
                 activeEditionKey = previous.editionKey
                 rebuildActiveIndices()
@@ -980,6 +1253,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             highlightMatchRequest &+= 1
             leaveHighlightMatchMode()
             dropWaitingScrub()
+            wayBack = nil
             if recordBackStack {
                 pushBackStack(currentAnchor)
             }
@@ -1007,6 +1281,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         highlightMatchRequest &+= 1
         leaveHighlightMatchMode()
         dropWaitingScrub()
+        wayBack = nil
         if recordBackStack {
             pushBackStack(currentAnchor)
         }
@@ -1022,6 +1297,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             pendingSearchHit = hit
             hasActiveSearchHighlight = true
             pendingNavigationAnchor = currentAnchor
+            pageHoldsThePlace = false
             suppressNextProgressEmit = false
             return
         }
@@ -1098,6 +1374,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     ) {
         dropWaitingScrub()
         cancelScrollAnchorSync()
+        wayBack = nil
         // The reader has accepted this position since. A page still loading would open at the match.
         if pendingSearchHit != nil {
             pendingSearchHit = nil
@@ -1191,6 +1468,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         sameChapterScrubThrottleWorkItem = nil
         cancelScrollAnchorSync()
         schemeHandler.cancelAllTasks()
+        liftEditionPicture()
         if let webView {
             settlePageTransition(liftingCover: true)
             webView.configuration.userContentController.removeAllUserScripts()
@@ -1302,17 +1580,17 @@ public final class TaiyakuBookReaderViewController: UIViewController {
 
     // MARK: - Document Loading & Live Updates
 
-    private func reloadDocument(targetAnchor: TaiyakuBookAnchor, suppressProgressEmit: Bool) {
-        guard !isCleanedUp, webView != nil else { return }
+    /// Ends what is under way on the page. From here on the reader is not ready, until `finishOpeningDocument` has
+    /// taken a new document, or the one on screen with its sides exchanged, to `targetAnchor`.
+    private func beginOpening(at targetAnchor: TaiyakuBookAnchor, suppressProgressEmit: Bool) {
         // The page that is leaving belongs to the document that goes.
         settlePageTransition(liftingCover: true)
         // A load that saves nothing by itself leaves the report of the one it replaces to be made.
         suppressNextProgressEmit = suppressProgressEmit && (isDocumentReady || suppressNextProgressEmit)
         documentGeneration &+= 1
-        documentLoadCount += 1
-        lastHandledReadyGeneration = nil
         isDocumentReady = false
-        // Nothing is lit in the new document.
+        pageHoldsThePlace = false
+        // Nothing is lit in a new document, and an exchange of the sides puts out what is.
         currentSentenceHighlight = nil
         currentScrollProgress = 0.0
         placeOffset = nil
@@ -1329,6 +1607,30 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             charOffsetInBlock: max(0, targetAnchor.charOffsetInBlock)
         )
         currentAnchor = pendingNavigationAnchor!
+    }
+
+    /// - Parameter keepsPageInView: Whether the page that leaves is still there to be shown until the new one is.
+    private func reloadDocument(
+        targetAnchor: TaiyakuBookAnchor,
+        suppressProgressEmit: Bool,
+        keepsPageInView: Bool = true
+    ) {
+        guard !isCleanedUp, webView != nil else { return }
+        let hasAPageInView = keepsPageInView && (isDocumentReady || pageHoldsThePlace || awaitedPageSize != nil)
+        // Under a turn's cover the web view shows a page that WebKit may not have painted.
+        let coveringPage = pageCover
+        // Before the document counts as gone: from then on the scroll view is put at no page.
+        let waitsForAPaint = hasAPageInView && (awaitedPageSize != nil || endSlide())
+        // A load that replaces a waiting one takes over its page, and the size which that page is laid out for.
+        let pageSize = awaitedPageSize ?? webView.bounds.size
+        awaitedPageSize = waitsForAPaint ? pageSize : nil
+        beginOpening(at: targetAnchor, suppressProgressEmit: suppressProgressEmit)
+        // The page it shows may be another than the one to come, and that one takes longer.
+        editionPicture?.fade(to: pageColor)
+        documentLoadCount += 1
+        lastHandledReadyGeneration = nil
+        loadedPair = nil
+        firstEditionOnPage = nil
 
         let host = schemeHandler.rotateHost()
         let metrics = resolvedViewportMetrics()
@@ -1336,6 +1638,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         givenStyle = (styleCSS(for: metrics), metrics, preferences.hideInterlinearTranslation)
         let effectiveMode = effectiveViewMode()
         let isVertical = isVerticalMode(effectiveMode: effectiveMode)
+        documentLayout = (preferences.layoutMode == .paged, isVertical)
         let html = TaiyakuBookHTMLGenerator.renderDocument(
             book: book,
             mode: effectiveMode,
@@ -1357,7 +1660,21 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         schemeHandler.setDocument(html: html, imageVersions: versions, host: host)
         let url = TaiyakuBookRoute.documentURL(host: host)
         currentDocumentURL = url
-        webView.load(URLRequest(url: url))
+        let expectedGeneration = documentGeneration
+        let layAndLoad: @MainActor () -> Void = { [weak self] in
+            guard let self, self.documentGeneration == expectedGeneration, !self.isCleanedUp else { return }
+            self.awaitedPageSize = nil
+            if hasAPageInView, self.editionPicture == nil, self.webView.bounds.size == pageSize {
+                self.layEditionPicture(.fading(of: self.webView, background: self.pageColor, page: coveringPage))
+            }
+            self.documentNavigation = self.webView.load(URLRequest(url: url))
+        }
+        if waitsForAPaint {
+            // A snapshot has what is on screen, and there the page still slides.
+            afterPaint(ofPage: currentPageIndex, layAndLoad)
+        } else {
+            layAndLoad()
+        }
     }
 
     private func scheduleResizeStyleFlush() {
@@ -1396,6 +1713,8 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             hideInterlinearTranslation: preferences.hideInterlinearTranslation,
             reduceMotion: UIAccessibility.isReduceMotionEnabled
         )
+        // An exchange of the sides keeps the document, and compares what is wanted by then with what it has.
+        givenStyle = (css, metrics, preferences.hideInterlinearTranslation)
         let expectedGeneration = documentGeneration
         let isPaged = preferences.layoutMode == .paged
         isProgrammaticScroll = true
@@ -1492,6 +1811,10 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             if case let .success(value) = result, let dict = value as? [String: Any] {
                 self.updateMetrics(from: dict)
             }
+            if effectiveMode == .compare, let companion = self.companionEditionKey {
+                self.loadedPair = [self.activeEditionKey, companion]
+                self.firstEditionOnPage = self.activeEditionKey
+            }
 
             self.openDocument()
         }
@@ -1558,11 +1881,22 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         searchHit: TaiyakuBookSearchHit? = nil,
         place: Result<Any, any Error>? = nil
     ) {
-        guard !applyChangesMadeWhileLoading(),
-              pendingSearchHit == searchHit,
-              (pendingNavigationAnchor ?? target) == target
-        else {
-            openDocument()
+        let isStillWanted = pendingSearchHit == searchHit && (pendingNavigationAnchor ?? target) == target
+        // The place is pages away from a page without text of the active edition. The page stays all the same.
+        let keepsPage = isStillWanted && pageHoldsThePlace && !placeIsOnPage
+        let isLaidOutAnew = applyChangesMadeWhileLoading(keepsPage: keepsPage)
+        guard isStillWanted, !isLaidOutAnew else {
+            if keepsPage {
+                // Laying out a long book can take longer than the wait for the scroll view. WebKit answers in the
+                // order it is asked, and this answer comes also after a pass that has failed.
+                let expectedGeneration = documentGeneration
+                webView.evaluateJavaScript("true", in: nil, in: Self.bridgeWorld) { [weak self] _ in
+                    guard let self, self.documentGeneration == expectedGeneration, !self.isCleanedUp else { return }
+                    self.finishOpeningOnceTheScrollViewFollows(at: target)
+                }
+            } else {
+                openDocument()
+            }
             return
         }
         let emitsProgress = !suppressNextProgressEmit
@@ -1585,6 +1919,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             // WebKit can have set the scroll view to 0 during the wait, and tells of no further move.
             bringBackToThePlace(webView.scrollView, isOpening: true)
         }
+        liftEditionPicture()
 
         if let place {
             adoptAnchor(from: place, emitProgress: emitsProgress)
@@ -1597,6 +1932,11 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             if emitsProgress {
                 emitProgressUpdate()
             }
+        }
+        if pageHoldsThePlace, preferences.layoutMode == .scroll {
+            // The page stays in view while its sides are exchanged, and a finger can have scrolled it since the place
+            // was read.
+            noteScroll(of: webView.scrollView)
         }
         notifyFirstContentReadyIfNeeded()
         if let pending = scrubCoordinator.chapterDidBecomeReady(loadedChapterIndex: 0) {
@@ -1657,8 +1997,10 @@ public final class TaiyakuBookReaderViewController: UIViewController {
 
     /// Settings and sizes go only to a page that is ready, so one changed before that is missing from the document.
     /// Returns whether the page is laid out anew.
+    ///
+    /// - Parameter keepsPage: Whether the page goes back to the place that the bridge has saved, as in `applyStyleLive`.
     @discardableResult
-    private func applyChangesMadeWhileLoading() -> Bool {
+    private func applyChangesMadeWhileLoading(keepsPage: Bool = false) -> Bool {
         guard let given = givenStyle else { return false }
         let hidesTranslation = preferences.hideInterlinearTranslation
         if effectiveViewMode() == .interlinear, given.hidesTranslation != hidesTranslation {
@@ -1678,7 +2020,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             resizeDebounceState.cancelPending()
             return false
         }
-        applyStyleLive(keepsPlace: false, metricsOverride: metrics)
+        applyStyleLive(keepsPlace: keepsPage, metricsOverride: metrics)
         return true
     }
 
@@ -1710,7 +2052,9 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         landingReturnsLeft = nil
         let expectedGeneration = documentGeneration
         let escapedEdition = Self.jsStringLiteral(anchor.editionKey)
-        let js = "window.__taiyakuBookBridge && window.__taiyakuBookBridge.scrollToBlock(\(anchor.blockIndex), \(anchor.charOffsetInBlock), { editionKey: \(escapedEdition) })"
+        // A swap back opens the page that the reader left, where the web page holds its text already. A jump is a move.
+        let keepsText = !isDocumentReady && pageHoldsThePlace
+        let js = "window.__taiyakuBookBridge && window.__taiyakuBookBridge.scrollToBlock(\(anchor.blockIndex), \(anchor.charOffsetInBlock), { editionKey: \(escapedEdition), keepsText: \(keepsText) })"
         isProgrammaticScroll = true
         webView.evaluateJavaScript(js, in: nil, in: Self.bridgeWorld) { [weak self] result in
             guard let self, self.documentGeneration == expectedGeneration, !self.isCleanedUp else { return }
@@ -1724,6 +2068,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             // A jump asked for on the way here is where the document goes next, and a document that replaces this one
             // starts from `currentAnchor`.
             self.currentAnchor = self.pendingNavigationAnchor ?? anchor
+            self.placeIsOnPage = true
             self.emitSnapshot()
             if emitProgress {
                 self.emitProgressUpdate()
@@ -1784,6 +2129,9 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     /// would undo the turn.
     private func syncAnchorFromWebView(pageOverride: Int? = nil, emitProgress: Bool) {
         guard isDocumentReady, !isCleanedUp else { return }
+        // The reader has moved, though the place is not known before the web page answers.
+        wayBack = nil
+        placeIsOnPage = false
         let expectedGeneration = documentGeneration
         webView.evaluateJavaScript(savePlaceJS(pageOverride.map(Double.init)), in: nil, in: Self.bridgeWorld) { [weak self] result in
             guard let self, self.documentGeneration == expectedGeneration, !self.isCleanedUp else { return }
@@ -1837,6 +2185,8 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         }
         currentAnchor = anchor(from: dict)
         pendingNavigationAnchor = currentAnchor
+        // The place noted when the edition changed is the one before the scroll.
+        wayBack = wayBack?.left.editionKey == edition ? (readAnchor(from: dict), currentAnchor) : nil
         // The load may be one that saves nothing, but a place the reader scrolled to is saved.
         suppressNextProgressEmit = false
         emitSnapshot()
@@ -1862,6 +2212,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
                 currentPageIndex = min(keepingPage, currentPageCount - 1)
             }
             currentAnchor = anchor(from: dict)
+            placeIsOnPage = dict["isOnPage"] as? Bool ?? false
         }
         emitSnapshot()
         if emitProgress {
@@ -1870,30 +2221,23 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     }
 
     private func anchor(from dict: [String: Any]) -> TaiyakuBookAnchor {
-        let rawBlock = (dict["blockIndex"] as? NSNumber)?.intValue ?? currentAnchor.blockIndex
-        let rawOffset = (dict["charOffsetInBlock"] as? NSNumber)?.intValue ?? 0
-        let returnedEdition = (dict["editionKey"] as? String) ?? activeEditionKey
-        let canonicalBlock: Int
-        let canonicalOffset: Int
-        if returnedEdition == activeEditionKey {
-            canonicalBlock = Self.clampBlockIndex(rawBlock, blockCount: activeBlockCount)
-            canonicalOffset = max(0, rawOffset)
-        } else {
-            canonicalBlock = Self.clampBlockIndex(
-                TaiyakuBookEngine.counterpart(
-                    in: book,
-                    from: returnedEdition,
-                    to: activeEditionKey,
-                    blockIndex: rawBlock
-                ),
-                blockCount: activeBlockCount
-            )
-            canonicalOffset = 0
+        let read = readAnchor(from: dict)
+        guard read.editionKey == activeEditionKey else {
+            return counterpart(of: read, in: activeEditionKey)
         }
         return TaiyakuBookAnchor(
             editionKey: activeEditionKey,
-            blockIndex: canonicalBlock,
-            charOffsetInBlock: canonicalOffset
+            blockIndex: Self.clampBlockIndex(read.blockIndex, blockCount: activeBlockCount),
+            charOffsetInBlock: read.charOffsetInBlock
+        )
+    }
+
+    /// The place in the bridge's answer as it is, in whichever edition the web page has first.
+    private func readAnchor(from dict: [String: Any]) -> TaiyakuBookAnchor {
+        TaiyakuBookAnchor(
+            editionKey: (dict["editionKey"] as? String) ?? activeEditionKey,
+            blockIndex: (dict["blockIndex"] as? NSNumber)?.intValue ?? currentAnchor.blockIndex,
+            charOffsetInBlock: (dict["charOffsetInBlock"] as? NSNumber)?.intValue ?? 0
         )
     }
 
@@ -1904,6 +2248,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         case let .jumpInCurrentChapter(progress, emitProgress):
             sameChapterScrubThrottleWorkItem?.cancel()
             sameChapterScrubThrottleWorkItem = nil
+            wayBack = nil
             let block = Self.clampBlockIndex(
                 TaiyakuBookEngine.blockIndex(starts: activeCharStarts, progress: progress),
                 blockCount: activeBlockCount
@@ -2002,6 +2347,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             isProgrammaticScroll = true
             scrollView.setContentOffset(CGPoint(x: 0, y: targetY), animated: !UIAccessibility.isReduceMotionEnabled)
             scheduleScrollAnchorSync(after: 0.25)
+            unreadStep = CGPoint(x: 0, y: targetY)
         }
     }
 
@@ -2549,6 +2895,31 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         if swipe == .underWay {
             swipe = .overtaken
         }
+        endDrag()
+    }
+
+    /// Puts a document of pages at the reader's page if a swipe is still taking it there. A picture made on the way
+    /// would show parts of two pages for as long as it stands.
+    ///
+    /// The preferences can be those of the next document already, so they are not asked how this one is laid out.
+    ///
+    /// - Returns: Whether it did, and the page is still to be painted at its place.
+    private func endSlide() -> Bool {
+        guard let documentLayout, documentLayout.isPaged, isDocumentReady, !isOffsetUnsettled else { return false }
+        let scrollView = webView.scrollView
+        let place = pagedOffsetX(forPage: currentPageIndex, isRTL: documentLayout.isVertical)
+        guard scrollView.isDecelerating || abs(scrollView.contentOffset.x - place) > 1 else { return false }
+        if swipe == .underWay {
+            swipe = .overtaken
+        }
+        endDrag()
+        isCorrectingOffset = true
+        defer { isCorrectingOffset = false }
+        scrollView.setContentOffset(CGPoint(x: place, y: 0), animated: false)
+        return true
+    }
+
+    private func endDrag() {
         let pan = webView.scrollView.panGestureRecognizer
         guard pan.isEnabled else { return }
         pan.isEnabled = false
@@ -2666,13 +3037,13 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         scrollView.isPagingEnabled = true
     }
 
-    private func pagedOffsetX(forPage page: Int) -> CGFloat {
+    private func pagedOffsetX(forPage page: Int, isRTL: Bool? = nil) -> CGFloat {
         CGFloat(BookChapterBoundaryDetector.contentOffsetX(
             forPage: page,
             viewportWidth: max(1.0, Double(webView.bounds.width)),
             contentWidth: pagedContentWidth,
             pageCount: currentPageCount,
-            isRTL: isVerticalMode()
+            isRTL: isRTL ?? isVerticalMode()
         ))
     }
 
@@ -2794,6 +3165,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         scrollAnchorWorkItem?.cancel()
         scrollAnchorWorkItem = nil
         unreadScroll = nil
+        unreadStep = nil
     }
 
     private func clearSearchHighlightIfNeeded() {
@@ -2806,6 +3178,11 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     private func scheduleScrollAnchorSync(after delay: TimeInterval, scrolledTo offset: Double? = nil) {
         scrollAnchorWorkItem?.cancel()
         unreadScroll = offset
+        unreadStep = nil
+        wayBack = nil
+        if offset == nil {
+            placeIsOnPage = false
+        }
         let work = DispatchWorkItem { [weak self] in
             guard let self, !self.isCleanedUp else { return }
             guard offset == nil else {
@@ -2813,6 +3190,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
                 return
             }
             self.isProgrammaticScroll = false
+            self.unreadStep = nil
             self.syncAnchorFromWebView(emitProgress: true)
         }
         scrollAnchorWorkItem = work
@@ -2942,7 +3320,26 @@ extension TaiyakuBookReaderViewController: WKNavigationDelegate {
     public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         guard !isCleanedUp else { return }
         onNotice?("Reader content restarted. Restoring your place.")
-        reloadDocument(targetAnchor: currentAnchor, suppressProgressEmit: true)
+        liftEditionPicture()
+        reloadDocument(targetAnchor: currentAnchor, suppressProgressEmit: true, keepsPageInView: false)
+    }
+
+    public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) {
+        documentDidFail(navigation)
+    }
+
+    public func webView(
+        _ webView: WKWebView,
+        didFailProvisionalNavigation navigation: WKNavigation!,
+        withError error: any Error
+    ) {
+        documentDidFail(navigation)
+    }
+
+    /// The reader never becomes ready in a document that has not come, so nothing else would take the picture down.
+    private func documentDidFail(_ navigation: WKNavigation?) {
+        guard let navigation, navigation === documentNavigation else { return }
+        liftEditionPicture()
     }
 }
 
@@ -3051,6 +3448,11 @@ extension TaiyakuBookReaderViewController: UIScrollViewDelegate {
         }
         noteScroll(of: scrollView)
         readUnreadScroll()
+    }
+
+    /// A tap on the status bar reaches the scroll view without a touch, so the picture cannot take it.
+    public func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
+        editionPicture == nil
     }
 
     public func scrollViewDidScrollToTop(_ scrollView: UIScrollView) {

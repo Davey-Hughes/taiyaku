@@ -214,6 +214,20 @@ extension ReaderOnScreenTests {
             try await reader.installHelpers()
             try await waitUntilTheScrollViewRests(in: reader)
 
+            if reload == .swap, read != .overtakenByAnotherReload {
+                // The page stays at the scroll, cut through the English paragraph, and the place is read from it. In
+                // stacked rows the Japanese paragraph has moved above that one.
+                let place = try await reader.firstPlace()
+                #expect(reader.controller.currentSnapshot.activeEditionKey == "ja")
+                #expect([24, 25].contains(place.block), "\(place)")
+                #expect(reader.controller.currentSnapshot.blockIndex == place.block)
+                #expect(reader.savedBlocks == [place.block])
+                let paragraph = "document.querySelector('[data-edition=\"en\"][data-block=\"24\"]').getBoundingClientRect()"
+                #expect(try await reader.number("\(paragraph).top") < 0)
+                #expect(try await reader.number("\(paragraph).bottom") > 0)
+                return
+            }
+
             // Another edition knows the paragraph, but not the character.
             let isSameEdition = reload == .otherCompanion || reload == .newCopyOfTheBook
             let expected = isSameEdition ? place : Place(block: 24, character: 0)

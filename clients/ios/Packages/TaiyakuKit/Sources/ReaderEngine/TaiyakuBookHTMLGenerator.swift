@@ -10,6 +10,9 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
     public static let scheme = "taiyaku-book"
     public static let messageName = "taiyakuBookEngine"
     public static let styleElementID = "taiyaku-book-style"
+    /// Hides the text until the document has loaded, so that WebKit does not lay out a part of the book for each part
+    /// that has come. The bridge's `notifyLoaded` takes it out.
+    static let loadingStyleElementID = "taiyaku-book-loading"
     public static let contentSecurityPolicy =
         "default-src 'none'; img-src taiyaku-book: data:; style-src 'unsafe-inline'; script-src 'none'; font-src 'none'; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';"
 
@@ -191,6 +194,7 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
         <style id="\(styleElementID)">
         \(css)
         </style>
+        <style id="\(loadingStyleElementID)">body{display:none !important}</style>
         </head>
         <body \(bodyAttributes)>
         \(bodyHTML)
@@ -531,6 +535,9 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
           // little nearer to the book's start each time. So would one read from a scrolling book, which shows a
           // little of the text before its place.
           var savedAnchor = null;
+          // The text that the last `putFirst` kept on the page, and where it left the page and the text. A turn, a
+          // scroll, a jump and a change of style end it.
+          var heldText = null;
           var revealed = {};
 
           function post(type, payload) {
@@ -724,6 +731,22 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
             return blocks.length > 0 ? blocks[0] : null;
           }
 
+          // The first text that begins at or after `from`, of whichever edition. In stacked rows the page can
+          // begin with the companion's text, which `firstBlockOnScreen` passes over.
+          function firstTextOnScreen(from, ax) {
+            var blocks = document.querySelectorAll('p[data-block], h2[data-block]');
+            for (var i = 0; i < blocks.length; i++) {
+              var rect = blocks[i].getBoundingClientRect();
+              if ((rect.width === 0 && rect.height === 0) || ax.elementEnd(rect) <= from + 1) { continue; }
+              var charOffset = findCharOffsetInBlock(blocks[i], from, ax).charOffset;
+              // Offset 0 is also the answer for a block of which only a cut line is left on screen.
+              if (charOffset > 0 || ax.elementStart(rect) >= from - 1) {
+                return { block: blocks[i], charOffset: charOffset };
+              }
+            }
+            return null;
+          }
+
           function findCharOffsetInBlock(block, from, ax) {
             var textRoot = block.querySelector ? (block.querySelector('[data-text]') || block) : block;
             if (!document.createTreeWalker || typeof Range === 'undefined') {
@@ -795,6 +818,13 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
             return null;
           }
 
+          function startOfText(block, charOffset, ax) {
+            var rect = (typeof charOffset === 'number' && charOffset > 0)
+              ? (rangeRectForOffset(block, charOffset) || block.getBoundingClientRect())
+              : block.getBoundingClientRect();
+            return ax.elementStart(rect);
+          }
+
           function unwrapSearchHits() {
             var hits = document.querySelectorAll('mark.\(BookThemeCSSGenerator.searchHitClassName)');
             var parents = [];
@@ -855,10 +885,7 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
             if (!block) { return computeMetrics(); }
             var ax = makeAxis();
             var metrics = computeMetrics();
-            var rect = (typeof charOffset === 'number' && charOffset > 0)
-              ? (rangeRectForOffset(block, charOffset) || block.getBoundingClientRect())
-              : block.getBoundingClientRect();
-            var start = ax.elementStart(rect);
+            var start = startOfText(block, charOffset, ax);
             if (ax.isPaged) {
               var page = Math.min(metrics.pageCount - 1, ax.pageAt(start));
               ax.scrollToOffset(page * ax.w);
@@ -871,8 +898,21 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
           // Reads the place of a page that the reader has turned to, of an offset that they have scrolled to, or of
           // what is on screen after a jump, and keeps it. `computeAnchor` only reads.
           function savePlace(position) {
+            var ax = makeAxis();
+            var from = typeof position !== 'number' ? startOfPage(ax) : ax.isPaged ? position * ax.w : position;
             savedAnchor = computeAnchor(position);
-            return savedAnchor;
+            heldText = null;
+            return Object.assign({}, savedAnchor, { isOnPage: isOnPage(savedAnchor, from, ax) });
+          }
+
+          // Whether an answer of `computeAnchor` is on the page that begins at `from`. Where that has no text of the
+          // edition, the answer is a text pages away, or the first of the book.
+          function isOnPage(anchor, from, ax) {
+            var block = anchor.editionKey ? findBlockElement(anchor.blockIndex, anchor.editionKey) : null;
+            var rect = block ? block.getBoundingClientRect() : null;
+            // Offset 0 is also the answer for a block that ends before the page, or of which only a cut line is left.
+            return !!rect && ax.elementStart(rect) < from + ax.extent - 1
+              && (anchor.charOffsetInBlock > 0 || ax.elementStart(rect) >= from - 1);
           }
 
           function goToBlock(blockIndex, charOffset, options) {
@@ -881,13 +921,166 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
               charOffsetInBlock: charOffset,
               editionKey: options && options.editionKey ? options.editionKey : null
             };
+            // The place can be on this very page, and the held text far from it.
+            if (!options || !options.keepsText) { heldText = null; }
             return scrollToBlock(blockIndex, charOffset, options);
+          }
+
+          function startOfPage(ax) {
+            return ax.isPaged ? computeMetrics().currentPage * ax.w : ax.readingOffset();
+          }
+
+          // Where the two cells of the first row on the page stand, in the viewport, or null when the rows are
+          // stacked.
+          function sidesOnScreen() {
+            var ax = makeAxis();
+            var from = startOfPage(ax);
+            var rows = document.querySelectorAll('.taiyaku-row');
+            for (var i = 0; i < rows.length; i++) {
+              var cells = rows[i].children;
+              if (cells.length !== 2 || ax.elementEnd(rows[i].getBoundingClientRect()) <= from + 1) { continue; }
+              var sides = [];
+              for (var j = 0; j < 2; j++) {
+                var rect = cells[j].getBoundingClientRect();
+                // A row that runs over several pages has one rectangle around all of them, which begins a whole
+                // number of pages to the left and is as many pages too wide.
+                sides.push({ x: ((rect.left % ax.w) + ax.w) % ax.w, width: rect.width % ax.w });
+              }
+              return sides[1].x >= sides[0].x + sides[0].width ? sides : null;
+            }
+            return null;
+          }
+
+          function exchangeAttributes(a, nameInA, b, nameInB) {
+            var valueInA = a.getAttribute(nameInA);
+            var valueInB = b.getAttribute(nameInB);
+            if (valueInB === null) { a.removeAttribute(nameInA); } else { a.setAttribute(nameInA, valueInB); }
+            if (valueInA === null) { b.removeAttribute(nameInB); } else { b.setAttribute(nameInB, valueInA); }
+          }
+
+          // The place in the edition that `putFirst` has put first, and whether that edition has text on the page at
+          // all.
+          function placeInFirstEdition(editionKey, isToBeSaved) {
+            var ax = makeAxis();
+            var from = startOfPage(ax);
+            var end = from + ax.extent - 1;
+            var anchor = computeAnchor();
+            var hasItsText = anchor.editionKey === editionKey && isOnPage(anchor, from, ax);
+            if (isToBeSaved && hasItsText) {
+              savedAnchor = anchor;
+            } else if (isToBeSaved) {
+              // The first whole text on the page, mostly the other edition's, keeps the page through a change of
+              // style. A page of pictures alone has none, and the place saved before is nearer than any that could
+              // be read from it.
+              var text = firstTextOnScreen(from, ax);
+              if (text && startOfText(text.block, text.charOffset, ax) < end) {
+                savedAnchor = {
+                  blockIndex: parseInt(text.block.getAttribute('data-block'), 10),
+                  charOffsetInBlock: text.charOffset,
+                  editionKey: text.block.getAttribute('data-edition')
+                };
+              }
+            }
+            return Object.assign({}, anchor, { exchanged: isToBeSaved, isOnPage: hasItsText });
+          }
+
+          // The text that `putFirst` keeps on the page that begins at `from`: the first one, or the one before as long
+          // as the page stands where that left it. In stacked rows a character that begins a line in one order stands
+          // inside a line in the other. A text read anew each time would be further back in the book with every swap.
+          // The comparison is for a step through a scrolling book, whose place is read a moment later, and for pictures
+          // that come late and move the text.
+          function textToHold(from, ax) {
+            if (heldText && Math.abs(from - heldText.from) < 1
+              && Math.abs(startOfText(heldText.block, heldText.charOffset, ax) - heldText.start) < 1) {
+              return heldText;
+            }
+            var text = firstTextOnScreen(from, ax);
+            if (text) { text.below = placeOfStart(startOfText(text.block, text.charOffset, ax), ax) - from; }
+            return text;
+          }
+
+          // Where the page that holds a start begins, or the start itself in a scrolling book.
+          function placeOfStart(start, ax) {
+            return ax.isPaged ? ax.pageAt(start) * ax.w : start;
+          }
+
+          // Makes the document what it would be with `editionKey` as the active edition, and keeps the text of
+          // `textToHold` on the page. Answers with the place in that edition, whether it is on the page (`isOnPage`),
+          // whether there was anything to exchange (`exchanged`), and whether nothing has moved the page or its text
+          // since the last exchange (`isUnmoved`).
+          //
+          // `placeLeft` is the place that the reader comes back to, if they do. On an unmoved page it is saved in place
+          // of the first text, so that a change of style leads to it as it would without the two exchanges.
+          //
+          // However few rows change, WebKit lays out the whole book. So the layout is read before the first write and
+          // after the last, never between two rows.
+          function putFirst(editionKey, language, placeLeft) {
+            var rows = document.querySelectorAll('.taiyaku-row');
+            var toExchange = [];
+            for (var i = 0; i < rows.length; i++) {
+              var cells = rows[i].children;
+              if (cells.length === 2 && cells[0].getAttribute('data-edition') !== editionKey
+                && cells[1].getAttribute('data-edition') === editionKey) {
+                toExchange.push(rows[i]);
+              }
+            }
+            var ax = makeAxis();
+            var offset = 0;
+            var text = null;
+            var isUnmoved = toExchange.length === 0;
+            if (toExchange.length > 0) {
+              offset = startOfPage(ax);
+              text = textToHold(offset, ax);
+              isUnmoved = !!text && text === heldText;
+            }
+
+            clearSentenceHighlight();
+            clearSearchHighlight();
+            var selection = window.getSelection ? window.getSelection() : null;
+            if (selection) { selection.removeAllRanges(); }
+            if (toExchange.length === 0) {
+              return Object.assign(placeInFirstEdition(editionKey, false), { isUnmoved: isUnmoved });
+            }
+
+            for (var j = 0; j < toExchange.length; j++) {
+              var row = toExchange[j];
+              var first = row.children[0];
+              var second = row.children[1];
+              row.insertBefore(second, first);
+              exchangeAttributes(first, 'data-column', second, 'data-column');
+              exchangeAttributes(row, 'data-block', row, 'data-other-block');
+              exchangeAttributes(row, 'data-pinned', row, 'data-other-pinned');
+            }
+            if (language) {
+              document.documentElement.setAttribute('lang', language);
+            } else {
+              document.documentElement.removeAttribute('lang');
+            }
+
+            var pages = syncPagedWidth();
+            if (text) {
+              text.start = startOfText(text.block, text.charOffset, ax);
+              offset = placeOfStart(text.start, ax) - text.below;
+            }
+            offset = Math.max(0, Math.min(ax.isPaged ? (pages - 1) * ax.w : ax.maxScroll(), offset));
+            // Compared with where the page stands now, because the book can have been shorter for a moment while
+            // its width was measured, and WebKit then moves the last page.
+            if (Math.abs(ax.readingOffset() - offset) >= 1) {
+              ax.scrollToOffset(offset);
+            }
+            heldText = text;
+            if (heldText) { heldText.from = startOfPage(ax); }
+            var answer = Object.assign(placeInFirstEdition(editionKey, true), { isUnmoved: isUnmoved });
+            if (placeLeft && answer.isUnmoved && answer.isOnPage) { savedAnchor = placeLeft; }
+            return answer;
           }
 
           function applyStyle(cssText, viewportWidth, viewportHeight, isPaged, isVertical, keepsPlace) {
             if (!keepsPlace || !savedAnchor) {
               savePlace();
             }
+            // In the new layout it can still be on a page of the same number, and no longer the first text there.
+            heldText = null;
             if (typeof viewportWidth === 'number' && isFinite(viewportWidth) && viewportWidth > 0) {
               state.viewportWidth = viewportWidth;
             }
@@ -1253,6 +1446,8 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
             pageOnScreen: function() { return computeMetrics().currentPage; },
             scrollToBlock: goToBlock,
             applyStyle: applyStyle,
+            sidesOnScreen: sidesOnScreen,
+            putFirst: putFirst,
             highlightSentencePair: highlightSentencePair,
             takeSelectedSentence: takeSelectedSentence,
             clearSentenceHighlight: clearSentenceHighlight,
@@ -1269,6 +1464,8 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
           window.addEventListener('keydown', function() { post('key'); }, true);
 
           function notifyLoaded() {
+            // Before anything is measured: hidden, the book has no length.
+            removeById('\(loadingStyleElementID)');
             syncPagedWidth();
             post('ready', computeMetrics());
           }
@@ -1397,28 +1594,19 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
         let companionFigures = groupFigures(companionEdition.figures)
         let activeSentenceStarts = TaiyakuBookEngine.sentenceStarts(in: activeEdition.blocks)
         let companionSentenceStarts = TaiyakuBookEngine.sentenceStarts(in: companionEdition.blocks)
-        let pinnedStarts: Set<Int> = {
-            var set: Set<Int> = []
-            for alignment in book.alignments where alignment.to == activeEditionKey {
-                for pin in alignment.pins where pin.count >= 2 {
-                    set.insert(pin[1])
-                }
-            }
-            if book.hub == activeEditionKey {
-                for alignment in book.alignments where alignment.to == companionEditionKey {
-                    for pin in alignment.pins where !pin.isEmpty {
-                        set.insert(pin[0])
-                    }
-                }
-            }
-            return set
-        }()
+        let activePins = pinnedStarts(in: book, active: activeEditionKey, companion: companionEditionKey)
+        let companionPins = pinnedStarts(in: book, active: companionEditionKey, companion: activeEditionKey)
 
         var out: [String] = []
         out.reserveCapacity(rows.count)
         for (rowIndex, row) in rows.enumerated() {
-            let isPinned = !row.primary.isEmpty && pinnedStarts.contains(row.primary.lowerBound)
+            let isPinned = !row.primary.isEmpty && activePins.contains(row.primary.lowerBound)
             let pinnedAttr = isPinned ? " data-pinned=\"1\"" : ""
+            // What `data-block` and `data-pinned` would be with the companion as the active edition. The bridge's
+            // `putFirst` exchanges the pairs.
+            let isPinnedForOther = !row.companion.isEmpty && companionPins.contains(row.companion.lowerBound)
+            let otherAttrs = " data-other-block=\"\(row.companion.lowerBound)\""
+                + (isPinnedForOther ? " data-other-pinned=\"1\"" : "")
             let activeCell = renderCompareCellHTML(
                 columnName: "active",
                 editionKey: activeEditionKey,
@@ -1438,10 +1626,28 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
                 schemeHost: schemeHost
             )
             out.append(
-                "<div class=\"taiyaku-row\" data-row=\"\(rowIndex)\" data-block=\"\(row.primary.lowerBound)\"\(pinnedAttr)>\(activeCell)\(companionCell)</div>"
+                "<div class=\"taiyaku-row\" data-row=\"\(rowIndex)\" data-block=\"\(row.primary.lowerBound)\"\(pinnedAttr)\(otherAttrs)>\(activeCell)\(companionCell)</div>"
             )
         }
         return out.joined(separator: "\n")
+    }
+
+    /// The blocks of the active edition that a pin names. A row that starts with one is marked as pinned.
+    private static func pinnedStarts(in book: TaiyakuBookDocument, active: String, companion: String) -> Set<Int> {
+        var set: Set<Int> = []
+        for alignment in book.alignments where alignment.to == active {
+            for pin in alignment.pins where pin.count >= 2 {
+                set.insert(pin[1])
+            }
+        }
+        if book.hub == active {
+            for alignment in book.alignments where alignment.to == companion {
+                for pin in alignment.pins where !pin.isEmpty {
+                    set.insert(pin[0])
+                }
+            }
+        }
+        return set
     }
 
     private static func renderCompareCellHTML(

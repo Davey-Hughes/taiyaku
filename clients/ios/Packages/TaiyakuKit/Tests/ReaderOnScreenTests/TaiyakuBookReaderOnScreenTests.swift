@@ -1554,7 +1554,10 @@ extension ReaderOnScreenTests {
 
             reader.controller.selectActiveEdition("ja")
             try #require(!reader.controller.isDocumentReadyForTesting)
-            #expect(reader.cover == nil)
+            #expect(cover.superview == nil, "the turn's cover is still there")
+            let laid = reader.controller.view.subviews.filter { $0 !== web }
+            #expect(laid.count == 1)
+            #expect((laid.first as? BookEditionPicture)?.isFading == true)
             #expect(!reader.isAnimating(web))
         }
 
@@ -3320,17 +3323,18 @@ extension ReaderOnScreenTests {
 
         private typealias SentenceOnPage = (edition: String, index: Int, height: CGFloat)
 
-        /// A sentence that is not lit at `share` of the page's width, and a height in shares of the page's at which it is.
-        /// Nil when the page has none.
-        private func unlitSentence(at share: Double, in reader: PagedBook) async -> SentenceOnPage? {
+        /// A sentence that is not lit at `share` of the page's width, of any edition unless `edition` names one, and a
+        /// height in shares of the page's at which it is. Nil when the page has none.
+        private func unlitSentence(at share: Double, of edition: String? = nil, in reader: PagedBook) async -> SentenceOnPage? {
+            let isWanted = edition.map { "=== '\($0)'" } ?? "!== null"
             let found = await reader.controller.evaluateBridgeJSForTesting("""
             (function() {
               for (var height = 0.15; height < 0.85; height += 0.005) {
                 var hit = document.elementFromPoint(innerWidth * \(share), innerHeight * height);
                 var sentence = hit && hit.closest('[data-sentence]');
-                if (sentence && !sentence.hasAttribute('data-lit')) {
-                  var isEnglish = sentence.closest('[data-edition]').getAttribute('data-edition') === 'en';
-                  return [isEnglish ? 1 : 0, Number(sentence.getAttribute('data-sentence')), height];
+                var edition = sentence && sentence.closest('[data-edition]').getAttribute('data-edition');
+                if (sentence && !sentence.hasAttribute('data-lit') && edition \(isWanted)) {
+                  return [edition === 'en' ? 1 : 0, Number(sentence.getAttribute('data-sentence')), height];
                 }
               }
               return null;
@@ -3341,20 +3345,26 @@ extension ReaderOnScreenTests {
 
         private func sentence(
             at share: Double,
+            of edition: String? = nil,
             in reader: PagedBook,
             sourceLocation: SourceLocation = #_sourceLocation
         ) async throws -> SentenceOnPage {
-            try #require(await unlitSentence(at: share, in: reader), "no sentence at \(share)", sourceLocation: sourceLocation)
+            try #require(
+                await unlitSentence(at: share, of: edition, in: reader),
+                "no sentence at \(share)",
+                sourceLocation: sourceLocation
+            )
         }
 
         /// Taps a sentence that is not lit yet, at `share` of the page's width, and expects it to be lit with its match
         /// and nothing else.
         private func expectATapLightsASentence(
             at share: Double,
+            of edition: String? = nil,
             in reader: PagedBook,
             sourceLocation: SourceLocation = #_sourceLocation
         ) async throws -> Set<String> {
-            let found = try await sentence(at: share, in: reader, sourceLocation: sourceLocation)
+            let found = try await sentence(at: share, of: edition, in: reader, sourceLocation: sourceLocation)
             let pair = Self.shiftedPair(found.edition, found.index)
             let page = reader.page
             reader.tap(at: share, height: found.height)
@@ -3364,6 +3374,43 @@ extension ReaderOnScreenTests {
             #expect(reader.controller.currentSnapshot.hasHighlightedSentencePair, "at \(share)", sourceLocation: sourceLocation)
             #expect(reader.page == page, "at \(share)", sourceLocation: sourceLocation)
             return pair
+        }
+
+        /// The same for a sentence of `edition`, on the next page that has one, or as far down a scrolling book: where the
+        /// editions are stacked, a long paragraph of the other one can fill the screen.
+        private func expectATapLightsASentence(
+            of edition: String,
+            in reader: PagedBook,
+            sourceLocation: SourceLocation = #_sourceLocation
+        ) async throws {
+            for _ in 0..<8 {
+                for share in [0.3, 0.7] where await unlitSentence(at: share, of: edition, in: reader) != nil {
+                    _ = try await expectATapLightsASentence(at: share, of: edition, in: reader, sourceLocation: sourceLocation)
+                    return
+                }
+                if reader.controller.preferences.layoutMode == .paged {
+                    reader.controller.turnToNextPage()
+                } else {
+                    // By hand: a step is animated, and a scroll view animates nothing in the window of a test. Less than
+                    // the part of the screen that is searched, so that nothing is passed over.
+                    let scrollView = try #require(reader.web, sourceLocation: sourceLocation).scrollView
+                    reader.beginDrag()
+                    scrollView.contentOffset.y += scrollView.bounds.height * 0.6
+                }
+                try await settle(reader, sourceLocation: sourceLocation)
+            }
+            Issue.record("no sentence of \(edition)", sourceLocation: sourceLocation)
+        }
+
+        /// Returns once the reader is ready and its page, or its offset in scroll layout, is at rest.
+        private func settle(_ reader: PagedBook, sourceLocation: SourceLocation = #_sourceLocation) async throws {
+            try await wait(sourceLocation: sourceLocation) { reader.controller.isDocumentReadyForTesting }
+            if reader.controller.preferences.layoutMode == .paged {
+                _ = try await standing(of: reader, sourceLocation: sourceLocation)
+            } else {
+                // Longer than the reader leaves a scroll before it reads the place.
+                try await Task.sleep(for: .milliseconds(500))
+            }
         }
 
         @Test("Highlight match starts the mode, and a choice with no text selected does not")
@@ -3528,10 +3575,14 @@ extension ReaderOnScreenTests {
             #expect(await litSentences(in: reader) == [])
             expectTheModeOn(after: "a jump")
 
+            _ = try await expectATapLightsASentence(at: 0.9, in: reader)
+            let loads = controller.documentLoadCount
             controller.swapEditions()
-            try await wait { controller.isDocumentReadyForTesting }
-            _ = try await standing(of: reader)
+            try await settle(reader)
             #expect(controller.currentSnapshot.activeEditionKey == "ja")
+            #expect(controller.documentLoadCount == loads)
+            #expect(await litSentences(in: reader) == [])
+            #expect(!controller.currentSnapshot.hasHighlightedSentencePair)
             expectTheModeOn(after: "a swap")
             _ = try await expectATapLightsASentence(at: 0.9, in: reader)
 
@@ -3545,6 +3596,92 @@ extension ReaderOnScreenTests {
             window.layoutIfNeeded()
             _ = try await standing(of: reader)
             expectTheModeOn(after: "a narrower window")
+        }
+
+        @Test(
+            "A swap in the mode puts the light out and loads nothing, and a tap on a sentence of either edition lights its pair",
+            arguments: [1024.0, 700.0], [BookLayoutMode.paged, .scroll]
+        )
+        func modeLightsPairsAfterASwapAndASwapBack(_ width: Double, _ layout: BookLayoutMode) async throws {
+            let (reader, window) = try await openInTheMode(width: width, layout)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            let controller = reader.controller
+            let loads = controller.documentLoadCount
+
+            for first in ["ja", "en"] {
+                try #require(await litSentences(in: reader)?.isEmpty == false)
+                controller.swapEditions()
+                #expect(!controller.currentSnapshot.hasHighlightedSentencePair)
+                try await settle(reader)
+
+                #expect(controller.currentSnapshot.activeEditionKey == first)
+                #expect(controller.documentLoadCount == loads)
+                #expect(controller.currentSnapshot.isHighlightMatchModeOn, "with \(first) first")
+                #expect(!controller.currentSnapshot.hasHighlightedSentencePair, "with \(first) first")
+                #expect(await litSentences(in: reader) == [], "with \(first) first")
+                for edition in ["en", "ja"] {
+                    try await expectATapLightsASentence(of: edition, in: reader)
+                }
+            }
+        }
+
+        @Test("Taps while a swap is under way light, turn and open nothing, and the next one lights a pair")
+        func modeDropsTapsDuringASwap() async throws {
+            let (reader, window) = try await openInTheMode()
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            let controller = reader.controller
+            var toggles = 0
+            controller.onToggleHUD = { toggles += 1 }
+            let page = reader.page
+            let height = try await sentence(at: 0.9, in: reader).height
+            var wasReady: Bool?
+            try await controller.during("putFirst") {
+                wasReady = controller.isDocumentReadyForTesting
+                // In the margin, between the two columns and on a sentence.
+                reader.tap(at: 0.995)
+                reader.tap(at: 0.5)
+                reader.tap(at: 0.9, height: height)
+            }
+
+            controller.swapEditions()
+            try await wait { wasReady != nil }
+            try await settle(reader)
+
+            #expect(wasReady == false, "the exchange was over")
+            #expect(await litSentences(in: reader) == [])
+            #expect(!controller.currentSnapshot.hasHighlightedSentencePair)
+            #expect(reader.page == page)
+            #expect(toggles == 0)
+            #expect(controller.currentSnapshot.isHighlightMatchModeOn)
+            _ = try await expectATapLightsASentence(at: 0.9, in: reader)
+        }
+
+        @Test("A swap that has to load the book after all leaves the mode on and nothing lit")
+        func modeOutlastsASwapThatFails() async throws {
+            let (reader, window) = try await openInTheMode()
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            let controller = reader.controller
+            let loads = controller.documentLoadCount
+            try await controller.breakOff("putFirst")
+
+            controller.swapEditions()
+            try await settle(reader)
+
+            #expect(controller.documentLoadCount == loads + 1)
+            #expect(controller.currentSnapshot.activeEditionKey == "ja")
+            #expect(controller.currentSnapshot.isHighlightMatchModeOn)
+            #expect(!controller.currentSnapshot.hasHighlightedSentencePair)
+            #expect(await litSentences(in: reader) == [])
+            _ = try await expectATapLightsASentence(at: 0.9, in: reader)
         }
 
         @Test("The mode outlasts a link followed into the other edition")
@@ -3599,19 +3736,7 @@ extension ReaderOnScreenTests {
             )
         }
 
-        @Test("The mode ends with a call, with Compare editions and with a search result, and the light goes out", arguments: ModeEnd.allCases)
-        func modeEndsWhereItShould(_ end: ModeEnd) async throws {
-            let (reader, window) = try await openInTheMode()
-            defer {
-                reader.controller.cleanup()
-                window.isHidden = true
-            }
-            let controller = reader.controller
-            #expect(controller.currentSnapshot.isHighlightMatchModeOn)
-            let loads = controller.documentLoadCount
-            var told: TaiyakuBookSnapshot?
-            controller.onStateChange = { told = $0 }
-
+        private func endTheMode(by end: ModeEnd, in controller: TaiyakuBookReaderViewController) {
             switch end {
             case .call:
                 controller.endHighlightMatchMode()
@@ -3626,6 +3751,22 @@ extension ReaderOnScreenTests {
             case .searchHitInTheOtherEdition:
                 controller.navigateToSearchHit(searchHit(in: "ja"))
             }
+        }
+
+        @Test("The mode ends with a call, with Compare editions and with a search result, and the light goes out", arguments: ModeEnd.allCases)
+        func modeEndsWhereItShould(_ end: ModeEnd) async throws {
+            let (reader, window) = try await openInTheMode()
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            let controller = reader.controller
+            #expect(controller.currentSnapshot.isHighlightMatchModeOn)
+            let loads = controller.documentLoadCount
+            var told: TaiyakuBookSnapshot?
+            controller.onStateChange = { told = $0 }
+
+            endTheMode(by: end, in: controller)
             #expect(told?.isHighlightMatchModeOn == false)
             #expect(told?.hasHighlightedSentencePair == false)
             // A document that is left has no answer to give any more.
@@ -3641,6 +3782,71 @@ extension ReaderOnScreenTests {
             #expect(!controller.currentSnapshot.isHighlightMatchModeOn)
             #expect(await litSentences(in: reader) == [])
 
+            let page = reader.page
+            reader.tap(at: 0.9, height: try await sentence(at: 0.9, in: reader).height)
+            await tapIsAnswered(in: reader)
+            #expect(reader.page == page + 1)
+            #expect(await litSentences(in: reader) == [])
+        }
+
+        /// What changes the page on screen, or takes it away, while the book stays open.
+        enum PageChange: CaseIterable {
+            case swap, newCopy, otherView
+        }
+
+        private func begin(_ change: PageChange, in reader: PagedBook, _ book: TaiyakuBookDocument, _ editions: [Edition]) {
+            switch change {
+            case .swap: reader.controller.swapEditions()
+            case .newCopy: reader.controller.updateBookDocument(book, editions: editions, isOffline: false)
+            case .otherView: reader.controller.setEditionViewMode(.interlinear)
+            }
+        }
+
+        @Test(
+            "The mode ended while a swap or a load is under way stays off, with nothing lit",
+            arguments: [
+                (ModeEnd.call, PageChange.swap), (.call, .newCopy),
+                // The other edition is the active one by then, so the match is on the page whose sides are exchanged.
+                (.searchHitInTheOtherEdition, .swap), (.interlinear, .swap),
+            ]
+        )
+        func modeEndsWhileThePageChanges(_ end: ModeEnd, _ change: PageChange) async throws {
+            let (book, editions) = makeShiftedBook()
+            let (reader, window) = try await openInTheMode(.paged, (book, editions))
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            let controller = reader.controller
+            let loads = controller.documentLoadCount
+            var wasReady: Bool?
+            var isOn: Bool?
+            func endIt() {
+                wasReady = controller.isDocumentReadyForTesting
+                endTheMode(by: end, in: controller)
+                isOn = controller.currentSnapshot.isHighlightMatchModeOn
+            }
+
+            if change == .swap {
+                try await controller.during("putFirst") { endIt() }
+                begin(change, in: reader, book, editions)
+            } else {
+                begin(change, in: reader, book, editions)
+                endIt()
+            }
+            try await wait { isOn != nil }
+            try await wait { controller.isDocumentReadyForTesting }
+
+            #expect(wasReady == false, "the change was over")
+            #expect(isOn == false)
+            #expect(controller.documentLoadCount == loads + (change == .swap && end != .interlinear ? 0 : 1))
+            #expect(!controller.currentSnapshot.isHighlightMatchModeOn)
+            #expect(!controller.currentSnapshot.hasHighlightedSentencePair)
+            #expect(await litSentences(in: reader) == [])
+            guard end != .interlinear else { return }
+
+            try await settle(reader)
+            #expect(await reader.number("document.querySelectorAll('mark').length > 0 ? 1 : 0") == (end == .call ? 0 : 1))
             let page = reader.page
             reader.tap(at: 0.9, height: try await sentence(at: 0.9, in: reader).height)
             await tapIsAnswered(in: reader)
@@ -4218,8 +4424,13 @@ extension ReaderOnScreenTests {
             #expect(await litSentences(in: reader) == [])
         }
 
-        @Test("Highlight match lights nothing in a document that takes the place of the one it was chosen in")
-        func highlightMatchInAReplacedDocument() async throws {
+        /// Until the web page exchanges the sides, or the new document comes, the text is still selected and the page
+        /// still answers.
+        @Test(
+            "Highlight match chosen just before or just after a swap or a load begins lights nothing and starts no mode",
+            arguments: PageChange.allCases, [true, false]
+        )
+        func highlightMatchWhileThePageChanges(_ change: PageChange, _ isChosenFirst: Bool) async throws {
             let (book, editions) = makeSampleBook()
             let reader = PagedBook(book, editions, .instant, comparedWith: "ja")
             let window = show(reader.controller)
@@ -4230,10 +4441,18 @@ extension ReaderOnScreenTests {
             let sentence = try await open(reader, atPage: 3)
             try #require(await select(sentence: sentence, of: "en", in: reader))
 
-            reader.controller.highlightSelectedMatchForTesting()
-            reader.controller.swapEditions()
+            let loads = reader.controller.documentLoadCount
+            if isChosenFirst {
+                reader.controller.highlightSelectedMatchForTesting()
+            }
+            begin(change, in: reader, book, editions)
+            if !isChosenFirst {
+                reader.controller.highlightSelectedMatchForTesting()
+            }
 
             try await wait { reader.controller.isDocumentReadyForTesting }
+            #expect(reader.controller.documentLoadCount == loads + (change == .swap ? 0 : 1))
+            #expect(!reader.controller.currentSnapshot.isHighlightMatchModeOn)
             #expect(!reader.controller.currentSnapshot.hasHighlightedSentencePair)
             #expect(await litSentences(in: reader) == [])
         }
@@ -4660,7 +4879,7 @@ extension ReaderOnScreenTests {
             try expectAMoveIsPutBack(reader)
         }
 
-        /// Every way that a document is loaded.
+        /// Every way that a document is opened.
         enum Load: CaseIterable {
             case opening, swap, companionPick, editionChange, newCopy, restartedWebProcess
         }
@@ -4720,7 +4939,8 @@ extension ReaderOnScreenTests {
                 controller.webViewWebContentProcessDidTerminate(try #require(reader.web))
             }
             try #require(
-                controller.documentLoadCount == loads + (load == .opening ? 0 : 1),
+                // A swap exchanges the sides of the page that is there.
+                controller.documentLoadCount == loads + (load == .opening || load == .swap ? 0 : 1),
                 sourceLocation: sourceLocation
             )
             try await wait(sourceLocation: sourceLocation) {
@@ -4751,12 +4971,14 @@ extension ReaderOnScreenTests {
             #expect(reader.standsAtItsPage, "at \(reader.pageOnScreen), not \(page)")
             #expect(reader.page == page)
             try await expectOnScreen(Self.middle, in: reader)
-            #expect(reader.reports.allSatisfy { $0.bookLocator?.blockIndex == Self.middle })
+            // After a swap the place is the page's first text, which can be the end of the block before.
+            let places = load == .swap ? [Self.middle - 1, Self.middle] : [Self.middle]
+            #expect(reader.reports.allSatisfy { places.contains($0.bookLocator?.blockIndex ?? -1) })
         }
 
         @Test("After a change of text size, a page set to the start goes back to the reader's new page")
         func aPageSetToTheStartAfterARelayout() async throws {
-            let (reader, window) = try await openInTheMiddle(after: .swap)
+            let (reader, window) = try await openInTheMiddle(after: .newCopy)
             defer {
                 reader.controller.cleanup()
                 window.isHidden = true

@@ -130,6 +130,43 @@ public enum TaiyakuBookEngine {
             : across(linksTo(in: book, edition: to), block: inHub, side: .a)
     }
 
+    /// The start of the sentence in `to` matching the one at `utf16Offset` of a block in `from`.
+    ///
+    /// Without a sentence to match, or at offset 0, it is the start of the `counterpart` block:
+    /// a place at the head of a block stays at the head of one.
+    public static func counterpartPlace(
+        in book: TaiyakuBookDocument,
+        from: String,
+        to: String,
+        blockIndex: Int,
+        utf16Offset: Int
+    ) -> (blockIndex: Int, utf16Offset: Int) {
+        if from == to {
+            return (blockIndex, utf16Offset)
+        }
+        if utf16Offset > 0,
+           let source = book.editions[from]?.blocks,
+           source.indices.contains(blockIndex),
+           let inBlock = source[blockIndex].sentences.lastIndex(where: { $0.first.map { $0 <= utf16Offset } ?? false }),
+           let target = book.editions[to]?.blocks {
+            let span = sentenceSpan(
+                in: book,
+                from: from,
+                to: to,
+                sentenceIndex: sentenceStarts(in: source)[blockIndex] + inBlock
+            )
+            let starts = sentenceStarts(in: target)
+            // The last block starting at or before the sentence is the one holding it, as a block
+            // without sentences starts where the next one does.
+            if !span.isEmpty,
+               span.lowerBound < starts[target.count],
+               let block = starts.lastIndex(where: { $0 <= span.lowerBound }) {
+                return (block, target[block].sentences[span.lowerBound - starts[block]].first ?? 0)
+            }
+        }
+        return (counterpart(in: book, from: from, to: to, blockIndex: blockIndex), 0)
+    }
+
     /// Minimal synchronized comparison rows between `primary` and `companion`, closing where both reach the same hub block.
     public static func alignedRows(
         in book: TaiyakuBookDocument,

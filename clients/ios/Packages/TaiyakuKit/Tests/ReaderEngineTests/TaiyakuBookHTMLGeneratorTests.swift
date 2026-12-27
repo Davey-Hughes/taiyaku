@@ -352,6 +352,82 @@ struct TaiyakuBookHTMLGeneratorTests {
         #expect(html.contains("writing-mode: vertical-rl !important"))
     }
 
+    /// The bridge's `putFirst` takes the marks of a row for the companion as the active edition from the row itself.
+    @Test(arguments: [("hub", "b"), ("b", "hub"), ("b", "c")])
+    func testCompareRowsCarryTheMarksOfTheOtherEditionFirst(_ active: String, _ companion: String) throws {
+        let rows = Self.compareRowMarks(active: active, companion: companion)
+        let otherWayRound = Self.compareRowMarks(active: companion, companion: active)
+
+        try #require(rows.count == 5)
+        try #require(otherWayRound.count == 5)
+        #expect(rows.map(\.otherBlock) == otherWayRound.map(\.block))
+        #expect(rows.map(\.otherPinned) == otherWayRound.map(\.pinned))
+
+        // The two sides differ in the number of a block and in what is pinned, so one cannot stand for the other.
+        #expect(rows.map(\.otherBlock) != rows.map(\.block))
+        #expect(rows.map(\.otherPinned) != rows.map(\.pinned))
+        #expect(rows.contains { $0.otherPinned == "1" })
+        // An empty cell starts where the next one does, and only that one is pinned.
+        if companion == "b" {
+            #expect(rows.map(\.otherPinned) == [nil, "1", nil, "1", nil])
+        }
+    }
+
+    private struct CompareRowMarks {
+        let block: String?
+        let pinned: String?
+        let otherBlock: String?
+        let otherPinned: String?
+    }
+
+    /// `b` has one block for the hub's second and third, and none for its fourth. `c` has two for the hub's first.
+    private static func compareRowMarks(active: String, companion: String) -> [CompareRowMarks] {
+        func edition(_ key: String, blocks: Int) -> TaiyakuBookEdition {
+            TaiyakuBookEdition(
+                label: key,
+                language: nil,
+                blocks: (0..<blocks).map { _ in TaiyakuBookBlock(text: "One.", heading: false, sentences: [[0, 4]]) },
+                documentStarts: [0],
+                figures: []
+            )
+        }
+        let toB = [[0, 1, 0, 1], [1, 3, 1, 2], [3, 4, 2, 2], [4, 5, 2, 3], [5, 6, 3, 4]]
+        let toC = [[0, 1, 0, 2], [1, 2, 2, 3], [2, 3, 3, 4], [3, 4, 4, 5], [4, 5, 5, 6], [5, 6, 6, 7]]
+        let html = TaiyakuBookHTMLGenerator.renderDocument(
+            book: TaiyakuBookDocument(
+                title: "Marks",
+                hub: "hub",
+                editions: ["hub": edition("hub", blocks: 6), "b": edition("b", blocks: 4), "c": edition("c", blocks: 7)],
+                alignments: [
+                    TaiyakuBookAlignment(to: "b", links: toB, sentences: toB, pins: [[2, 1], [4, 2]]),
+                    TaiyakuBookAlignment(to: "c", links: toC, sentences: toC, pins: [[5, 6]]),
+                ]
+            ),
+            mode: .compare,
+            activeEditionKey: active,
+            companionEditionKey: companion,
+            preferences: .default,
+            viewport: BookViewportMetrics(width: 760, height: 1024),
+            isVertical: false,
+            schemeHost: "host",
+            hideInterlinearTranslation: false,
+            reduceMotion: false
+        )
+        return html.components(separatedBy: "<div class=\"taiyaku-row\"").dropFirst().map { row in
+            let tag = String(row.prefix { $0 != ">" })
+            func value(_ name: String) -> String? {
+                let parts = tag.components(separatedBy: " \(name)=\"")
+                return parts.count > 1 ? parts[1].components(separatedBy: "\"")[0] : nil
+            }
+            return CompareRowMarks(
+                block: value("data-block"),
+                pinned: value("data-pinned"),
+                otherBlock: value("data-other-block"),
+                otherPinned: value("data-other-pinned")
+            )
+        }
+    }
+
     @Test func testBridgeScriptParsesAndExposesExpectedAPI() {
         let script = TaiyakuBookHTMLGenerator.makeBridgeScript()
         let context = JSContext()!
@@ -389,6 +465,8 @@ struct TaiyakuBookHTMLGeneratorTests {
             "savePlace",
             "scrollToBlock",
             "applyStyle",
+            "sidesOnScreen",
+            "putFirst",
             "highlightSentencePair",
             "takeSelectedSentence",
             "clearSentenceHighlight",
@@ -439,6 +517,88 @@ struct TaiyakuBookHTMLGeneratorTests {
         let pageTap = context.evaluateScript("window.__taiyakuBookBridge.handleTapAt(10, 10).kind")?.toString()
         #expect(pageTap == "page")
         #expect(jsError == nil, "JS exception during runtime smoke test: \(jsError ?? "")")
+    }
+
+    @Test(arguments: BookEditionViewMode.allCases)
+    func testEveryDocumentIsHiddenWhileItLoads(_ mode: BookEditionViewMode) throws {
+        func edition(_ language: String) -> TaiyakuBookEdition {
+            TaiyakuBookEdition(
+                label: language,
+                language: language,
+                blocks: [TaiyakuBookBlock(text: "One.", heading: false, sentences: [[0, 4]])],
+                documentStarts: [0]
+            )
+        }
+        let html = TaiyakuBookHTMLGenerator.renderDocument(
+            book: TaiyakuBookDocument(
+                title: "Hidden",
+                hub: "en",
+                editions: ["en": edition("en"), "de": edition("de")],
+                alignments: [TaiyakuBookAlignment(to: "de", links: [[0, 1, 0, 1]], sentences: [[0, 1, 0, 1]])]
+            ),
+            mode: mode,
+            activeEditionKey: "en",
+            companionEditionKey: mode == .oneEdition ? nil : "de",
+            preferences: .default,
+            viewport: BookViewportMetrics(width: 1024, height: 768),
+            isVertical: false,
+            schemeHost: "host",
+            hideInterlinearTranslation: false,
+            reduceMotion: false
+        )
+
+        let parts = html.components(separatedBy: "<style id=\"taiyaku-book-loading\">body{display:none !important}</style>")
+        #expect(parts.count == 2)
+        #expect(parts[0].contains("<head>") && !parts[0].contains("<body"))
+        #expect(html.contains("One."))
+    }
+
+    /// Measured before that, the book would have no length and one page.
+    @Test(arguments: ["loading", "complete"])
+    func testBridgeShowsTheTextBeforeItMeasuresAnything(_ readyState: String) {
+        let context = JSContext()!
+        var jsError: String?
+        context.exceptionHandler = { _, exc in
+            jsError = exc?.toString()
+        }
+        context.evaluateScript("""
+        var window = this;
+        var events = [];
+        var onLoad = null;
+        function measured(value) { events.push('measured'); return value; }
+        var box = {
+          get scrollWidth() { return measured(390); },
+          get scrollHeight() { return measured(844); },
+          appendChild: function() {}
+        };
+        var loadingStyle = { parentNode: { removeChild: function(el) { if (el === loadingStyle) { events.push('shown'); } } } };
+        var document = {
+          readyState: '\(readyState)',
+          documentElement: box,
+          body: box,
+          head: { appendChild: function() {} },
+          getElementById: function(id) { return id === 'taiyaku-book-loading' ? loadingStyle : null; },
+          querySelectorAll: function() { return []; },
+          createElement: function() { return { setAttribute: function() {}, style: {} }; }
+        };
+        window.innerWidth = 390;
+        window.innerHeight = 844;
+        window.scrollX = 0;
+        window.scrollY = 0;
+        window.addEventListener = function(name, listener) { if (name === 'load') { onLoad = listener; } };
+        window.webkit = { messageHandlers: { taiyakuBookEngine: { postMessage: function(m) { events.push(m.type); } } } };
+        """)
+        context.evaluateScript(TaiyakuBookHTMLGenerator.makeBridgeScript())
+        if readyState == "loading" {
+            #expect(context.evaluateScript("events.length")?.toInt32() == 0)
+            context.evaluateScript("onLoad()")
+        }
+
+        #expect(jsError == nil, "JS exception: \(jsError ?? "")")
+        let events = context.evaluateScript("events")?.toArray() as? [String] ?? []
+        #expect(events.first == "shown")
+        #expect(events.contains("measured"))
+        #expect(events.last == "ready")
     }
 
     @Test func testBridgeAnchorAndScrollIgnoreCompareRowDivs() {
