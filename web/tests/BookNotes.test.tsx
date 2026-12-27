@@ -3,7 +3,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Book } from '../src/book'
 import { NoteEditor, NoteList, SelectionBar } from '../src/BookNotes.tsx'
 import type { Note } from '../src/notes'
-import { mount } from './support/mount'
+import { noteColour } from '../src/palette'
+import { typeInto } from './support/input'
+import { mount, rerender } from './support/mount'
 
 const book: Book = {
   title: 'T',
@@ -69,6 +71,72 @@ describe('NoteEditor', () => {
     act(() => box.blur())
     expect(onChange).not.toHaveBeenCalled()
   })
+
+  /** The editor on this note, its changes handed to `onChange`. */
+  const editing = (over: Partial<Note>, onChange = vi.fn()) => (
+    <NoteEditor
+      book={book}
+      note={note(over)}
+      onChange={onChange}
+      onDelete={vi.fn()}
+      onClose={vi.fn()}
+    />
+  )
+
+  it('takes up words changed from outside, an undo and a redo of its own among them', async () => {
+    const onChange = vi.fn()
+    const host = mount(editing({ body: '' }, onChange))
+    const box = host.querySelector('textarea') as HTMLTextAreaElement
+    act(() => box.focus())
+    await typeInto(box, 'mine')
+    act(() => box.blur())
+    expect(onChange).toHaveBeenCalledTimes(1)
+    expect(onChange.mock.calls[0][0]).toMatchObject({ body: 'mine' })
+    rerender(editing({ body: 'mine' }, onChange))
+    expect(host.querySelector('textarea')).toBe(box)
+    expect(box.value).toBe('mine')
+    rerender(editing({ body: '' }, onChange))
+    expect(box.value).toBe('')
+    rerender(editing({ body: 'mine' }, onChange))
+    expect(box.value).toBe('mine')
+    rerender(editing({ body: 'theirs' }, onChange))
+    expect(box.value).toBe('theirs')
+    act(() => box.focus())
+    act(() => box.blur())
+    expect(onChange).toHaveBeenCalledTimes(1)
+  })
+
+  it('writes words typed and not yet written over a change to the note, once, keeping the box', async () => {
+    const onChange = vi.fn()
+    const host = mount(editing({ body: 'first' }, onChange))
+    const box = host.querySelector('textarea') as HTMLTextAreaElement
+    act(() => box.focus())
+    await typeInto(box, 'first and more')
+    const theirs = { body: 'theirs', color: 'sky', updated: 'later' }
+    rerender(editing(theirs, onChange))
+    expect(host.querySelector('textarea')).toBe(box)
+    expect(box.value).toBe('first and more')
+    expect(onChange).toHaveBeenCalledTimes(1)
+    expect(onChange.mock.calls[0][0]).toMatchObject({
+      body: 'first and more',
+      color: 'sky',
+    })
+    rerender(editing(onChange.mock.calls[0][0], onChange))
+    act(() => box.blur())
+    rerender(null)
+    expect(onChange).toHaveBeenCalledTimes(1)
+  })
+
+  it('writes the words once where the panel goes before it is drawn with them', async () => {
+    const onChange = vi.fn()
+    const host = mount(editing({}, onChange))
+    const box = host.querySelector('textarea') as HTMLTextAreaElement
+    act(() => box.focus())
+    await typeInto(box, 'mine')
+    act(() => box.blur())
+    rerender(null)
+    expect(onChange).toHaveBeenCalledTimes(1)
+  })
 })
 
 describe('NoteList', () => {
@@ -102,6 +170,71 @@ describe('NoteList', () => {
     ])
     act(() => (rows[4] as HTMLElement).click())
     expect(onOpen).toHaveBeenCalledWith(notes[0])
+  })
+
+  /** The list of these notes, read. */
+  const listed = (notes: Note[], onOpen = vi.fn()) =>
+    mount(
+      <NoteList
+        book={book}
+        notes={notes}
+        ready
+        failed={false}
+        onOpen={onOpen}
+        onClose={vi.fn()}
+        onExport={vi.fn()}
+      />,
+    )
+  const rowsIn = (host: HTMLElement) =>
+    [...host.querySelectorAll<HTMLButtonElement>('li button')].map((row) => [
+      row.textContent,
+      row.disabled,
+    ])
+
+  it('lists a note on an edition the book does not hold after the rest, disabled, and says so', () => {
+    const onOpen = vi.fn()
+    const host = listed(
+      [
+        // An edition named as something every object has is still not one.
+        note({ id: 'own', edition: 'toString', body: 'no edition' }),
+        note({ id: 'later', edition: 'scan', slot: 4, body: 'a page' }),
+        note({ id: 'plain', edition: 'scan', slot: 3, color: 'sky' }),
+        note({ id: 'mark', edition: 'scan', slot: 2 }),
+        note({ id: 'k', edition: 'ko' }),
+        note({ id: 'b', slot: 1, body: 'said' }),
+      ],
+      onOpen,
+    )
+    expect(rowsIn(host)).toEqual([
+      ['Four five.said', false],
+      ['하나 둘.', false],
+      ['scan slot 3 · not in this bookempty', true],
+      ['scan slot 4 · not in this bookempty', true],
+      ['scan slot 5 · not in this booka page', true],
+      ['toString slot 1 · not in this bookno edition', true],
+    ])
+    // Their colours tell apart what is drawn, as they do in the page's list.
+    const dots = host.querySelectorAll<HTMLElement>('li [aria-hidden]')
+    expect([...dots].map((dot) => dot.style.background)).toEqual(
+      [undefined, 'sky', undefined, undefined].map((c) => noteColour(c).tab),
+    )
+    for (const row of host.querySelectorAll<HTMLElement>('li button:disabled'))
+      act(() => row.click())
+    expect(onOpen).not.toHaveBeenCalled()
+  })
+
+  it('lists the notes of a work whose every note is on an edition the book does not hold', () => {
+    const host = listed([note({ id: 'scan', edition: 'scan', body: 'a page' })])
+    expect(rowsIn(host)).toEqual([
+      ['scan slot 1 · not in this booka page', true],
+    ])
+    expect(host.textContent).not.toContain('No notes yet')
+  })
+
+  it('says there are no notes yet where the work has none', () => {
+    const host = listed([])
+    expect(rowsIn(host)).toEqual([])
+    expect(host.textContent).toContain('No notes yet')
   })
 })
 

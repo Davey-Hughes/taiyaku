@@ -30,6 +30,7 @@ import {
   type CharacterCard,
   type Mark,
 } from '../src/book'
+import * as bookLinks from '../src/book'
 import * as bookNotes from '../src/bookNotes'
 import {
   clearBookPreload,
@@ -2989,6 +2990,34 @@ describe('BookReader', () => {
     expect(lit()).toEqual([])
   })
 
+  it('finds, compared, what another column has for a sentence lit once a column, not once a block', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.book-layout',
+      JSON.stringify({ mode: 'compare' }),
+    )
+    localStorage.setItem('taiyaku.book-columns.w', '["ko","fr"]')
+    const { host } = await opened(undefined, three)
+    expect(
+      host.querySelectorAll('.book-row:first-child > [data-column]'),
+    ).toHaveLength(3)
+    const spans = vi.spyOn(bookLinks, 'sentenceSpan')
+    const second = host.querySelector(
+      '[data-pick="left:1"] [data-sentence="2"]',
+    )
+    touch(host, { on: second, at: 70_000 })
+    touch(host, { on: second, at: 70_150 })
+    expect(
+      [...host.querySelectorAll('[data-sentence][data-lit]')].map(
+        (el) => el.textContent,
+      ),
+    ).toEqual(['Nobody knew.', '아무도 몰랐다.', 'Personne.'])
+    // Korean's three blocks and French's two are each lit from one answer.
+    expect(spans.mock.calls.map(([, from, to, n]) => [from, to, n])).toEqual([
+      ['en', 'ko', 2],
+      ['en', 'fr', 2],
+    ])
+  })
+
   it('peeks on a double tap with a panel open, closing the panel and leaving the bars', async () => {
     const { host } = await opened()
     press('t')
@@ -4177,6 +4206,53 @@ describe('BookReader', () => {
     ).not.toBeNull()
   })
 
+  it('opens no note made on an edition the book does not hold, compared, interlinear or neither', async () => {
+    for (const mode of ['scroll', 'compare', 'interlinear']) {
+      localStorage.setItem(
+        'taiyaku.prefs.book-layout',
+        JSON.stringify({ mode }),
+      )
+      const { host } = await opened(undefined, book, [
+        note({ id: 'c', edition: 'scan', slot: 3, body: 'a page' }),
+        note({ id: 'p', edition: 'en', slot: 2, body: 'end' }),
+      ])
+      press('a')
+      const list = host.querySelector('[role="dialog"][aria-label="Notes"]')
+      const entries = [...(list?.querySelectorAll('li button') ?? [])]
+      expect(entries.map((b) => b.textContent)).toEqual([
+        'Nobody.end',
+        'scan slot 4 · not in this booka page',
+      ])
+      act(() => (entries[1] as HTMLElement | null)?.click())
+      expect(list?.isConnected).toBe(true)
+      expect(host.querySelector('[aria-label="Note"]')).toBeNull()
+      act(() => (entries[0] as HTMLElement | null)?.click())
+      expect(edition(host)).toContain('CHAPTER ONE')
+      expect(
+        host.querySelector('[role="dialog"][aria-label="Note"] textarea'),
+      ).toHaveProperty('value', 'end')
+      unmount(host)
+    }
+  })
+
+  it('closes a peek as a note in another edition is gone to, as a swap does', async () => {
+    const { host } = await opened(undefined, book, [
+      note({ id: 'k', edition: 'ko', slot: 3, body: 'nobody' }),
+    ])
+    scrolledPast(1)
+    press('p')
+    expect(peeked(host)?.[0]).toBe('1')
+    press('a')
+    const list = host.querySelector('[role="dialog"][aria-label="Notes"]')
+    act(() => list?.querySelector<HTMLElement>('li button')?.click())
+    expect(edition(host)).toBe('1장')
+    expect(scrolledTo().at(-1)).toBe('3')
+    expect(peeked(host)).toBeNull()
+    expect(
+      host.querySelector('[role="dialog"][aria-label="Note"] textarea'),
+    ).toHaveProperty('value', 'nobody')
+  })
+
   it('says there are no notes yet in an empty list', async () => {
     const { host } = await opened()
     press('a')
@@ -4208,6 +4284,87 @@ describe('BookReader', () => {
     dotted(1)
     await saved()
     expect(written.at(-1)?.notes).toHaveLength(1)
+  })
+
+  it.each([
+    ['Close', 'amber', false],
+    ['sky', 'sky', true],
+    ['Delete', undefined, false],
+  ] as const)(
+    'keeps a note’s panel as its box is left, so the click on %s that left it lands',
+    async (name, colour, open) => {
+      const { host, written } = await opened()
+      press('n')
+      const dialog = () =>
+        host.querySelector('[role="dialog"][aria-label="Note"]')
+      const box = dialog()?.querySelector('textarea') as HTMLTextAreaElement
+      const pressed = [...(dialog()?.querySelectorAll('button') ?? [])].find(
+        (b) => b.textContent === name || b.getAttribute('aria-label') === name,
+      ) as HTMLElement
+      act(() => box.focus())
+      await typeInto(box, 'who asks?')
+      // A press on a button leaves the box before its click, and the click is
+      // the button's only while the button pressed is still the one drawn.
+      act(() => box.blur())
+      expect(dialog()?.querySelector('textarea')).toBe(box)
+      act(() => pressed.click())
+      expect(dialog() !== null).toBe(open)
+      await saved()
+      expect(written.at(-1)?.notes).toMatchObject(
+        colour ? [{ body: 'who asks?', color: colour }] : [],
+      )
+    },
+  )
+
+  it('deletes a note by a press that does not leave its box, the words typed there with it', async () => {
+    const { host, written } = await opened()
+    press('n')
+    const dialog = host.querySelector('[role="dialog"][aria-label="Note"]')
+    const box = dialog?.querySelector('textarea') as HTMLTextAreaElement
+    act(() => box.focus())
+    await typeInto(box, 'who asks?')
+    const button = [...(dialog?.querySelectorAll('button') ?? [])].find(
+      (b) => b.textContent === 'Delete',
+    )
+    act(() => button?.click())
+    expect(host.querySelector('[role="dialog"]')).toBeNull()
+    await saved()
+    expect(written.at(-1)?.notes).toEqual([])
+  })
+
+  it('shows a note’s words in its box as an undo and a redo change them', async () => {
+    const { host, written } = await opened()
+    press('n')
+    const box = host.querySelector(
+      '[role="dialog"][aria-label="Note"] textarea',
+    ) as HTMLTextAreaElement
+    act(() => box.focus())
+    await typeInto(box, 'who asks?')
+    act(() => box.blur())
+    press('z')
+    expect(box.isConnected).toBe(true)
+    expect(box.value).toBe('')
+    press('Z')
+    expect(box.value).toBe('who asks?')
+    await saved()
+    expect(written.at(-1)?.notes).toMatchObject([{ body: 'who asks?' }])
+  })
+
+  it('writes the words in a note’s box with a colour pressed without leaving it', async () => {
+    const { host, written } = await opened()
+    press('n')
+    const dialog = host.querySelector('[role="dialog"][aria-label="Note"]')
+    const box = dialog?.querySelector('textarea') as HTMLTextAreaElement
+    act(() => box.focus())
+    await typeInto(box, 'who asks?')
+    act(() =>
+      dialog?.querySelector<HTMLElement>('button[aria-label="sky"]')?.click(),
+    )
+    expect(document.activeElement).toBe(box)
+    await saved()
+    expect(written.at(-1)?.notes).toMatchObject([
+      { body: 'who asks?', color: 'sky' },
+    ])
   })
 
   it('marks no block for a highlight, which draws no dot', async () => {
@@ -7467,6 +7624,47 @@ describe('BookReader', () => {
     press('c')
     press('Escape')
     expect(host.querySelector('.book-pinning')).toBeNull()
+  })
+
+  it('keeps the edition swapped to while a pin was being kept, once it is', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.book-layout',
+      JSON.stringify({ mode: 'compare' }),
+    )
+    const { fetch, pinned } = server()
+    const answer = fetch.getMockImplementation()
+    const kept = deferred<Response>()
+    fetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      const answered = await (answer?.(url, init) as Promise<Response>)
+      return url === '/api/works/w/book/pins' ? kept.promise : answered
+    })
+    vi.stubGlobal('fetch', fetch)
+    Element.prototype.scrollIntoView = vi.fn()
+    const host = mount(
+      <GateContext value={administrator}>
+        <BookReader work="w" onLeave={vi.fn()} />
+      </GateContext>,
+    )
+    await land()
+    const columns = () =>
+      [
+        ...host.querySelectorAll<HTMLElement>(
+          '.book-row:first-child > [data-column]',
+        ),
+      ].map((c) => c.dataset.column)
+    press('c')
+    touch(host, { on: host.querySelector('[data-pick="left:1"]') })
+    touch(host, { on: host.querySelector('[data-pick="right:2"]') })
+    await land()
+    expect(pinned).toHaveLength(1)
+    press(' ')
+    expect(columns()).toEqual(['ko', 'en'])
+    await flush(() => kept.resolve(new Response(null, { status: 204 })))
+    await land()
+    expect(
+      fetch.mock.calls.filter(([url]) => url === '/api/works/w/book'),
+    ).toHaveLength(2)
+    expect(columns()).toEqual(['ko', 'en'])
   })
 
   it('pins to the edition the second column shows, though another comes next', async () => {

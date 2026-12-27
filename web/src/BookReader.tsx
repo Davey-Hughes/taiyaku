@@ -1439,13 +1439,14 @@ export function BookReader({
         ? pinnedBlocks(book, columnKeys[0], columnKeys[1])
         : new Set()
     // A sentence picked in any column lights it and what each other column
-    // has for it.
+    // has for it: found once a column, being read off every link to it.
     const litIn = (key: string): [number, number] | undefined =>
       paired === undefined
         ? undefined
         : paired.edition === key
           ? [paired.sentence, paired.sentence + 1]
           : sentenceSpan(book, paired.edition, key, paired.sentence)
+    const litOf = Object.fromEntries(columnKeys.map((key) => [key, litIn(key)]))
     const figuresOf = Object.fromEntries(
       columnKeys.map((key) => [key, figuresBefore(book.editions[key].figures)]),
     )
@@ -1495,7 +1496,7 @@ export function BookReader({
                     edition={key}
                     imageVersion={imageVersion}
                     furigana={furigana}
-                    lit={litIn(key)}
+                    lit={litOf[key]}
                     found={
                       foundDrawn?.edition === key &&
                       foundDrawn.block === from + i
@@ -3616,11 +3617,10 @@ export function BookReader({
     try {
       await putPin(work, request)
       setBook(await getBook(work))
-      setPlace({
-        edition: place.edition,
-        ...kept(text.current, anchor.current),
-        relaid: true,
-      })
+      // In the edition read as the pin's answer lands, which a swap made
+      // while it was out has changed.
+      const at = kept(text.current, anchor.current)
+      setPlace((p) => p && { edition: p.edition, ...at, relaid: true })
       showNotice(undefined)
     } catch (why) {
       showNotice(`The pin was not kept: ${String(why)}`)
@@ -4727,7 +4727,9 @@ export function BookReader({
       )}
       {panel === 'note' && editing && (
         <NoteEditor
-          key={`${editing.id}:${editing.updated}`}
+          // Not on `updated`: drawn afresh by the write that leaving the box
+          // makes, the button pressed to leave it would miss its click.
+          key={editing.id}
           book={book}
           note={editing}
           onChange={(next) =>
@@ -4796,7 +4798,11 @@ export function BookReader({
           failed={notes.failed}
           onOpen={(note) => {
             clearConflictBanner()
-            savePlacing({ edition: note.edition, block: note.slot })
+            // A swap, to end the peek, pairing and reading aloud of the
+            // edition left.
+            if (note.edition !== place.edition)
+              swapTo(note.edition, { block: note.slot, at: 0 })
+            else savePlacing({ edition: note.edition, block: note.slot })
             opening(note.id)
           }}
           onClose={() => setPanel(undefined)}

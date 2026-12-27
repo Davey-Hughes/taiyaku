@@ -9,8 +9,8 @@ import {
   type PanelMode,
   type ReviewEntry,
 } from './notes'
-import { DEFAULT_COLOUR, noteColour } from './palette'
-import { Swatches } from './Swatches'
+import { DEFAULT_COLOUR } from './palette'
+import { ColourDot, Swatches } from './Swatches'
 
 // The panel is `.docked-panel` in `styles/reader.css`, shared with `Help` and
 // `CreditsPanel` (spec 2026-09-17 §8.5).
@@ -316,17 +316,7 @@ export function NotePanel({
               <span className="reader-meta">
                 {/* The same colour the page draws it in, so a note found here
                     is recognisable there without reading a word. */}
-                <span
-                  aria-hidden
-                  style={{
-                    display: 'inline-block',
-                    width: 8,
-                    height: 8,
-                    borderRadius: '50%',
-                    marginRight: 6,
-                    background: noteColour(entry.note.color).tab,
-                  }}
-                />
+                <ColourDot colour={entry.note.color} />
                 {/* Printed counting from 1, as the editor's heading is; `here`
                     stays zero-based, since `onGo` hands it to `goToSlot`. */}
                 {entry.note.edition} slot {entry.note.slot + 1}

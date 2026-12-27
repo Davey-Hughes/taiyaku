@@ -1059,6 +1059,11 @@
   font-weight: 700;
 }
 
+.book-contents button:disabled {
+  color: var(--muted);
+  cursor: default;
+}
+
 /* Editions compared: a row to each passage, so the columns cannot drift
  * apart, as many columns as `--columns` says. Below two columns' width each
  * row stacks, every edition after the first set off as a peek is. The bar of

@@ -235,6 +235,9 @@ export function ready(query: string): boolean {
   return count >= (CJK_LETTER.test(text) ? 1 : 2)
 }
 
+/** What `isJapanese` read off each untagged edition's text, asked as the reader draws. */
+const byText = new WeakMap<Edition, boolean>()
+
 /**
  * By its language tag's first subtag, `ja` or `jpn`; where it has none, or
  * `und`, by its first 50 blocks: more than half their letters kana or kanji,
@@ -243,6 +246,8 @@ export function ready(query: string): boolean {
 export function isJapanese(edition: Edition): boolean {
   const tag = (edition.language ?? '').trim().toLowerCase().split(/[-_]/)[0]
   if (tag !== '' && tag !== 'und') return tag === 'ja' || tag === 'jpn'
+  const known = byText.get(edition)
+  if (known !== undefined) return known
   const sample = edition.blocks
     .slice(0, 50)
     .map((b) => b.text)
@@ -250,7 +255,9 @@ export function isJapanese(edition: Edition): boolean {
   const letters = sample.match(LETTER_G)?.length ?? 0
   const kana = sample.match(KANA_G)?.length ?? 0
   const kanji = sample.match(KANJI_G)?.length ?? 0
-  return kana > 0 && (kana + kanji) * 2 > letters
+  const japanese = kana > 0 && (kana + kanji) * 2 > letters
+  byText.set(edition, japanese)
+  return japanese
 }
 
 /**

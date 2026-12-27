@@ -44,3 +44,20 @@ export function Swatches({
     </div>
   )
 }
+
+/** A note's colour before its row in a list, the one its mark is drawn in. */
+export function ColourDot({ colour }: { colour?: string }) {
+  return (
+    <span
+      aria-hidden
+      style={{
+        display: 'inline-block',
+        width: 8,
+        height: 8,
+        borderRadius: '50%',
+        marginRight: 6,
+        background: noteColour(colour).tab,
+      }}
+    />
+  )
+}

@@ -416,6 +416,28 @@ describe('isJapanese', () => {
     )
     expect(isJapanese(edition(['吾輩は猫である。'], null))).toBe(true)
   })
+  it('reads an untagged edition’s text once, however often it is asked, and each edition’s own', () => {
+    let reads = 0
+    const counted = (text: string): Edition => ({
+      ...edition([], null),
+      blocks: [
+        {
+          heading: false,
+          sentences: [],
+          get text() {
+            reads += 1
+            return text
+          },
+        },
+      ],
+    })
+    const japanese = counted('吾輩は猫である。')
+    expect([isJapanese(japanese), isJapanese(japanese)]).toEqual([true, true])
+    expect(reads).toBe(1)
+    const english = counted('I am a cat.')
+    expect([isJapanese(english), isJapanese(english)]).toEqual([false, false])
+    expect(reads).toBe(2)
+  })
 })
 
 describe('context', () => {

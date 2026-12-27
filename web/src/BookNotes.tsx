@@ -14,7 +14,7 @@ import { excerpt } from './bookNotes'
 import { usePanelFocus } from './focus'
 import type { Note } from './notes'
 import { DEFAULT_COLOUR } from './palette'
-import { Swatches } from './Swatches'
+import { ColourDot, Swatches } from './Swatches'
 
 /**
  * One note, its words written as they are typed and kept on leaving the box,
@@ -36,9 +36,21 @@ export function NoteEditor({
   const panelRef = useRef<HTMLDivElement>(null)
   usePanelFocus(panelRef, true)
   const [draft, setDraft] = useState(note.body)
+  // The note's words as the box last met them. Changed from outside, as by an
+  // undo, they are taken up unless the box holds words not yet written.
+  const [had, setHad] = useState(note.body)
+  if (note.body !== had) {
+    setHad(note.body)
+    if (draft === had) setDraft(note.body)
+  }
   const kept = useRef({ note, draft, onChange })
   kept.current = { note, draft, onChange }
-  useEffect(() => () => keepDraft(kept), [])
+  // As the panel goes, and as the note changes under words not yet written: a
+  // colour can be pressed without the box being left, and the page then left.
+  useEffect(() => {
+    void note.updated
+    return () => keepDraft(kept)
+  }, [note.updated])
   const marked = excerpt(book, note)
   return (
     <div
@@ -69,7 +81,15 @@ export function NoteEditor({
           onChange({ ...note, color, updated: new Date().toISOString() })
         }
       />
-      <button type="button" className="reader-button" onClick={onDelete}>
+      <button
+        type="button"
+        className="reader-button"
+        onClick={() => {
+          // Written as the panel goes, the box's words would bring the note back.
+          kept.current.draft = kept.current.note.body
+          onDelete()
+        }}
+      >
         Delete
       </button>
     </div>
@@ -78,9 +98,9 @@ export function NoteEditor({
 
 /**
  * The words typed into a note's box, written to it where they differ. The
- * written note is kept as the one in hand: leaving the box remounts the
- * editor, and its unmount would otherwise write the same words as a second
- * undo step.
+ * written note is kept as the one in hand: a panel closed before it is drawn
+ * with that note would otherwise write the same words again as it goes, a
+ * second undo step.
  */
 function keepDraft(
   kept: RefObject<{
@@ -96,7 +116,12 @@ function keepDraft(
   onChange(next)
 }
 
-/** Every note on the book, in the order the book runs, each a way to it. */
+/**
+ * Every note on the work, in the order the book runs, each a way to it. A note
+ * can be on an edition the book lacks, a comic or one taken out: it comes
+ * last, disabled, having no block to go to here, as `NotePanel` lists a note
+ * it cannot reach.
+ */
 export function NoteList({
   book,
   notes,
@@ -119,7 +144,9 @@ export function NoteList({
 }) {
   const panelRef = useRef<HTMLDivElement>(null)
   usePanelFocus(panelRef, true)
-  const order = editionOrder(book)
+  const held = (edition: string) => Object.hasOwn(book.editions, edition)
+  const lacked = notes.map((note) => note.edition).filter((key) => !held(key))
+  const order = [...editionOrder(book), ...lacked.sort()]
   const sorted = notes.toSorted(
     (a, b) =>
       order.indexOf(a.edition) - order.indexOf(b.edition) ||
@@ -155,10 +182,20 @@ export function NoteList({
         <ol className="book-contents">
           {sorted.map((note) => (
             <li key={note.id}>
-              <button type="button" onClick={() => onOpen(note)}>
-                <span className="book-note-quote">{excerpt(book, note)}</span>
-                {note.body && <span>{note.body}</span>}
-              </button>
+              {held(note.edition) ? (
+                <button type="button" onClick={() => onOpen(note)}>
+                  <span className="book-note-quote">{excerpt(book, note)}</span>
+                  {note.body && <span>{note.body}</span>}
+                </button>
+              ) : (
+                <button type="button" disabled>
+                  <span className="reader-meta">
+                    <ColourDot colour={note.color} />
+                    {note.edition} slot {note.slot + 1} · not in this book
+                  </span>
+                  <span>{note.body || <em>empty</em>}</span>
+                </button>
+              )}
             </li>
           ))}
         </ol>
