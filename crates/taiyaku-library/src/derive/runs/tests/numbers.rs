@@ -24,7 +24,7 @@ impl Shelf {
     /// `files` in one root, derived.
     fn of(files: &[&str]) -> Self {
         let tree = crate::tests::tempdir("numbers");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let root = {
             let conn = library.conn();
             let root = walked(&conn, tree.path(), "a", files, None);

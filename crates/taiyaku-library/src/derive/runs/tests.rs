@@ -6,9 +6,11 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
+use rusqlite::backup::{Backup, StepResult};
 
 use super::{File, Runs};
 use crate::derive::chapter_tests::{
@@ -614,6 +616,19 @@ const X_FORCE: [(&str, &[&str]); 3] = [
     ),
 ];
 
+/// A store with nothing in it, for a test that opens several. The migrations take
+/// longer than what most of the tests here do with a store, so they run on one alone,
+/// which nothing writes to after, and the others are copies of it.
+fn store() -> Library {
+    static MIGRATED: LazyLock<Library> = LazyLock::new(|| Library::open_in_memory().expect("open"));
+    let mut conn = Connection::open_in_memory().expect("open");
+    let copied = Backup::new(&MIGRATED.conn(), &mut conn)
+        .and_then(|copy| copy.step(-1))
+        .expect("copies the store");
+    assert_eq!(copied, StepResult::Done);
+    Library::from_connection(conn, None).expect("open")
+}
+
 /// `files` as archives in `tree`'s directory `name`, added to the library
 /// `Comics` and walked, with the edition key `key` where one is given.
 fn walked(
@@ -947,7 +962,7 @@ fn a_keyed_directory_and_one_with_no_key_can_hold_one_titles_runs() {
 fn a_range_or_a_chapter_beside_a_volume_splits_nothing() {
     for beside in ["Foo/Foo v01-03 (2014).cbz", "Foo/Foo v01 c001 (2014).cbz"] {
         let tree = crate::tests::tempdir("runs-no-clash");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let conn = library.conn();
         walked(&conn, tree.path(), "a", &["Foo/Foo v01 (2002).cbz"], None);
         walked(&conn, tree.path(), "b", &[beside], None);
@@ -1344,7 +1359,7 @@ fn a_book_waiting_for_scan_names_no_run() {
 fn a_second_derive_writes_nothing() {
     let second = |names: [&str; 3]| {
         let tree = crate::tests::tempdir("runs-second-derive");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         for ((directory, files), name) in X_FORCE.into_iter().zip(names) {
             let files: Vec<String> = files.iter().map(|f| f.replace("X-Force", name)).collect();
@@ -1579,7 +1594,7 @@ fn a_lone_run_keeps_its_row_when_a_second_arrives() {
 fn the_row_goes_to_the_run_with_most_of_its_books() {
     let run_of_the_row = |without: &[&str]| {
         let tree = crate::tests::tempdir("carry-most");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         let [_, later] = x_force_whole(&conn, tree.path());
         for file in without {
@@ -1832,7 +1847,7 @@ fn a_row_most_of_whose_books_are_in_no_run_keeps_its_name() {
     ];
     for (still, dated, stays) in [(3, 1, true), (2, 2, false), (1, 3, false)] {
         let tree = crate::tests::tempdir("carry-undated");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         walked(&conn, tree.path(), "undated", &undated[..still], None);
         walked(&conn, tree.path(), "2014", &of_2014[..dated], None);
@@ -1929,7 +1944,7 @@ fn a_row_gives_way_to_one_with_more_of_the_runs_books() {
     ];
     for (undated, dated, becomes) in beside {
         let tree = crate::tests::tempdir("carry-gives-way");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         let of_2002 = ["X-Force/X-Force v01 (2002).cbz"];
         walked(&conn, tree.path(), "2002", &of_2002, None);
@@ -2271,7 +2286,7 @@ fn a_row_with_edits_takes_the_plain_name_first() {
     ];
     for edit in edits {
         let tree = crate::tests::tempdir("carry-edited");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         let [_, later, _] = {
             let [(first, of_2002), (second, of_2014), _] = X_FORCE;
@@ -2583,7 +2598,7 @@ fn a_chapter_placed_by_hand_follows_its_volume() {
 fn a_chapter_placed_in_a_book_that_stays_stays_with_it() {
     for by_rule in [true, false] {
         let tree = crate::tests::tempdir("carry-placement-stays");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         let [_, later] = x_force_whole(&conn, tree.path());
         if by_rule {
@@ -2643,7 +2658,7 @@ fn a_chapter_placed_beside_a_missing_book_stays_with_the_one_shown() {
 fn a_chapter_follows_a_missing_book_that_is_back() {
     for beside in [&[FIRST_OF_2014][..], &X_FORCE[1].1[..2]] {
         let tree = crate::tests::tempdir("carry-placement-back");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         let [early, later] = x_force_whole(&conn, tree.path());
         let chapter = "X-Force c013.cbz";
@@ -2819,7 +2834,7 @@ fn a_row_a_rule_gave_a_year_takes_the_plain_name() {
 fn a_series_named_like_a_run_is_not_renamed() {
     for gone in [false, true] {
         let tree = crate::tests::tempdir("carry-daredevil");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         let only = "Daredevil (2019)/Daredevil (2019) v01.cbz";
         let root = walked(&conn, tree.path(), "a", &[only], None);
@@ -3049,7 +3064,7 @@ fn a_split_moves_no_reader() {
         (1, third, "X-Force (2002)"),
     ] {
         let tree = crate::tests::tempdir("readers-split");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         let later = walked(&conn, tree.path(), "b", &LATER[..count], None);
         let early = walked(&conn, tree.path(), "a", &EARLY, None);
@@ -3136,7 +3151,7 @@ fn a_file_rewritten_in_the_scan_that_splits_its_title_keeps_its_reader() {
     for (count, first_row) in [(3, "X-Force (2014)"), (1, "X-Force (2002)")] {
         for changed in EARLY.iter().chain(&LATER[..count]) {
             let tree = crate::tests::tempdir("readers-split-rewritten");
-            let library = Library::open_in_memory().expect("open");
+            let library = store();
             let mut conn = library.conn();
             let early = walked(&conn, tree.path(), "a", &EARLY, None);
             let later = walked(&conn, tree.path(), "b", &LATER[..count], None);
@@ -3170,7 +3185,7 @@ fn a_file_rewritten_as_its_title_stops_splitting_keeps_its_reader() {
     for (count, first_row) in [(3, "X-Force (2002)"), (1, "X-Force")] {
         for changed in EARLY.iter().chain(&LATER[..count]) {
             let tree = crate::tests::tempdir("readers-joined-rewritten");
-            let library = Library::open_in_memory().expect("open");
+            let library = store();
             let mut conn = library.conn();
             let early = walked(&conn, tree.path(), "a", &EARLY, None);
             let later = walked(&conn, tree.path(), "b", &LATER[..count], None);
@@ -3219,7 +3234,7 @@ fn a_missing_book_takes_no_reader_when_its_title_stops_splitting() {
         (false, again),
     ] {
         let tree = crate::tests::tempdir("readers-missing");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         let mut later = LATER.to_vec();
         later.push(FIRST_OF_2014);
@@ -3355,7 +3370,7 @@ fn a_spare_that_becomes_a_work_takes_no_reader() {
         let (shown, hidden) = (first[0], second[0]);
         for changed in [None, Some(shown), Some(hidden)] {
             let tree = crate::tests::tempdir("readers-spare");
-            let library = Library::open_in_memory().expect("open");
+            let library = store();
             let mut conn = library.conn();
             a_rule_files_in_x_force(&conn, "^X-Force");
             let of_shown = walked(&conn, tree.path(), "first", first, None);
@@ -3431,7 +3446,7 @@ fn a_book_that_comes_back_beside_another_of_its_number_is_its_own_work() {
         (v02, v01, "Foo/Foo v02 - Again.cbz"),
     ] {
         let tree = crate::tests::tempdir("readers-back");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         let root = walked(&conn, tree.path(), "a", &[v01, v02], None);
         derived(&conn);
@@ -3508,7 +3523,7 @@ fn a_book_replaced_as_its_title_splits_keeps_its_reader() {
         for changed in EARLY.iter().chain(&LATER[..count]) {
             for (missing, early_passes) in [(false, false), (true, false), (false, true)] {
                 let tree = crate::tests::tempdir("readers-again");
-                let library = Library::open_in_memory().expect("open");
+                let library = store();
                 let mut conn = library.conn();
                 let early = walked(&conn, tree.path(), "a", &EARLY, None);
                 let later = walked(&conn, tree.path(), "b", &LATER[..count], None);
@@ -3561,7 +3576,7 @@ fn a_book_of_another_run_takes_no_lost_books_reader() {
         (LATER[0], "X-Force/X-Force v03 (2004).cbz"),
     ] {
         let tree = crate::tests::tempdir("readers-moved");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         let [early, later] = x_force_whole(&conn, tree.path());
         added(&conn, &later, &["X-Force/X-Force v06 (2015).cbz"]);
@@ -3765,7 +3780,7 @@ fn a_copy_moved_under_another_name_of_its_title_leaves_its_reader() {
         ),
     ] {
         let tree = crate::tests::tempdir("readers-copy-moved");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         for (file, root) in first {
             archives(&tree.path().join(root), &[file], 2);
@@ -3864,7 +3879,7 @@ fn a_volume_moved_from_a_directory_named_as_a_run_leaves_its_reader() {
         ),
     ] {
         let tree = crate::tests::tempdir("readers-directory-emptied");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         let ko = walked(&conn, tree.path(), "ko", &[korean], Some("ko"));
         derived(&conn);
@@ -3984,7 +3999,7 @@ fn a_volume_that_leaves_its_translation_in_a_split_takes_its_reader() {
             (Some("joins"), false),
         ] {
             let tree = crate::tests::tempdir("readers-translation-keyed");
-            let library = Library::open_in_memory().expect("open");
+            let library = store();
             let mut conn = library.conn();
             let ko = shelved_in(&conn, tree.path(), "ko", &["Comics"], Some("ko"));
             if korean_first {
@@ -4146,7 +4161,7 @@ fn a_volume_hidden_by_another_runs_book_leaves_its_reader() {
         (fifth, again, true),
     ] {
         let tree = crate::tests::tempdir("readers-volume-hidden");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         let early = walked(&conn, tree.path(), "a", &EARLY, None);
         archives(&tree.path().join("b"), &[longer], 4);
@@ -4241,7 +4256,7 @@ fn a_volume_moved_as_its_title_stops_splitting_takes_its_reader() {
     ] {
         for (renumbered, onto_new) in [(true, false), (false, false), (false, true)] {
             let tree = crate::tests::tempdir("readers-split-emptied");
-            let library = Library::open_in_memory().expect("open");
+            let library = store();
             let mut conn = library.conn();
             let ko = shelved_in(&conn, tree.path(), "ko", &["Comics"], Some("ko"));
             if korean_first {
@@ -4308,7 +4323,7 @@ fn a_volume_is_read_where_it_was_as_its_title_stops_splitting() {
     let named_so = "X-Force (2002)/X-Force v07 (2008).cbz";
     for (root, of_2002, beside) in [("a", EARLY, Some(named_so)), ("shelf/a", ordered, None)] {
         let tree = crate::tests::tempdir("readers-read-where-it-was");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         walked(&conn, tree.path(), "ko", &[korean], Some("ko"));
         derived(&conn);
@@ -4359,7 +4374,7 @@ fn a_volume_that_leaves_its_translation_with_no_split_leaves_its_reader() {
         (filed, "X-Force/X-Force v03 (2004).cbz", true),
     ] {
         let tree = crate::tests::tempdir("readers-no-split-left");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         walked(&conn, tree.path(), "ko", &[korean], Some("ko"));
         derived(&conn);
@@ -4440,7 +4455,7 @@ fn a_volume_hidden_by_a_copy_as_its_title_splits_takes_its_reader() {
     ] {
         for early_passes in [false, true] {
             let tree = crate::tests::tempdir("readers-copy-as-it-splits");
-            let library = Library::open_in_memory().expect("open");
+            let library = store();
             let mut conn = library.conn();
             walked(&conn, tree.path(), "ko", &[korean], Some("ko"));
             derived(&conn);
@@ -4485,7 +4500,7 @@ fn a_volume_shown_again_after_its_title_split_calls_its_reader() {
     let [longer, behind] = [LATER[2], "X-Force/X-Force v05 - Again (2015).cbz"];
     for (replaced, goes_back) in [(false, false), (false, true), (true, false)] {
         let tree = crate::tests::tempdir("readers-shown-again");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         walked(&conn, tree.path(), "ko", &[korean], Some("ko"));
         derived(&conn);
@@ -4545,7 +4560,7 @@ fn a_volume_shown_as_the_book_that_hid_it_leaves_takes_its_reader() {
     let longer = "X-Force/X-Force v05 - Again (2015).cbz";
     for is_rewritten in [false, true] {
         let tree = crate::tests::tempdir("readers-hider-leaves");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         let [early, later] = x_force_whole(&conn, tree.path());
         added(&conn, &later, &[FIRST_OF_2014]);
@@ -4741,7 +4756,7 @@ fn a_filed_work_left_with_no_file_keeps_no_reader() {
     let korean = "X-Force/X-Force v02 - Korean (2003).cbz";
     for is_rewritten in [true, false] {
         let tree = crate::tests::tempdir("readers-filed-emptied");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         walked(&conn, tree.path(), "ko", &[korean], Some("ko"));
         derived(&conn);
@@ -4782,7 +4797,7 @@ fn a_filed_work_with_a_file_keeps_its_reader() {
     let renumbered = "X-Force/X-Force v05 (2003).cbz";
     for is_filed in [true, false] {
         let tree = crate::tests::tempdir("readers-filed-keeps");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         let early = walked(&conn, tree.path(), "a", &EARLY, None);
         let later = walked(&conn, tree.path(), "b", &[FIRST_OF_2014], None);
@@ -5083,7 +5098,7 @@ fn a_volume_that_left_a_run_as_its_split_ended_moves_no_reader_later() {
     let behind = "X-Force/X-Force v01 - Again (2002).cbz";
     for rewritten_later in [&[][..], &[behind], &[behind, EARLY[1]]] {
         let tree = crate::tests::tempdir("readers-of-a-volume-that-left");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         archives(&tree.path().join("a"), &EARLY[..1], 4);
         let early = walked(&conn, tree.path(), "a", &EARLY[1..], None);
@@ -5255,7 +5270,7 @@ fn a_volume_rewritten_where_it_was_moved_behind_another_takes_its_reader() {
 fn a_volume_gone_as_another_takes_its_name_keeps_its_reader() {
     for (is_split, early_passes) in [(false, false), (true, false), (false, true), (true, true)] {
         let tree = crate::tests::tempdir("readers-of-a-name-taken");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         archives(&tree.path().join("a"), &[THIRD_OF_2002], 3);
         let early = walked(&conn, tree.path(), "a", &EARLY[1..], None);
@@ -5337,7 +5352,7 @@ fn a_volume_rewritten_before_it_is_hidden_keeps_its_reader() {
     let korean = "X-Force/X-Force v01 - Korean (2002).cbz";
     for (scans_between, early_passes) in [(false, false), (true, false), (false, true)] {
         let tree = crate::tests::tempdir("readers-rewritten-hidden");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         walked(&conn, tree.path(), "ko", &[korean], Some("ko"));
         let later = walked(&conn, tree.path(), "b", &[FIRST_OF_2014], None);
@@ -5388,7 +5403,7 @@ fn a_volume_rewritten_behind_a_copy_as_its_title_splits_keeps_its_reader() {
     for (translated, scans_between) in [(true, false), (true, true), (false, false), (false, true)]
     {
         let tree = crate::tests::tempdir("readers-rewritten-behind");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         if translated {
             walked(&conn, tree.path(), "ko", &[korean], Some("ko"));
@@ -5500,7 +5515,7 @@ fn books_given_another_key_as_their_title_splits_keep_their_readers() {
         for korean_first in [true, false] {
             for (changed, early_passes) in [(false, false), (true, false), (true, true)] {
                 let tree = crate::tests::tempdir("readers-rekeyed");
-                let library = Library::open_in_memory().expect("open");
+                let library = store();
                 let mut conn = library.conn();
                 let ko = shelved_in(&conn, tree.path(), "ko", &["Comics"], before[2]);
                 if korean_first {
@@ -5887,7 +5902,7 @@ fn an_early_pass_leaves_a_split_work_to_the_full_derive() {
     let korean = "X-Force/X-Force v02 - Korean (2003).cbz";
     let ends = [false, true].map(|early_passes| {
         let tree = crate::tests::tempdir("readers-early-translation");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         let [early, later] = x_force_whole(&conn, tree.path());
         let ko = walked(&conn, tree.path(), "ko", &[korean], Some("ko"));
@@ -5923,7 +5938,7 @@ fn an_early_pass_leaves_a_split_entry_to_the_full_derive() {
     let [of_2002, of_2014] = ["X-Force/X-Force c013.cbz", "X-Force/X-Force c050.cbz"];
     let ends = [false, true].map(|early_passes| {
         let tree = crate::tests::tempdir("readers-early-entry");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         let [early, later] = x_force_whole(&conn, tree.path());
         added(&conn, &early, &[of_2002]);
@@ -5961,7 +5976,7 @@ fn a_split_leaves_a_chapters_reader_in_the_chapter() {
     let [of_2002, of_2014] = ["X-Force/X-Force c013.cbz", "X-Force/X-Force c050.cbz"];
     for (count, first_row) in [(3, "X-Force (2014)"), (1, "X-Force (2002)")] {
         let tree = crate::tests::tempdir("readers-chapters");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         let early = walked(&conn, tree.path(), "a", &EARLY, None);
         let later = walked(&conn, tree.path(), "b", &LATER[..count], None);
@@ -6001,7 +6016,7 @@ fn a_chapter_rewritten_in_the_scan_that_splits_its_title_keeps_its_reader() {
         (Some(of_2014), None, of_2002, "X-Force (2002)"),
     ] {
         let tree = crate::tests::tempdir("readers-chapter-rewritten");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         let early = walked(&conn, tree.path(), "a", &EARLY, None);
         let later = walked(&conn, tree.path(), "b", &LATER, None);
@@ -6038,7 +6053,7 @@ fn a_chapter_changed_as_its_title_stops_splitting_keeps_its_reader() {
         (of_2014, "X-Force/X-Force c051.cbz"),
     ] {
         let tree = crate::tests::tempdir("readers-chapter-joined");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         let early = walked(&conn, tree.path(), "a", &EARLY, None);
         let later = walked(&conn, tree.path(), "b", &LATER, None);
@@ -6149,7 +6164,7 @@ fn a_chapter_rewritten_before_its_title_splits_keeps_its_reader() {
     let [of_2002, of_2014] = ["X-Force/X-Force c013.cbz", "X-Force/X-Force c050.cbz"];
     for file in [of_2002, "X-Force/X-Force c014.cbz"] {
         let tree = crate::tests::tempdir("readers-chapter-earlier");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         let [early, later] = x_force_whole(&conn, tree.path());
         added(&conn, &early, &[of_2002]);
@@ -6184,7 +6199,7 @@ fn a_rewritten_chapters_reader_keeps_their_page_as_its_title_splits() {
         (of_2014, 1, 0),
     ] {
         let tree = crate::tests::tempdir("readers-chapter-page");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         let [early, later] = x_force_whole(&conn, tree.path());
         added(&conn, &early, &[first, of_2002]);
@@ -6225,7 +6240,7 @@ fn a_chapters_reader_follows_its_bytes_before_its_name() {
         (true, true, "X-Force (2014)"),
     ] {
         let tree = crate::tests::tempdir("readers-chapter-renamed");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         let [early, later] = x_force_whole(&conn, tree.path());
         added(&conn, &early, &[of_2002]);
@@ -6296,7 +6311,7 @@ fn a_volume_in_the_directories_of_two_runs_parts_its_readers() {
     ];
     for is_rewritten in [false, true] {
         let tree = crate::tests::tempdir("readers-parts");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         let early = walked(&conn, tree.path(), "a", &[one], None);
         let of_2014 = [two, "X-Force/X-Force v02 (2014).cbz"];
@@ -6379,7 +6394,7 @@ fn a_chapter_hidden_by_a_volume_of_another_name_leaves_its_reader() {
         ),
     ] {
         let tree = crate::tests::tempdir("readers-chapter-hidden");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         for (file, root) in first {
             archives(&tree.path().join(root), &[file], 2);
@@ -6472,7 +6487,7 @@ fn an_entry_beside_an_emptied_one_is_written_once() {
         (Some("Foo/Foo c031.cbz"), "New/Foo/Foo c042.cbz"),
     ] {
         let tree = crate::tests::tempdir("readers-two-entries");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         let first = walked(&conn, tree.path(), "a", own.as_slice(), None);
         let [one, two] = ["Foo/Foo v01 (2014).cbz", "Foo/Foo v02 (2015).cbz"];
@@ -6514,7 +6529,7 @@ fn a_chapter_made_a_volume_of_another_name_keeps_no_entry_from_its_series() {
     let elsewhere = "Foo (1999)/Foo (1999) v03.cbz";
     for other in ["Foo/Foo v01 - Again.cbz", "Foo (1999)/Foo (1999) v04.cbz"] {
         let tree = crate::tests::tempdir("readers-entry-passed-over");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         let beside = "Foo (1999)/Foo (1999) v01.cbz";
         let root = walked(&conn, tree.path(), "b", &[first, second, beside], None);
@@ -6986,7 +7001,7 @@ impl Shelf {
             Names::Twin => "readers-twin",
             _ => "readers-any",
         });
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let roots = {
             let conn = library.conn();
             SHELVES.map(|(name, _, key)| walked(&conn, tree.path(), name, &[], key))

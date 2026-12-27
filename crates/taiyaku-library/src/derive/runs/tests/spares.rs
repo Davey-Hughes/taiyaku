@@ -39,7 +39,7 @@ impl Shelf {
     /// the volume's pages 4 to 6, derived.
     fn of(volume: &str, chapters: &[&str; 2]) -> Self {
         let tree = crate::tests::tempdir("runs-spares");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let (fan, first) = {
             let conn = library.conn();
             let first = shelve(&conn, tree.path(), "first", &[volume], 14);
@@ -330,7 +330,7 @@ fn a_volumes_copies_keep_their_readers_through_a_split() {
         [12, 9, 15, 6],
     ] {
         let tree = crate::tests::tempdir("runs-volume-copies");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         let undated = names.map(|name| format!("X-Force/X-Force v01 - {name}.cbz"));
         let dated = names.map(|name| {
@@ -441,7 +441,7 @@ fn chapters_of_two_runs_on_one_volumes_pages_are_copies_in_its_work() {
     ];
     for filed_in in [None, Some("Hand")] {
         let tree = crate::tests::tempdir("runs-spares");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let mut conn = library.conn();
         shelve(&conn, tree.path(), "volume", &[EARLY_BOOK], 14);
         let roots = [0, 1].map(|at| {
@@ -526,7 +526,7 @@ struct Copies {
 impl Copies {
     fn of(directories: &[(&str, &[&str], usize)]) -> Self {
         let tree = crate::tests::tempdir("runs-copies");
-        let library = Library::open_in_memory().expect("open");
+        let library = store();
         let conn = library.conn();
         let mut roots = Vec::new();
         for (at, (key, files, pages)) in directories.iter().enumerate() {
