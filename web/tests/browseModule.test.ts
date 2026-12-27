@@ -84,7 +84,7 @@ describe('the browse module', () => {
     const fields = fieldsOf(browseModule.defaults, browseModule.options)
     const options = (key: string) => fields.find((f) => f.key === key)?.options
     expect(options('layout')).toEqual(['grid', 'table'])
-    expect(options('panel')).toEqual(['off', 'button', 'on-select'])
+    expect(options('panel')).toEqual(['off', 'button'])
     expect(options('seriesAndBooks')).toEqual(['together', 'apart'])
     expect(options('backFromReading')).toEqual([
       'seriesPage',
@@ -122,6 +122,26 @@ describe('the browse module', () => {
 
     expect(loadBrowsePrefs('browse', browseModule.defaults)).toHaveProperty(
       'continueStrip',
+      expected,
+    )
+  })
+
+  it.each([
+    ['off', 'off'],
+    ['button', 'button'],
+    ['on-select', 'button'],
+    [true, 'button'],
+    [null, 'button'],
+  ])('loads Panel from %j as %s', (stored, expected) => {
+    const storage = fakeStorage()
+    storage.setItem('taiyaku.prefs.browse', JSON.stringify({ panel: stored }))
+    vi.stubGlobal('localStorage', storage)
+    onTestFinished(() => {
+      vi.unstubAllGlobals()
+    })
+
+    expect(loadBrowsePrefs('browse', browseModule.defaults)).toHaveProperty(
+      'panel',
       expected,
     )
   })

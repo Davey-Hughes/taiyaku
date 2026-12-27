@@ -459,6 +459,13 @@ async fn mirrors_only_known_display_values_and_falls_back_for_legacy_cookies() {
         let start = seed(request(&router, req).await).await;
         assert_eq!(start["presentation"]["continueStrip"], read);
     }
+    for (stored, read) in [("on-select", "button"), ("button", "button")] {
+        let mut cookie = display();
+        cookie["panel"] = json!(stored);
+        let req = raw_get(url, &format!("{session}; {}", display_cookie(&cookie)));
+        let start = seed(request(&router, req).await).await;
+        assert_eq!(start["presentation"]["panel"], read, "{stored}");
+    }
     let mut updated = display();
     updated["showFullGridTitles"] = json!(true);
     updated["layout"] = json!("table");

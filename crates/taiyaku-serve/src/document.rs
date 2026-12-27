@@ -111,12 +111,15 @@ const fn reading_progress_default() -> bool {
     true
 }
 
+/// `on-select` is a value a browser may still hold. It reads as `Button`, as
+/// `panelOf` in `browseModule.ts` reads it: refused, it would take the whole
+/// display slice with it.
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "kebab-case")]
 enum Panel {
     Off,
+    #[serde(alias = "on-select")]
     Button,
-    OnSelect,
 }
 
 #[derive(Deserialize, Serialize)]

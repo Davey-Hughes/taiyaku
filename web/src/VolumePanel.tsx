@@ -259,26 +259,19 @@ function CoverEditor({
 /**
  * The open volume's panel, `state.box`: quick actions (Title form and stamp
  * section, Cover editor, alignment summary, and for administrators the link to
- * `/works/:slug`), then the screen's `foot`. One block, so that a pointer's
- * reveal can ask whether focus is in it. `id` is for a screen that draws the
- * panel away from its `i`, which then names it in `aria-controls`;
- * `onFocusCapture` and `onMouseEnter` for one that draws it outside its tile,
- * which then hears there what a tile hears of its nested panel.
+ * `/works/:slug`), then the screen's `foot`. `id` is for a screen that draws
+ * the panel away from its `i`, which then names it in `aria-controls`.
  */
 export function VolumePanel({
   state,
   work: w,
   foot,
   id,
-  onFocusCapture,
-  onMouseEnter,
 }: {
   state: PanelState
   work: WorkCard
   foot?: ReactNode
   id?: string
-  onFocusCapture?: () => void
-  onMouseEnter?: (event: React.MouseEvent<HTMLDivElement>) => void
 }) {
   // **Admin, because every metadata PATCH route is** (`routes.rs`'s grant
   // table). Rendering the affordance to a reader would invite a correction
@@ -300,14 +293,7 @@ export function VolumePanel({
     !('error' in known) &&
     known.curation === true
   return (
-    // biome-ignore lint/a11y/noStaticElementInteractions: focus and the pointer arriving choose the panel's tile, as that tile's `li` hears them on the series page; the panel is no control itself.
-    <div
-      ref={state.box}
-      id={id}
-      className="tile-panel"
-      onFocusCapture={onFocusCapture}
-      onMouseEnter={onMouseEnter}
-    >
+    <div ref={state.box} id={id} className="tile-panel">
       {mayEdit && (
         // **In the panel, not beside the title** — C3 §5's "contextual, from
         // the thing being corrected": the correction is prompted by looking at

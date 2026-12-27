@@ -117,7 +117,7 @@ const real = (input: () => Promise<unknown>) =>
  */
 async function drawn(options: {
   width: number
-  panel: 'off' | 'button' | 'on-select'
+  panel: 'off' | 'button'
   coverSize?: number
 }) {
   const host = await seriesPage({ ...options, who: READER })
@@ -340,18 +340,13 @@ describe('a volume tile’s controls on its cover (O283)', () => {
     )
   })
 
-  it.each([
-    ['off', 'phone'],
-    ['off', 'mouse'],
-    ['on-select', 'phone'],
-    ['on-select', 'mouse'],
-  ] as const)(
-    'puts ↓ on i’s corner, at i’s size, where a tile has no i (%s, %s)',
-    async (panel, device) => {
+  it.each(['phone', 'mouse'] as const)(
+    'puts ↓ on i’s corner, at i’s size, where a tile has no i (%s)',
+    async (device) => {
       onTestFinished(pointerRulesAs(device))
       const { tiles } = await drawn({
         width: device === 'phone' ? 390 : 1280,
-        panel,
+        panel: 'off',
       })
       expect(tiles[0].querySelector('.panel-open')).toBeNull()
       const get = tiles[0].querySelector<HTMLElement>(
@@ -1014,7 +1009,7 @@ describe('i and ↓ after a press, where every pointer hovers (O420)', () => {
     expect(settled(i).opacity).toBe('1')
   })
 
-  it('hides ↓ once the mouse leaves its tile, after a mouse press on it, on-select', async () => {
+  it('hides ↓ once the mouse leaves its tile, after a mouse press on it, with the panel off', async () => {
     onTestFinished(pointerRulesAs('mouse'))
     // The click would download: cancelled, so the press is all that lands.
     const cancel = (event: MouseEvent) => {
@@ -1024,7 +1019,7 @@ describe('i and ↓ after a press, where every pointer hovers (O420)', () => {
     onTestFinished(() => window.removeEventListener('click', cancel, true))
     const { tiles, heading } = await drawn({
       width: 1280,
-      panel: 'on-select',
+      panel: 'off',
     })
     const get = getOf(tiles[0])
     await pointAt(linkOf(tiles[0]))
@@ -1036,9 +1031,9 @@ describe('i and ↓ after a press, where every pointer hovers (O420)', () => {
     expect(settled(get).pointerEvents).toBe('none')
   })
 
-  it('keeps ↓ shown while keyboard focus is in its tile, through Tab and Escape, on-select', async () => {
+  it('keeps ↓ shown while keyboard focus is in its tile, with the panel off', async () => {
     onTestFinished(pointerRulesAs('mouse'))
-    const { tiles } = await drawn({ width: 1280, panel: 'on-select' })
+    const { tiles } = await drawn({ width: 1280, panel: 'off' })
     const tile = tiles[0]
     const link = linkOf(tile)
     const get = getOf(tile)
@@ -1048,17 +1043,7 @@ describe('i and ↓ after a press, where every pointer hovers (O420)', () => {
     await real(() => userEvent.keyboard('{Tab}'))
     expect(document.activeElement).toBe(get)
     expect(settled(get).opacity).toBe('1')
-    await settleUntil(
-      'the panel',
-      () => tile.querySelector('.tile-panel') !== null,
-      1000,
-    )
-    await real(() => userEvent.keyboard('{Escape}'))
-    await settleUntil(
-      'the panel closed',
-      () => tile.querySelector('.tile-panel') === null,
-      1000,
-    )
+    await real(() => userEvent.keyboard('{Shift>}{Tab}{/Shift}'))
     expect(document.activeElement).toBe(link)
     expect(settled(get).opacity).toBe('1')
   })

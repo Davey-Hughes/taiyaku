@@ -604,12 +604,9 @@ export function Library() {
   const mayDownload = who?.can_download === true
   const rowPanelId = useId()
   // A close by Escape, or by the card leaving the row's view, gives focus
-  // back to the card's `i`, or in `on-select` mode, which draws none, to
-  // its link: only a readable card, which has a link, opens a panel.
+  // back to the card's `i`.
   const backTo = (card: HTMLElement) =>
-    card.querySelector<HTMLElement>(
-      panel === 'button' ? ':scope > .panel-open' : ':scope > a',
-    )
+    card.querySelector<HTMLElement>(':scope > .panel-open')
   // A card's panel lies under the row, over the chips and the grid (O417), as a
   // child of the row's section: the list scrolls sideways and is masked for its
   // fade, so it would clip the panel. Laid from the card, the row and the
@@ -624,10 +621,10 @@ export function Library() {
     layUnderRow(box, card, row, section)
     // jsdom has no observer and lays nothing out to follow.
     if (typeof ResizeObserver === 'undefined') return
-    // Taken as in view, since a panel opens on a card whose `i` or link was
-    // just pressed, pointed at or focused. When a new answer lays the panel
-    // again, the observers' first report finds a card that answer moved out
-    // of the row's view and closes its panel, as a scroll would (O417).
+    // Taken as in view, since a panel opens on a card whose `i` was just
+    // pressed. When a new answer lays the panel again, the observers' first
+    // report finds a card that answer moved out of the row's view and closes
+    // its panel, as a scroll would (O417).
     let inView = true
     // Every signal lays the panel through this, outside React, from the one
     // card's box and the row's and the section's, so no frame renders and a
@@ -639,9 +636,8 @@ export function Library() {
       inView = inRowView(card, row)
       layUnderRow(box, card, row, section)
       // A panel whose card has wholly left the row's view closes (O417), after
-      // the editor's save. Focus or the pointer coming back into the panel
-      // leaves the close waiting; the card coming back into view drops it,
-      // unless a read brings it back (O439).
+      // the editor's save. The card coming back into view drops a close still
+      // waiting, unless a read brings it back (O439).
       // Focus in the panel goes to the card where it is: scrolled into view, it
       // would undo the person's scroll. Asked once as the card leaves: asked at
       // each scroll, a close held by a failed save would send it each time.
@@ -715,7 +711,6 @@ export function Library() {
   }, [canPreload])
   const coverWrites = useCoverWrites()
   const rowPanel = useVolumePanel({
-    mode: panel,
     follow,
     // A new answer can move the open card one place or more with nothing
     // resized or restyled: a card dropped or added before it. The panel is
@@ -753,8 +748,8 @@ export function Library() {
   // with a stop, which the document's order would pass for the chips, and
   // from the row's last stop on past a panel under an earlier card;
   // Shift+Tab mirrors each, as nesting gives the series page. Every other
-  // Tab keeps the document's order, which passes a panel with no stop; in
-  // `button` mode one that missed the panel closes it, as focus outside does.
+  // Tab keeps the document's order, which passes a panel with no stop; one
+  // that missed the panel closes it, as focus outside does.
   const tabAcross = (event: KeyboardEvent) => {
     if (event.key !== 'Tab' || event.ctrlKey || event.metaKey || event.altKey)
       return
@@ -800,25 +795,11 @@ export function Library() {
       document.removeEventListener('keydown', tabAcross)
     }
   }, [openCard])
-  // The open card and its panel are one tile to the pointer, as a tile and
-  // the panel nested in it are on the series page: a pointer crossing from
-  // one to the other enters neither, so it drops no move or close waiting
-  // on the editor's save.
-  const crossed = (event: React.MouseEvent) => {
-    const from = event.relatedTarget
-    return (
-      from instanceof Node &&
-      ((rowPanel.tile.current?.contains(from) ?? false) ||
-        (rowPanel.box.current?.contains(from) ?? false))
-    )
-  }
   // ↓ Download at the panel's foot asks of the edition the card shows, the
   // one its link opens, as a volume's tile asks of the one it shows (O283).
-  // That edition has no file missing, or the card would be unreadable. An
-  // `on-select` panel does not offer it, as a volume's does not.
+  // That edition has no file missing, or the card would be unreadable.
   const shown = openCard?.editions.find((e) => e.key === openCard.opens)
-  const download = panel === 'button' &&
-    mayDownload &&
+  const download = mayDownload &&
     openCard !== undefined &&
     shown !== undefined && (
       <a
@@ -958,30 +939,12 @@ export function Library() {
                 {home.continuing.map((w, i) => {
                   const link = unreadable(w) ? undefined : readerLinkProps(w)
                   const lost = link === undefined
-                  const selects =
-                    !selection.active && !lost && panel === 'on-select'
                   const drawsPanel =
                     !selection.active && openCard?.slug === w.slug
                   return (
                     <li
                       key={w.slug}
                       ref={drawsPanel ? rowPanel.tile : undefined}
-                      onFocusCapture={
-                        selects
-                          ? (event) => {
-                              if (!event.target.matches('.cover-dot'))
-                                rowPanel.focused(w.slug)
-                            }
-                          : undefined
-                      }
-                      onMouseEnter={
-                        selects
-                          ? (event) => {
-                              if (drawsPanel && crossed(event)) return
-                              rowPanel.pointed(w.slug)
-                            }
-                          : undefined
-                      }
                     >
                       {lost || selection.on ? (
                         // **O62 — the link is the treatment, not a badge.** This
@@ -1060,24 +1023,6 @@ export function Library() {
                   state={rowPanel}
                   work={openCard}
                   foot={download}
-                  // On select, focus or the pointer coming into the panel
-                  // chooses its card, as the card's `li` holding the panel
-                  // would: a move to another card that waits on the
-                  // editor's save is then dropped, as on the series page.
-                  onFocusCapture={
-                    panel === 'on-select'
-                      ? () => {
-                          rowPanel.focused(openCard.slug)
-                        }
-                      : undefined
-                  }
-                  onMouseEnter={
-                    panel === 'on-select'
-                      ? (event) => {
-                          if (!crossed(event)) rowPanel.pointed(openCard.slug)
-                        }
-                      : undefined
-                  }
                 />
               )}
             </section>

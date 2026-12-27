@@ -34,8 +34,8 @@ export function FieldControl({
   onChange: (raw: unknown) => void
   rowStyle?: CSSProperties
   /**
-   * "Edition selector" and "On-select" rather than "edition selector" and
-   * "on-select": the library's View panels write their words as sentences.
+   * "Edition selector" and "Button" rather than "edition selector" and
+   * "button": the library's View panels write their words as sentences.
    * The reader's panel passes nothing and keeps the lowercase it has; a name
    * the module declares (`Field.label`) is shown as written in either.
    */

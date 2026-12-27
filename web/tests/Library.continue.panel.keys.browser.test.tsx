@@ -9,17 +9,15 @@ import * as metadata from '../src/metadata'
 import { inRowView } from '../src/tilePanel'
 import { ABOUT } from './support/about'
 import { deferred, settleUntil } from './support/async'
-import { byHand, pointAt, until } from './support/byHand'
+import { byHand, until } from './support/byHand'
 import {
   ADMIN,
   cardsIn,
   iOf,
-  linkOf,
   need,
   openFor,
   panelIn,
   rect,
-  titleIn,
 } from './support/continuePanel'
 import { inProgress, seriesCard } from './support/continueRow'
 import { homePage } from './support/homePage'
@@ -33,10 +31,9 @@ import { TO_TEXT_END } from './support/platform'
  * row's list in the document, away from its card, so Tab is joined across
  * the gap: from the card's last stop into the panel, from the panel's last
  * stop on to the next card, and from the row's last stop on past a panel
- * under an earlier card, Shift+Tab mirroring each. Escape closes the panel,
- * and in `on-select` mode Tab onto a card opens its panel. Real keys outside
- * `act`, from a stop beside the row, as a keyboard reader comes to it:
- * View's button before it, or the first chip after it.
+ * under an earlier card, Shift+Tab mirroring each. Escape closes the panel.
+ * Real keys outside `act`, from a stop beside the row, as a keyboard reader
+ * comes to it: View's button before it, or the first chip after it.
  */
 
 // The build's label at the sidebar's foot asks for the build; answered here.
@@ -119,8 +116,7 @@ beforeEach(() => {
 })
 
 /**
- * The home page at `width` px (1280 unless given) for `who`, the panel in
- * `mode` (`button` unless given), `entries` cards in the row (`ENTRIES`
+ * The home page at `width` px (1280 unless given) for `who`, `entries` cards in the row (`ENTRIES`
  * unless given) and the cover size `coverSize` where given, once the
  * row's cards are drawn and the fonts are in. The pointer is moved off
  * every card first: a card drawn under it would be hovered, and its `i`
@@ -131,12 +127,10 @@ async function drawn(
   {
     width = 1280,
     coverSize,
-    mode = 'button',
     entries = ENTRIES,
   }: {
     width?: number
     coverSize?: number
-    mode?: 'button' | 'on-select'
     entries?: number
   } = {},
 ) {
@@ -150,7 +144,6 @@ async function drawn(
     width,
     coverSize,
     who,
-    browse: { panel: mode },
   })
   await settleUntil(
     'the Continue row',
@@ -187,16 +180,6 @@ const waitFor = (what: string, holds: () => boolean) =>
  */
 const awhile = () =>
   byHand(() => new Promise((resolve) => setTimeout(resolve, 100)))
-
-/**
- * Whether the `n`th card's panel is drawn whole, asked of its title where
- * the card draws no `i` to say so (`on-select`).
- */
-const panelFor = (host: HTMLElement, n: number) => {
-  if (titleIn(host) !== TITLES[n]) return false
-  const detail = panelIn(host)?.querySelector('.alignment-panel')
-  return detail != null && detail.textContent !== 'Reading…'
-}
 
 /** Whether focus shows its ring. */
 const ringed = () => document.activeElement?.matches(':focus-visible')
@@ -507,88 +490,36 @@ describe('Escape from a Continue card’s panel (O417)', () => {
       fade: { before: 1, after: 1 },
     })
   })
-
-  it('closes an on-select panel with focus back on the card’s link, and the panel stays closed', async () => {
-    const { host } = await drawn(ADMIN, { mode: 'on-select' })
-    await fromView(host)
-    await keys('{Tab}')
-    await waitFor('card 1’s panel', () => panelFor(host, 0))
-    await keys('{Tab}{Tab}{Tab}')
-    // The fixture tells: focus on a stop in card 1's panel past its Title
-    // and cover controls.
-    expect({ focus: focusIn(host), panel: titleIn(host) }).toEqual({
-      focus: 'the panel’s Chapters & copies →',
-      panel: TITLES[0],
-    })
-
-    await keys('{Escape}')
-    await waitFor('the panel closed', () => panelIn(host) === null)
-    // Focus on a card's link opens its panel in on-select mode; given back
-    // by the close, it does not.
-    await awhile()
-    expect(
-      {
-        focus: focusIn(host),
-        ring: ringed(),
-        drawn: panelIn(host) !== null,
-      },
-      'Escape from the panel',
-    ).toEqual({ focus: 'card 1’s link', ring: true, drawn: false })
-  })
-})
-
-describe('A Continue card’s panel in on-select mode by keyboard (O417)', () => {
-  it('opens as Tab comes onto its card, takes the next Tab, and from its end Tab goes on to the next card, whose panel opens', async () => {
-    const { host } = await drawn(ADMIN, { mode: 'on-select' })
-    await fromView(host)
-    await keys('{Tab}')
-    await waitFor('card 1’s panel', () => panelFor(host, 0))
-    expect(focusIn(host), 'Tab onto card 1').toBe('card 1’s link')
-
-    await keys('{Tab}')
-    expect(
-      { focus: focusIn(host), panel: titleIn(host) },
-      'Tab from card 1’s link',
-    ).toEqual({ focus: 'the panel’s Title field', panel: TITLES[0] })
-
-    await keys('{Tab}{Tab}')
-    // The fixture tells: focus on the panel's last stop, an on-select panel
-    // offering no ↓ Download.
-    expect(focusIn(host)).toBe('the panel’s Chapters & copies →')
-    await keys('{Tab}')
-    await waitFor('card 2’s panel', () => panelFor(host, 1))
-    expect(
-      { focus: focusIn(host), panel: titleIn(host) },
-      'Tab from the panel’s last stop',
-    ).toEqual({ focus: 'card 2’s link', panel: TITLES[1] })
-  })
 })
 
 describe('Shift+Tab back into the Continue row from below (O417)', () => {
   // Held against the arm from the stop after the row left out: Shift+Tab
   // then meets the open panel before the cards after its own.
-  it('comes to the last card first while the pointer holds an earlier card’s panel open on select, then to each card before it', async () => {
-    onTestFinished(pointerRulesAs('mouse'))
-    const { host, cards } = await drawn(ADMIN, { mode: 'on-select' })
-    await byHand(() => pointAt(linkOf(cards[1])))
-    await waitFor('card 2’s panel', () => panelFor(host, 1))
+  it('comes to the last card first while a save that failed holds an earlier card’s panel open', async () => {
+    vi.mocked(metadata.patchWork).mockRejectedValue(
+      new Error('the library is read-only'),
+    )
+    const { host, cards } = await drawn(ADMIN)
+    await fromView(host)
+    await keys('{Tab}{Tab}{Tab}{Tab}{Enter}')
+    await waitFor('card 2’s panel', () => openFor(host, cards[1]))
+    await keys(`{Tab}${TO_TEXT_END} (2)`)
     await byHand(async () => {
       need(host, '.library-chip-group > button').focus()
     })
+    await waitFor(
+      'the save refused',
+      () => panelIn(host)?.querySelector('p.failure') != null,
+    )
     // The fixture tells: focus on the first chip below the row, and card
-    // 2's panel open under the pointer.
-    expect({ focus: focusIn(host), panel: titleIn(host) }).toEqual({
-      focus: 'the first chip',
-      panel: TITLES[1],
-    })
+    // 2's panel held open.
+    expect({
+      focus: focusIn(host),
+      open: iOf(cards[1]).getAttribute('aria-expanded'),
+    }).toEqual({ focus: 'the first chip', open: 'true' })
 
-    for (const n of [2, 1, 0]) {
-      await keys('{Shift>}{Tab}{/Shift}')
-      expect(focusIn(host), `Shift+Tab onto card ${n + 1}`).toBe(
-        `card ${n + 1}’s link`,
-      )
-      await waitFor(`card ${n + 1}’s panel`, () => panelFor(host, n))
-    }
+    await keys('{Shift>}{Tab}{/Shift}')
+    expect(focusIn(host), 'Shift+Tab').toBe('card 3’s i')
   })
 })
 

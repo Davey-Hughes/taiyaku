@@ -24,6 +24,7 @@ import {
 } from '../src/customCovers'
 import {
   BrowseControlsContext,
+  type BrowsePrefs,
   BrowsePrefsContext,
   browseModule,
 } from '../src/browseModule'
@@ -620,59 +621,42 @@ describe('Series, grid layout', () => {
     )
   })
 
-  it.each(['off', 'on-select'] as const)(
-    'puts the download on the cover’s corner, one per tile, in %s mode',
-    async (panel) => {
-      const host = await settleWith({ panel }, who())
-      const tiles = [...host.querySelectorAll('.volumes > li')]
-      expect(
-        tiles.map((li) => {
-          const get = li.querySelector(':scope > .tile-body > a.get')
-          return [
-            get?.getAttribute('href'),
-            get?.textContent,
-            get?.getAttribute('download'),
-            get?.getAttribute('aria-label'),
-          ]
-        }),
-      ).toEqual([
-        [
-          '/api/works/gotoubun-v01/raw/download',
-          '↓',
-          '',
-          'download Go-Toubun no Hanayome v01 — Manga (RAW)',
-        ],
-        [
-          '/api/works/gotoubun-v03/raw/download',
-          '↓',
-          '',
-          'download Go-Toubun no Hanayome v03 — Manga (RAW)',
-        ],
-        [
-          '/api/works/gotoubun-v08/raw/download',
-          '↓',
-          '',
-          'download Go-Toubun no Hanayome v08 — Manga (RAW)',
-        ],
-      ])
-      expect(host.querySelectorAll('.volumes a.get')).toHaveLength(3)
-      expect(host.querySelector('.panel-open')).toBeNull()
-      if (panel === 'on-select') {
-        await act(async () => {
-          tiles[1]
-            .querySelector('a')
-            ?.dispatchEvent(new FocusEvent('focusin', { bubbles: true }))
-          await Promise.resolve()
-          await Promise.resolve()
-        })
-        expect(
-          tiles[1].querySelector('.tile-panel .alignment-panel'),
-        ).not.toBeNull()
-        expect(tiles[1].querySelector('.tile-panel a.get')).toBeNull()
-        expect(host.querySelectorAll('.volumes a.get')).toHaveLength(3)
-      }
-    },
-  )
+  it('puts the download on the cover’s corner, one per tile, in off mode', async () => {
+    const host = await settleWith({ panel: 'off' }, who())
+    const tiles = [...host.querySelectorAll('.volumes > li')]
+    expect(
+      tiles.map((li) => {
+        const get = li.querySelector(':scope > .tile-body > a.get')
+        return [
+          get?.getAttribute('href'),
+          get?.textContent,
+          get?.getAttribute('download'),
+          get?.getAttribute('aria-label'),
+        ]
+      }),
+    ).toEqual([
+      [
+        '/api/works/gotoubun-v01/raw/download',
+        '↓',
+        '',
+        'download Go-Toubun no Hanayome v01 — Manga (RAW)',
+      ],
+      [
+        '/api/works/gotoubun-v03/raw/download',
+        '↓',
+        '',
+        'download Go-Toubun no Hanayome v03 — Manga (RAW)',
+      ],
+      [
+        '/api/works/gotoubun-v08/raw/download',
+        '↓',
+        '',
+        'download Go-Toubun no Hanayome v08 — Manga (RAW)',
+      ],
+    ])
+    expect(host.querySelectorAll('.volumes a.get')).toHaveLength(3)
+    expect(host.querySelector('.panel-open')).toBeNull()
+  })
 
   it.each(['off', 'button'] as const)(
     'keeps the download anchor outside the tile link, not nested in it, in %s mode',
@@ -693,7 +677,7 @@ describe('Series, grid layout', () => {
     },
   )
 
-  it.each(['button', 'off', 'on-select'] as const)(
+  it.each(['button', 'off'] as const)(
     'shows no download at all when the account may not download, in %s mode',
     async (panel) => {
       const host = await settleWith({ panel }, who({ can_download: false }))
@@ -702,7 +686,7 @@ describe('Series, grid layout', () => {
     },
   )
 
-  it.each(['button', 'off', 'on-select'] as const)(
+  it.each(['button', 'off'] as const)(
     'shows no download when no gate sits above the screen, in %s mode',
     async (panel) => {
       // `useGate()` is `undefined` here, and `gate.ts` says the safe reading of
@@ -2093,37 +2077,28 @@ describe('Series, the alignment panel', () => {
     expect(host.querySelector('.alignment-panel')).toBeNull()
   })
 
-  it('opens on focus when it is set to follow the selection', async () => {
-    const host = await settleWith({ panel: 'on-select' })
-    expect(host.querySelector('.panel-open')).toBeNull()
-    // The *second* link, not the first — so "a panel opened somewhere"
-    // cannot pass for "the panel opened for the volume that was actually
-    // focused". An implementation that always reveals the first volume
-    // regardless of focus target would still satisfy a weaker assertion
-    // that only checks `.alignment-panel` exists.
-    const links = host.querySelectorAll('.volumes a')
-    const link = links[1] as HTMLAnchorElement
+  it('opens for neither focus nor the pointer', async () => {
+    const host = await settleWith({ panel: 'button' })
+    const link = host.querySelector('.volumes a') as HTMLAnchorElement
     await act(async () => {
+      link.dispatchEvent(new MouseEvent('pointerover', { bubbles: true }))
+      link.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))
       link.dispatchEvent(new FocusEvent('focusin', { bubbles: true }))
       await Promise.resolve()
       await Promise.resolve()
     })
-    expect(host.querySelector('.alignment-panel')).not.toBeNull()
-    expect(vi.mocked(library.work)).toHaveBeenCalledWith('gotoubun-v03')
-    expect(vi.mocked(library.work)).not.toHaveBeenCalledWith('gotoubun-v01')
+    expect(host.querySelector('.tile-panel')).toBeNull()
+    expect(vi.mocked(library.work)).not.toHaveBeenCalled()
   })
 
-  it('still navigates on click even though on-select also listens for hover and focus', async () => {
-    const host = await settleWith({ panel: 'on-select' })
+  it('opens the reader on a click on a tile’s link', async () => {
+    const host = await settleWith({ panel: 'button' })
     const link = host.querySelector('.volumes a') as HTMLAnchorElement
     await act(async () => {
       link.click()
       await Promise.resolve()
       await Promise.resolve()
     })
-    // If a hover or focus handler had swallowed the click —
-    // `stopPropagation` ahead of react-router's own listener, or a
-    // `preventDefault` added here — the series page would still be showing.
     expect(host.querySelector('h1')).toBeNull()
     expect(host.querySelector('[data-testid="reader"]')).not.toBeNull()
   })
@@ -2152,25 +2127,16 @@ describe('Series, the alignment panel', () => {
     expect(vi.mocked(library.work)).toHaveBeenCalledTimes(1)
   })
 
-  it('fetches once, not twice, when hover and focus both land on the same tile before the request settles', async () => {
-    // A real mouse click first moves focus to the link, then fires the
-    // click — so "hover onto a tile, then click it" routes through both
-    // `onMouseEnter` and `onFocusCapture` before the first request can
-    // possibly have returned. React's `onMouseEnter` listens for the
-    // native `mouseover` event, not `mouseenter` — jsdom does not dispatch
-    // `mouseenter` in a way React's delegated listener observes, so this
-    // must dispatch `mouseover`.
-    const host = await settleWith({ panel: 'on-select' })
-    const link = host.querySelectorAll('.volumes a')[0] as HTMLAnchorElement
-    act(() => {
-      link.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))
-    })
-    act(() => {
-      link.dispatchEvent(new FocusEvent('focusin', { bubbles: true }))
-    })
-    // Both handlers have already run synchronously, and the mocked
-    // `work()` promise has not had a microtask tick to resolve yet — so
-    // the panel must still read as loading, not as some sentinel a
+  it('fetches once when i opens, closes and opens the panel before the request settles', async () => {
+    const host = await settleWith({ panel: 'button' })
+    const button = host.querySelector('.volumes .panel-open') as HTMLElement
+    for (const _ of ['opens', 'closes', 'opens again']) {
+      act(() => {
+        button.click()
+      })
+    }
+    // The mocked `work()` promise has not had a microtask tick to resolve
+    // yet, so the panel must still read as loading, not as some sentinel a
     // same-slug in-flight guard might have written in its place.
     expect(host.querySelector('.alignment-panel')?.textContent).toContain(
       'Reading',
@@ -2182,31 +2148,6 @@ describe('Series, the alignment panel', () => {
     expect(vi.mocked(library.work)).toHaveBeenCalledTimes(1)
   })
 
-  it('opens on hover when it is set to follow the selection', async () => {
-    const host = await settleWith({ panel: 'on-select' })
-    expect(host.querySelector('.panel-open')).toBeNull()
-    // The *second* link, not the first — same reasoning as the focus test
-    // above: "a panel opened somewhere" must not pass for "the panel
-    // opened for the volume actually hovered".
-    const links = host.querySelectorAll('.volumes a')
-    const link = links[1] as HTMLAnchorElement
-    await act(async () => {
-      link.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-    expect(host.querySelector('.alignment-panel')).not.toBeNull()
-    expect(vi.mocked(library.work)).toHaveBeenCalledWith('gotoubun-v03')
-    expect(vi.mocked(library.work)).not.toHaveBeenCalledWith('gotoubun-v01')
-  })
-
-  /**
-   * The toggle belongs at the button's own `onClick`, not inside `reveal`:
-   * `reveal(slug)` always asks for `slug`'s panel, and `on-select`'s hover and
-   * focus paths call `reveal` too, so a toggle there would close the panel the
-   * second time a pointer merely passed back over the same tile. The button's
-   * toggle is what lets the panel close once any button has opened it.
-   */
   it('closes on a second press, and reopening costs no second request', async () => {
     const host = await settleWith({ panel: 'button' })
     const button = host.querySelectorAll(
@@ -2837,7 +2778,7 @@ describe('Series, its View panel — spec §2', () => {
     expect(rows(panel)).toEqual([
       ['Layout', 'SELECT', ['Grid', 'Table']],
       ['Edition selector', 'checkbox', []],
-      ['Panel', 'SELECT', ['Off', 'Button', 'On-select']],
+      ['Panel', 'SELECT', ['Off', 'Button']],
       ['Cover size', 'range', []],
       ['Show full grid titles', 'checkbox', []],
       ['Reading progress', 'checkbox', []],
@@ -2958,11 +2899,9 @@ describe('Series, the open panel’s observer (O283)', () => {
   })
 
   it('watches and lays the panel drawn again when the layout goes to the table and back with it open', async () => {
-    // In `on-select` mode focus outside a tile keeps the panel, so a
-    // keyboard can reach View and change the layout with one open.
     const drawnAs = (layout: 'grid' | 'table') => (
       <BrowsePrefsContext.Provider
-        value={{ ...browseModule.defaults, panel: 'on-select', layout }}
+        value={{ ...browseModule.defaults, panel: 'button', layout }}
       >
         <GateContext.Provider value={{ who: who(), signOut: () => {} }}>
           <MemoryRouter initialEntries={['/series/7']}>
@@ -2981,9 +2920,7 @@ describe('Series, the open panel’s observer (O283)', () => {
     })
     const first = host.querySelector('.volumes > li')
     await act(async () => {
-      first
-        ?.querySelector<HTMLElement>(':scope > .tile-body > a:not(.get)')
-        ?.focus()
+      first?.querySelector<HTMLElement>('.panel-open')?.click()
       await Promise.resolve()
     })
     expect(
@@ -3051,7 +2988,7 @@ describe('Series, closing a volume’s panel (O283)', () => {
    * `.view-button` is drawn beside the title.
    */
   async function page(
-    panel: 'button' | 'on-select',
+    panel: BrowsePrefs['panel'],
     works = [work(), third],
   ): Promise<HTMLElement> {
     vi.mocked(library.oneSeries).mockResolvedValue({ series: card(), works })
@@ -3148,12 +3085,6 @@ describe('Series, closing a volume’s panel (O283)', () => {
         new MouseEvent('pointerdown', { bubbles: true, ...at }),
       )
     })
-  /** React's `onMouseEnter` listens for `mouseover`. */
-  const hoverOn = (target: Element) =>
-    flush(() => {
-      target.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))
-    })
-
   /** The first tile's panel open in `button` mode, a title typed in it. */
   async function typedIn(title = renamed) {
     const host = await page('button')
@@ -3243,139 +3174,81 @@ describe('Series, closing a volume’s panel (O283)', () => {
     expect(panelIn(tile), 'after a press outside').toBeNull()
   })
 
-  it('closes when focus arrives outside it in button mode, and not in on-select', async () => {
-    const button = await page('button')
-    const tile = await openTile(button, 0)
+  it('closes when focus arrives outside it', async () => {
+    const host = await page('button')
+    const tile = await openTile(host, 0)
     await focusOn(fieldOf(tile))
     expect(panelIn(tile), 'focus inside').not.toBeNull()
-    await focusOn(viewOf(button))
-    expect(panelIn(tile), 'button mode').toBeNull()
-
-    const onSelect = await page('on-select')
-    const [first] = tilesOf(onSelect)
-    await hoverOn(linkOf(first))
-    expect(panelIn(first), 'opened by the pointer').not.toBeNull()
-    await focusOn(viewOf(onSelect))
-    expect(panelIn(first), 'on-select mode').not.toBeNull()
+    await focusOn(viewOf(host))
+    expect(panelIn(tile)).toBeNull()
   })
 
-  it('closes on focus arriving outside once the mode an open on-select panel is in changes to button', async () => {
-    // In `on-select` mode focus outside a tile keeps the panel, so a
-    // keyboard can reach View and change the mode with one open.
-    vi.mocked(library.oneSeries).mockResolvedValue({
-      series: card(),
-      works: [work(), third],
-    })
-    const screenIn = (panel: 'button' | 'on-select') => (
-      <BrowsePrefsContext.Provider value={{ ...browseModule.defaults, panel }}>
-        <GateContext.Provider value={{ who: who(), signOut: () => {} }}>
-          <MemoryRouter initialEntries={['/series/7']}>
-            <Routes>
-              <Route path="/series/:id" element={<Series />} />
-            </Routes>
-          </MemoryRouter>
-        </GateContext.Provider>
-      </BrowsePrefsContext.Provider>
-    )
-    let host!: HTMLElement
-    await act(async () => {
-      host = mount(screenIn('on-select'))
-      await Promise.resolve()
-      await Promise.resolve()
-    })
-    const [first, second] = tilesOf(host)
-    await hoverOn(linkOf(first))
-    await focusOn(need(host.querySelector<HTMLElement>('.page-back'), 'Back'))
-    expect(panelIn(first), 'on-select mode').not.toBeNull()
-
-    rerender(screenIn('button'))
-    expect(panelIn(first), 'the mode changed').not.toBeNull()
-    await focusOn(linkOf(second))
-    expect(panelIn(first), 'button mode').toBeNull()
-  })
-
-  it('closes an on-select panel on Escape with focus back on the tile’s link, and leaves it closed', async () => {
-    const host = await page('on-select')
-    const [tile] = tilesOf(host)
-    await hoverOn(linkOf(tile))
-    await focusOn(fieldOf(tile))
-    // The field's own Escape: the panel stays.
-    await pressEscape()
-    expect(panelIn(tile)?.contains(document.activeElement)).toBe(true)
-
-    await pressEscape()
-    expect(document.activeElement).toBe(linkOf(tile))
-    await flush()
-    expect(host.querySelector('.tile-panel')).toBeNull()
-  })
-
-  it('closes an unreadable tile’s on-select panel on Escape with focus still in the page', async () => {
-    const lost = work({ editions: [edition({ missing: 2 })] })
-    const host = await page('on-select', [lost, third])
-    const [tile] = tilesOf(host)
-    const box = need(
-      tile.querySelector<HTMLElement>(':scope > .tile-body > .tile-unreadable'),
-      'unreadable box',
-    )
-    await hoverOn(box)
-    // The fixture tells: the panel is open, and the tile has no link and
-    // no ↓ to send focus to.
-    expect(panelIn(tile)).not.toBeNull()
-    expect(tile.querySelector('a')).toBeNull()
-
-    await pressEscape()
-    expect(document.activeElement).toBe(box)
-    await flush()
-    expect(host.querySelector('.tile-panel')).toBeNull()
-  })
-
-  it('closes an unreadable tile’s on-select panel on Escape with focus on its corner ↓, where it has one', async () => {
-    // Opens the broken raw edition, and shows the whole English one.
-    const lost = work({
-      editions: [
-        edition({ key: 'en', label: 'English' }),
-        edition({ missing: 2 }),
-      ],
-      opens: 'raw',
-    })
-    const host = await page('on-select', [lost, third])
-    const [tile] = tilesOf(host)
-    await hoverOn(
-      need(
-        tile.querySelector(':scope > .tile-body > .tile-unreadable'),
-        'unreadable box',
-      ),
-    )
-    const get = need(
-      tile.querySelector<HTMLElement>(':scope > .tile-body > a.get'),
-      '↓',
-    )
-    // The fixture tells: the panel is open, and the tile has no link.
-    expect(panelIn(tile)).not.toBeNull()
-    expect(tile.querySelector(':scope > .tile-body > a:not(.get)')).toBeNull()
-
-    await pressEscape()
-    expect(document.activeElement).toBe(get)
-    await flush()
-    expect(host.querySelector('.tile-panel')).toBeNull()
-  })
-
-  it('keeps an on-select panel when the pointer leaves its tile', async () => {
-    const host = await page('on-select')
-    const [tile] = tilesOf(host)
-    const link = linkOf(tile)
-    await hoverOn(link)
-    expect(panelIn(tile), 'opened by the pointer').not.toBeNull()
-    await flush(() => {
-      link.dispatchEvent(
-        new MouseEvent('mouseout', {
-          bubbles: true,
-          relatedTarget: headingOf(host),
-        }),
+  it.each([
+    ['link', work(), ':scope > .tile-body > a:not(.get)'],
+    [
+      'corner ↓, an unreadable tile having no link',
+      // Opens the broken raw edition, and shows the whole English one.
+      work({
+        editions: [
+          edition({ key: 'en', label: 'English' }),
+          edition({ missing: 2 }),
+        ],
+        opens: 'raw',
+      }),
+      ':scope > .tile-body > a.get',
+    ],
+  ])(
+    'gives focus to its tile’s %s on Escape once Panel is set to Off with a refused save holding it open',
+    async (_, first, target) => {
+      vi.mocked(metadata.patchWork).mockRejectedValueOnce(
+        new Error('/api/library/works/gotoubun-v01: 500'),
       )
-    })
-    expect(panelIn(tile)).not.toBeNull()
-  })
+      vi.mocked(library.oneSeries).mockResolvedValue({
+        series: card(),
+        works: [first, third],
+      })
+      const screenIn = (panel: BrowsePrefs['panel']) => (
+        <BrowsePrefsContext.Provider
+          value={{ ...browseModule.defaults, panel }}
+        >
+          <GateContext.Provider
+            value={{ who: who({ admin: true }), signOut: () => {} }}
+          >
+            <MemoryRouter initialEntries={['/series/7']}>
+              <Routes>
+                <Route path="/series/:id" element={<Series />} />
+              </Routes>
+            </MemoryRouter>
+          </GateContext.Provider>
+        </BrowsePrefsContext.Provider>
+      )
+      let host!: HTMLElement
+      await act(async () => {
+        host = mount(screenIn('button'))
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+      const tile = await openTile(host, 0)
+      await focusOn(fieldOf(tile))
+      await typeInto(fieldOf(tile), renamed)
+      await pressOn(headingOf(host))
+      await flush()
+      rerender(screenIn('off'))
+      // The fixture tells: the save was refused, and the tile has no `i`.
+      expect({
+        open: panelIn(tile) !== null,
+        i: tile.querySelector('.panel-open'),
+        calls: calls().length,
+      }).toEqual({ open: true, i: null, calls: 1 })
+
+      // The field's own Escape puts the stored title back, so the close that
+      // the next asks has nothing left to send.
+      await pressEscape()
+      await pressEscape()
+      expect(panelIn(tile)).toBeNull()
+      expect(document.activeElement).toBe(tile.querySelector(target))
+    },
+  )
 
   it.each([
     [
@@ -3459,57 +3332,19 @@ describe('Series, closing a volume’s panel (O283)', () => {
     )
   })
 
-  it('moves an on-select panel only once the save out has landed', async () => {
+  it('opens neither when i of the open tile is pressed while a move waits on the save out', async () => {
     const save = deferred<metadata.PatchResult>()
     vi.mocked(metadata.patchWork).mockReturnValueOnce(save.promise)
-    const host = await page('on-select')
+    const { host } = await typedIn()
     const [first, second] = tilesOf(host)
-    await hoverOn(linkOf(first))
-    const field = fieldOf(first)
-    await focusOn(field)
-    await typeInto(field, renamed)
-    await flush(() => {
-      field.blur()
-    })
-    expect(calls()).toEqual([['gotoubun-v01', { title: renamed }]])
-
-    await hoverOn(linkOf(second))
-    expect({
-      first: panelIn(first) !== null,
-      second: panelIn(second) !== null,
-    }).toEqual({ first: true, second: false })
-
-    await flush(() => {
-      save.resolve(stored(renamed))
-    })
-    await flush()
-    expect({
-      first: panelIn(first) !== null,
-      second: panelIn(second) !== null,
-      calls: calls().length,
-    }).toEqual({ first: false, second: true, calls: 1 })
-  })
-
-  it('stays on the open on-select panel’s tile when the pointer comes back to it while a move waits on the save out', async () => {
-    const save = deferred<metadata.PatchResult>()
-    vi.mocked(metadata.patchWork).mockReturnValueOnce(save.promise)
-    const host = await page('on-select')
-    const [first, second] = tilesOf(host)
-    await hoverOn(linkOf(first))
-    const field = fieldOf(first)
-    await focusOn(field)
-    await typeInto(field, renamed)
-    await flush(() => {
-      field.blur()
-    })
-    await hoverOn(linkOf(second))
+    await press(iOf(second))
     expect({
       first: panelIn(first) !== null,
       second: panelIn(second) !== null,
     }).toEqual({ first: true, second: false })
 
     // The newer choice replaces the move waiting on the save.
-    await hoverOn(linkOf(first))
+    await press(iOf(first))
     await flush(() => {
       save.resolve(stored(renamed))
     })
@@ -3518,42 +3353,7 @@ describe('Series, closing a volume’s panel (O283)', () => {
       first: panelIn(first) !== null,
       second: panelIn(second) !== null,
       calls: calls().length,
-    }).toEqual({ first: true, second: false, calls: 1 })
-  })
-
-  it('sends nothing when the pointer or focus comes back to the open on-select panel’s tile', async () => {
-    vi.mocked(metadata.patchWork).mockRejectedValueOnce(
-      new Error('/api/library/works/gotoubun-v01: 500'),
-    )
-    const host = await page('on-select')
-    const [tile] = tilesOf(host)
-    const link = linkOf(tile)
-    await hoverOn(link)
-    const field = fieldOf(tile)
-    await focusOn(field)
-    await typeInto(field, renamed)
-    await flush(() => {
-      field.blur()
-    })
-    // The fixture tells: the save failed, and the field holds the title
-    // it did not store.
-    expect({
-      calls: calls().length,
-      failure: tile.querySelector('.tile-panel p.failure')?.textContent,
-      value: field.value,
-    }).toEqual({
-      calls: 1,
-      failure: '/api/library/works/gotoubun-v01: 500',
-      value: renamed,
-    })
-
-    await hoverOn(link)
-    await focusOn(link)
-    await focusOn(field)
-    expect({ open: panelIn(tile) !== null, calls: calls().length }).toEqual({
-      open: true,
-      calls: 1,
-    })
+    }).toEqual({ first: false, second: false, calls: 1 })
   })
 
   /**
@@ -3811,19 +3611,12 @@ describe('Series, closing a volume’s panel (O283)', () => {
     })
   })
 
-  it('keeps an on-select panel with the unwritten note when the save a move waits on is not written beside the library, and moves on the next', async () => {
+  it('stays with the unwritten note when the save a move waits on is not written beside the library, and moves on the next', async () => {
     const save = deferred<metadata.PatchResult>()
     vi.mocked(metadata.patchWork).mockReturnValueOnce(save.promise)
-    const host = await page('on-select')
+    const { host } = await typedIn()
     const [first, second] = tilesOf(host)
-    await hoverOn(linkOf(first))
-    const field = fieldOf(first)
-    await focusOn(field)
-    await typeInto(field, renamed)
-    await flush(() => {
-      field.blur()
-    })
-    await hoverOn(linkOf(second))
+    await press(iOf(second))
     await flush(() => {
       save.resolve({ ...stored(renamed), persisted: false, why: ['disk full'] })
     })
@@ -3834,7 +3627,7 @@ describe('Series, closing a volume’s panel (O283)', () => {
       note: first.querySelector('.tile-panel .unwritten li')?.textContent,
     }).toEqual({ first: true, second: false, note: 'disk full' })
 
-    await hoverOn(linkOf(second))
+    await press(iOf(second))
     expect({
       first: panelIn(first) !== null,
       second: panelIn(second) !== null,
@@ -3842,28 +3635,23 @@ describe('Series, closing a volume’s panel (O283)', () => {
     }).toEqual({ first: false, second: true, calls: 1 })
   })
 
-  it('leaves focus where it was moved while an on-select panel’s Escape close waited on the save out', async () => {
+  it('leaves focus on its tile’s link where it was moved there while an Escape’s close waited on the save out', async () => {
     const save = deferred<metadata.PatchResult>()
     vi.mocked(metadata.patchWork).mockReturnValueOnce(save.promise)
-    const host = await page('on-select')
-    const [tile] = tilesOf(host)
-    await hoverOn(linkOf(tile))
-    const field = fieldOf(tile)
-    await focusOn(field)
-    await typeInto(field, renamed)
+    const { tile } = await typedIn()
     await key({ key: 'Enter' })
     // The field's own Escape, then the close, which waits on the save.
     await pressEscape()
     await pressEscape()
     expect(panelIn(tile), 'while the save is out').not.toBeNull()
-    await focusOn(viewOf(host))
+    await focusOn(linkOf(tile))
 
     await flush(() => {
       save.resolve(stored(renamed))
     })
     await flush()
     expect(panelIn(tile)).toBeNull()
-    expect(document.activeElement).toBe(viewOf(host))
+    expect(document.activeElement).toBe(linkOf(tile))
   })
 
   it.each([
@@ -3917,49 +3705,6 @@ describe('Series, closing a volume’s panel (O283)', () => {
     await press(iOf(tile))
     expect(panelIn(tile)).toBeNull()
     expect(document.activeElement).toBe(iOf(tile))
-  })
-
-  it('sends a failed title again for no pointer entering another on-select tile, and moves once the field holds the stored title', async () => {
-    vi.mocked(metadata.patchWork).mockRejectedValue(
-      new Error('/api/library/works/gotoubun-v01: 500'),
-    )
-    const host = await page('on-select')
-    const [first, second] = tilesOf(host)
-    await hoverOn(linkOf(first))
-    const field = fieldOf(first)
-    await focusOn(field)
-    await typeInto(field, renamed)
-    await flush(() => {
-      field.blur()
-    })
-    // The fixture tells: the save failed, and focus is off the panel.
-    expect({
-      calls: calls().length,
-      failure: first.querySelector('.tile-panel p.failure')?.textContent,
-      inPanel: panelIn(first)?.contains(document.activeElement),
-    }).toEqual({
-      calls: 1,
-      failure: '/api/library/works/gotoubun-v01: 500',
-      inPanel: false,
-    })
-
-    await hoverOn(linkOf(second))
-    expect({
-      first: panelIn(first) !== null,
-      second: panelIn(second) !== null,
-      calls: calls().length,
-    }).toEqual({ first: true, second: false, calls: 1 })
-
-    // Escape puts the stored title back, so nothing is left to send.
-    await focusOn(field)
-    await pressEscape()
-    await focusOn(viewOf(host))
-    await hoverOn(linkOf(second))
-    expect({
-      first: panelIn(first) !== null,
-      second: panelIn(second) !== null,
-      calls: calls().length,
-    }).toEqual({ first: false, second: true, calls: 1 })
   })
 })
 

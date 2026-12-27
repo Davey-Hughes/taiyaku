@@ -472,7 +472,6 @@ describe('SeriesGrid, together and apart', () => {
         value={{
           ...browseModule.defaults,
           seriesAndBooks: 'apart',
-          panel: 'on-select',
         }}
       >
         <MemoryRouter>
@@ -668,25 +667,6 @@ describe('SeriesGrid, a book’s panel', () => {
       panels: panelsIn(host),
       reads: vi.mocked(library.work).mock.calls,
     }).toEqual({ panels: ['Autumn Lamp'], reads: [['autumn-lamp']] })
-  })
-
-  it('opens a book’s panel on select, for focus and for the pointer, and draws no i', async () => {
-    const host = await drawn(two, { panel: 'on-select' })
-    expect(host.querySelectorAll('.panel-open')).toHaveLength(0)
-    await flush(() => {
-      tileOf(host, 'winter-lamp')
-        .querySelector('a')
-        ?.dispatchEvent(new FocusEvent('focusin', { bubbles: true }))
-    })
-    await land()
-    expect(panelsIn(host)).toEqual(['Winter Lamp'])
-    await flush(() => {
-      tileOf(host, 'autumn-lamp')
-        .querySelector('a')
-        ?.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))
-    })
-    await land()
-    expect(panelsIn(host)).toEqual(['Autumn Lamp'])
   })
 
   it('closes a book’s panel on Escape and sends focus back to its i', async () => {

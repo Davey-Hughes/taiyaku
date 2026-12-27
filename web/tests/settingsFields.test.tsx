@@ -56,7 +56,7 @@ describe('FieldControl', () => {
         field={{
           key: 'panel',
           kind: 'select',
-          options: ['off', 'on-select', 'onSelect'],
+          options: ['off', 'two-page', 'twoPage'],
         }}
         value={'off'}
         onChange={() => {}}
@@ -64,15 +64,15 @@ describe('FieldControl', () => {
       />,
     )
     // `humanize` splits camelCase and lowercases; it does not touch a
-    // hyphen. `'on-select'` alone would prove nothing — it is a no-op for
-    // `humanize` (`humanize('on-select') === 'on-select'`), so a render that
+    // hyphen. `'two-page'` alone would prove nothing — it is a no-op for
+    // `humanize` (`humanize('two-page') === 'two-page'`), so a render that
     // never called `humanize` on its options at all would pass this
-    // assertion just as well. `'onSelect'` is the discriminating case:
-    // `humanize('onSelect') === 'on select'`, which only a render that
+    // assertion just as well. `'twoPage'` is the discriminating case:
+    // `humanize('twoPage') === 'two page'`, which only a render that
     // actually humanizes its options can produce.
     expect(
       [...host.querySelectorAll('option')].map((o) => o.textContent),
-    ).toEqual(['off', 'on-select', 'on select'])
+    ).toEqual(['off', 'two-page', 'two page'])
   })
 
   it('shows a select’s values by their declared words in the panel’s case, each option keeping its value', () => {

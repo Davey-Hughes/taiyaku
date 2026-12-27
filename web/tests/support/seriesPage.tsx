@@ -49,7 +49,7 @@ export async function seriesPage({
       ? undefined
       : ({ '--cover-n': coverSize } as CSSProperties)
   // Off every tile before the page is drawn: a tile drawn under a resting
-  // pointer is entered, and in `on-select` mode that opens its panel.
+  // pointer is hovered, and its `i` shown.
   await mouse.moveTo(0, 0)
   const was = [window.innerWidth, window.innerHeight] as const
   onTestFinished(() => page.viewport(...was))

@@ -116,6 +116,14 @@ export function continueStripOf(stored: unknown): ContinueStrip {
     : browseModule.defaults.continueStrip
 }
 
+/**
+ * `panel` as stored: anything but `'off'` reads as the default, so a value
+ * this build does not offer still leaves a way to open the panel.
+ */
+export function panelOf(stored: unknown): BrowsePrefs['panel'] {
+  return stored === 'off' ? 'off' : browseModule.defaults.panel
+}
+
 export interface BrowsePrefs {
   /** §3's two presentations. */
   layout: 'grid' | 'table'
@@ -123,12 +131,11 @@ export interface BrowsePrefs {
   editionSelector: boolean
   /**
    * §3's alignment panel, on a series page's volumes and on the Library
-   * home's Continue row alike (O417). `'button'` rather than `'on-select'`
-   * is right for this library: with about 90% of series single-edition, a
-   * panel that opens on every selection is mostly empty, while a small `i`
-   * on the cover costs nothing until it is wanted.
+   * home's Continue row alike (O417). Opened by a small `i` on the cover, never
+   * by pointing or focus alone: with about 90% of series single-edition, a
+   * panel that opens on every selection is mostly empty.
    */
-  panel: 'off' | 'button' | 'on-select'
+  panel: 'off' | 'button'
   /**
    * The covers' width in px, on the library grid, the continue strip and a
    * series page's volumes alike (O285).
@@ -182,7 +189,7 @@ export const browseModule: ReaderModule<BrowsePrefs> = {
   },
   options: {
     layout: ['grid', 'table'],
-    panel: ['off', 'button', 'on-select'],
+    panel: ['off', 'button'],
     seriesAndBooks: ['together', 'apart'],
     continueStrip: ['off', 'covers', 'progress'],
     backFromReading: ['seriesPage', 'whereYouCameFrom'],
@@ -226,6 +233,7 @@ export function loadBrowsePrefs(id: string, defaults: object): object {
   return {
     ...defaults,
     ...rest,
+    panel: panelOf(rest.panel),
     coverSize,
     showFullGridTitles: rest.showFullGridTitles === true,
     continueStrip: continueStripOf(rest.continueStrip),

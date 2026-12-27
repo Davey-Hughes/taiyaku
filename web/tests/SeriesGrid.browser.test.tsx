@@ -268,12 +268,12 @@ const SWITCHED: library.Tile[] = [
 ]
 
 /**
- * `SWITCHED` drawn by `SeriesGrid` in `on-select` mode, together or apart,
+ * `SWITCHED` drawn by `SeriesGrid`, together or apart,
  * in `.library > main` beside the sidebar's column as the shell draws it.
  */
 const arranged = (seriesAndBooks: BrowsePrefs['seriesAndBooks']) => (
   <BrowsePrefsContext.Provider
-    value={{ ...browseModule.defaults, panel: 'on-select', seriesAndBooks }}
+    value={{ ...browseModule.defaults, seriesAndBooks }}
   >
     <GateContext.Provider value={{ who: READER, signOut: () => {} }}>
       <div className="library">
@@ -291,8 +291,7 @@ const arranged = (seriesAndBooks: BrowsePrefs['seriesAndBooks']) => (
 describe('a book’s panel through a change of arrangement', () => {
   it('a book’s panel is laid again when the grid goes from together to apart, its right edge in the page area', async () => {
     onTestFinished(pointerRulesAs('mouse'))
-    // Off every tile first: a tile drawn under the pointer is entered, and
-    // in `on-select` mode that opens its panel.
+    // Off every tile first: a tile drawn under the pointer is hovered.
     await mouse.moveTo(0, 0)
     const was = [window.innerWidth, window.innerHeight] as const
     onTestFinished(() => page.viewport(...was))
@@ -317,7 +316,7 @@ describe('a book’s panel through a change of arrangement', () => {
     expect(rect(sixth()).right).toBeCloseTo(contentOf(main).right, 0)
 
     await act(async () => {
-      sixth().querySelector<HTMLAnchorElement>('a')?.focus()
+      sixth().querySelector<HTMLButtonElement>('.panel-open')?.click()
     })
     await settleUntil(
       'the panel’s alignment detail',

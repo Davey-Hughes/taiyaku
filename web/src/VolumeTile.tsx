@@ -98,7 +98,7 @@ export function SeveralEditions({
  * files gone or Select mode on, in a box that offers none. Memoised, and
  * handed none of the panel's or the selection's state but what changes it:
  * both are new objects at each drawing of the page, and a cover ticked or a
- * tile pointed at draws the page again, so every tile is drawn with it. The
+ * panel opened draws the page again, so every tile is drawn with it. The
  * tile's own box, marks and toggle are cheap to draw; the cover and the
  * reader link are not, and neither changes then.
  */
@@ -108,7 +108,6 @@ const TileFace = memo(function TileFace({
   eager,
   meta,
   selectOn,
-  selecting,
 }: {
   w: WorkCard
   shown: EditionCard | undefined
@@ -116,9 +115,7 @@ const TileFace = memo(function TileFace({
   meta: string | undefined
   /** Select mode as the page draws it, entered or entering: no link. */
   selectOn: boolean
-  selecting: boolean
 }) {
-  const { panel } = useBrowsePrefs()
   const warning = (
     <span className="unreadable">files missing — cannot be opened</span>
   )
@@ -153,10 +150,7 @@ const TileFace = memo(function TileFace({
     // gone must not offer a link that fails at the first page, and the
     // volume keeps its name — withholding that too would read as a
     // library that has lost the work rather than one that cannot open it.
-    <span
-      className={lost ? 'tile-unreadable' : 'cover-static'}
-      tabIndex={!selecting && panel === 'on-select' ? -1 : undefined}
-    >
+    <span className={lost ? 'tile-unreadable' : 'cover-static'}>
       {cover}
       {caption}
     </span>
@@ -200,7 +194,6 @@ export function VolumeTile({
   // One download per tile (O283): at the foot of the open panel
   // where the tile has `i`, and otherwise on the cover's corner
   // in `i`'s place, so a reader with the panel off keeps one.
-  // An `on-select` panel does not repeat it.
   const download = mayDownload && shown && shown.missing === 0 && (
     // Outside the tile's link wherever it is placed: a nested
     // anchor is invalid HTML, and browsers reparent it.
@@ -219,36 +212,10 @@ export function VolumeTile({
       {panel === 'button' ? '↓ Download' : '↓'}
     </a>
   )
-  // **`onFocusCapture`, plus `onMouseEnter`.** Hover and focus
-  // both, because "select" with a mouse and "select" with a
-  // keyboard are the same intent and only one of them is a click;
-  // a click still navigates, since nothing here calls
-  // `preventDefault`. Capture rather than bubble: React maps
-  // either to the bubbling native `focusin`, so the two are
-  // interchangeable here — this `<li>` sits on that event's path
-  // regardless of phase. Capture is kept anyway because it is the
-  // phase a later bubble-phase `stopPropagation` — added to some
-  // interactive child the panel grows — cannot defeat; that is a
-  // guard against a bug that does not exist yet, not a
-  // description of one that does.
   return (
     <li
       ref={!selecting && state.open === w.slug ? state.tile : undefined}
       className={shown ? undefined : 'without'}
-      onFocusCapture={
-        !selecting && panel === 'on-select'
-          ? (event) => {
-              if (!event.target.matches('.cover-dot')) state.focused(w.slug)
-            }
-          : undefined
-      }
-      onMouseEnter={
-        !selecting && panel === 'on-select'
-          ? () => {
-              state.pointed(w.slug)
-            }
-          : undefined
-      }
     >
       {/* Everything the tile draws but its panel, as the one
           element a glide moves (`reseat.ts`): the tile stays
@@ -262,7 +229,6 @@ export function VolumeTile({
           eager={eager}
           meta={meta}
           selectOn={selection?.on === true}
-          selecting={selecting}
         />
         {!selecting && panel !== 'button' && download}
         {!selecting && panel === 'button' && (
@@ -292,7 +258,7 @@ export function VolumeTile({
         // The drawn panel, placed absolutely by `library.css`
         // under its tile and over the rows below, so nothing
         // moves as it opens; `followTile` sets its left and
-        // width. In `button` mode ↓ Download is its foot.
+        // width. ↓ Download is its foot.
         <VolumePanel
           state={state}
           work={w}

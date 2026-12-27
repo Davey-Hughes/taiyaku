@@ -82,8 +82,6 @@ function stubState(
     editor: createRef(),
     reveal: vi.fn(),
     toggle: vi.fn(),
-    pointed: vi.fn(),
-    focused: vi.fn(),
     close: vi.fn(),
     closeForSelection: vi.fn(),
     leave: vi.fn(),
@@ -107,7 +105,6 @@ describe('VolumePanel cover controls', () => {
     who?: Me
   }) {
     const { coverFlags, coverChanged, coverWrites } = useVolumePanel({
-      mode: 'button',
       follow: () => undefined,
       page: 1,
       backTo: () => null,
@@ -236,7 +233,6 @@ describe('VolumePanel cover controls', () => {
 
     function Harness() {
       const state = useVolumePanel({
-        mode: 'button',
         follow: () => undefined,
         page: 1,
         backTo: () => null,
@@ -357,7 +353,6 @@ describe('VolumePanel cover controls', () => {
     let panel!: PanelState
     function Harness() {
       panel = useVolumePanel({
-        mode: 'button',
         follow: () => undefined,
         page: 1,
         backTo: () => null,
@@ -447,7 +442,6 @@ describe('VolumePanel cover controls', () => {
     let panel!: PanelState
     function Harness() {
       panel = useVolumePanel({
-        mode: 'button',
         follow: () => undefined,
         page: 1,
         backTo: () => null,
@@ -520,7 +514,6 @@ describe('VolumePanel cover controls', () => {
     let panel!: PanelState
     function Harness({ card }: { card: library.WorkCard }) {
       panel = useVolumePanel({
-        mode: 'button',
         follow: () => undefined,
         page: 1,
         backTo: () => null,
@@ -867,7 +860,6 @@ describe('VolumePanel slimmed popover curation link', () => {
     let panel!: PanelState
     function Harness() {
       panel = useVolumePanel({
-        mode: 'button',
         follow: () => undefined,
         page: 1,
         backTo: () => null,

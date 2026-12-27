@@ -286,95 +286,88 @@ describe('the library screen', () => {
     vi.mocked(library.grid).mockResolvedValue({ series: [], unfiled: [] })
   })
 
-  it.each(['button', 'on-select'] as const)(
-    'selects Continue and a grid tile in one operation (%s panels)',
-    async (panel) => {
-      const lamp = work({ id: 14, slug: 'lamp', title: 'Lamp' })
-      const lost = work({
-        id: 19,
-        slug: 'lost',
-        title: 'Lost',
-        editions: lamp.editions.map((edition) => ({ ...edition, missing: 1 })),
-      })
-      vi.mocked(library.home).mockResolvedValue({
-        continuing: [lamp, lost],
-        added: [],
-        read: [],
-      })
-      vi.mocked(library.grid).mockResolvedValue({
-        series: [series()],
-        unfiled: [lamp],
-      })
-      const fetch = vi
-        .fn()
-        .mockResolvedValue(new Response(null, { status: 204 }))
-      vi.stubGlobal('fetch', fetch)
-      serveFeed({ ended: 0, libraries: [] })
-      const host = await showAt('/?library=1', defaultStatus, undefined, {
-        panel,
-      })
-      const row = host.querySelector('.continue')!
-      const grid = host.querySelector('.grid')!
-      const action = (text: string) => {
-        const found = [...host.querySelectorAll('button')].find(
-          (node) => node.textContent === text,
-        )
-        if (!found) throw new Error(`no ${text} button`)
-        return found
-      }
-      const toggle = (scope: Element, label: string) => {
-        const found = scope.querySelector<HTMLButtonElement>(
-          `button[aria-pressed][aria-label="${label}"]`,
-        )
-        if (!found) throw new Error(`no ${label} toggle`)
-        return found
-      }
-
-      await press(action('Select'))
-      expect(action('Mark as read').disabled).toBe(true)
-      expect(action('Mark as unread').disabled).toBe(true)
-      await press(action('Select'))
-      expect(document.activeElement).toBe(action('Select'))
-      await press(row.querySelector('button[aria-label="Select Lamp"]')!)
-      expect(toggle(grid, 'Lamp').getAttribute('aria-pressed')).toBe('true')
-      await flush(() => toggle(grid, 'Lamp').focus())
-      await press(toggle(grid, 'Lamp'))
-      expect(host.querySelector('.select-row')).toBeNull()
-      expect(document.activeElement).toBe(action('Select'))
-      expect(row.querySelector('a')).not.toBeNull()
-      expect(fetch).not.toHaveBeenCalled()
-      await press(row.querySelector('button[aria-label="Select Lost"]')!)
-      await press(toggle(grid, 'Lamp'))
-      await press(toggle(row, 'Lost'))
-      expect(toggle(row, 'Lamp').getAttribute('aria-pressed')).toBe('true')
-      expect(toggle(row, 'Lost').getAttribute('aria-pressed')).toBe('false')
-      await press(toggle(row, 'Lost'))
-      await press(toggle(grid, 'A Series'))
-      await flush(() => {
-        toggle(row, 'Lamp').focus()
-        toggle(grid, 'Lamp').parentElement?.dispatchEvent(
-          new MouseEvent('mouseover', { bubbles: true }),
-        )
-      })
-      expect(host.textContent).toContain('3 selected')
-      expect(row.querySelector('.unreadable')?.textContent).toContain(
-        'files missing',
+  it('selects Continue and a grid tile in one operation', async () => {
+    const lamp = work({ id: 14, slug: 'lamp', title: 'Lamp' })
+    const lost = work({
+      id: 19,
+      slug: 'lost',
+      title: 'Lost',
+      editions: lamp.editions.map((edition) => ({ ...edition, missing: 1 })),
+    })
+    vi.mocked(library.home).mockResolvedValue({
+      continuing: [lamp, lost],
+      added: [],
+      read: [],
+    })
+    vi.mocked(library.grid).mockResolvedValue({
+      series: [series()],
+      unfiled: [lamp],
+    })
+    const fetch = vi.fn().mockResolvedValue(new Response(null, { status: 204 }))
+    vi.stubGlobal('fetch', fetch)
+    serveFeed({ ended: 0, libraries: [] })
+    const host = await showAt('/?library=1', defaultStatus)
+    const row = host.querySelector('.continue')!
+    const grid = host.querySelector('.grid')!
+    const action = (text: string) => {
+      const found = [...host.querySelectorAll('button')].find(
+        (node) => node.textContent === text,
       )
-      expect(
-        host.querySelector('.continue a, .grid a, .tile-panel, .panel-open'),
-      ).toBeNull()
-      await press(action('Mark as read'))
-      expect(fetch).toHaveBeenCalledTimes(1)
-      const [url, init] = fetch.mock.calls[0]
-      expect(url).toBe('/api/library/marks?library=1')
-      expect(JSON.parse(init.body)).toEqual({
-        action: 'read',
-        works: [14, 19],
-        series: [1],
-      })
-      expect(row.querySelector('a')).not.toBeNull()
-    },
-  )
+      if (!found) throw new Error(`no ${text} button`)
+      return found
+    }
+    const toggle = (scope: Element, label: string) => {
+      const found = scope.querySelector<HTMLButtonElement>(
+        `button[aria-pressed][aria-label="${label}"]`,
+      )
+      if (!found) throw new Error(`no ${label} toggle`)
+      return found
+    }
+
+    await press(action('Select'))
+    expect(action('Mark as read').disabled).toBe(true)
+    expect(action('Mark as unread').disabled).toBe(true)
+    await press(action('Select'))
+    expect(document.activeElement).toBe(action('Select'))
+    await press(row.querySelector('button[aria-label="Select Lamp"]')!)
+    expect(toggle(grid, 'Lamp').getAttribute('aria-pressed')).toBe('true')
+    await flush(() => toggle(grid, 'Lamp').focus())
+    await press(toggle(grid, 'Lamp'))
+    expect(host.querySelector('.select-row')).toBeNull()
+    expect(document.activeElement).toBe(action('Select'))
+    expect(row.querySelector('a')).not.toBeNull()
+    expect(fetch).not.toHaveBeenCalled()
+    await press(row.querySelector('button[aria-label="Select Lost"]')!)
+    await press(toggle(grid, 'Lamp'))
+    await press(toggle(row, 'Lost'))
+    expect(toggle(row, 'Lamp').getAttribute('aria-pressed')).toBe('true')
+    expect(toggle(row, 'Lost').getAttribute('aria-pressed')).toBe('false')
+    await press(toggle(row, 'Lost'))
+    await press(toggle(grid, 'A Series'))
+    await flush(() => {
+      toggle(row, 'Lamp').focus()
+      toggle(grid, 'Lamp').parentElement?.dispatchEvent(
+        new MouseEvent('mouseover', { bubbles: true }),
+      )
+    })
+    expect(host.textContent).toContain('3 selected')
+    expect(row.querySelector('.unreadable')?.textContent).toContain(
+      'files missing',
+    )
+    expect(
+      host.querySelector('.continue a, .grid a, .tile-panel, .panel-open'),
+    ).toBeNull()
+    await press(action('Mark as read'))
+    expect(fetch).toHaveBeenCalledTimes(1)
+    const [url, init] = fetch.mock.calls[0]
+    expect(url).toBe('/api/library/marks?library=1')
+    expect(JSON.parse(init.body)).toEqual({
+      action: 'read',
+      works: [14, 19],
+      series: [1],
+    })
+    expect(row.querySelector('a')).not.toBeNull()
+  })
 
   it('lists every series it was given, with a link to each', async () => {
     vi.mocked(library.grid).mockResolvedValue({
@@ -3268,7 +3261,7 @@ describe('the library page’s View panel — spec §2', () => {
       ['Continue strip', 'SELECT', ['Off', 'Covers', 'Progress']],
       ['Reading progress', 'checkbox', []],
       ['Back from reading', 'SELECT', ['Series page', 'Where you came from']],
-      ['Panel', 'SELECT', ['Off', 'Button', 'On-select']],
+      ['Panel', 'SELECT', ['Off', 'Button']],
       ['Cover size', 'range', []],
       ['Show full grid titles', 'checkbox', []],
       ['Series and books', 'SELECT', ['Together', 'Apart']],
@@ -3723,29 +3716,6 @@ describe('the Continue row’s panel — O417', () => {
     })
     return tab.defaultPrevented
   }
-  /** A pointer entering `target`; React's `onMouseEnter` hears `mouseover`. */
-  const hoverOn = async (target: Element) => {
-    await flush(() => {
-      target.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))
-    })
-    await land()
-  }
-  /**
-   * The pointer moving from `from` straight into `to`: React hears the
-   * move from the `mouseout`, whose `relatedTarget` is where it went, as
-   * one leave and one enter.
-   */
-  const crossTo = async (from: Element, to: Element) => {
-    await flush(() => {
-      from.dispatchEvent(
-        new MouseEvent('mouseout', { bubbles: true, relatedTarget: to }),
-      )
-      to.dispatchEvent(
-        new MouseEvent('mouseover', { bubbles: true, relatedTarget: from }),
-      )
-    })
-    await land()
-  }
   /** The home lists answer `drawn` from the next read on. */
   const continuing = (...drawn: library.WorkCard[]) => {
     vi.mocked(library.home).mockResolvedValue({
@@ -3801,6 +3771,7 @@ describe('the Continue row’s panel — O417', () => {
       const target = li.firstElementChild
       if (target === null) throw new Error('an empty card')
       await flush(() => {
+        target.dispatchEvent(new MouseEvent('pointerover', { bubbles: true }))
         target.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))
         target.dispatchEvent(new FocusEvent('focusin', { bubbles: true }))
       })
@@ -3810,43 +3781,23 @@ describe('the Continue row’s panel — O417', () => {
     expect(vi.mocked(library.work)).not.toHaveBeenCalled()
   })
 
-  it('draws no i on select, and opens the panel of the readable card focused or pointed at', async () => {
-    const host = await row('on-select')
-    expect(host.querySelectorAll('.panel-open')).toHaveLength(0)
-    const [first, unreadableCard, third] = cards(host)
-    await flush(() => {
-      third
-        .querySelector(':scope > a')
-        ?.dispatchEvent(new FocusEvent('focusin', { bubbles: true }))
-    })
+  it('opens no panel on a pointer or a focus', async () => {
+    const host = await row('button')
+    for (const li of cards(host)) {
+      const target = need(li.firstElementChild, 'card')
+      await flush(() => {
+        target.dispatchEvent(new MouseEvent('pointerover', { bubbles: true }))
+        target.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))
+        target.dispatchEvent(new FocusEvent('focusin', { bubbles: true }))
+      })
+    }
     await land()
-    expect(vi.mocked(library.work).mock.calls).toEqual([['heron-v05']])
-    expect(verdicts(host)).toEqual([['raw → en confident · 178 of 180']])
-    // An unreadable card has no panel in any mode, so a pointer over it
-    // leaves the panel where it is.
-    await flush(() => {
-      unreadableCard.firstElementChild?.dispatchEvent(
-        new MouseEvent('mouseover', { bubbles: true }),
-      )
-    })
-    await land()
-    expect(vi.mocked(library.work).mock.calls).toEqual([['heron-v05']])
-    expect(verdicts(host)).toEqual([['raw → en confident · 178 of 180']])
-    await flush(() => {
-      first
-        .querySelector(':scope > a')
-        ?.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))
-    })
-    await land()
-    expect(vi.mocked(library.work).mock.calls).toEqual([
-      ['heron-v05'],
-      ['bride-v02'],
-    ])
-    expect(verdicts(host)).toEqual([['raw → en partial · 178 of 180']])
+    expect(host.querySelectorAll('.tile-panel')).toHaveLength(0)
+    expect(vi.mocked(library.work)).not.toHaveBeenCalled()
   })
 
-  it('still opens the reader from a card’s link on select', async () => {
-    const host = await row('on-select')
+  it('opens the reader from a card’s link', async () => {
+    const host = await row('button')
     const link = cards(host)[2].querySelector<HTMLAnchorElement>(':scope > a')
     expect(link?.getAttribute('href')).toBe('/read/heron-v05')
     await flush(() => {
@@ -4122,19 +4073,6 @@ describe('the Continue row’s panel — O417', () => {
     ).toBe(false)
   })
 
-  it('closes an on-select panel on Escape with focus on the card’s link', async () => {
-    const host = await row('on-select', who({ admin: true }))
-    const card = cards(host)[2]
-    await hoverOn(linkOf(card))
-    await focusOn(fieldIn(host))
-    // The field's own Escape: the panel stays.
-    await pressEscape()
-    expect(panelOf(host)?.contains(document.activeElement)).toBe(true)
-    await pressEscape()
-    expect(panelOf(host)).toBeNull()
-    expect(document.activeElement).toBe(linkOf(card))
-  })
-
   // Held against the arm from the row's last stop left out, and against the
   // arm back to it left out.
   it('goes from the row’s last stop to the stop after the row, and back by Shift+Tab, while a save that failed holds an earlier card’s panel open', async () => {
@@ -4171,148 +4109,27 @@ describe('the Continue row’s panel — O417', () => {
     ).toEqual({ taken: true, focus: iOf(last) })
   })
 
-  // Held against the arm back from the stop after the row left out, and
-  // against that arm taken under the row's last card too.
-  it('goes back by Shift+Tab from the stop after the row to the last card’s link while the pointer holds an earlier card’s panel open on select, and leaves that Shift+Tab to the document’s order under the last card', async () => {
-    const host = await row('on-select', who({ admin: true }))
-    const [first, , last] = cards(host)
-    await hoverOn(linkOf(first))
+  // Held against the arm back from the stop after the row taken under the
+  // row's last card too.
+  it('leaves Shift+Tab from the stop after the row to the document’s order while a save that failed holds the last card’s panel open', async () => {
+    vi.mocked(metadata.patchWork).mockRejectedValue(
+      new Error('the library is read-only'),
+    )
+    const host = await row('button', who({ admin: true }))
+    await pressI(host, 2)
+    await typeInto(fieldIn(host), 'Heron, the fifth')
     const chip = need(
       host.querySelector<HTMLElement>('.library-chip-group button'),
       'chip',
     )
     await focusOn(chip)
-    // The fixture tells: Bride's panel open, focus on the first chip.
-    expect({ verdicts: verdicts(host), focus: document.activeElement }).toEqual(
-      { verdicts: [['raw → en partial · 178 of 180']], focus: chip },
-    )
-    expect(
-      {
-        taken: await pressTab({ shiftKey: true }),
-        focus: document.activeElement,
-      },
-      'Shift+Tab under Bride',
-    ).toEqual({ taken: true, focus: linkOf(last) })
     await land()
-    // The fixture tells: focus on Heron's link moved the panel there.
-    expect(verdicts(host)).toEqual([['raw → en confident · 178 of 180']])
-    await focusOn(chip)
-    expect(await pressTab({ shiftKey: true }), 'Shift+Tab under Heron').toBe(
-      false,
+    // The fixture tells: focus on the first chip, and Heron's panel held
+    // open by the save that failed.
+    expect({ verdicts: verdicts(host), focus: document.activeElement }).toEqual(
+      { verdicts: [['raw → en confident · 178 of 180']], focus: chip },
     )
-  })
-
-  describe('on select, a move to another card waiting on the save', () => {
-    const saving = () => {
-      const save = deferred<metadata.PatchResult>()
-      vi.mocked(metadata.patchWork).mockReturnValueOnce(save.promise)
-      return async () => {
-        await flush(() => {
-          save.resolve({
-            taiyaku_library: 1,
-            updated: '2026-11-22T00:00:00Z',
-            title: 'Bride, the second',
-            persisted: true,
-          })
-        })
-        await land()
-      }
-    }
-    /** Bride's panel opened by `open`, and a title typed in it. */
-    const typed = async (open: (host: HTMLElement) => Promise<unknown>) => {
-      const host = await row('on-select', who({ admin: true }))
-      await open(host)
-      await land()
-      await focusOn(fieldIn(host))
-      await typeInto(fieldIn(host), 'Bride, the second')
-      return host
-    }
-    const BRIDE = [['raw → en partial · 178 of 180']]
-    const HERON = [['raw → en confident · 178 of 180']]
-
-    // Held against the panel left without its card's focus handler.
-    it('is dropped as focus comes back into the panel, by Shift+Tab from the next card’s link, and focus stays there', async () => {
-      const landed = saving()
-      const host = await typed((at) => focusOn(linkOf(cards(at)[0])))
-      const [, , last] = cards(host)
-      // On to Heron's link: the field's leave sends its save, and the move
-      // to Heron waits on it.
-      await focusOn(linkOf(last))
-      const taken = await pressTab({ shiftKey: true })
-      // The fixture tells: focus back in Bride's panel, held open with its
-      // save out.
-      expect({
-        taken,
-        verdicts: verdicts(host),
-        focus: panelOf(host)?.contains(document.activeElement),
-        saves: vi.mocked(metadata.patchWork).mock.calls,
-      }).toEqual({
-        taken: true,
-        verdicts: BRIDE,
-        focus: true,
-        saves: [['bride-v02', { title: 'Bride, the second' }]],
-      })
-      const at = document.activeElement
-
-      await landed()
-      expect({
-        verdicts: verdicts(host),
-        focus: document.activeElement === at,
-        saves: vi.mocked(metadata.patchWork).mock.calls.length,
-      }).toEqual({ verdicts: BRIDE, focus: true, saves: 1 })
-    })
-
-    // Held against the panel left without its card's pointer handler.
-    it('is dropped as the pointer comes back into the panel from that card', async () => {
-      const landed = saving()
-      const host = await typed((at) => hoverOn(linkOf(cards(at)[0])))
-      const [, , last] = cards(host)
-      const panel = need(panelOf(host), 'panel')
-      const detail = need(panel.querySelector('.alignment-panel'), 'detail')
-      // A press on the panel's blank space takes focus from the field, whose
-      // leave sends its save; the pointer goes up to Heron's card.
-      await flush(() => {
-        fieldIn(host).blur()
-      })
-      await crossTo(detail, linkOf(last))
-      // The fixture tells: Bride's panel held with its save out.
-      expect({
-        verdicts: verdicts(host),
-        saves: vi.mocked(metadata.patchWork).mock.calls.length,
-      }).toEqual({ verdicts: BRIDE, saves: 1 })
-
-      await crossTo(linkOf(last), detail)
-      await landed()
-      expect(verdicts(host)).toEqual(BRIDE)
-    })
-
-    // Held against either check left out: the panel's enter heard from
-    // its own card, or its card's enter heard from the panel.
-    it('is kept as the pointer crosses between the open card and its panel', async () => {
-      const landed = saving()
-      const host = await typed((at) => hoverOn(linkOf(cards(at)[0])))
-      const [first, , last] = cards(host)
-      const detail = need(
-        panelOf(host)?.querySelector('.alignment-panel'),
-        'detail',
-      )
-      // Focus on to Heron's link: the field's leave sends its save, and the
-      // move to Heron waits on it.
-      await focusOn(linkOf(last))
-      await crossTo(linkOf(first), detail)
-      await crossTo(detail, linkOf(first))
-      // The fixture tells: Bride's panel held with its save out.
-      expect({
-        verdicts: verdicts(host),
-        saves: vi.mocked(metadata.patchWork).mock.calls.length,
-      }).toEqual({ verdicts: BRIDE, saves: 1 })
-
-      await landed()
-      expect({
-        verdicts: verdicts(host),
-        focus: document.activeElement === linkOf(last),
-      }).toEqual({ verdicts: HERON, focus: true })
-    })
+    expect(await pressTab({ shiftKey: true })).toBe(false)
   })
 
   it('reads home again after a title saved in its panel, and the card draws the new title', async () => {
@@ -4375,11 +4192,11 @@ describe('the Continue row’s panel — O417', () => {
       const saved = deferred<Awaited<ReturnType<typeof metadata.patchWork>>>()
       vi.mocked(metadata.patchWork).mockReturnValueOnce(saved.promise)
       const host = await row(
-        'on-select',
+        'button',
         who({ admin: true }),
         <Link to="/?sort=added">Change sort</Link>,
       )
-      await hoverOn(linkOf(cards(host)[0]))
+      await pressI(host, 0)
       const field = fieldIn(host)
       await focusOn(field)
       await typeInto(field, 'Bride, the second')
@@ -4424,13 +4241,8 @@ describe('the Continue row’s panel — O417', () => {
         lampTile(host).querySelector('a[href$="/lamp-alone"]'),
         'the reader link while entering',
       ).toBeNull()
-      const book = need(
-        lampTile(host).querySelector<HTMLElement>('.cover-static'),
-        'book cover',
-      )
-      await hoverOn(book)
-      await focusOn(book)
-      expect(document.activeElement, 'focus on the book').toBe(book)
+      // The fixture tells: an i to press while entry waits.
+      await press(lampI(host))
       expect(panelsDrawn(host)).toEqual(['Continue'])
       expect(vi.mocked(library.work)).not.toHaveBeenCalledWith('lamp-alone')
       await finish()
@@ -4439,7 +4251,7 @@ describe('the Continue row’s panel — O417', () => {
       await press(select)
       expect(panelsDrawn(host)).toEqual([])
       expect(host.querySelector('a[href*="/series/9"]')).not.toBeNull()
-      await hoverOn(need(lampTile(host).querySelector('a'), 'book link'))
+      await press(lampI(host))
       expect(panelsDrawn(host)).toEqual(['Lamp Alone'])
     })
 
@@ -4450,7 +4262,7 @@ describe('the Continue row’s panel — O417', () => {
       await flush(() => saved.reject(new Error('Title refused')))
       expect(select.getAttribute('aria-pressed')).toBe('false')
       expect(panelOf(host)?.textContent).toContain('Title refused')
-      await hoverOn(need(lampTile(host).querySelector('a'), 'book link'))
+      await press(lampI(host))
       expect(panelsDrawn(host)).toContain('Lamp Alone')
       expect(host.querySelector('.select-row')).toBeNull()
     })
@@ -4470,7 +4282,7 @@ describe('the Continue row’s panel — O417', () => {
       await pressEscape()
       expect(host.querySelector('.select-row')).toBeNull()
       expect(panelsDrawn(host)).toEqual([])
-      await hoverOn(need(lampTile(host).querySelector('a'), 'book link'))
+      await press(lampI(host))
       expect(panelsDrawn(host)).toEqual(['Lamp Alone'])
     })
 
@@ -4488,7 +4300,7 @@ describe('the Continue row’s panel — O417', () => {
         await finish()
         expect(select.getAttribute('aria-pressed')).toBe('false')
         expect(host.querySelector('.select-row')).toBeNull()
-        await hoverOn(need(lampTile(host).querySelector('a'), 'book link'))
+        await press(lampI(host))
         expect(panelsDrawn(host)).toContain('Lamp Alone')
       },
     )
@@ -4781,52 +4593,40 @@ describe('the Continue row’s panel — O417', () => {
       expect(panelOf(host)).toBeNull()
     })
 
-    it.each(['button', 'on-select'] as const)(
-      'closes the Continue panel where the read after it has no such card, and draws no panel when the card comes back (%s)',
-      async (mode) => {
-        const host = await row(mode, who({ admin: true }))
-        if (mode === 'button') await pressI(host, 2)
-        else await hoverOn(linkOf(cards(host)[2]))
-        expect(panelOf(host)).not.toBeNull()
+    it('closes the Continue panel where the read after it has no such card, and draws no panel when the card comes back', async () => {
+      const host = await row('button', who({ admin: true }))
+      await pressI(host, 2)
+      expect(panelOf(host)).not.toBeNull()
 
-        await readAgain(bride, lost)
-        expect(titlesOf(host)).toEqual(['Bride v02', 'Lost v01'])
-        expect(panelOf(host)).toBeNull()
+      await readAgain(bride, lost)
+      expect(titlesOf(host)).toEqual(['Bride v02', 'Lost v01'])
+      expect(panelOf(host)).toBeNull()
 
-        await readAgain(bride, lost, heron)
-        expect(titlesOf(host)).toEqual(['Bride v02', 'Lost v01', 'Heron v05'])
-        expect(panelOf(host)).toBeNull()
-        expect(
-          cards(host)[2].querySelector('[aria-expanded="true"]'),
-        ).toBeNull()
-      },
-    )
+      await readAgain(bride, lost, heron)
+      expect(titlesOf(host)).toEqual(['Bride v02', 'Lost v01', 'Heron v05'])
+      expect(panelOf(host)).toBeNull()
+      expect(cards(host)[2].querySelector('[aria-expanded="true"]')).toBeNull()
+    })
 
-    it.each(['button', 'on-select'] as const)(
-      'closes as for a card that left where the read after it finds the card unreadable (%s)',
-      async (mode) => {
-        const heronLost = work({
-          ...heron,
-          editions: [{ ...heron.editions[0], missing: 1 }],
-        })
-        const host = await row(mode, who({ admin: true }))
-        if (mode === 'button') await pressI(host, 2)
-        else await hoverOn(linkOf(cards(host)[2]))
-        expect(panelOf(host)).not.toBeNull()
+    it('closes as for a card that left where the read after it finds the card unreadable', async () => {
+      const heronLost = work({
+        ...heron,
+        editions: [{ ...heron.editions[0], missing: 1 }],
+      })
+      const host = await row('button', who({ admin: true }))
+      await pressI(host, 2)
+      expect(panelOf(host)).not.toBeNull()
 
-        await readAgain(bride, lost, heronLost)
-        expect(titlesOf(host)).toEqual(['Bride v02', 'Lost v01', 'Heron v05'])
-        expect(cards(host)[2].querySelector('.panel-open')).toBeNull()
-        expect(panelOf(host)).toBeNull()
+      await readAgain(bride, lost, heronLost)
+      expect(titlesOf(host)).toEqual(['Bride v02', 'Lost v01', 'Heron v05'])
+      expect(cards(host)[2].querySelector('.panel-open')).toBeNull()
+      expect(panelOf(host)).toBeNull()
 
-        await readAgain(bride, lost, heron)
-        expect(cards(host)[2].querySelector(':scope > a')).not.toBeNull()
-        expect(panelOf(host)).toBeNull()
-        expect(
-          cards(host)[2].querySelector('[aria-expanded="true"]'),
-        ).toBeNull()
-      },
-    )
+      await readAgain(bride, lost, heron)
+      expect(cards(host)[2].querySelector(':scope > a')).not.toBeNull()
+      expect(panelOf(host)).toBeNull()
+      expect(cards(host)[2].querySelector('[aria-expanded="true"]')).toBeNull()
+    })
   })
 
   /**
@@ -4983,21 +4783,24 @@ describe('the Continue row’s panel — O417', () => {
     )
   })
 
-  it('closes an on-select panel when the strip goes, so the strip comes back with none', async () => {
+  it('closes a panel a save that failed holds open when the strip goes, so the strip comes back with none', async () => {
+    vi.mocked(metadata.patchWork).mockRejectedValue(
+      new Error('the library is read-only'),
+    )
     vi.mocked(library.search).mockResolvedValue({
       series: [],
       unfiled: [],
       query: 'heron',
     })
-    const host = await row('on-select')
-    await hoverOn(linkOf(cards(host)[2]))
-    expect(verdicts(host)).toEqual([['raw → en confident · 178 of 180']])
+    const host = await row('button', who({ admin: true }))
+    await pressI(host, 2)
+    await typeInto(fieldIn(host), 'Heron, the fifth')
     const box = need(
       host.querySelector<HTMLInputElement>('input[type="search"]'),
       'search box',
     )
-    // On select, focus arriving outside keeps the panel.
     await focusOn(box)
+    await land()
     expect(panelOf(host), 'focus in the box').not.toBeNull()
     await typeInto(box, 'heron')
     await land()
@@ -5008,24 +4811,18 @@ describe('the Continue row’s panel — O417', () => {
     expect(panelOf(host)).toBeNull()
   })
 
-  it.each(['button', 'on-select'] as const)(
-    'closes an open panel when Panel is switched to off, so switching back to %s draws none',
-    async (mode) => {
-      const host = await row(mode)
-      if (mode === 'button') await pressI(host, 2)
-      else await hoverOn(linkOf(cards(host)[2]))
-      expect(verdicts(host)).toEqual([['raw → en confident · 178 of 180']])
-      rerender(rowTree('off'))
-      await land()
-      expect(panelOf(host), 'off').toBeNull()
-      rerender(rowTree(mode))
-      await land()
-      expect(panelOf(host), `back to ${mode}`).toBeNull()
-      if (mode === 'button') {
-        expect(iOf(cards(host)[2]).getAttribute('aria-expanded')).toBe('false')
-      }
-    },
-  )
+  it('closes an open panel when Panel is switched to off, so switching back draws none', async () => {
+    const host = await row('button')
+    await pressI(host, 2)
+    expect(verdicts(host)).toEqual([['raw → en confident · 178 of 180']])
+    rerender(rowTree('off'))
+    await land()
+    expect(panelOf(host), 'off').toBeNull()
+    rerender(rowTree('button'))
+    await land()
+    expect(panelOf(host), 'back to button').toBeNull()
+    expect(iOf(cards(host)[2]).getAttribute('aria-expanded')).toBe('false')
+  })
 
   /**
    * The open panel follows its card (O417): laid again as the row scrolls,
@@ -5215,112 +5012,94 @@ describe('the Continue row’s panel — O417', () => {
 
     // Held against the close left out, and against a close that gives focus
     // to nothing.
-    it.each([
-      ['button', 'i'],
-      ['on-select', 'link'],
-    ] as const)(
-      'in %s mode, closes once its card has wholly left the row’s view, with focus from its panel on the card’s %s',
-      async (mode, to) => {
-        const host = await row(mode, who({ admin: true }))
-        const { list, at } = laidOut(host)
-        const card = cards(host)[2]
-        if (mode === 'button') await pressI(host, 2)
-        else await hoverOn(linkOf(card))
-        await focusOn(fieldIn(host))
+    it('closes once its card has wholly left the row’s view, with focus from its panel on the card’s i', async () => {
+      const host = await row('button', who({ admin: true }))
+      const { list, at } = laidOut(host)
+      const card = cards(host)[2]
+      await pressI(host, 2)
+      await focusOn(fieldIn(host))
 
-        await scrollRow(list, at, 400)
-        expect(placeOf(host), 'its card half out').toEqual({
-          left: '0px',
-          top: '260px',
-          width: '311px',
-        })
+      await scrollRow(list, at, 400)
+      expect(placeOf(host), 'its card half out').toEqual({
+        left: '0px',
+        top: '260px',
+        width: '311px',
+      })
 
-        await scrollRow(list, at, 101)
-        await land()
-        expect(panelOf(host), 'wholly out').toBeNull()
-        expect(document.activeElement, `focus on the card’s ${to}`).toBe(
-          mode === 'button' ? iOf(card) : linkOf(card),
-        )
-        expect(vi.mocked(metadata.patchWork)).not.toHaveBeenCalled()
-      },
-    )
+      await scrollRow(list, at, 101)
+      await land()
+      expect(panelOf(host), 'wholly out').toBeNull()
+      expect(document.activeElement).toBe(iOf(card))
+      expect(vi.mocked(metadata.patchWork)).not.toHaveBeenCalled()
+    })
 
     // Held against a close that gives focus to the card wherever focus is.
-    it('leaves focus where it is outside its panel as it closes on select', async () => {
-      const host = await row('on-select')
+    it('leaves focus on its card’s link as it closes', async () => {
+      const host = await row('button')
       const { list, at } = laidOut(host)
-      await hoverOn(linkOf(cards(host)[2]))
-      const box = need(
-        host.querySelector<HTMLInputElement>('input[type="search"]'),
-        'search box',
-      )
-      await focusOn(box)
-      expect(panelOf(host), 'focus in the box').not.toBeNull()
+      const card = cards(host)[2]
+      await pressI(host, 2)
+      await focusOn(linkOf(card))
+      expect(panelOf(host), 'focus on the link').not.toBeNull()
 
       await scrollRow(list, at, 501)
       await land()
       expect(panelOf(host), 'wholly out').toBeNull()
-      expect(document.activeElement).toBe(box)
+      expect(document.activeElement).toBe(linkOf(card))
     })
 
     // Held against the close dropped by a choice of the card it closes:
-    // focus or the pointer coming back into its panel while the save is out.
-    it.each(['focus', 'the pointer'] as const)(
-      'closes on select once its card has wholly left the row’s view and the save has landed, though %s came back into its panel meanwhile',
-      async (by) => {
-        const save = deferred<metadata.PatchResult>()
-        vi.mocked(metadata.patchWork).mockReturnValueOnce(save.promise)
-        const host = await row('on-select', who({ admin: true }))
-        const { list, at } = laidOut(host)
-        await hoverOn(linkOf(cards(host)[2]))
-        await focusOn(fieldIn(host))
-        await typeInto(fieldIn(host), 'Heron v05 (2)')
-        // A press on the panel's blank space takes focus from the field,
-        // whose leave sends its save.
-        await flush(() => {
-          fieldIn(host).blur()
-        })
-        await scrollRow(list, at, 501)
-        await land()
-        const panel = need(panelOf(host), 'panel')
-        // The fixture tells: the card wholly out, and its panel held by the
-        // save out.
-        expect(vi.mocked(metadata.patchWork).mock.calls).toEqual([
-          ['heron-v05', { title: 'Heron v05 (2)' }],
-        ])
-        if (by === 'focus') await focusOn(fieldIn(host))
-        else
-          await hoverOn(need(panel.querySelector('.alignment-panel'), 'detail'))
+    // focus coming back into its panel while the save is out.
+    it('closes once its card has wholly left the row’s view and the save has landed, though focus came back into its panel meanwhile', async () => {
+      const save = deferred<metadata.PatchResult>()
+      vi.mocked(metadata.patchWork).mockReturnValueOnce(save.promise)
+      const host = await row('button', who({ admin: true }))
+      const { list, at } = laidOut(host)
+      await pressI(host, 2)
+      await focusOn(fieldIn(host))
+      await typeInto(fieldIn(host), 'Heron v05 (2)')
+      // A press on the panel's blank space takes focus from the field,
+      // whose leave sends its save.
+      await flush(() => {
+        fieldIn(host).blur()
+      })
+      await scrollRow(list, at, 501)
+      await land()
+      expect(panelOf(host)).not.toBeNull()
+      // The fixture tells: the card wholly out, and its panel held by the
+      // save out.
+      expect(vi.mocked(metadata.patchWork).mock.calls).toEqual([
+        ['heron-v05', { title: 'Heron v05 (2)' }],
+      ])
+      await focusOn(fieldIn(host))
 
-        await flush(() => {
-          save.resolve({
-            taiyaku_library: 1,
-            updated: '2026-11-22T00:00:00Z',
-            title: 'Heron v05 (2)',
-            persisted: true,
-          })
+      await flush(() => {
+        save.resolve({
+          taiyaku_library: 1,
+          updated: '2026-11-22T00:00:00Z',
+          title: 'Heron v05 (2)',
+          persisted: true,
         })
-        await land()
-        expect({
-          drawn: panelOf(host) !== null,
-          saves: vi.mocked(metadata.patchWork).mock.calls.length,
-        }).toEqual({ drawn: false, saves: 1 })
-      },
-    )
+      })
+      await land()
+      expect({
+        drawn: panelOf(host) !== null,
+        saves: vi.mocked(metadata.patchWork).mock.calls.length,
+      }).toEqual({ drawn: false, saves: 1 })
+    })
 
     /**
-     * Heron's panel open in `mode` for an administrator, a title typed in it
+     * Heron's panel open for an administrator, a title typed in it
      * and its save held out, focus taken from the field, and Heron then
      * scrolled wholly out of the row's view and back: answers the host and
      * the save's landing.
      */
-    const outAndBack = async (mode: 'button' | 'on-select') => {
+    const outAndBack = async () => {
       const save = deferred<metadata.PatchResult>()
       vi.mocked(metadata.patchWork).mockReturnValueOnce(save.promise)
-      const host = await row(mode, who({ admin: true }))
+      const host = await row('button', who({ admin: true }))
       const { list, at } = laidOut(host)
-      if (mode === 'button') await pressI(host, 2)
-      else await hoverOn(linkOf(cards(host)[2]))
+      await pressI(host, 2)
       await focusOn(fieldIn(host))
       await typeInto(fieldIn(host), 'Heron v05 (2)')
       // A press on the panel's blank space takes focus from the field,
@@ -5354,35 +5133,28 @@ describe('the Continue row’s panel — O417', () => {
     }
 
     // Held against the close left waiting as the card comes back into view.
-    it.each(['button', 'on-select'] as const)(
-      'stays open on its card in %s mode once its save lands, the card having left the row’s view and come back',
-      async (mode) => {
-        const { host, landed } = await outAndBack(mode)
-        await landed()
-        expect({
-          drawn: panelOf(host) !== null,
-          saves: vi.mocked(metadata.patchWork).mock.calls.length,
-        }).toEqual({ drawn: true, saves: 1 })
-      },
-    )
+    it('stays open on its card once its save lands, the card having left the row’s view and come back', async () => {
+      const { host, landed } = await outAndBack()
+      await landed()
+      expect({
+        drawn: panelOf(host) !== null,
+        saves: vi.mocked(metadata.patchWork).mock.calls.length,
+      }).toEqual({ drawn: true, saves: 1 })
+    })
 
     // Held against the close left waiting as the card comes back into view,
-    // which the card's own focus or pointer then leaves waiting too.
-    it.each(['focus', 'the pointer'] as const)(
-      'stays open on select once its save lands, the card having come back into the row’s view and %s having come onto it',
-      async (by) => {
-        const { host, landed } = await outAndBack('on-select')
-        const link = linkOf(cards(host)[2])
-        if (by === 'focus') await focusOn(link)
-        else await hoverOn(link)
-        await landed()
-        expect({
-          drawn: panelOf(host) !== null,
-          focus: document.activeElement === link,
-          saves: vi.mocked(metadata.patchWork).mock.calls.length,
-        }).toEqual({ drawn: true, focus: by === 'focus', saves: 1 })
-      },
-    )
+    // which the card's own focus then leaves waiting too.
+    it('stays open once its save lands, the card having come back into the row’s view and focus having come onto it', async () => {
+      const { host, landed } = await outAndBack()
+      const link = linkOf(cards(host)[2])
+      await focusOn(link)
+      await landed()
+      expect({
+        drawn: panelOf(host) !== null,
+        focus: document.activeElement === link,
+        saves: vi.mocked(metadata.patchWork).mock.calls.length,
+      }).toEqual({ drawn: true, focus: true, saves: 1 })
+    })
 
     // Held against a card coming back into view dropping whatever waits on
     // the save, rather than only the close its leaving asked.
@@ -5391,9 +5163,9 @@ describe('the Continue row’s panel — O417', () => {
       async (what) => {
         const save = deferred<metadata.PatchResult>()
         vi.mocked(metadata.patchWork).mockReturnValueOnce(save.promise)
-        const host = await row('on-select', who({ admin: true }))
+        const host = await row('button', who({ admin: true }))
         const { list, at } = laidOut(host)
-        await hoverOn(linkOf(cards(host)[2]))
+        await pressI(host, 2)
         await focusOn(fieldIn(host))
         await typeInto(fieldIn(host), 'Heron v05 (2)')
         // A press on the panel's blank space takes focus from the field,
@@ -5403,7 +5175,7 @@ describe('the Continue row’s panel — O417', () => {
         })
         await scrollRow(list, at, 501)
         if (what === 'an Escape close') await pressEscape()
-        else await focusOn(linkOf(cards(host)[0]))
+        else await pressI(host, 0)
         await scrollRow(list, at, -501)
         await land()
         // The fixture tells: Heron's panel held, its save out.

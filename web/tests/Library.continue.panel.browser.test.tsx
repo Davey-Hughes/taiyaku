@@ -587,18 +587,6 @@ describe('the Continue row’s panel laid at rest (O417)', () => {
 /** The cards' titles, in the row's order. */
 const TITLES = inProgress(OVERFLOWING).map((w) => w.title)
 
-/** A page whose panel follows the pointer and the focus (§3's `on-select`). */
-const ON_SELECT = { browse: { panel: 'on-select' } }
-
-/** Whether a pointer has come onto `el`: the browser's own `mouseenter`. */
-const entered = (el: Element) => {
-  const seen = { yes: false }
-  el.addEventListener('mouseenter', () => {
-    seen.yes = true
-  })
-  return seen
-}
-
 /**
  * The reader's route, drawing the volume it opens and a way home. Declared
  * inside a function for the reason `Library.test.tsx`'s `locationProbe()`
@@ -618,89 +606,10 @@ function readerRoute() {
   return <Route path="/read/:slug" element={<Opened />} />
 }
 
-// `on-select` draws no `i`: the pointer and the focus choose whose panel is
-// open, as on a series page (`Series.onSelect.browser.test.tsx`), and jsdom
-// moves no pointer.
-describe('the Continue row’s on-select panel, held with a real mouse (O417)', () => {
-  it('opens under the row for the card the pointer comes onto, stays while the pointer is on it, moves to the next card, and stays while focus is in its Title field', async () => {
-    onTestFinished(pointerRulesAs('mouse'))
-    const { host, cards } = await drawn(1280, undefined, ENTRIES, ON_SELECT)
-    const section = need(host, 'section.continue')
-    const row = need(section, ':scope > ul')
-    // The fixture tells: no card draws an `i` in this mode.
-    expect(section.querySelectorAll('.panel-open')).toHaveLength(0)
-
-    await byHand(async () => {
-      await pointAt(linkOf(cards[0]))
-      await until('card 1’s panel', () => titleIn(host) === TITLES[0])
-    })
-    const first = rect(need(section, ':scope > .tile-panel'))
-    expect({ left: first.left, top: first.top }, 'card 1’s panel').toEqual({
-      left: expect.closeTo(rect(cards[0]).left, 0),
-      top: expect.closeTo(rect(row).bottom, 0),
-    })
-
-    // Down off the card into its panel, then across the panel under the
-    // next card's column, as a hand reaches for what the panel holds.
-    const x = rect(cards[0]).left + rect(cards[0]).width / 2
-    const y = first.top + first.height / 2
-    const across = rect(cards[1]).left + rect(cards[1]).width / 2 - x
-    await byHand(async () => {
-      await mouse.moveTo(x, y)
-      await mouse.along(x, y, 0, across)
-    })
-    const under = rect(cards[1])
-    // The fixture tells: the pointer rests where the panel lay, under card 2.
-    expect({
-      inPanel:
-        x + across > first.left &&
-        x + across < first.right &&
-        y > first.top &&
-        y < first.bottom,
-      underCard2: x + across > under.left && x + across < under.right,
-    }).toEqual({ inPanel: true, underCard2: true })
-    const resting = document.elementFromPoint(x + across, y)
-    expect(
-      {
-        drawn:
-          panelIn(host) !== null &&
-          resting?.closest('.tile-panel') === panelIn(host),
-        title: titleIn(host),
-      },
-      'the panel with the pointer on it',
-    ).toEqual({ drawn: true, title: TITLES[0] })
-
-    await byHand(async () => {
-      await pointAt(linkOf(cards[2]))
-      await until('card 3’s panel', () => titleIn(host) === TITLES[2])
-    })
-    expect(
-      rect(need(section, ':scope > .tile-panel')).left,
-      'card 3’s panel',
-    ).toBeCloseTo(rect(cards[2]).left, 0)
-
-    const field = need<HTMLTextAreaElement>(
-      section,
-      ":scope > .tile-panel textarea[name='title']",
-    )
-    await byHand(() => clickAt(field))
-    // The fixture tells: the press put focus in the Title field.
-    expect(document.activeElement, 'focus after the press').toBe(field)
-    const seen = entered(cards[0])
-    await byHand(async () => {
-      await pointAt(linkOf(cards[0]))
-      await until('the pointer on card 1', () => seen.yes)
-    })
-    expect(
-      { title: titleIn(host), focused: document.activeElement === field },
-      'the panel with focus in its Title field',
-    ).toEqual({ title: TITLES[2], focused: true })
-  })
-
-  it('opens the reader on a press on the card whose panel the pointer opened, round after round', async () => {
+describe('the Continue row’s panel under a card pressed for its reader (O417)', () => {
+  it('opens the reader on a press on the card whose panel is open, round after round', async () => {
     onTestFinished(pointerRulesAs('mouse'))
     const { host } = await drawn(1280, undefined, ENTRIES, {
-      ...ON_SELECT,
       routes: readerRoute(),
     })
     const opened: (string | null | undefined)[] = []
@@ -716,6 +625,7 @@ describe('the Continue row’s on-select panel, held with a real mouse (O417)', 
         )
         const card = cardsIn(host)[round - 1]
         await pointAt(linkOf(card))
+        await clickAt(iOf(card))
         await until(
           `round ${round}: card ${round}’s panel`,
           () => titleIn(host) === TITLES[round - 1],
@@ -756,24 +666,16 @@ async function pressAt(host: Element, x: number, y: number) {
 // The panel's closes by a press (`volumePanel.ts`), as a hand makes them.
 describe('the Continue row’s panel and a real press (O417)', () => {
   /**
-   * Card 1's panel open in `panel` mode, as a hand opens it there, with the
-   * grid drawn below it.
+   * Card 1's panel open, as a hand opens it, with the grid drawn below it.
    */
-  async function opened(panel: 'button' | 'on-select' = 'button') {
+  async function opened() {
     onTestFinished(pointerRulesAs('mouse'))
     const { host, cards } = await drawn(1280, undefined, ENTRIES, {
-      browse: { panel },
       routes: SERIES_ROUTE,
     })
     const tiles = () => [...host.querySelectorAll('main .grid > li')]
     await settleUntil('the grid', () => tiles().length === 8, 2000)
-    if (panel === 'button') await open(host, cards[0])
-    else {
-      await byHand(async () => {
-        await pointAt(linkOf(cards[0]))
-        await until('card 1’s panel', () => titleIn(host) === TITLES[0])
-      })
-    }
+    await open(host, cards[0])
     return {
       host,
       cards,
@@ -782,35 +684,31 @@ describe('the Continue row’s panel and a real press (O417)', () => {
     }
   }
 
-  // In `button` mode the focus the press gives the tile's link closes the
-  // panel too; `on-select` has only the press.
-  it.each(['button', 'on-select'] as const)(
-    'closes on a real press on a grid tile, and the tile still opens its series, in %s mode',
-    async (mode) => {
-      const { host, panel, tiles } = await opened(mode)
-      const box = rect(panel)
-      const tile = tiles.find((t) => rect(t).left >= box.right)
-      if (tile === undefined) throw new Error('no grid tile clear of the panel')
-      const at = rect(need(tile, 'a'))
-      const x = at.left + at.width / 2
-      const y = at.top + at.height / 2
-      // The fixture tells: the press lands on the tile.
-      expect(document.elementFromPoint(x, y)?.closest('main .grid > li')).toBe(
-        tile,
-      )
+  // The focus the press gives the tile's link closes the panel too.
+  it('closes on a real press on a grid tile, and the tile still opens its series', async () => {
+    const { host, panel, tiles } = await opened()
+    const box = rect(panel)
+    const tile = tiles.find((t) => rect(t).left >= box.right)
+    if (tile === undefined) throw new Error('no grid tile clear of the panel')
+    const at = rect(need(tile, 'a'))
+    const x = at.left + at.width / 2
+    const y = at.top + at.height / 2
+    // The fixture tells: the press lands on the tile.
+    expect(document.elementFromPoint(x, y)?.closest('main .grid > li')).toBe(
+      tile,
+    )
 
-      const held = await pressAt(host, x, y)
-      expect(held, 'the panel while the button is down').toBe(false)
-      // The router draws the series page in a transition, which can land
-      // frames after the click.
-      await byHand(() =>
-        until(
-          'the series page',
-          () => host.querySelector('[data-testid="series"]') !== null,
-        ),
-      )
-    },
-  )
+    const held = await pressAt(host, x, y)
+    expect(held, 'the panel while the button is down').toBe(false)
+    // The router draws the series page in a transition, which can land
+    // frames after the click.
+    await byHand(() =>
+      until(
+        'the series page',
+        () => host.querySelector('[data-testid="series"]') !== null,
+      ),
+    )
+  })
 
   it('closes on a real press on the page area’s blank space beside the grid', async () => {
     const { host, cards, tiles } = await opened()

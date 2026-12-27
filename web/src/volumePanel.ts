@@ -15,7 +15,6 @@ import {
   useRef,
   useState,
 } from 'react'
-import type { BrowsePrefs } from './browseModule'
 import {
   type AlignmentCard,
   type EditionCard,
@@ -125,8 +124,6 @@ function onScrollbarOf(
 
 /** What a screen hands the panel it draws under its tiles. */
 export interface PanelScreen {
-  /** The browse `panel` preference. */
-  mode: BrowsePrefs['panel']
   /**
    * Lays the open panel from its tile, now and while it stays open; answers
    * what stops that. Called as passed by the render that opened the panel
@@ -142,8 +139,8 @@ export interface PanelScreen {
   page: unknown
   /**
    * The element of `tile` a close by Escape gives focus back to. Called as
-   * passed by the render that opened the panel or changed the mode, so what
-   * it closes over is that render's.
+   * passed by the render that opened the panel, so what it closes over is
+   * that render's.
    */
   backTo: (tile: HTMLElement) => HTMLElement | null
   /**
@@ -175,9 +172,6 @@ export interface PanelState {
   reveal: (slug: string) => void
   /** `i`'s press: opens, or closes and gives `button` focus back. */
   toggle: (slug: string, button: HTMLElement) => void
-  /** `on-select`'s pointer and focus arriving on a tile, each with its guard. */
-  pointed: (slug: string) => void
-  focused: (slug: string) => void
   /** Closes the open panel, after the editor's save; `after` runs once it has. */
   close: (after?: () => void) => void
   /** Closes through the editor and holds the panel closed until the entry ends. */
@@ -187,8 +181,8 @@ export interface PanelState {
     refused: () => void,
   ) => void
   /**
-   * `close` for a tile that has left the screen's view: its own focus and
-   * pointer coming back into it or its panel leave the close waiting.
+   * `close` for a tile that has left the screen's view, which `stay` drops
+   * while it waits.
    */
   leave: (after?: () => void) => void
   /** Drops a `leave` still waiting: its tile is back in the screen's view. */
@@ -223,7 +217,6 @@ export interface PanelState {
  * the open editor has saved.
  */
 export function useVolumePanel({
-  mode,
   follow,
   laidFor,
   backTo,
@@ -234,11 +227,9 @@ export function useVolumePanel({
 }: PanelScreen): PanelState {
   const ownCoverWrites = useCoverWrites()
   const [open, setOpen] = useState<string | undefined>()
-  // Keyed by slug and kept for the life of the page. **The cache is what makes
-  // `on-select` affordable**: the panel then follows the pointer and the focus
-  // ring, and without this that is one request per volume per hover. A failure
-  // is cached too, as its own message — retrying on every re-render would turn
-  // a 500 into a request loop.
+  // Keyed by slug and kept for the life of the page, so a panel opened again
+  // sends no request. A failure is cached too, as its own message — retrying
+  // on every re-render would turn a 500 into a request loop.
   const [detail, setDetail] = useState<Record<string, Detail>>({})
   // Keep flags through close and failed reads, independently of edition
   // membership. Only an accepted successful read replaces them.
@@ -260,11 +251,8 @@ export function useVolumePanel({
   }
   // `detail[slug] !== undefined` only tells us a request has *settled* — a
   // second `reveal()` for the same slug while the first is still in flight
-  // would sail past it and fire again. That is not hypothetical: in
-  // `on-select` mode a tile carries both `onMouseEnter` and
-  // `onFocusCapture`, and a real click moves focus to the link before the
-  // click fires, so hovering a tile and then clicking it routes through
-  // both handlers before the first request can have returned. An entry for
+  // would sail past it and fire again, as when `i` is pressed to open, close
+  // and open the panel before the first answer lands. An entry for
   // each slug in flight, made *before* the fetch is issued, closes that gap;
   // a `ref` rather than `useState` so marking it is synchronous
   // and never itself schedules a render. It must not double as a loading
@@ -285,8 +273,8 @@ export function useVolumePanel({
     return () => newestRead.current[slug] === mine
   }
   /**
-   * The open volume's panel: its editor, its alignment detail and, in
-   * `button` mode, ↓ Download.
+   * The open volume's panel: its editor, its alignment detail and
+   * ↓ Download.
    */
   const openPanel = useRef<HTMLDivElement>(null)
   /** The open volume's tile, which its panel is laid from. */
@@ -302,11 +290,6 @@ export function useVolumePanel({
    * made, which `open` holds only from the next render.
    */
   const opened = useRef<string>(undefined)
-  /**
-   * True only while a close sends focus back to its tile: in `on-select`
-   * mode that focus would otherwise reveal the panel again.
-   */
-  const refocusing = useRef(false)
   /** The `choosePanel` call `leave` made. */
   const leaving = useRef<symbol>(undefined)
 
@@ -321,7 +304,7 @@ export function useVolumePanel({
   }
   // The refs go as the arrival commits, not in its render: a render dropped
   // before it commits leaves the page drawn with its panel, which a change
-  // waiting on the editor's save still follows. `leaving` is left: `held`
+  // waiting on the editor's save still follows. `leaving` is left: `stay`
   // counts it only while it is `choosing`, cleared here, and every later call
   // is a new symbol.
   // biome-ignore lint/correctness/useExhaustiveDependencies: `arrivals` is the trigger; the body writes only refs.
@@ -362,8 +345,8 @@ export function useVolumePanel({
    * then the change once it answers `null`; none on `false`, the failure or
    * the unwritten reason then shown in the panel still open. A call made
    * while one waits replaces it.
-   * `after` runs once the change is made. The open volume asked for again is
-   * no change, so its tile's focus and pointer send nothing. Answers the call.
+   * `after` runs once the change is made. The open volume asked for again
+   * (`stay`) is no change, so it sends nothing. Answers the call.
    */
   const choosePanel = (
     next: string | undefined,
@@ -392,12 +375,6 @@ export function useVolumePanel({
     return call
   }
 
-  /** Whether `slug`'s panel is closing by `leave`, the close still waiting. */
-  const held = (slug: string) =>
-    leaving.current !== undefined &&
-    leaving.current === choosing.current &&
-    slug === opened.current
-
   /**
    * A close's `after` that focuses `target`, with `options`. Focus left in
    * the panel would be dropped with it, and the next Tab would start again
@@ -411,12 +388,7 @@ export function useVolumePanel({
       const dropped =
         now === document.body || openPanel.current?.contains(now) === true
       if (now !== from && !dropped) return
-      refocusing.current = true
-      try {
-        target?.focus(options)
-      } finally {
-        refocusing.current = false
-      }
+      target?.focus(options)
     }
   }
 
@@ -424,10 +396,9 @@ export function useVolumePanel({
   // way down and stopped so that it closes nothing below it, unless it is the
   // Title field's own or ends a composition; a press outside the tile and its
   // panel, though not on the scrollbar of what scrolls the page, `main` or the
-  // document's root, which may be the way to ↓ Download; and in `button` mode,
-  // focus arriving outside. In `on-select` mode, focus on another tile moves
-  // the panel instead.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: The handlers read only refs, `setOpen` and the mode, so those from the render that opened the panel serve until it closes or the mode changes.
+  // document's root, which may be the way to ↓ Download; and focus arriving
+  // outside.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: The handlers read only refs and `setOpen`, so those from the render that opened the panel serve until it closes.
   useEffect(() => {
     if (open === undefined) return
     const inside = (target: EventTarget | null) =>
@@ -467,13 +438,13 @@ export function useVolumePanel({
     }
     document.addEventListener('keydown', onKey, true)
     document.addEventListener('pointerdown', onPress)
-    if (mode === 'button') document.addEventListener('focusin', onFocus)
+    document.addEventListener('focusin', onFocus)
     return () => {
       document.removeEventListener('keydown', onKey, true)
       document.removeEventListener('pointerdown', onPress)
       document.removeEventListener('focusin', onFocus)
     }
-  }, [open, mode])
+  }, [open])
 
   /**
    * Sends a read of `slug`'s detail, drawn as it lands while it is the newest
@@ -533,14 +504,10 @@ export function useVolumePanel({
     setDetail((prev) => without(prev, slug))
   }
 
-  // **Toggle lives here, not inside `reveal`.** `reveal` is also what
-  // `on-select`'s `pointed` and `focused` call, where pointing at a tile a
-  // second time must still show it — toggling there would close the panel on
-  // the second hover instead. The button is the one caller that means "open
-  // *or* close this one", so this is the only place that decides between them;
-  // `reveal` stays a plain "make this the open one" and the per-slug `detail`
-  // cache and `pending` guard are untouched either way, so closing loses
-  // nothing fetched and reopening never refetches.
+  // **Toggle lives here, not inside `reveal`**, which stays a plain "make this
+  // the open one". The per-slug `detail` cache and `pending` guard are
+  // untouched either way, so closing loses nothing fetched and reopening never
+  // refetches.
   const toggle = (slug: string, button: HTMLElement) => {
     if (open === slug) {
       // A click need not focus the button, and focus in the panel would go with
@@ -551,26 +518,6 @@ export function useVolumePanel({
     }
   }
 
-  const focused = (slug: string) => {
-    if (!refocusing.current && !held(slug)) reveal(slug)
-  }
-
-  const pointed = (slug: string) => {
-    // Not while focus is in the open panel: a pointer passing over other tiles,
-    // the rows the panel lies over among them, would take the panel from the
-    // person typing in it. Nor while its field holds a title whose save failed,
-    // which the move would send again at every tile passed. Focus moving to
-    // this tile is a choice, and still reveals it.
-    if (
-      openPanel.current?.contains(document.activeElement) ||
-      editor.current?.failed() === true ||
-      held(slug)
-    ) {
-      return
-    }
-    reveal(slug)
-  }
-
   return {
     open,
     detail,
@@ -579,8 +526,6 @@ export function useVolumePanel({
     editor,
     reveal,
     toggle,
-    pointed,
-    focused,
     close: (after) => {
       choosePanel(undefined, after)
     },
@@ -594,7 +539,15 @@ export function useVolumePanel({
     },
     stay: () => {
       const slug = opened.current
-      if (slug !== undefined && held(slug)) choosePanel(slug)
+      // Only `leave`'s own close: an Escape or a press outside made since
+      // still closes the panel.
+      if (
+        slug !== undefined &&
+        leaving.current !== undefined &&
+        leaving.current === choosing.current
+      ) {
+        choosePanel(slug)
+      }
     },
     refocus,
     forget,

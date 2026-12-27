@@ -6,6 +6,7 @@ import {
   coverSizeOf,
   keepsApart,
   loadBrowsePrefs,
+  panelOf,
 } from './browseModule'
 import { type CollapsedGroups, storedCollapse } from './sidebarGroups'
 import { loadTheme, type ThemeChoice } from './theme'
@@ -75,10 +76,7 @@ export function libraryPresentation(prefs: BrowsePrefs): LibraryPresentation {
       typeof prefs.readingProgress === 'boolean'
         ? prefs.readingProgress
         : defaults.readingProgress,
-    panel:
-      prefs.panel === 'off' || prefs.panel === 'on-select'
-        ? prefs.panel
-        : defaults.panel,
+    panel: panelOf(prefs.panel),
     alwaysShowAligned: prefs.alwaysShowAligned === true,
     layout: prefs.layout === 'table' ? 'table' : defaults.layout,
     editionSelector:

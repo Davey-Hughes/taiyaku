@@ -259,13 +259,8 @@ function Table({
 
 export function Series() {
   const prefs = useBrowsePrefs()
-  const {
-    layout,
-    editionSelector,
-    panel,
-    alwaysShowAligned,
-    showFullGridTitles,
-  } = prefs
+  const { layout, editionSelector, alwaysShowAligned, showFullGridTitles } =
+    prefs
   // `undefined` where no gate sits above this screen, and `gate.ts`'s own
   // rule is that the safe reading of that is "no account known" rather than a
   // permissive one — so the control appears only on an explicit `true`.
@@ -325,10 +320,9 @@ export function Series() {
   }
 
   const volumePanel = useVolumePanel({
-    mode: panel,
     follow: followTile,
     laidFor: layout,
-    backTo: (tile) => tileFocusTarget(panel, tile),
+    backTo: tileFocusTarget,
     page: id,
   })
   const selection = afterClosingPanels(coverSelection, volumePanel)
@@ -337,18 +331,16 @@ export function Series() {
   // selector's job is "which edition's cover do I see", and the table shows
   // no covers — it shows every edition as its own column with page counts
   // and a dashed cell where a volume lacks one, so the table already answers
-  // what the selector asks. §3's three presets are grid+selector+button,
-  // table with *both* off, and grid+panel-on-select: the spec never pairs
-  // the table with either attachment, so preset B turns them off
-  // deliberately. Folded into one named condition rather than checked with
-  // two scattered `&&`s at the render site below.
+  // what the selector asks. §3's presets never pair the table with either
+  // attachment, so its table preset turns them off deliberately. Folded into
+  // one named condition rather than checked with two scattered `&&`s at the
+  // render site below.
   //
-  // The `i` button and its hover/focus reveal need no matching guard of
-  // their own: both live only inside the grid `<ul>` further down, and
-  // `layout === 'table'` renders `<Table>` instead of that markup entirely,
-  // so neither can appear there regardless. (That the table has no *way* to
-  // reach alignment detail at all is a deferred gap, tracked separately —
-  // this comment does not claim otherwise.)
+  // The `i` button needs no matching guard of its own: it lives only inside
+  // the grid `<ul>` further down, and `layout === 'table'` renders `<Table>`
+  // instead of that markup entirely, so it cannot appear there regardless.
+  // (That the table has no *way* to reach alignment detail at all is a
+  // deferred gap, tracked separately — this comment does not claim otherwise.)
   const showEditionSelector = editionSelector && layout !== 'table'
 
   // The covers move to their new columns in the grid only: the table has

@@ -271,12 +271,6 @@ export interface TitleFlush {
    * nothing is left to send, and the next answer is `null`.
    */
   flush(): Promise<boolean> | null
-  /**
-   * Whether the field holds a title whose save failed. A leave, an Enter
-   * or a close asks for it to be sent again; a pointer passing over tiles
-   * does not, so `useVolumePanel` moves no panel by hover while this holds.
-   */
-  failed(): boolean
 }
 
 export function MetadataEditor({
@@ -666,7 +660,6 @@ export function MetadataEditor({
 
   useImperativeHandle(ref, () => ({
     flush: saveTitle,
-    failed: () => failure !== undefined && latest.current !== stored.current,
   }))
 
   const submit = (event: FormEvent) => {

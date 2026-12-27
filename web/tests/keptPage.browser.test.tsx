@@ -411,10 +411,6 @@ describe('the page under a reader, in the browser', () => {
   }, 60_000)
 
   it('a key pressed in the reader reaches nothing in the page under it', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.browse',
-      JSON.stringify({ panel: 'on-select' }),
-    )
     // Read, never answered: the panel draws "Reading…" meanwhile.
     vi.mocked(library.work).mockReturnValue(new Promise(() => {}))
     const host = await app(1280, '/series/7')
@@ -422,9 +418,13 @@ describe('the page under a reader, in the browser', () => {
     const volume = page.getByRole('link', { name: 'Volume 1', exact: true })
     await withoutAct(async () => {
       for (const round of [1, 2, 3]) {
-        // From the heading, so the pointer comes into the tile each round.
+        // From the heading, so the pointer comes into the tile each round,
+        // which shows its `i`.
         await userEvent.hover(page.getByRole('heading', { name: 'Seven' }))
         await userEvent.hover(volume)
+        await userEvent.click(
+          page.getByRole('button', { name: 'details for Volume 1' }),
+        )
         await expect
           .poll(() => host.querySelector('.tile-panel') !== null, {
             message: `round ${round}, the panel drawn`,

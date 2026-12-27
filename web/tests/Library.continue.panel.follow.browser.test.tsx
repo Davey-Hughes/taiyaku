@@ -9,12 +9,11 @@ import { invalidateLibraryViews } from '../src/pageReads'
 import { PHONE_LAYOUT } from '../src/phoneLayout'
 import { ABOUT } from './support/about'
 import { settleUntil } from './support/async'
-import { byHand, clickAt, pointAt, until } from './support/byHand'
+import { byHand, clickAt, until } from './support/byHand'
 import {
   ADMIN,
   cardsIn,
   iOf,
-  linkOf,
   need,
   open,
   pageArea,
@@ -113,15 +112,18 @@ beforeEach(() => {
 
 /**
  * The home page at `width` px (1280 unless given) for an administrator,
- * `OVERFLOWING` cards in the row and the panel in `mode`, once the row's
+ * `OVERFLOWING` cards in the row, once the row's
  * cards are drawn and the fonts are in; `onCommit`, where given, is called
  * for each commit inside `Library`. The pointer is moved off every card
  * first: a card drawn under it would be hovered.
  */
-async function drawn(
-  mode: 'button' | 'on-select' = 'button',
-  { width = 1280, onCommit }: { width?: number; onCommit?: () => void } = {},
-) {
+async function drawn({
+  width = 1280,
+  onCommit,
+}: {
+  width?: number
+  onCommit?: () => void
+} = {}) {
   vi.mocked(library.home).mockResolvedValue({
     continuing: inProgress(OVERFLOWING),
     added: [],
@@ -131,7 +133,6 @@ async function drawn(
   const host = await homePage({
     width,
     who: ADMIN,
-    browse: { panel: mode },
     onCommit,
   })
   await settleUntil(
@@ -236,94 +237,84 @@ describe('the Continue row’s panel across a sideways scroll (O417)', () => {
   // O417's ruling: the row may be scrolled until the card is cut off, and
   // the panel stays; once nothing of the card is left in view, the panel
   // closes as any close does, after the editor's save.
-  it.each(['button', 'on-select'] as const)(
-    'lies inside the page area with its card half out of view, and closes once the card is wholly out, after one save, focus back on the card unscrolled, in %s mode',
-    async (mode) => {
-      onTestFinished(pointerRulesAs('mouse'))
-      const { host, cards, row } = await drawn(mode)
-      const card = cards[2]
-      const gap = rect(cards[1]).left - rect(cards[0]).right
-      if (mode === 'button') await open(host, card)
-      else {
-        await byHand(async () => {
-          await pointAt(linkOf(card))
-          await until('card 3’s panel', () => titleIn(host) === TITLES[2])
-        })
-      }
-      const typed = `${TITLES[2]} (2)`
-      const field = need<HTMLTextAreaElement>(
-        host,
-        "section.continue > .tile-panel textarea[name='title']",
-      )
-      await byHand(async () => {
-        await clickAt(field)
-        await userEvent.keyboard(`${TO_TEXT_END} (2)`)
-      })
-      // The fixture tells: the title typed and unsaved, focus in its field.
-      expect({
-        value: field.value,
-        focused: document.activeElement === field,
+  it('lies inside the page area with its card half out of view, and closes once the card is wholly out, after one save, focus back on the card unscrolled', async () => {
+    onTestFinished(pointerRulesAs('mouse'))
+    const { host, cards, row } = await drawn()
+    const card = cards[2]
+    const gap = rect(cards[1]).left - rect(cards[0]).right
+    await open(host, card)
+    const typed = `${TITLES[2]} (2)`
+    const field = need<HTMLTextAreaElement>(
+      host,
+      "section.continue > .tile-panel textarea[name='title']",
+    )
+    await byHand(async () => {
+      await clickAt(field)
+      await userEvent.keyboard(`${TO_TEXT_END} (2)`)
+    })
+    // The fixture tells: the title typed and unsaved, focus in its field.
+    expect({
+      value: field.value,
+      focused: document.activeElement === field,
+      saves: vi.mocked(metadata.patchWork).mock.calls.length,
+    }).toEqual({ value: typed, focused: true, saves: 0 })
+
+    const view = viewOf(row)
+    await byHand(async () => {
+      const box = rect(card)
+      await wheeled(row, box.left + box.width / 2 - view.left)
+    })
+    const half = rect(card)
+    // The fixture tells: the card's middle is on the view's edge.
+    expect({
+      across: half.left < view.left && half.right > view.left,
+      middle: half.left + half.width / 2,
+    }).toEqual({ across: true, middle: expect.closeTo(view.left, 0) })
+    const area = pageArea(host)
+    const panel = panelIn(host)
+    const laid = panel === null ? undefined : rect(panel)
+    expect(
+      {
+        title: titleIn(host),
+        left: laid?.left,
+        right: laid?.right,
         saves: vi.mocked(metadata.patchWork).mock.calls.length,
-      }).toEqual({ value: typed, focused: true, saves: 0 })
+      },
+      'the panel with its card half out',
+    ).toEqual({
+      title: typed,
+      left: expect.closeTo(area.left, 0),
+      right: expect.closeTo(area.left + 2 * half.width + gap, 0),
+      saves: 0,
+    })
 
-      const view = viewOf(row)
-      await byHand(async () => {
-        const box = rect(card)
-        await wheeled(row, box.left + box.width / 2 - view.left)
-      })
-      const half = rect(card)
-      // The fixture tells: the card's middle is on the view's edge.
-      expect({
-        across: half.left < view.left && half.right > view.left,
-        middle: half.left + half.width / 2,
-      }).toEqual({ across: true, middle: expect.closeTo(view.left, 0) })
-      const area = pageArea(host)
-      const panel = panelIn(host)
-      const laid = panel === null ? undefined : rect(panel)
-      expect(
-        {
-          title: titleIn(host),
-          left: laid?.left,
-          right: laid?.right,
-          saves: vi.mocked(metadata.patchWork).mock.calls.length,
-        },
-        'the panel with its card half out',
-      ).toEqual({
-        title: typed,
-        left: expect.closeTo(area.left, 0),
-        right: expect.closeTo(area.left + 2 * half.width + gap, 0),
-        saves: 0,
-      })
-
-      // Wheeled until a pixel of the row passes the card's right edge, in
-      // whole pixels, as the row scrolls: the focus given back, scrolled
-      // into view, would bring the card back.
-      const by = Math.ceil(rect(card).right - view.left) + 1
-      const to = row.scrollLeft + by
-      let closed = false
-      await byHand(async () => {
-        await wheeled(row, by)
-        closed = await cameTo(() => panelIn(host) === null)
-      })
-      const back = mode === 'button' ? iOf(card) : linkOf(card)
-      expect(
-        {
-          closed,
-          saves: vi.mocked(metadata.patchWork).mock.calls,
-          focus: document.activeElement === back,
-          scroll: row.scrollLeft,
-          out: rect(card).right <= view.left,
-        },
-        'the panel with its card wholly out',
-      ).toEqual({
-        closed: true,
-        saves: [['kagami-v03', { title: typed }]],
-        focus: true,
-        scroll: expect.closeTo(to, 0),
-        out: true,
-      })
-    },
-  )
+    // Wheeled until a pixel of the row passes the card's right edge, in
+    // whole pixels, as the row scrolls: the focus given back, scrolled
+    // into view, would bring the card back.
+    const by = Math.ceil(rect(card).right - view.left) + 1
+    const to = row.scrollLeft + by
+    let closed = false
+    await byHand(async () => {
+      await wheeled(row, by)
+      closed = await cameTo(() => panelIn(host) === null)
+    })
+    expect(
+      {
+        closed,
+        saves: vi.mocked(metadata.patchWork).mock.calls,
+        focus: document.activeElement === iOf(card),
+        scroll: row.scrollLeft,
+        out: rect(card).right <= view.left,
+      },
+      'the panel with its card wholly out',
+    ).toEqual({
+      closed: true,
+      saves: [['kagami-v03', { title: typed }]],
+      focus: true,
+      scroll: expect.closeTo(to, 0),
+      out: true,
+    })
+  })
 
   it('stays open on its card’s failed save, and sends it once, as the row scrolls on', async () => {
     onTestFinished(pointerRulesAs('mouse'))
@@ -407,7 +398,7 @@ describe('the Continue row’s panel under a row laid again (O417)', () => {
   it('starts at its card’s left edge in each frame of the row’s slide across a column change and at rest, rendering nothing (O304)', async () => {
     onTestFinished(pointerRulesAs('mouse'))
     let commits = 0
-    const { host, cards, row } = await drawn('button', {
+    const { host, cards, row } = await drawn({
       onCommit: () => {
         commits += 1
       },
@@ -452,13 +443,24 @@ describe('the Continue row’s panel under a row laid again (O417)', () => {
     })
   })
 
-  // In `button` mode each way to the View menu's slider, a press or focus
-  // arriving there, closes the panel first. In `on-select` mode focus can
-  // wait on the slider while the pointer opens a card's panel.
-  it('lies under its card and inside the page area after a Cover size step, in on-select mode', async () => {
+  // Each way to the View menu's slider, a press or focus arriving there,
+  // closes the panel first, unless a save that failed holds it open.
+  it('lies under its card and inside the page area after a Cover size step, held open by a save that failed', async () => {
     onTestFinished(pointerRulesAs('mouse'))
-    const { host, cards, row } = await drawn('on-select')
+    vi.mocked(metadata.patchWork).mockRejectedValue(
+      new Error('the library is read-only'),
+    )
+    const { host, cards, row } = await drawn()
     const card = cards[2]
+    await open(host, card)
+    const field = need<HTMLTextAreaElement>(
+      host,
+      "section.continue > .tile-panel textarea[name='title']",
+    )
+    await byHand(async () => {
+      await clickAt(field)
+      await userEvent.keyboard(`${TO_TEXT_END} (2)`)
+    })
     await byHand(async () => {
       await clickAt(need(host, '.view-button'))
       await until('the View menu', () => !need(host, '.view-panel').hidden)
@@ -469,13 +471,8 @@ describe('the Continue row’s panel under a row laid again (O417)', () => {
     )
     // Focused as the row's own Cover size cases focus it: a press on its
     // track would move it there.
-    range.focus()
     await byHand(async () => {
-      await pointAt(linkOf(card))
-      await until('card 3’s panel', () => titleIn(host) === TITLES[2])
-      // Off the row, so no card the step moves under the pointer is
-      // pointed at.
-      await mouse.moveTo(0, 0)
+      range.focus()
     })
     const before = rect(card).width
     await byHand(async () => {
@@ -492,7 +489,7 @@ describe('the Continue row’s panel under a row laid again (O417)', () => {
     expect(
       { title: titleIn(host), ...laidUnder(host, card, row) },
       'the panel after the step',
-    ).toEqual({ title: TITLES[2], ...UNDER })
+    ).toEqual({ title: `${TITLES[2]} (2)`, ...UNDER })
   })
 
   it.each([
@@ -502,7 +499,7 @@ describe('the Continue row’s panel under a row laid again (O417)', () => {
     'lies under its card and inside the page area after a resize across 900 px, from %i px to %i px',
     async (from, to) => {
       onTestFinished(pointerRulesAs('mouse'))
-      const { host, cards, row } = await drawn('button', { width: from })
+      const { host, cards, row } = await drawn({ width: from })
       const card = cards[2]
       const panel = await open(host, card)
       const phone = matchMedia(PHONE_LAYOUT).matches
@@ -597,7 +594,7 @@ describe('the Continue row’s panel as the page scrolls (O417)', () => {
     'keeps its place under its card as a real wheel scrolls the page, at %i px',
     async (width) => {
       onTestFinished(pointerRulesAs('mouse'))
-      const { host, cards, row } = await drawn('button', { width })
+      const { host, cards, row } = await drawn({ width })
       const card = cards[0]
       const panel = await open(host, card)
       const scroller = scrollerOf(host)

@@ -91,7 +91,7 @@ const TILES = [
 ]
 const TITLES = ['Middle Series', 'Winter Lamp', 'Autumn Lamp', 'Late Series']
 
-const PREFS: BrowsePrefs = { ...browseModule.defaults, panel: 'on-select' }
+const PREFS: BrowsePrefs = browseModule.defaults
 
 /**
  * The library page's grid, to mount and to draw again. Made in a function
@@ -173,13 +173,9 @@ const tile = (host: HTMLElement, title: string) => {
   return found
 }
 
-/** The pointer arriving on a tile's link: React's `onMouseEnter` hears `mouseover`. */
-const point = async (host: HTMLElement, title: string) => {
-  await act(async () => {
-    tile(host, title)
-      .querySelector('a')
-      ?.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))
-  })
+/** A press on a tile's `i`, and its work's detail read. */
+const pressI = async (host: HTMLElement, title: string) => {
+  await flush(() => button(host, `details for ${title}`).click())
   await land()
 }
 
@@ -275,13 +271,13 @@ describe('SeriesGrid, what a change draws again', () => {
     expect(drawings()).toEqual({})
   })
 
-  it('draws no cover again when the pointer opens a book’s panel and its detail lands', async () => {
+  it('draws no cover again when i opens a book’s panel and its detail lands', async () => {
     const host = await drawn()
     vi.mocked(Cover).mockClear()
-    await point(host, 'Winter Lamp')
+    await pressI(host, 'Winter Lamp')
     expect(panelOf(host, 'Winter Lamp')).toBe('read')
     expect(library.work).toHaveBeenCalledTimes(1)
-    await point(host, 'Autumn Lamp')
+    await pressI(host, 'Autumn Lamp')
     expect(panelOf(host, 'Winter Lamp')).toBe('closed')
     expect(panelOf(host, 'Autumn Lamp')).toBe('read')
     expect(library.work).toHaveBeenCalledTimes(2)
@@ -293,9 +289,9 @@ describe('SeriesGrid, what a change draws again', () => {
     expect(host.querySelectorAll('ul.volumes > li')).toHaveLength(2)
 
     vi.mocked(Cover).mockClear()
-    await point(host, 'Winter Lamp')
+    await pressI(host, 'Winter Lamp')
     expect(panelOf(host, 'Winter Lamp')).toBe('read')
-    await point(host, 'Autumn Lamp')
+    await pressI(host, 'Autumn Lamp')
     expect(panelOf(host, 'Winter Lamp')).toBe('closed')
     expect(panelOf(host, 'Autumn Lamp')).toBe('read')
     expect(drawings()).toEqual({})

@@ -5,7 +5,7 @@
  * refuses a function and a component in one, as `gate.ts` says.
  */
 import { useMemo } from 'react'
-import { type BrowsePrefs, keepsApart, useBrowsePrefs } from './browseModule'
+import { keepsApart, useBrowsePrefs } from './browseModule'
 import { type Narrow, narrowedTo, type Tile } from './library'
 import { layPanel } from './tilePanel'
 import {
@@ -33,18 +33,15 @@ export function useGridPanel({
   onDetailChanged?: PanelScreen['onDetailChanged']
   coverWrites?: PanelScreen['coverWrites']
 }): PanelState {
-  const prefs = useBrowsePrefs()
-  const { panel } = prefs
-  const apart = keepsApart(prefs)
+  const apart = keepsApart(useBrowsePrefs())
   // Laid again when the arrangement changes as well as the tiles: Together
   // and Apart draw other lists, so the open book's tile and panel are drawn
   // anew, unlaid.
   const laidFor = useMemo(() => [tiles, apart], [tiles, apart])
   return useVolumePanel({
-    mode: panel,
     follow: followTile,
     laidFor,
-    backTo: (tile) => tileFocusTarget(panel, tile),
+    backTo: tileFocusTarget,
     // The address, not the narrowing: `page` is compared by identity, and a
     // narrowing is a new object at each render of the page.
     page: narrowedTo('/', narrow),
@@ -79,20 +76,13 @@ export function followTile(
 }
 
 /**
- * Where an Escape's close sends focus back to in `tile`: its `i`, or in
- * `on-select` mode, which has none, its link, its corner ↓, or the box an
- * unreadable volume is drawn in, which takes focus without being a Tab
- * stop.
+ * Where an Escape's close sends focus back to in `tile`: its `i`, or its
+ * link or corner ↓ where Panel was set to Off while a refused save kept the
+ * panel open, which leaves the tile no `i`.
  */
-export function tileFocusTarget(
-  mode: BrowsePrefs['panel'],
-  tile: HTMLElement,
-): HTMLElement | null {
-  return mode === 'button'
-    ? tile.querySelector<HTMLElement>(':scope > .tile-body > .panel-open')
-    : (tile.querySelector<HTMLElement>(':scope > .tile-body > a:not(.get)') ??
-        tile.querySelector<HTMLElement>(':scope > .tile-body > a.get') ??
-        tile.querySelector<HTMLElement>(
-          ':scope > .tile-body > .tile-unreadable',
-        ))
+export function tileFocusTarget(tile: HTMLElement): HTMLElement | null {
+  return (
+    tile.querySelector<HTMLElement>(':scope > .tile-body > .panel-open') ??
+    tile.querySelector<HTMLElement>(':scope > .tile-body > a')
+  )
 }

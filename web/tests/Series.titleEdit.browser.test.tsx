@@ -6,7 +6,7 @@ import '../src/index.css'
 import * as library from '../src/library'
 import * as metadata from '../src/metadata'
 import { deferred, settleUntil } from './support/async'
-import { byHand, clickAt } from './support/byHand'
+import { byHand, clickAt, pointAt } from './support/byHand'
 import { mouse } from './support/mouse'
 import { TO_TEXT_END } from './support/platform'
 import { pointerRulesAs } from './support/pointer'
@@ -96,21 +96,14 @@ const real = (input: () => Promise<unknown>) =>
     await input()
   })
 
-const rect = (el: Element | null | undefined) => {
-  if (el == null) throw new Error('nothing drawn')
-  return el.getBoundingClientRect()
-}
-
 /**
- * The Series page in `on-select` mode, §3's panel that follows the pointer
- * and the focus, for an admin at 1280 px, in `.library > main` as the shell
- * draws it; the first volume's panel revealed by a pointer on its tile,
- * and `under`, a tile of the next row that the panel lies over.
+ * The Series page for an admin at 1280 px, in `.library > main` as the shell
+ * draws it, the first volume's panel opened from its `i`.
  */
 async function firstPanelOpen() {
   const shown = await seriesPage({
     width: 1280,
-    panel: 'on-select',
+    panel: 'button',
     who: {
       user_id: 1,
       admin: true,
@@ -122,7 +115,7 @@ async function firstPanelOpen() {
   const tiles = () => [...shown.querySelectorAll('.volumes > li')]
   await settleUntil('the volumes', () => tiles().length === WORKS.length, 1000)
   await document.fonts.ready
-  await real(() => userEvent.hover(tiles()[0].querySelector('a') as Element))
+  await openPanel(tiles()[0])
   await settleUntil(
     'the first volume’s editor',
     () => tiles()[0].querySelector('.metadata-editor') != null,
@@ -130,81 +123,29 @@ async function firstPanelOpen() {
   )
   const box = tiles()[0].querySelector<HTMLTextAreaElement>("[name='title']")
   if (box === null) throw new Error('no title box')
-  const panel = rect(tiles()[0].querySelector('.tile-panel'))
-  const under = tiles().find((tile) => {
-    const at = rect(tile)
-    return (
-      at.top > rect(tiles()[0]).bottom &&
-      at.left < panel.right &&
-      at.right > panel.left &&
-      at.top < panel.bottom
-    )
+  return { host: shown, tiles, box }
+}
+
+/** A tile's panel opened as a hand opens it: hovering shows its `i`. */
+async function openPanel(tile: Element) {
+  await byHand(async () => {
+    await pointAt(tile.querySelector('a') as Element)
+    await clickAt(tile.querySelector('.panel-open') as Element)
   })
-  // The fixture tells: a tile of the next row lies under the first panel.
-  expect(under, 'a tile under the first panel').toBeDefined()
-  return { host: shown, tiles, box, under: under as Element }
 }
 
 /** Which tiles draw an editor, in order. */
 const editorIn = (tiles: Element[]) =>
   tiles.map((tile) => tile.querySelector('.metadata-editor') !== null)
 
-/** Whether a pointer has come onto `el`: the browser's own `mouseenter`. */
-const entered = (el: Element) => {
-  const seen = { yes: false }
-  el.addEventListener('mouseenter', () => {
-    seen.yes = true
-  })
-  return seen
-}
-
-describe('the Series page’s on-select panel while its Title field is edited (O283)', () => {
-  it('keeps the panel, the focus and the restored title on the first Escape in the Title field, with the pointer resting on the panel over the next row', async () => {
-    onTestFinished(pointerRulesAs('mouse'))
-    const { tiles, box, under } = await firstPanelOpen()
-    await real(() => userEvent.click(box))
-    await real(() => userEvent.keyboard(`${TO_TEXT_END} (2)`))
-    expect(box.value).toBe(`${LONG_TITLE} (2)`)
-
-    // The pointer onto the middle of where the panel and the lower tile
-    // meet.
-    const panel = tiles()[0].querySelector('.tile-panel')
-    const over = rect(panel)
-    const tile = rect(under)
-    const x =
-      (Math.max(over.left, tile.left) + Math.min(over.right, tile.right)) / 2
-    const y =
-      (Math.max(over.top, tile.top) + Math.min(over.bottom, tile.bottom)) / 2
-    await real(() => mouse.moveTo(x, y))
-    // The fixture tells: the point is in the panel and in the lower tile.
-    expect({
-      inTile:
-        x > tile.left && x < tile.right && y > tile.top && y < tile.bottom,
-      onPanel:
-        document.elementFromPoint(x, y)?.closest('.tile-panel') === panel,
-    }).toEqual({ inTile: true, onPanel: true })
-
-    await real(() => userEvent.keyboard('{Escape}'))
-    expect({
-      editors: editorIn(tiles()),
-      focused: document.activeElement === box,
-      value: box.value,
-    }).toEqual({
-      editors: tiles().map((_, n) => n === 0),
-      focused: true,
-      value: LONG_TITLE,
-    })
-  })
-
-  it('saves the typed title, then moves the panel, on Tab past the panel’s controls to the next tile’s link', async () => {
+describe('the Series page’s panel while its Title field is edited (O283)', () => {
+  it('saves the typed title, then closes the panel, on Tab past the panel’s controls to the next tile’s link', async () => {
     onTestFinished(pointerRulesAs('mouse'))
     const save = deferred<metadata.PatchResult>()
     vi.mocked(metadata.patchWork).mockReturnValueOnce(save.promise)
     const { tiles, box } = await firstPanelOpen()
     await real(() => userEvent.click(box))
     await real(() => userEvent.keyboard(`${TO_TEXT_END} (2)`))
-    // Off every tile, so that only focus chooses the panel.
-    await real(() => mouse.moveTo(0, 0))
 
     // One Tab leaves the Title field (starting the save) onto Upload cover;
     // the next leaves the panel onto the next tile's link.
@@ -224,39 +165,15 @@ describe('the Series page’s on-select panel while its Title field is edited (O
       save.resolve(stored(`${LONG_TITLE} (2)`))
     })
     await settleUntil(
-      'the first editor gone or the second drawn',
-      () => !editorIn(tiles())[0] || editorIn(tiles())[1],
+      'the first editor gone',
+      () => !editorIn(tiles())[0],
       1000,
     )
     expect({
+      focused: document.activeElement === next,
       editors: editorIn(tiles()),
       calls: vi.mocked(metadata.patchWork).mock.calls.length,
-    }).toEqual({ editors: tiles().map((_, n) => n === 1), calls: 1 })
-  })
-
-  it('reveals the volume under the pointer again once a press outside has closed the panel', async () => {
-    onTestFinished(pointerRulesAs('mouse'))
-    const { host, tiles, box } = await firstPanelOpen()
-    await real(() => userEvent.click(box))
-    const third = tiles()[2].querySelector('a') as Element
-    const seen = entered(tiles()[2])
-    await real(() => userEvent.hover(third))
-    await settleUntil('the pointer on the third tile', () => seen.yes, 1000)
-    // While focus is in the panel, the pointer reveals nothing.
-    expect(tiles()[2].querySelector('.alignment-panel')).toBeNull()
-
-    // A press outside closes the panel, then the pointer comes back.
-    await real(() => userEvent.click(host.querySelector('h1') as Element))
-    expect(editorIn(tiles()), 'after the press').toEqual(
-      tiles().map(() => false),
-    )
-    await real(() => userEvent.hover(third))
-    await settleUntil(
-      'the third volume’s panel',
-      () => tiles()[2].querySelector('.metadata-editor') != null,
-      1000,
-    )
-    expect(tiles()[0].querySelector('.metadata-editor')).toBeNull()
+    }).toEqual({ focused: true, editors: tiles().map(() => false), calls: 1 })
   })
 
   it('lets the same Select button cancel entry while the real editor saves', async () => {
@@ -287,7 +204,7 @@ describe('the Series page’s on-select panel while its Title field is edited (O
     })
     expect(host.querySelector('.select-row')).toBeNull()
     expect(tiles()[0].querySelector('a')).not.toBeNull()
-    await real(() => userEvent.hover(tiles()[1].querySelector('a') as Element))
+    await openPanel(tiles()[1])
     await settleUntil(
       'the second volume’s editor',
       () => editorIn(tiles())[1],
