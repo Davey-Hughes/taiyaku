@@ -180,6 +180,11 @@ public enum TaiyakuBookPolicy: Sendable {
         return reset
     }
 
+    /// A search of spaces alone finds nothing, so the panel holding it counts as empty.
+    static func isSearchEmpty(_ query: String) -> Bool {
+        query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     /// Explains why multi-edition `/book` modes are unavailable in the current state, or `nil`
     /// when no restriction message applies.
     public static func unavailableModeMessage(

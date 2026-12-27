@@ -271,6 +271,11 @@ struct TaiyakuBookPolicyTests {
         }
     }
 
+    @Test func testASearchOfSpacesIsEmpty() {
+        for query in ["", " ", "\u{3000}", " \n "] { #expect(TaiyakuBookPolicy.isSearchEmpty(query)) }
+        for query in ["a", " a", "猫"] { #expect(!TaiyakuBookPolicy.isSearchEmpty(query)) }
+    }
+
     @Test func testFallbackReasonMessages() {
         let streaming = TaiyakuBookPolicy.unavailableModeMessage(
             isOffline: false,

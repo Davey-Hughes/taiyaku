@@ -570,6 +570,24 @@ struct BookSearchPanelView: View {
     }
 }
 
+/// Closes the menu when an open search panel comes to hold text: the first character typed, or a panel opened with the
+/// last search still in it. A view of its own for the query to be read in, so that a keystroke does not run the reader's
+/// body.
+struct BookSearchClosesMenu: ViewModifier {
+    let panelHoldsText: () -> Bool
+    let closeMenu: () -> Void
+
+    func body(content: Content) -> some View {
+        content.onChange(of: panelHoldsText()) { _, holdsText in
+            if holdsText {
+                withAnimation(.easeOut(duration: 0.14)) {
+                    closeMenu()
+                }
+            }
+        }
+    }
+}
+
 /// Compact floating Liquid Glass capsule for stepping through search matches while reading.
 @MainActor
 struct BookSearchStepperPill: View {

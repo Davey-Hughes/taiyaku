@@ -49,6 +49,19 @@ extension ReaderOnScreenTests {
             var hidesStatusBar: Bool?
         }
 
+        @Observable
+        final class Shelf {
+            var archive: EPUBArchive
+            init(_ archive: EPUBArchive) { self.archive = archive }
+        }
+
+        /// Gives one reader whatever the shelf holds, as the app gives it another edition's archive.
+        private struct Shelved: View {
+            let shelf: Shelf
+            let reader: (EPUBArchive) -> BookReaderView
+            var body: some View { reader(shelf.archive) }
+        }
+
         private struct Shown {
             let window: UIWindow
             let hosting: UIViewController
@@ -56,6 +69,8 @@ extension ReaderOnScreenTests {
             let web: WKWebView
             let log: Log
             let toggleMenu: @MainActor () -> Void
+            /// What the EPUB reader reads from.
+            let shelf: Shelf?
             let theme: @MainActor () -> BookTheme
             let close: @MainActor () -> Void
         }
@@ -618,17 +633,13 @@ extension ReaderOnScreenTests {
             let shown = try await open(reader, size: screen.size)
             defer { shown.close() }
             func shows(_ label: String) -> Bool { elements(in: shown.window).contains { $0.label == label } }
-            func activate(_ label: String) throws {
-                let button = AccessibilityAutomation.elements(in: shown.window).first { $0.accessibilityLabel == label }
-                #expect(try #require(button, "\(label)").accessibilityActivate(), "\(label)")
-            }
 
             shown.toggleMenu()
             try await wait { shows("Appearance Settings") && shown.log.hidesStatusBar == false }
-            try activate("Appearance Settings")
+            try activate("Appearance Settings", in: shown.window)
             if screen == .pad {
                 try await wait { shows("Sepia theme") }
-                try activate("Sepia theme")
+                try activate("Sepia theme", in: shown.window)
                 try await wait { shown.theme() == .sepia }
             } else {
                 try await wait { shown.hosting.presentedViewController != nil }
@@ -644,11 +655,219 @@ extension ReaderOnScreenTests {
             // Settings that came back with the menu would come in with it.
             try await wait { shows("Close Reader") && shown.log.shares.last == 1 }
             #expect(!shows("Sepia theme"), "the text settings come back with the menu")
-            try activate("Appearance Settings")
+            try activate("Appearance Settings", in: shown.window)
             try await wait { shows("Sepia theme") && shows("Done") }
-            try activate("Done")
+            try activate("Done", in: shown.window)
             try await wait { !shows("Sepia theme") }
             #expect(shows("Close Reader"), "the menu went with the text settings")
+        }
+
+        /// A search with nothing typed goes with the menu, spaces or not.
+        @Test("Closing the menu closes an empty search", arguments: Reader.allCases)
+        func anEmptySearchClosesWithTheMenu(reader: Reader) async throws {
+            let automation = try AccessibilityAutomation()
+            defer { automation.end() }
+            let shown = try await open(reader, size: Screen.pad.size)
+            defer { shown.close() }
+            for typed in ["", " "] {
+                let field = try await openSearch(in: shown)
+                if !typed.isEmpty {
+                    type(typed, into: field)
+                    try await waitForQuery(in: shown)
+                }
+                shown.toggleMenu()
+                try await wait { !hasMenu(shown) && searchField(in: shown) == nil }
+            }
+        }
+
+        /// At the iPad's size only: the sheet's field cannot be reached in a test's window.
+        @Test("The menu goes away when a search is typed", arguments: Reader.allCases)
+        func typingClosesTheMenu(reader: Reader) async throws {
+            let automation = try AccessibilityAutomation()
+            defer { automation.end() }
+            let shown = try await open(reader, size: Screen.pad.size)
+            defer { shown.close() }
+            let field = try await openSearch(in: shown)
+            type("a", into: field)
+            try await wait { !hasMenu(shown) }
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(searchField(in: shown)?.text == "a")
+            #expect(field.isFirstResponder)
+        }
+
+        @Test("Spaces alone leave the menu", arguments: Reader.allCases)
+        func spacesLeaveTheMenu(reader: Reader) async throws {
+            let automation = try AccessibilityAutomation()
+            defer { automation.end() }
+            let shown = try await open(reader, size: Screen.pad.size)
+            defer { shown.close() }
+            type(" ", into: try await openSearch(in: shown))
+            try await waitForQuery(in: shown)
+            try await Task.sleep(for: .milliseconds(400))
+            #expect(hasMenu(shown))
+            #expect(searchField(in: shown)?.text == " ")
+        }
+
+        @Test("The menu goes away under a composition, which goes on", arguments: Reader.allCases)
+        func aCompositionGoesOn(reader: Reader) async throws {
+            let automation = try AccessibilityAutomation()
+            defer { automation.end() }
+            let shown = try await open(reader, size: Screen.pad.size)
+            defer { shown.close() }
+            let field = try await openSearch(in: shown)
+            field.setMarkedText("ね", selectedRange: NSRange(location: 1, length: 0))
+            reportEditing(field)
+            try await wait { !hasMenu(shown) }
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(field.markedTextRange != nil)
+            #expect(field.isFirstResponder)
+        }
+
+        /// A side panel on the iPad and a sheet on the phone. A test's window never finishes bringing up the sheet, and its
+        /// field cannot be reached: the phone's search is typed while the window still counts as a wide one.
+        @Test("Opening the last search closes the menu", arguments: Reader.allCases, Screen.allCases)
+        func theLastSearchClosesTheMenu(reader: Reader, screen: Screen) async throws {
+            let automation = try AccessibilityAutomation()
+            defer { automation.end() }
+            let shown = try await open(reader, size: screen.size, isCompact: false)
+            defer { shown.close() }
+            type("a", into: try await openSearch(in: shown))
+            try await wait { !hasMenu(shown) }
+            try activate("Close Search", in: shown.window)
+            try await wait { searchField(in: shown) == nil }
+            if screen == .phone { shown.hosting.traitOverrides.horizontalSizeClass = .compact }
+
+            shown.toggleMenu()
+            try await wait { hasMenu(shown) }
+            try await Task.sleep(for: .milliseconds(300))
+            try activate("Search Book", in: shown.window)
+            try await wait { !hasMenu(shown) }
+            try await Task.sleep(for: .milliseconds(300))
+            if screen == .pad {
+                #expect(searchField(in: shown)?.text == "a")
+            } else {
+                #expect(shown.hosting.presentedViewController != nil)
+            }
+        }
+
+        @Test("A menu brought back during a search stays until it is closed", arguments: Reader.allCases)
+        func theMenuComesBackDuringASearch(reader: Reader) async throws {
+            let automation = try AccessibilityAutomation()
+            defer { automation.end() }
+            let shown = try await open(reader, size: Screen.pad.size)
+            defer { shown.close() }
+            let field = try await openSearch(in: shown)
+            type("a", into: field)
+            try await wait { !hasMenu(shown) }
+            shown.toggleMenu()
+            try await wait { hasMenu(shown) }
+            type("b", into: field)
+            // Two characters are searched, and the panel then counts the matches.
+            try await wait { elements(in: shown.window).contains { $0.label.contains("match") } }
+            try await Task.sleep(for: .milliseconds(400))
+            #expect(hasMenu(shown))
+            shown.toggleMenu()
+            try await wait { !hasMenu(shown) }
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(searchField(in: shown)?.text == "ab")
+        }
+
+        @Test("Clearing a search moves nothing until the menu closes", arguments: Reader.allCases)
+        func aClearedSearchMovesNothing(reader: Reader) async throws {
+            let automation = try AccessibilityAutomation()
+            defer { automation.end() }
+            let shown = try await open(reader, size: Screen.pad.size)
+            defer { shown.close() }
+            type("a", into: try await openSearch(in: shown))
+            try await wait { !hasMenu(shown) }
+            shown.toggleMenu()
+            try await wait { hasMenu(shown) }
+            try activate("Clear Search", in: shown.window)
+            try await Task.sleep(for: .milliseconds(400))
+            #expect(hasMenu(shown))
+            #expect(searchField(in: shown)?.text == "")
+            shown.toggleMenu()
+            try await wait { !hasMenu(shown) && searchField(in: shown) == nil }
+        }
+
+        @Test("A search opened by its shortcut stays without a menu", arguments: Reader.allCases)
+        func anEmptyPanelStaysWithoutAMenu(reader: Reader) async throws {
+            let shown = try await open(reader, size: Screen.pad.size)
+            defer { shown.close() }
+            try pressFind(in: shown)
+            try await wait { searchField(in: shown) != nil }
+            try await Task.sleep(for: .milliseconds(400))
+            #expect(searchField(in: shown) != nil)
+            #expect(!hasMenu(shown))
+        }
+
+        /// The app gives the reader the edition picked once it has arrived, which may be after the menu has gone.
+        @Test("A search emptied by another archive closes where no menu is open")
+        func anArchiveThatEmptiesTheSearchClosesIt() async throws {
+            let automation = try AccessibilityAutomation()
+            defer { automation.end() }
+            let shown = try await open(.epub, size: Screen.pad.size)
+            defer { shown.close() }
+            type("a", into: try await openSearch(in: shown))
+            try await wait { !hasMenu(shown) }
+            try #require(shown.shelf).archive = try ReaderTurnReportTests.archive()
+            try await wait { searchField(in: shown) == nil }
+            #expect(!hasMenu(shown))
+        }
+
+        @Test("A search that held nothing stays open over another archive")
+        func anEmptySearchStaysOverAnotherArchive() async throws {
+            let automation = try AccessibilityAutomation()
+            defer { automation.end() }
+            let shown = try await open(.epub, size: Screen.pad.size)
+            defer { shown.close() }
+            try pressFind(in: shown)
+            try await wait { searchField(in: shown) != nil }
+            let controller = try #require(child(BookReaderViewController.self, of: shown.hosting))
+            let another = try ReaderTurnReportTests.archive()
+            try #require(shown.shelf).archive = another
+            try await wait { controller.archive.fileURL == another.fileURL }
+            try await Task.sleep(for: .milliseconds(400))
+            #expect(searchField(in: shown) != nil)
+            #expect(!hasMenu(shown))
+        }
+
+        @Test("A window made narrow keeps the search", arguments: Reader.allCases)
+        func aNarrowWindowKeepsTheSearch(reader: Reader) async throws {
+            let automation = try AccessibilityAutomation()
+            defer { automation.end() }
+            let shown = try await open(reader, size: Screen.pad.size)
+            defer { shown.close() }
+            type("a", into: try await openSearch(in: shown))
+            try await wait { !hasMenu(shown) }
+            shown.hosting.traitOverrides.horizontalSizeClass = .compact
+            // The sheet's field cannot be reached in a test's window, so the search is read back from the docked panel.
+            try await wait { shown.hosting.presentedViewController != nil }
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(!hasMenu(shown))
+            shown.hosting.traitOverrides.horizontalSizeClass = .regular
+            try await wait { searchField(in: shown) != nil }
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(searchField(in: shown)?.text == "a")
+        }
+
+        @Test("Swapping the editions during a search leaves the menu")
+        func aSwapLeavesTheMenu() async throws {
+            let automation = try AccessibilityAutomation()
+            defer { automation.end() }
+            let shown = try await open(.book, isComparing: true, size: Screen.pad.size)
+            defer { shown.close() }
+            let controller = try #require(child(TaiyakuBookReaderViewController.self, of: shown.hosting))
+            type("a", into: try await openSearch(in: shown))
+            try await wait { !hasMenu(shown) }
+            shown.toggleMenu()
+            try await wait { hasMenu(shown) && shown.log.pill != nil }
+            try await Task.sleep(for: .milliseconds(400))
+            try activate("Swap Editions", in: shown.window)
+            try await wait { controller.currentSnapshot.activeEditionKey == "ja" }
+            try await Task.sleep(for: .milliseconds(600))
+            #expect(hasMenu(shown))
+            #expect(searchField(in: shown)?.text == "a")
         }
 
         /// The window is no taller than an 11-inch iPad in landscape: in a taller one the panel has room to spare,
@@ -826,6 +1045,78 @@ extension ReaderOnScreenTests {
             }
         }
 
+        /// Opens the menu if it is closed, opens the search from it, and returns the search's field.
+        private func openSearch(in shown: Shown) async throws -> UITextField {
+            if !hasMenu(shown) {
+                shown.toggleMenu()
+                try await wait { hasMenu(shown) }
+                try await Task.sleep(for: .milliseconds(300))
+            }
+            try activate("Search Book", in: shown.window)
+            try await wait { searchField(in: shown) != nil }
+            try await Task.sleep(for: .milliseconds(400))
+            let field = try #require(searchField(in: shown))
+            if !field.isFirstResponder { field.becomeFirstResponder() }
+            return field
+        }
+
+        /// SwiftUI hears of the text from the field's editing action. A test has no application to send it.
+        private func type(_ text: String, into field: UITextField) {
+            field.insertText(text)
+            reportEditing(field)
+        }
+
+        private func reportEditing(_ field: UITextField) {
+            for target in field.allTargets {
+                for action in field.actions(forTarget: target, forControlEvent: .editingChanged) ?? [] {
+                    _ = (target.base as? NSObject)?.perform(NSSelectorFromString(action), with: field)
+                }
+            }
+        }
+
+        private func activate(_ label: String, in view: UIView) throws {
+            let button = AccessibilityAutomation.elements(in: view).first { $0.accessibilityLabel == label }
+            #expect(try #require(button, "\(label)").accessibilityActivate(), "\(label)")
+        }
+
+        private func hasMenu(_ shown: Shown) -> Bool {
+            !all(UISlider.self, in: shown.hosting.view).isEmpty
+        }
+
+        /// The docked panel's field. The sheet's cannot be reached in a test's window.
+        private func searchField(in shown: Shown) -> UITextField? {
+            all(UITextField.self, in: shown.hosting.view).first
+        }
+
+        /// The panel offers to clear its field only once the reader has the text.
+        private func waitForQuery(
+            in shown: Shown,
+            sourceLocation: SourceLocation = #_sourceLocation
+        ) async throws {
+            try await wait(sourceLocation: sourceLocation) {
+                elements(in: shown.window).contains { $0.label == "Clear Search" }
+            }
+        }
+
+        /// ⌘F. Its button is hidden from accessibility, and SwiftUI hands the shortcut to UIKit as a key command.
+        private func pressFind(in shown: Shown) throws {
+            let responders: [UIResponder] = [shown.hosting, shown.hosting.view, shown.window]
+            for responder in responders {
+                let commands = responder.keyCommands ?? []
+                if let find = commands.first(where: { $0.input == "f" && $0.modifierFlags == .command }),
+                   let action = find.action {
+                    // Sent by hand: a test has no application to do it.
+                    let chain = sequence(first: responder, next: \.next)
+                    let target = responder.target(forAction: action, withSender: find) as? NSObject
+                        ?? chain.first { $0.responds(to: action) }
+                    _ = try #require(target, "\(action)").perform(action, with: find)
+                    return
+                }
+            }
+            Issue.record("No ⌘F among the key commands")
+            throw CancellationError()
+        }
+
         /// What VoiceOver can reach in `object`.
         private func elements(in object: NSObject) -> [(label: String, frame: CGRect)] {
             AccessibilityAutomation.elements(in: object).map {
@@ -868,6 +1159,7 @@ extension ReaderOnScreenTests {
                 id: "v1", sourceID: "s1", seriesID: "ser1", title: "Book", mediaKind: .epub, editions: editions
             )
             let view: AnyView
+            var shelf: Shelf?
             switch reader {
             case .book:
                 let text = String(repeating: "Readable prose sentence for the menu. ", count: 16)
@@ -899,15 +1191,19 @@ extension ReaderOnScreenTests {
                     onHUDVisibilityChange: onChrome
                 ))
             case .epub:
-                view = AnyView(BookReaderView(
-                    volume: volume,
-                    archive: try archive ?? ReaderTurnReportTests.archive(),
-                    editions: editions,
-                    activeEditionKey: firstKey,
-                    initialPreferences: preferences,
-                    onFirstContentReady: onReady,
-                    onHUDVisibilityChange: onChrome
-                ))
+                let held = Shelf(try archive ?? ReaderTurnReportTests.archive())
+                shelf = held
+                view = AnyView(Shelved(shelf: held) { archive in
+                    BookReaderView(
+                        volume: volume,
+                        archive: archive,
+                        editions: editions,
+                        activeEditionKey: firstKey,
+                        initialPreferences: preferences,
+                        onFirstContentReady: onReady,
+                        onHUDVisibilityChange: onChrome
+                    )
+                })
             }
             let hosting = UIHostingController(rootView: view
                 .onPreferenceChange(ReadingLineMarksKey.self) { marks in
@@ -958,6 +1254,7 @@ extension ReaderOnScreenTests {
                 web: try #require(all(WKWebView.self, in: page).last { $0.isUserInteractionEnabled }),
                 log: log,
                 toggleMenu: toggle,
+                shelf: shelf,
                 theme: theme,
                 close: {
                     cleanup()

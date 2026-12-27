@@ -36,11 +36,16 @@ private final class TaiyakuBookReaderBridge {
     var snapshot: TaiyakuBookSnapshot
     var showHUD = false {
         didSet {
-            if oldValue, !showHUD { showAppearanceSheet = false }
+            guard oldValue, !showHUD else { return }
+            showAppearanceSheet = false
+            if TaiyakuBookPolicy.isSearchEmpty(search.query) { showSearchPanel = false }
         }
     }
     /// Beside the menu's state, so that whatever closes the menu closes the text settings in the same animation.
     var showAppearanceSheet = false
+    /// Here for the same reason: an empty search panel closes with the menu.
+    var showSearchPanel = false
+    let search: TaiyakuBookSearchController
     var noticeMessage: String?
     var isScrubbing = false
     var scrubProgress: Double
@@ -52,8 +57,9 @@ private final class TaiyakuBookReaderBridge {
 
     private var noticeDismissTask: Task<Void, Never>?
 
-    init(initialSnapshot: TaiyakuBookSnapshot) {
+    init(initialSnapshot: TaiyakuBookSnapshot, search: TaiyakuBookSearchController) {
         self.snapshot = initialSnapshot
+        self.search = search
         let rawProgress = initialSnapshot.bookProgress
         self.scrubProgress = rawProgress.isFinite ? min(max(rawProgress, 0.0), 1.0) : 0.0
     }
@@ -306,7 +312,6 @@ public struct TaiyakuBookReaderView: View {
     @State private var bottomHUDHeight: CGFloat = 108
     @State private var offerRoom = ServerPositionOfferRoom()
     @State private var showTOCSheet = false
-    @State private var showSearchPanel = false
     @State private var shouldFocusSearchOnOpen = false
     @State private var searchFocusTrigger = 0
 
@@ -440,11 +445,10 @@ public struct TaiyakuBookReaderView: View {
             hasHighlightedSentencePair: false,
             isHighlightMatchModeOn: false
         )
-        _bridge = State(initialValue: TaiyakuBookReaderBridge(initialSnapshot: initialSnapshot))
+        let search = TaiyakuBookSearchController(editionKey: resolvedActiveKey, blocks: blocks)
+        _bridge = State(initialValue: TaiyakuBookReaderBridge(initialSnapshot: initialSnapshot, search: search))
         _preferences = State(initialValue: initialPreferences)
-        _searchController = State(
-            initialValue: TaiyakuBookSearchController(editionKey: resolvedActiveKey, blocks: blocks)
-        )
+        _searchController = State(initialValue: search)
     }
 
     private var usesSidePanel: Bool {
@@ -457,6 +461,11 @@ public struct TaiyakuBookReaderView: View {
     private var showAppearanceSheet: Bool {
         get { bridge.showAppearanceSheet }
         nonmutating set { bridge.showAppearanceSheet = newValue }
+    }
+
+    private var showSearchPanel: Bool {
+        get { bridge.showSearchPanel }
+        nonmutating set { bridge.showSearchPanel = newValue }
     }
 
     private var bottomPill: BookBottomPill? {
@@ -626,6 +635,10 @@ public struct TaiyakuBookReaderView: View {
                 }
             }
         }
+        .modifier(BookSearchClosesMenu(
+            panelHoldsText: { showSearchPanel && !TaiyakuBookPolicy.isSearchEmpty(searchController.query) },
+            closeMenu: { bridge.showHUD = false }
+        ))
         .onChange(of: showTOCSheet) { _, isOpen in
             if isOpen {
                 endOfVolume.disarm()

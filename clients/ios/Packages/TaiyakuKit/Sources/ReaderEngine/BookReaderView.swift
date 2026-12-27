@@ -13,11 +13,16 @@ private final class BookReaderBridge {
     var snapshot: BookReaderSnapshot
     var showHUD = false {
         didSet {
-            if oldValue, !showHUD { showAppearanceSheet = false }
+            guard oldValue, !showHUD else { return }
+            showAppearanceSheet = false
+            if TaiyakuBookPolicy.isSearchEmpty(search.query) { showSearchPanel = false }
         }
     }
     /// Beside the menu's state, so that whatever closes the menu closes the text settings in the same animation.
     var showAppearanceSheet = false
+    /// Here for the same reason: an empty search panel closes with the menu.
+    var showSearchPanel = false
+    let search: BookSearchController
     var noticeMessage: String?
     var isScrubbing = false
     var scrubProgress: Double
@@ -27,8 +32,9 @@ private final class BookReaderBridge {
 
     private var noticeDismissTask: Task<Void, Never>?
 
-    init(initialSnapshot: BookReaderSnapshot) {
+    init(initialSnapshot: BookReaderSnapshot, search: BookSearchController) {
         self.snapshot = initialSnapshot
+        self.search = search
         let rawProgress = initialSnapshot.bookProgress
         self.scrubProgress = rawProgress.isFinite ? min(max(rawProgress, 0.0), 1.0) : 0.0
     }
@@ -235,7 +241,6 @@ public struct BookReaderView: View {
     @State private var offerRoom = ServerPositionOfferRoom()
     @State private var showTOCSheet = false
     @State private var showEditionSheet = false
-    @State private var showSearchPanel = false
     @State private var shouldFocusSearchOnOpen = false
     @State private var searchFocusTrigger = 0
 
@@ -249,6 +254,11 @@ public struct BookReaderView: View {
     private var showAppearanceSheet: Bool {
         get { bridge.showAppearanceSheet }
         nonmutating set { bridge.showAppearanceSheet = newValue }
+    }
+
+    private var showSearchPanel: Bool {
+        get { bridge.showSearchPanel }
+        nonmutating set { bridge.showSearchPanel = newValue }
     }
 
     private var showSearchStepperPill: Bool {
@@ -366,9 +376,10 @@ public struct BookReaderView: View {
             isVertical: initialVertical,
             isJapanese: initialJapanese
         )
-        _bridge = State(initialValue: BookReaderBridge(initialSnapshot: initialSnapshot))
+        let search = BookSearchController(archive: archive)
+        _bridge = State(initialValue: BookReaderBridge(initialSnapshot: initialSnapshot, search: search))
         _preferences = State(initialValue: initialPreferences)
-        _searchController = State(initialValue: BookSearchController(archive: archive))
+        _searchController = State(initialValue: search)
     }
 
     private var themeBackgroundColor: Color {
@@ -405,11 +416,11 @@ public struct BookReaderView: View {
             onPreferencesChange?(updated)
         }
         .onChange(of: archive.fileURL) { _, _ in
-            searchController.updateArchive(archive)
+            takeArchive()
             endOfVolume.disarm()
         }
         .onChange(of: activeEditionKey) { _, _ in
-            searchController.updateArchive(archive)
+            takeArchive()
             searchController.clearActiveMatch()
             bridge.controller?.clearSearchHighlight()
             endOfVolume.disarm()
@@ -469,6 +480,10 @@ public struct BookReaderView: View {
                 }
             }
         }
+        .modifier(BookSearchClosesMenu(
+            panelHoldsText: { showSearchPanel && !TaiyakuBookPolicy.isSearchEmpty(searchController.query) },
+            closeMenu: { bridge.showHUD = false }
+        ))
         .onChange(of: showTOCSheet) { _, isOpen in
             if isOpen {
                 endOfVolume.disarm()
@@ -827,6 +842,17 @@ public struct BookReaderView: View {
         }
         if focusSearchField {
             searchFocusTrigger &+= 1
+        }
+    }
+
+    /// Another archive empties the search. The menu that would take the emptied panel with it may be gone by then. A panel
+    /// that held nothing stays, as one opened by its shortcut without a menu does.
+    private func takeArchive() {
+        let heldText = !TaiyakuBookPolicy.isSearchEmpty(searchController.query)
+        searchController.updateArchive(archive)
+        guard heldText, !bridge.showHUD, TaiyakuBookPolicy.isSearchEmpty(searchController.query) else { return }
+        withAnimation(.easeOut(duration: 0.14)) {
+            showSearchPanel = false
         }
     }
 
