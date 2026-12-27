@@ -41,7 +41,7 @@ public struct CatalogStore: Sendable {
         case replaceFromServer
     }
 
-    private let database: DatabaseManager
+    let database: DatabaseManager
     private let files: AppFileDirectories
 
     /// Without `files`, file URLs are read and written exactly as given.
@@ -734,10 +734,11 @@ public struct CatalogStore: Sendable {
             duplicates: moved.duplicates,
             recognisedExistingBook: moved.recognisedExistingBook
         )
-        stored.volumeIDs = try await addInSteps(
+        stored.idsByListing = try await addInSteps(
             series: series, volumes: volumes, sourceID: sourceID, isComplete: isComplete, moved: moved,
             libraries: libraries, seriesLibraryIDs: seriesLibraryIDs
         )
+        stored.volumeIDs = Set(stored.idsByListing.values)
         return stored
     }
 
@@ -786,7 +787,8 @@ public struct CatalogStore: Sendable {
     }
 
     /// Stores series with their volumes and their places in libraries, in steps of about 200 volumes, and returns the
-    /// IDs that the volumes have in the library. The rows of `libraries` have to be there already.
+    /// IDs that the volumes have in the library, by those that the crawl gave them. The rows of `libraries` have to be
+    /// there already.
     private func addInSteps(
         series: [Series],
         volumes: [Volume],
@@ -795,8 +797,8 @@ public struct CatalogStore: Sendable {
         moved: MovedVolumes,
         libraries: [OPDSLibrary],
         seriesLibraryIDs: [String: Set<String>]
-    ) async throws -> Set<String> {
-        var storedVolumeIDs: Set<String> = []
+    ) async throws -> [String: String] {
+        var storedIDs: [String: String] = [:]
         let hasLibrarySnapshot = !libraries.isEmpty || !seriesLibraryIDs.isEmpty
         var prunedSeriesIDs: Set<String> = []
         let volumesBySeriesID = Dictionary(grouping: volumes, by: \.seriesID)
@@ -811,7 +813,7 @@ public struct CatalogStore: Sendable {
             }
             let (ids, newlyPrunedSeriesIDs) = try await database.dbQueue.write { [step, prunedSeriesIDs] db in
                 try Task.checkCancellation()
-                var ids: [String] = []
+                var ids: [String: String] = [:]
                 var newlyPrunedSeriesIDs: Set<String> = []
                 let knownLibraryIDs: Set<String> = hasLibrarySnapshot
                     ? Set(try String.fetchAll(db, sql: "SELECT id FROM opds_libraries WHERE sourceID = ?", arguments: [sourceID]))
@@ -820,7 +822,9 @@ public struct CatalogStore: Sendable {
                     let originalSeriesID = originalItem.id
                     var (item, volumes) = (originalItem, volumes)
                     for index in volumes.indices {
-                        let id = try Self.storedID(listing: volumes[index].id, moved: moved, db: db)
+                        let listing = volumes[index].id
+                        let id = try Self.storedID(listing: listing, moved: moved, db: db)
+                        ids[listing] = id
                         volumes[index] = volumes[index].named(id)
                         if item.itemKind == .book {
                             item = item.standalone(
@@ -865,15 +869,14 @@ public struct CatalogStore: Sendable {
                             }
                         }
                     }
-                    ids += volumes.map(\.id)
                 }
                 try Task.checkCancellation()
                 return (ids, newlyPrunedSeriesIDs)
             }
             prunedSeriesIDs.formUnion(newlyPrunedSeriesIDs)
-            storedVolumeIDs.formUnion(ids)
+            storedIDs.merge(ids) { $1 }
         }
-        return storedVolumeIDs
+        return storedIDs
     }
 
     private struct StoredVolumeRow: Sendable {
@@ -1065,6 +1068,7 @@ public struct CatalogStore: Sendable {
                     )
                 }
                 try db.moveReadingState(from: join.droppedID, to: join.keptID)
+                try db.joinSightings(from: join.droppedID, to: join.keptID)
                 try db.execute(sql: "DELETE FROM downloads WHERE volumeID = ?", arguments: [join.droppedID])
                 try db.execute(sql: "DELETE FROM volumes WHERE id = ?", arguments: [join.droppedID])
                 try joinDirections(ofSeries: otherSeriesID, with: listedSeriesID, sourceID: sourceID, db: db)
@@ -1180,7 +1184,8 @@ public struct CatalogStore: Sendable {
     ///
     /// Of `goneVolumeIDs` those stay that the person has downloaded, is downloading, has read in or has
     /// open. Marking a volume as unread puts its progress back to the start, which then no longer counts. The
-    /// direction chosen for a series goes with its last volume.
+    /// direction chosen for a series goes with its last volume. The series whose lists had a volume that goes are to be
+    /// read again.
     /// Call it on the main actor, where nothing can start a download or open a volume between reading
     /// `openVolumeIDs` and the deletion.
     public func finishCompleteCrawl(
@@ -1195,10 +1200,10 @@ public struct CatalogStore: Sendable {
         let encodedCrawledLibraries = try crawledLibraryIDs.map { try Self.encodeJSONIDList(Array($0)) }
         let encodedCrawledSeries = try crawledSeriesIDs.map { try Self.encodeJSONIDList(Array($0)) }
         try database.dbQueue.write { db in
-            let seriesIDsOfGone = try Set(String.fetchAll(
+            let goneRows = try Row.fetchAll(
                 db,
                 sql: """
-                DELETE FROM volumes
+                SELECT id, seriesID FROM volumes
                 WHERE sourceID = ? AND id IN (SELECT value FROM json_each(?))
                     AND NOT EXISTS (
                         SELECT 1 FROM downloads WHERE downloads.volumeID = volumes.id AND stateKind != 'remote'
@@ -1214,10 +1219,11 @@ public struct CatalogStore: Sendable {
                             END
                         )
                     )
-                RETURNING seriesID
                 """,
                 arguments: [sourceID, gone]
-            ))
+            )
+            let seriesIDsOfGone = Set(goneRows.map { $0["seriesID"] as String })
+            try db.deleteOPDSVolumes(Self.encodeJSONIDList(goneRows.map { $0["id"] }), sourceID: sourceID)
 
             // A series also empties when its volumes move to another one. It can come back then, and has its direction.
             let emptySeriesIDs = try String.fetchAll(

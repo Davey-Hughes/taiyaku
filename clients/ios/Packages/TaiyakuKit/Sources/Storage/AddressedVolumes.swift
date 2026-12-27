@@ -25,6 +25,8 @@ public struct DuplicateVolume: Sendable, Equatable {
 /// What a crawl found, as it is in the library.
 public struct StoredCrawl: Sendable {
     public internal(set) var volumeIDs: Set<String> = []
+    /// The IDs in the library of the volumes that were stored, by those that the crawl gave them.
+    public internal(set) var idsByListing: [String: String] = [:]
     public let duplicates: [DuplicateVolume]
     /// Whether the crawl recognised at least one volume that the library already held before an unconfirmed server move.
     public let recognisedExistingBook: Bool
@@ -34,10 +36,17 @@ public struct StoredCrawl: Sendable {
         self.recognisedExistingBook = recognisedExistingBook
     }
 
-    /// Takes in that one volume was made of two.
-    public mutating func note(_ join: VolumeJoin) {
-        volumeIDs.remove(join.droppedID)
-        volumeIDs.insert(join.keptID)
+    /// Takes in that one volume was made of two, for each join in the order given. All at once, because it goes through
+    /// the IDs of the whole crawl.
+    public mutating func note(_ joins: [VolumeJoin]) {
+        guard !joins.isEmpty else { return }
+        for join in joins {
+            volumeIDs.remove(join.droppedID)
+            volumeIDs.insert(join.keptID)
+        }
+        // From the last one back, because a later join can drop the volume that an earlier one kept.
+        let keptIDs = joins.reversed().reduce(into: [String: String]()) { $0[$1.droppedID] = $0[$1.keptID] ?? $1.keptID }
+        idsByListing = idsByListing.mapValues { keptIDs[$0] ?? $0 }
     }
 }
 

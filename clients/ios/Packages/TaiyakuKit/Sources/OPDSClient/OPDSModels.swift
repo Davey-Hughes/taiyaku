@@ -61,6 +61,10 @@ public struct OPDSLink: Sendable, Hashable, Codable {
     public let numberOfItems: Int?
     public let coverURL: URL?
     public let identifier: String?
+    /// The date of a list's entry, as the server wrote it.
+    public let updated: String?
+    /// How many books a list's entry says that it has. It can be a wrong guess from the entry's text.
+    public let listedCount: Int?
 
     public init(
         href: URL,
@@ -76,7 +80,9 @@ public struct OPDSLink: Sendable, Hashable, Codable {
         height: Int? = nil,
         numberOfItems: Int? = nil,
         coverURL: URL? = nil,
-        identifier: String? = nil
+        identifier: String? = nil,
+        updated: String? = nil,
+        listedCount: Int? = nil
     ) {
         self.href = href
         self.hrefTemplate = hrefTemplate
@@ -92,6 +98,8 @@ public struct OPDSLink: Sendable, Hashable, Codable {
         self.numberOfItems = numberOfItems
         self.coverURL = coverURL
         self.identifier = identifier
+        self.updated = updated
+        self.listedCount = listedCount
     }
 
     /// Primary link relation, if any.

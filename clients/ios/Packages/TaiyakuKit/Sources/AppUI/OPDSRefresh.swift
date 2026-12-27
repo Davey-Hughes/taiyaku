@@ -78,6 +78,31 @@ struct OPDSRefreshRecord: Codable, Equatable {
     private var wasOnFirstReadBeforeEdit: Bool?
     /// When the person cancelled a refresh, until the source is read again.
     private(set) var cancelledAt: Date?
+    /// How far the source has shown that its server tells of changes.
+    var signals: OPDSRefreshSignals? {
+        get { storedSignals?.signals }
+        set { storedSignals = newValue.map(StoredSignals.init) }
+    }
+
+    private var storedSignals: StoredSignals?
+
+    /// Decodes signals that it cannot read as none. They are learned again, and the rest of the record is not lost with
+    /// them, nor the records of all other sources.
+    private struct StoredSignals: Codable, Equatable {
+        let signals: OPDSRefreshSignals?
+
+        init(_ signals: OPDSRefreshSignals) {
+            self.signals = signals
+        }
+
+        init(from decoder: any Decoder) {
+            signals = try? OPDSRefreshSignals(from: decoder)
+        }
+
+        func encode(to encoder: any Encoder) throws {
+            try signals.encode(to: encoder)
+        }
+    }
 
     /// A refresh asks for thousands of feeds in a large library, every one again each time. When it runs
     /// by itself it waits this long for each feed the last one took: about an hour for 1,000 series and 6 hours

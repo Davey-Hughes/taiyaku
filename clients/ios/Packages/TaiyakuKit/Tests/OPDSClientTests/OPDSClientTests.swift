@@ -1993,6 +1993,62 @@ struct OPDSClientTests {
         #expect(CatalogList(at: url) == expected)
     }
 
+    @Test func testNavigationEntryKeepsItsDateAsText() throws {
+        let link = try navigationLink("<updated> 2026-03-04T05:06:07.123456789+09:00 </updated>")
+        #expect(link.updated == "2026-03-04T05:06:07.123456789+09:00")
+        #expect(try navigationLink("").updated == nil)
+    }
+
+    @Test(arguments: [
+        ("", #" thr:count="12""#, 12), ("<content>3 books</content>", #" thr:count="12""#, 12),
+        ("", #" t:count="12""#, 12), ("<content>3 books</content>", "", 3), ("<content>3 livres</content>", "", 3),
+        ("<content>Volumes 1 to 3</content>", "", nil), ("<summary>3 books</summary>", "", nil),
+        ("", #" pse:count="12""#, nil), ("", "", nil),
+        (#"<content type="xhtml"><div xmlns="http://www.w3.org/1999/xhtml"><p>3 books</p></div></content>"#, "", 3),
+        ("<content>3 <b>books</b> in all</content>", "", 3), ("<content>Volume <b>1</b> to 3</content>", "", nil),
+        ("<content><ul><li>Volume 1</li><li>2 books</li></ul></content>", "", nil),
+    ] as [(String, String, Int?)])
+    func testListedCount(entry: String, attributes: String, expected: Int?) throws {
+        #expect(try navigationLink(entry, linkAttributes: attributes).listedCount == expected)
+    }
+
+    /// The text of the elements in it counts for the number of books alone.
+    @Test(arguments: [
+        ("<content>One & all</content>".replacingOccurrences(of: "&", with: "&amp;"), "One & all"),
+        ("<content>One <b>two</b> three</content>", "three"), ("<content><p>One</p><p>two</p></content>", nil),
+    ] as [(String, String?)])
+    func testSummaryFromContentIsItsOwnLastText(entry: String, expected: String?) throws {
+        let xml = """
+        <feed xmlns="http://www.w3.org/2005/Atom"><entry><title>B</title><id>b</id>\(entry)
+          <link rel="http://opds-spec.org/acquisition" href="/b.epub" type="application/epub+zip"/></entry></feed>
+        """
+        let feed = try OPDS1Parser().parse(data: Data(xml.utf8), baseURL: URL(string: "https://host.local/opds")!)
+        #expect(try #require(feed.publications.first).summary == expected)
+    }
+
+    private func navigationLink(_ entry: String, linkAttributes: String = "") throws -> OPDSLink {
+        let xml = """
+        <feed xmlns="http://www.w3.org/2005/Atom" xmlns:thr="http://purl.org/syndication/thread/1.0"
+          xmlns:t="http://purl.org/syndication/thread/1.0" xmlns:pse="http://vaemendis.net/opds-pse/ns">
+          <entry><title>S</title>\(entry)<link rel="subsection" href="/s" type="application/atom+xml"\(linkAttributes)/></entry>
+        </feed>
+        """
+        let feed = try OPDS1Parser().parse(data: Data(xml.utf8), baseURL: URL(string: "https://host.local/opds")!)
+        return try #require(feed.navigation.first)
+    }
+
+    @Test(arguments: [
+        ("/opds/new", true), ("/opds/v1.2/books/latest", true), ("/opds/books/recently-added", true),
+        ("/opds/navcatalog/4f6e6577657374", true), ("/opds/v1.2/series/latest", false), ("/series/new", false),
+        ("/opds/hot", false), ("/opds/navcatalog/4f7469746c65", false),
+    ])
+    func testNewestBooks(path: String, expected: Bool) throws {
+        let url = try #require(URL(string: "https://host.local\(path)?library_id=L"))
+        #expect(CatalogList.isNewestBooks(OPDSLink(href: url)) == expected)
+        let marked = OPDSLink(href: url, rels: ["http://opds-spec.org/sort/new"])
+        #expect(CatalogList.isNewestBooks(marked))
+    }
+
     @Test(arguments: [
         ("/letter", false), ("/letter.xml", false), ("/letter/a", false),
         ("/series/letter/a", true), ("/series/letter/a.xml", true),
@@ -2232,6 +2288,7 @@ struct OPDSClientTests {
 
     /// Crawls a catalog made of these feeds, whose root is at "/opds" and in which "<host>" stands for its host.
     /// "<linked>" stands for the host of a linked server, which has the same feeds.
+    /// "<request>" stands for how often the feed was asked for, this time included.
     /// `failure` says how a request for a list fails, from all requests up to and including this one.
     private func crawl(
         _ feeds: [String: StubFeed],
@@ -2282,6 +2339,7 @@ struct OPDSClientTests {
             if feed.text?.hasPrefix("<") == true { headers["Content-Type"] = "application/atom+xml" }
             let body = (feed.text ?? feed.json).replacingOccurrences(of: "<host>", with: url.host ?? "")
                 .replacingOccurrences(of: "<linked>", with: linkedHost)
+                .replacingOccurrences(of: "<request>", with: String(soFar[path]?.tries ?? 0))
             let response = HTTPURLResponse(url: address, statusCode: feed.status, httpVersion: nil, headerFields: headers)!
             return (response, Data(body.utf8))
         }
@@ -3749,8 +3807,9 @@ struct OPDSClientTests {
         var shared = "/shared"
         if reason == "limit of a linked server" {
             shared = "https://<linked>/shared"
-            // As many as a linked server is asked for, so that it is not asked for the shared list after them.
-            for number in 1...200 {
+            // A linked server is asked for 200 lists, and six requests go out side by side, in any order. With five more
+            // before it, the shared list goes out only when 200 have been asked for.
+            for number in 1...205 {
                 feeds["/s/1"]?.links.append(("", "https://<linked>/before/\(number)"))
                 feeds["/before/\(number)"] = StubFeed()
             }
@@ -4307,6 +4366,436 @@ struct OPDSClientTests {
         await #expect(throws: CancellationError.self) { try await crawling.value }
     }
 
+    // MARK: - What Is Read of Each Series
+
+    /// Each reading as text. Books have the names that the stub feeds give them, and "..." is for one that is not whole.
+    private func readings(in index: OPDSLibraryIndex) -> [String] {
+        let volumes = Set(index.volumes.map(\.id))
+        #expect(index.readings.allSatisfy { $0.volumeIDs.isSubset(of: volumes) })
+        return index.readings.map { reading in
+            let library = index.libraries.first { $0.id == reading.entry.libraryID }?.name ?? reading.entry.libraryID
+            let path = URL(string: reading.entry.address)?.path ?? ""
+            let books = reading.volumeIDs.map { $0.replacingOccurrences(of: "s:vol:", with: "") }.sorted()
+            return ([library, path, reading.entry.title + ":"] + books + (reading.isWhole ? [] : ["..."]))
+                .filter { !$0.isEmpty }.joined(separator: " ")
+        }
+    }
+
+    /// A list of series over OPDS 1.2 with a date for each. "<request>" in it stands for how often the list was asked for.
+    private static func datedSeries(_ entries: [(title: String, path: String, date: String)]) -> StubFeed {
+        let entries = entries.map { entry in
+            "<entry><title>\(entry.title)</title><updated>\(entry.date)</updated><id>\(entry.path)</id><content>1 book</content>"
+                + #"<link type="application/atom+xml;profile=opds-catalog;kind=navigation" rel="subsection" "#
+                + #"href="https://<host>\#(entry.path)"/></entry>"#
+        }
+        return StubFeed(text: #"<feed xmlns="http://www.w3.org/2005/Atom"><title>Series</title>\#(entries.joined())</feed>"#)
+    }
+
+    @Test func testReadingsOfTwoLibraries() async throws {
+        var feeds = Self.twoLibraries
+        feeds["/libraries/a/series"] = Self.datedSeries([
+            ("One", "/s/1", "2026-12-24"), ("Shared", "/s/shared", "2026-12-25"),
+        ])
+        feeds["/libraries/b/series"]?.links = [("Common", "/s/shared"), ("Three", "/s/3")]
+        let (index, _) = try await crawl(feeds) { _, _ in nil }
+        #expect(readings(in: index) == [
+            "Manga /s/1 One: b1", "Manga /s/shared Shared: x1", "Comics /s/shared Common: x1", "Comics /s/3 Three: b3",
+        ])
+        #expect(index.readings.map(\.entry.updated) == ["2026-12-24", "2026-12-25", nil, nil])
+        #expect(index.readings.map(\.entry.count) == [1, 1, nil, nil])
+    }
+
+    /// The list at the address of one library redirects to that of the other, which has read both of its pages.
+    @Test func testReadingsOfASeriesWithTwoAddresses() async throws {
+        var feeds = Self.twoLibraries
+        feeds["/libraries/b/series"]?.links = [("Old", "/s/old")]
+        feeds["/s/old"] = StubFeed(redirect: "/s/shared")
+        feeds["/s/shared"]?.next = "/s/shared?page=2"
+        feeds["/s/shared?page=2"] = StubFeed(books: ["x2"])
+        let (index, _) = try await crawl(feeds) { _, _ in nil }
+        #expect(readings(in: index) == [
+            "Manga /s/1 One: b1", "Manga /s/2 Two: b2", "Manga /s/shared Shared: x1 x2", "Comics /s/old Old: x1 x2",
+        ])
+    }
+
+    /// By its address one of the lists below is a list of series, and what it leads to is still a part of this one.
+    @Test func testReadingOfASeriesWithListsBelow() async throws {
+        var feeds = Self.threeSeries
+        feeds["/s/1"]?.next = "/s/1?page=2"
+        feeds["/s/1?page=2"] = StubFeed(books: ["b1-2"], links: [("More", "/s/1/more"), ("Parts", "/s/1/works")])
+        feeds["/s/1/more"] = StubFeed(books: ["b1-3"])
+        feeds["/s/1/works"] = StubFeed(links: [("Last", "/s/1/last")])
+        feeds["/s/1/last"] = StubFeed(books: ["b1-4"])
+        let (index, _) = try await crawl(feeds) { _, _ in nil }
+        #expect(readings(in: index) == ["/s/1 One: b1 b1-2 b1-3 b1-4", "/s/2 Two: b2", "/s/3 Three: b3"])
+    }
+
+    /// Nothing is handed over of such series, but the crawl reads their lists like the others.
+    @Test(arguments: ["list set aside", "selection"], [false, true])
+    func testReadingsOfSeriesThatAreNotHandedOver(place: String, isHandingOver: Bool) async throws {
+        var feeds = Self.threeSeries
+        if place == "selection" {
+            feeds["/series"]?.groups = "[\(Self.group("Authors", links: [("Ann", "/authors/1")]))]"
+            feeds["/authors/1"] = StubFeed(links: [("All Series", "/more/series")])
+        } else {
+            feeds["/opds"]?.links.append(("More", "/more"))
+            feeds["/more"] = StubFeed(links: [("All Series", "/more/series")])
+        }
+        feeds["/more/series"] = StubFeed(links: [("Four", "/s/4")])
+        feeds["/s/4"] = StubFeed(books: ["b4"])
+        let finished = LockedBox<[String]>([])
+        let handOver: @Sendable (OPDSFinishedSeries) -> Void = { one in finished.modify { $0.append(one.series.title) } }
+        let (index, _) = try await crawl(feeds, seriesFinished: isHandingOver ? handOver : nil) { _, _ in nil }
+        #expect(finished.get() == (isHandingOver ? ["One", "Two", "Three"] : []))
+        #expect(readings(in: index) == ["/s/1 One: b1", "/s/2 Two: b2", "/s/3 Three: b3", "/s/4 Four: b4"])
+        #expect(index.otherListCount == 0)
+    }
+
+    /// Beside a list of all its parts, a series can have others, which the crawl reads after all series. The handover does
+    /// not wait for them.
+    @Test(arguments: [
+        ("nothing", "/s/1 One: b1 b1-2 m1 m2"), ("answers late", "/s/1 One: b1 b1-2 m1 m2"),
+        ("list of series", "/s/1 One: b1 b1-2 m1 m2"), ("sets one aside itself", "/s/1 One: b1 b1-2 m1 m2 m3"),
+        ("error", "/s/1 One: b1 b1-2 ..."), ("no answer", "/s/1 One: b1 b1-2 ..."),
+        ("limit", "/s/1 One: b1 b1-2 ..."), ("failed page", "/s/1 One: b1 b1-2 m1 ..."),
+    ])
+    func testReadingOfASeriesThatSetsAListAside(change: String, one: String) async throws {
+        var feeds = Self.threeSeries
+        let more = change == "list of series" ? "/s/1/works" : "/s/1/more"
+        feeds["/s/1"]?.links = [("All Series", "/s/1/all"), ("More", more)]
+        feeds["/s/1/all"] = StubFeed(books: ["b1-2"])
+        feeds[more] = StubFeed(books: ["m1"], next: "/s/1/more?page=2")
+        feeds["/s/1/more?page=2"] = StubFeed(books: ["m2"])
+        if change == "list of series" {
+            feeds[more] = StubFeed(books: ["m1"], links: [("Last", "/s/1/last")])
+            feeds["/s/1/last"] = StubFeed(books: ["m2"])
+        }
+        if change == "sets one aside itself" {
+            feeds["/s/1/more?page=2"]?.links = [("All Series", "/s/1/all"), ("Rest", "/s/1/rest")]
+            feeds["/s/1/rest"] = StubFeed(books: ["m3"])
+        }
+        let finished = LockedBox<[OPDSFinishedSeries]>([])
+        let (index, _) = try await crawl(
+            feeds, maxFeeds: change == "limit" ? 6 : 20_000, seriesFinished: { one in finished.modify { $0.append(one) } }
+        ) { path, requests in
+            switch change {
+            case "error": path == more ? .status(500) : nil
+            case "no answer": path == more ? .noAnswer : nil
+            case "answers late": path == more && requests[path]!.reads == 1 ? .noAnswer : nil
+            case "failed page": path == "/s/1/more?page=2" ? .status(500) : nil
+            default: nil
+            }
+        }
+        #expect(readings(in: index) == [one, "/s/2 Two: b2", "/s/3 Three: b3"])
+        #expect(index.otherListCount == 0)
+        #expect(index.hasReadAllLists == (change != "limit"))
+        #expect(titles(in: finished.get()) == [["One", "b1", "b1-2"], ["Two", "b2"], ["Three", "b3"]])
+    }
+
+    /// Two series set the same list aside. It is read once, for the first, but if it fails both lack it.
+    @Test(arguments: [false, true])
+    func testReadingsOfTwoSeriesThatSetTheSameListAside(fails: Bool) async throws {
+        var feeds = Self.threeSeries
+        for path in ["/s/1", "/s/2"] { feeds[path]?.links = [("All Series", "\(path)/all"), ("More", "/more")] }
+        for path in ["/s/1/all", "/s/2/all"] { feeds[path] = StubFeed() }
+        feeds["/more"] = StubFeed(books: ["m1"])
+        let (index, _) = try await crawl(feeds) { path, _ in fails && path == "/more" ? .status(500) : nil }
+        #expect(readings(in: index) == (fails
+            ? ["/s/1 One: b1 ...", "/s/2 Two: b2 ...", "/s/3 Three: b3"]
+            : ["/s/1 One: b1 m1", "/s/2 Two: b2", "/s/3 Three: b3"]))
+        #expect(index.otherListCount == 0)
+        #expect(index.hasReadAllLists)
+    }
+
+    /// Only a series whose own list is read late has all of its lists in that reading.
+    @Test(arguments: [
+        "failed page", "malformed entry", "page read late", "list below read late", "failed list", "own list read late",
+    ])
+    func testReadingWithAGapIsNotWhole(gap: String) async throws {
+        var feeds = Self.threeSeries
+        var lost = "/s/1/more"
+        switch gap {
+        case "malformed entry": feeds["/s/1"]?.groups = #"[{"metadata":{"title":"Books"},"publications":[5]}]"#
+        case "list below read late": feeds["/s/1"]?.links = [("", lost)]
+        case "failed list": lost = "/s/1"
+        case "own list read late":
+            feeds["/s/1"]?.next = lost
+            lost = "/s/1"
+        default: feeds["/s/1"]?.next = lost
+        }
+        feeds["/s/1/more"] = StubFeed(books: ["b1-2"])
+        let (index, _) = try await crawl(feeds) { [lost] path, requests in
+            guard path == lost else { return nil }
+            return gap.hasSuffix("late") ? (requests[path]!.reads == 1 ? .noAnswer : nil) : .status(500)
+        }
+        #expect(!index.isComplete)
+        let one = ["failed list": "/s/1 One: ...", "own list read late": "/s/1 One: b1 b1-2"][gap] ?? "/s/1 One: b1 ..."
+        #expect(readings(in: index) == [one, "/s/2 Two: b2", "/s/3 Three: b3"])
+    }
+
+    @Test(arguments: [
+        "nothing", "another title and cover in each", "a book in two series", "books only", "lists set aside",
+        "a list below a selection", "a list below a series of each", "links to each other", "lists of two pages",
+        "an address that redirects", "a link to a series that fails", "a list of series that fails",
+        "a list that series set aside", "a list that series set aside and that fails",
+    ])
+    func testReadingsDoNotDependOnTheLibraryReadFirst(change: String) async throws {
+        var feeds = Self.twoLibraries
+        switch change {
+        case "a link to a series that fails":
+            // The second series is still to be read when the crawl comes to this link.
+            feeds["/s/1"]?.links = [("Next", "/s/2")]
+            feeds["/s/2"]?.status = 500
+        case "a list of series that fails": feeds["/libraries/a/series"]?.status = 500
+        case "a list that series set aside", "a list that series set aside and that fails":
+            for path in ["/s/1", "/s/shared"] {
+                feeds[path]?.links = [("All Series", "\(path)/all"), ("More", "/more")]
+                feeds["\(path)/all"] = StubFeed(books: ["\(path) all"])
+            }
+            feeds["/more"] = StubFeed(books: ["m1"], status: change.hasSuffix("fails") ? 500 : 200)
+        default: feeds = Self.twoLibraries(with: change)
+        }
+        let inOrder = try await crawl(feeds) { _, _ in nil }.index
+        #expect(inOrder.libraries.count == 2)
+        for library in inOrder.libraries {
+            let id = library.id
+            let early = try await crawl(feeds, libraryToReadFirst: { id }) { _, _ in nil }.index
+            #expect(readings(in: early) == readings(in: inOrder), "\(library.name) first")
+            #expect(early.otherListCount == inOrder.otherListCount, "\(library.name) first")
+            #expect(early.hasReadAllLists == inOrder.hasReadAllLists, "\(library.name) first")
+            #expect(early.datesAreOfTheRequest == inOrder.datesAreOfTheRequest, "\(library.name) first")
+        }
+    }
+
+    /// The list set aside has three pages, and counts once also when later ones are read by themselves.
+    @Test(arguments: [[], [2], [2, 3]])
+    func testOtherLists(latePages: [Int]) async throws {
+        var feeds = Self.threeSeries
+        #expect(try await crawl(feeds).index.otherListCount == 0)
+        let latest = StubFeed(books: ["b1"]).json.replacingOccurrences(of: "Feed", with: "Latest Books")
+        feeds["/opds"]?.groups = "[\(latest)]"
+        feeds["/opds"]?.links.append(("More", "/more"))
+        feeds["/more"] = StubFeed(books: ["m1"], next: "/more?page=2")
+        feeds["/more?page=2"] = StubFeed(books: ["m2"], next: "/more?page=3")
+        feeds["/more?page=3"] = StubFeed(books: ["m3"])
+        let (index, requests) = try await crawl(feeds) { path, requests in
+            latePages.contains { path == "/more?page=\($0)" } && requests[path]!.reads == 1 ? .noAnswer : nil
+        }
+        #expect((2...3).filter { requests["/more?page=\($0)"]?.reads == 2 } == latePages)
+        #expect(index.volumes.count == 6)
+        #expect(index.otherListCount == 2)
+    }
+
+    @Test(arguments: [
+        ("nothing", true), ("/s/1", true), ("/s/1?page=2", true), ("/s/1/more", true),
+        ("/series", false), ("/series?page=2", false), ("limit", false),
+    ], [true, false])
+    func testHasReadAllLists(failing: (path: String, expected: Bool), answers: Bool) async throws {
+        var feeds = Self.threeSeries
+        feeds["/series"] = StubFeed(links: [("One", "/s/1"), ("Two", "/s/2")], next: "/series?page=2")
+        feeds["/series?page=2"] = StubFeed(links: [("Three", "/s/3")])
+        feeds["/s/1"] = StubFeed(books: ["b1"], links: [("More", "/s/1/more")], next: "/s/1?page=2")
+        feeds["/s/1/more"] = StubFeed(books: ["b1-3"])
+        feeds["/s/1?page=2"] = StubFeed(books: ["b1-2"])
+        let (index, _) = try await crawl(feeds, maxFeeds: failing.path == "limit" ? 5 : 20_000) { path, _ in
+            path == failing.path ? (answers ? .status(500) : .noAnswer) : nil
+        }
+        #expect(index.isComplete == (failing.path == "nothing"))
+        #expect(index.hasReadAllLists == failing.expected)
+    }
+
+    /// Of four series, so many have the time of the request for a date.
+    private func datesAreOfTheRequest(moving: Int, patience: OPDSCrawlPatience = .withoutPauses) async throws -> Bool? {
+        var feeds = Self.threeSeries
+        feeds["/series"] = Self.datedSeries((1...4).map {
+            ("S\($0)", "/s/\($0)", $0 <= moving ? "2026-12-24T11:21:0<request>Z" : "2026-12-24T11:21:08Z")
+        })
+        feeds["/s/4"] = StubFeed(books: ["b4"])
+        let (index, requests) = try await crawl(feeds, patience: patience) { _, _ in nil }
+        #expect(index.isComplete)
+        #expect(requests.filter { $0.value.tries != 1 }.mapValues(\.tries) == ["/series": 2])
+        #expect(index.feedCount == feeds.count)
+        // As sent, because whoever stores them decides what to leave out.
+        #expect(index.readings.first?.entry.updated == (moving > 0 ? "2026-12-24T11:21:01Z" : "2026-12-24T11:21:08Z"))
+        return index.datesAreOfTheRequest
+    }
+
+    @Test(arguments: [3, 4])
+    func testDatesOfTheRequest(moving: Int) async throws {
+        #expect(try await datesAreOfTheRequest(moving: moving) == true)
+    }
+
+    @Test(arguments: [0, 1, 2])
+    func testOneDateThatMovesIsNoDateOfTheRequest(moving: Int) async throws {
+        #expect(try await datesAreOfTheRequest(moving: moving) == false)
+    }
+
+    @Test func testDatesAreLookedAtAgainAfterTwoSeconds() async throws {
+        let answered = LockedBox<ContinuousClock.Instant?>(nil)
+        let waits = LockedBox<[Duration]>([])
+        var feeds = Self.threeSeries
+        feeds["/series"] = Self.datedSeries([("One", "/s/1", "2026-12-24"), ("Two", "/s/2", "2026-12-24")])
+        let patience = OPDSCrawlPatience { duration in
+            let sinceTheAnswer = answered.get()!.duration(to: .now)
+            waits.modify { $0.append(sinceTheAnswer + duration) }
+        }
+        let (index, requests) = try await crawl(feeds, patience: patience) { path, requests in
+            // Before the answer, so that the crawl can only have it later.
+            if path == "/series", requests[path]!.tries == 1 { answered.set(.now) }
+            return nil
+        }
+        #expect(index.datesAreOfTheRequest == false)
+        #expect(requests["/series"]?.tries == 2)
+        #expect(waits.get().count == 1)
+        #expect(waits.get().allSatisfy { $0 >= .seconds(2) })
+    }
+
+    @Test(arguments: ["failed", "no answer", "no dates", "one date"])
+    func testDatesThatCannotBeComparedAreNoGap(reason: String) async throws {
+        var feeds = Self.threeSeries
+        switch reason {
+        case "no dates": break
+        // It moves, as that of a series that got a book in between.
+        case "one date": feeds["/series"] = Self.datedSeries([("One", "/s/1", "2026-12-2<request>")])
+        default: feeds["/series"] = Self.datedSeries([("One", "/s/1", "2026-12-24"), ("Two", "/s/2", "2026-12-24")])
+        }
+        let (index, requests) = try await crawl(feeds) { path, requests in
+            guard path == "/series", requests[path]!.tries > 1, reason != "one date" else { return nil }
+            return reason == "failed" ? .status(500) : .noAnswer
+        }
+        #expect(index.datesAreOfTheRequest == nil)
+        #expect(index.isComplete)
+        #expect(index.hasReadAllLists)
+        #expect(requests["/series"]?.tries == ["failed": 2, "no answer": 2, "no dates": 1, "one date": 2][reason])
+    }
+
+    /// The crawl is not saved before the last request ends, so a server that stops answering then gets no second try, and
+    /// is not asked for the newest books. A refusal with an error is an answer.
+    @Test(arguments: ["no answer", "busy", "error"])
+    func testServerThatStopsAnsweringAtTheEndHoldsNothingUp(failure: String) async throws {
+        let waits = LockedBox(0)
+        let patience = OPDSCrawlPatience { _ in waits.modify { $0 += 1 } }
+        let (index, requests) = try await crawl(Self.newestBooks(pages: 1), patience: patience) { path, requests in
+            guard path == "/series", requests[path]!.tries > 1 else { return nil }
+            return switch failure {
+            case "no answer": .noAnswer
+            case "busy": .busy(seconds: 1)
+            default: .status(500)
+            }
+        }
+        #expect(requests["/series"]?.tries == 2)
+        #expect(requests["/books/latest"]?.tries == (failure == "error" ? 1 : nil))
+        #expect((index.newestBooks == nil) == (failure != "error"))
+        // Only the one before the second look.
+        #expect(waits.get() == 1)
+        #expect(index.isComplete)
+        #expect(index.hasReadAllLists)
+    }
+
+    /// A catalog of three series with dates, and a list of the newest books with one on each page.
+    private static func newestBooks(pages: Int, inAGroup: Bool = false) -> [String: StubFeed] {
+        var feeds = threeSeries
+        feeds["/series"] = datedSeries([("One", "/s/1", "2026-12-24"), ("Two", "/s/2", "2026-12-24")])
+        if inAGroup {
+            feeds["/opds"]?.groups = "[\(group("Latest Books", links: [], total: pages, address: "/books/latest"))]"
+        } else {
+            feeds["/opds"]?.links.append(("Latest Books", "/books/latest"))
+        }
+        for page in 1...pages {
+            feeds["/books/latest" + (page > 1 ? "?page=\(page)" : "")] = StubFeed(
+                books: ["n\(page)"],
+                seriesNames: page == 1 ? ["n1": "One"] : [:],
+                next: page < pages ? "/books/latest?page=\(page + 1)" : nil
+            )
+        }
+        return feeds
+    }
+
+    @Test(arguments: [(2, false, 2, false), (2, true, 2, false), (10, false, 10, false), (12, false, 10, true)])
+    func testNewestBooksAreReadLast(pages: Int, inAGroup: Bool, read: Int, isCutOff: Bool) async throws {
+        let paths = LockedBox<[String]>([])
+        let (index, _) = try await crawl(Self.newestBooks(pages: pages, inAGroup: inAGroup)) { path, _ in
+            paths.modify { $0.append(path) }
+            return nil
+        }
+        let newest = (1...read).map { "/books/latest" + ($0 > 1 ? "?page=\($0)" : "") }
+        #expect(Array(paths.get().dropFirst(4)) == ["/series"] + newest)
+        let books = try #require(index.newestBooks)
+        #expect(books.pages.map { $0.map(\.volumeID) } == (1...read).map { ["s:vol:n\($0)"] })
+        #expect(books.pages.map { $0.map(\.seriesName) } == [["One"]] + (2...read).map { _ in [nil] })
+        #expect(books.isCutOff == isCutOff)
+        // They only say what is new, and the lists of the series say where it belongs.
+        #expect(index.volumes.map(\.title) == ["b1", "b2"])
+        #expect(index.isComplete)
+    }
+
+    @Test(arguments: ["/books/latest", "/books/latest?page=2"], [true, false])
+    func testNewestBooksThatFailAreNoGap(failing: String, answers: Bool) async throws {
+        let (index, requests) = try await crawl(Self.newestBooks(pages: 2)) { path, _ in
+            path == failing ? (answers ? .status(500) : .noAnswer) : nil
+        }
+        #expect(requests[failing]?.tries == 1)
+        #expect(index.newestBooks == nil)
+        #expect(index.isComplete)
+        #expect(index.hasReadAllLists)
+    }
+
+    /// The four lists of the crawl come first. A fifth is the second look, and a sixth the first page of newest books.
+    @Test(arguments: [(3, false, false), (4, false, false), (5, true, false), (6, true, true)])
+    func testTheLimitHoldsForWhatIsReadLast(maxFeeds: Int, looksAgain: Bool, readsNewest: Bool) async throws {
+        let (index, requests) = try await crawl(Self.newestBooks(pages: 2), maxFeeds: maxFeeds) { _, _ in nil }
+        #expect(requests.values.map(\.tries).reduce(0, +) == maxFeeds)
+        #expect(index.gaps.reachedLimit == (maxFeeds == 3))
+        #expect(index.datesAreOfTheRequest == (looksAgain ? false : nil))
+        #expect(index.newestBooks?.pages.count == (readsNewest ? 1 : nil))
+        #expect(index.newestBooks?.isCutOff == (readsNewest ? true : nil))
+    }
+
+    /// Below the limit of all lists, but a linked server has more than a crawl asks it for.
+    @Test func testTheLimitOfALinkedServerLeavesOutWhatIsReadLast() async throws {
+        var feeds = Self.newestBooks(pages: 1)
+        feeds["/s/1"]?.links = (1...201).map { ("", "https://<linked>/l/\($0)") }
+        for number in 1...201 { feeds["/l/\(number)"] = StubFeed() }
+        let (index, requests) = try await crawl(feeds) { _, _ in nil }
+        #expect(index.gaps.limitedServers.count == 1)
+        #expect(!index.hasReadAllLists)
+        #expect(requests["/series"]?.tries == 1)
+        #expect(requests["/books/latest"] == nil)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func testWhatIsReadLastWaitsForTheApp() async throws {
+        let app = AppInFront()
+        let paths = LockedBox<[String]>([])
+        let isLeaving = LockedBox(true)
+        // The app leaves during the wait for the second look.
+        let patience = OPDSCrawlPatience { _ in
+            if isLeaving.get() { app.leave() }
+            isLeaving.set(false)
+        }
+        let crawling = Task {
+            try await crawl(Self.newestBooks(pages: 1), patience: patience, awaitForeground: { try await app.wait() }) { path, _ in
+                paths.modify { $0.append(path) }
+                return nil
+            }.index
+        }
+        try await app.keepsWaiting(1)
+        #expect(paths.get().count == 4)
+        app.comeBack()
+        #expect(try await crawling.value.newestBooks?.pages.count == 1)
+        #expect(paths.get().dropFirst(4) == ["/series", "/books/latest"])
+    }
+
+    @Test func testCancellationEndsTheWaitForTheSecondLook() async throws {
+        let crawling = Task {
+            let patience = OPDSCrawlPatience { duration in
+                withUnsafeCurrentTask { $0?.cancel() }
+                try await Task.sleep(for: duration)
+            }
+            return try await crawl(Self.newestBooks(pages: 1), patience: patience) { _, _ in nil }.index.volumes.count
+        }
+        await #expect(throws: CancellationError.self) { try await crawling.value }
+    }
+
     // MARK: - Progress
 
     /// Crawls a catalog as `crawl` does, and returns all that it reports of its progress.
@@ -4766,7 +5255,8 @@ struct OPDSClientTests {
         #expect(index.seriesCount == .init(read: 7, listed: 7))
         #expect(index.isComplete)
         #expect(index.volumes.count == 7)
-        #expect(index.feedCount == feeds.count)
+        // And the list of the latest books, which is asked for last and is not there.
+        #expect(index.feedCount == feeds.count + 1)
     }
 
     /// A list of all its series beside them counts alone.
@@ -4864,7 +5354,8 @@ struct OPDSClientTests {
             + (0...2).map { .series(read: $0, listed: 2, library: "Comics") })
         #expect(index.seriesCount == .init(read: 9, listed: 9))
         #expect(index.volumes.count == 9)
-        #expect(index.feedCount == feeds.count)
+        // And the list of the latest books, which is asked for last and is not there.
+        #expect(index.feedCount == feeds.count + 1)
     }
 
     @Test func testProgressOfASourceThatIsAListOfSeries() async throws {
@@ -5984,7 +6475,9 @@ struct OPDSClientTests {
         let requested = requestedURLs.get()
         #expect(!requested.contains { $0.contains("publisher=") })
         #expect(!requested.contains("/opds/v2/libraries/browse"))
-        #expect(!requested.contains { $0.contains("collections") || $0.contains("readlists") || $0.contains("keep-reading") || $0.contains("latest") })
+        #expect(!requested.contains { $0.contains("collections") || $0.contains("readlists") || $0.contains("keep-reading") })
+        // Asked for after all others, only to see what is new.
+        #expect(requested.filter { $0.contains("latest") } == ["/opds/v2/books/latest"])
     }
 
     @Test func testSharedSeriesAcrossTwoLibrariesFetchedOnceAndRecordsBothMemberships() async throws {

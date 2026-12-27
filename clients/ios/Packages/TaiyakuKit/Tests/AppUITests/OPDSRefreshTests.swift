@@ -882,10 +882,12 @@ struct OPDSRefreshTests {
             #expect(try library.volumeIDs(inSeries: "Dune") == ["Dune 1", "Dune 2"])
         }
         let paths = library.server.requests.map { $0.url?.path }
-        #expect(paths.count == (hasSeries ? 6 : 3))
+        #expect(paths.count == (hasSeries ? 7 : 4))
+        // The newest books are read only to see what is new.
+        #expect(paths.last == library.server.url(address("/opds/navcatalog", "Onewest")).path)
         if hasSeries {
-            // All books come last, so that a series is read under its own name.
-            #expect(paths.last == library.server.url(address("/opds/navcatalog", "Otitle")).path)
+            // All books come after the series, so that a series is read under its own name.
+            #expect(paths.dropLast().last == library.server.url(address("/opds/navcatalog", "Otitle")).path)
         }
 
         serve(["Dune 1", "Emma"])
@@ -918,7 +920,8 @@ struct OPDSRefreshTests {
         try await library.refresh()
         #expect(library.seriesTitles == [hasSeries ? "Dune" : "Dune 1", "Emma"])
         #expect(library.series("Emma")?.itemKind == .book)
-        #expect(library.server.requests.count == (hasSeries ? 6 : 3))
+        // With the newest books, which are read only to see what is new.
+        #expect(library.server.requests.count == (hasSeries ? 7 : 4))
         #expect(library.environment.refreshNotices(for: .all).isEmpty)
     }
 
@@ -1200,7 +1203,9 @@ struct OPDSRefreshTests {
         try await library.refresh()
         #expect(library.seriesTitles == ["a"])
         let paths = library.server.requests.compactMap { $0.url?.path }
-        #expect(paths.count == 4)
+        // With the latest books, which are read only to see what is new.
+        #expect(paths.count == 5)
+        #expect(paths.last == "/opds/v1.2/books/latest")
         #expect(!paths.contains("/opds/v1.2/series"))
         #expect(!paths.contains { $0.hasSuffix("/books") })
         #expect(library.environment.refreshNotices(for: .all).isEmpty)
@@ -1266,7 +1271,8 @@ struct OPDSRefreshTests {
         serve(size)
         try await library.refresh()
         #expect(library.seriesTitles.count == size)
-        #expect(library.server.requests.count == size + 3)
+        // With the latest books, which are read only to see what is new.
+        #expect(library.server.requests.count == size + 4)
         serve(size - 1)
         try await library.refresh()
         try await library.refresh()

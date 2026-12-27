@@ -19,27 +19,40 @@ public struct OPDSFinishedSeries: Sendable {
     }
 }
 
-/// Gathers the books of one series at a time, for the `seriesFinished` of `OPDSAdapter.buildLibraryIndex`.
+/// Gathers the books of one series at a time, for the readings of the index and for the `seriesFinished` of
+/// `OPDSAdapter.buildLibraryIndex`.
 ///
 /// The series is the outermost list that is one, from when its first page is recorded until the lists below it are.
 /// All recording in between is of that series, because the crawl records one list at a time.
 struct SeriesHandover {
     struct OpenSeries {
+        /// That of its outermost list, or of the series that set this list aside.
+        let address: String
         /// The places of its books in the list of all that the crawl collected.
         var books: Set<Int> = []
         /// Whether the index can have more books of it, or lack some that the server has.
         var hasGap: Bool
+        /// The addresses of the lists that it leads to and the crawl reads after all others. Apart from `hasGap`, because
+        /// a first read hands the series over without them.
+        var listsSetAside: Set<String> = []
+
+        mutating func formUnion(_ other: OpenSeries) {
+            books.formUnion(other.books)
+            hasGap = hasGap || other.hasGap
+            listsSetAside.formUnion(other.listsSetAside)
+        }
     }
 
     let sourceID: String
-    var seriesFinished: @Sendable (OPDSFinishedSeries) -> Void
+    /// `nil` when nobody asked for finished series, and once no other can be handed over.
+    var seriesFinished: (@Sendable (OPDSFinishedSeries) -> Void)?
     var libraries: [OPDSLibrary] = []
     private(set) var openSeries: OpenSeries?
     private var foundSeriesIDs: Set<String> = []
     /// The addresses of the lists that failed for good, or that a limit of their server refused.
     private var missingLists: Set<String> = []
 
-    init(sourceID: String, seriesFinished: @escaping @Sendable (OPDSFinishedSeries) -> Void) {
+    init(sourceID: String, seriesFinished: (@Sendable (OPDSFinishedSeries) -> Void)?) {
         self.sourceID = sourceID
         self.seriesFinished = seriesFinished
     }
@@ -48,9 +61,9 @@ struct SeriesHandover {
     ///
     /// - Parameter isPart: Whether the list is only a part of a series. It still opens, so that no list below it
     ///   is taken for a series.
-    mutating func open(isPart: Bool) -> Bool {
+    mutating func open(at address: String, isPart: Bool) -> Bool {
         guard openSeries == nil else { return false }
-        openSeries = OpenSeries(hasGap: isPart)
+        openSeries = OpenSeries(address: address, hasGap: isPart)
         return true
     }
 
@@ -61,6 +74,10 @@ struct SeriesHandover {
 
     mutating func noteBook(at index: Int) {
         openSeries?.books.insert(index)
+    }
+
+    mutating func noteSetAside(_ list: String) {
+        openSeries?.listsSetAside.insert(list)
     }
 
     mutating func noteGap() {
@@ -75,6 +92,12 @@ struct SeriesHandover {
 
     func isMissing(_ list: String) -> Bool {
         missingLists.contains(list)
+    }
+
+    /// For a crawl that goes through the lists since `start` again, and notes there what is missing. If a series knew
+    /// already that a list after it fails, its gaps would depend on the library that was read first.
+    mutating func takeBackMissingLists(to start: SeriesHandover) {
+        missingLists = start.missingLists
     }
 
     /// Returns whether no list before had books of these series. The first list decides about a series, because a

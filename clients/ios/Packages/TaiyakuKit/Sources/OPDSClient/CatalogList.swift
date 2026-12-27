@@ -83,6 +83,22 @@ enum CatalogList {
         return parts.count == 3 && parts[0] == "libraries" && parts[2] == "books"
     }
 
+    /// Whether this is the list of the books that were added last, by its relation or else its address.
+    static func isNewestBooks(_ link: OPDSLink) -> Bool {
+        if link.hasRel("http://opds-spec.org/sort/new") { return true }
+        let parts = parts(of: link.href)
+        guard let name = parts.last?.lowercased(), let parent = parts.dropLast().last?.lowercased() else {
+            return false
+        }
+        return switch parent {
+        case "navcatalog": decoded(calibre: name) == "Onewest"
+        // Of Calibre-Web. Below series, "new" or "latest" is a list of series.
+        case "opds": name == "new"
+        case "books": name == "latest" || name == "recently-added"
+        default: false
+        }
+    }
+
     /// Whether the URL filters a feed by a facet query parameter such as `publisher=` or `genre=`.
     static func isFacetQueryURL(_ url: URL) -> Bool {
         guard let items = URLComponents(url: url, resolvingAgainstBaseURL: true)?.queryItems else {
@@ -96,19 +112,23 @@ enum CatalogList {
         address.deletingPathExtension().pathComponents.filter { $0 != "/" }
     }
 
-    /// Calibre writes in hexadecimal what a list holds: "O" with an order for all books, or "N" with the
-    /// field that the books are listed by.
     private init?(inCalibre hexadecimal: String) {
-        let digits = Array(hexadecimal)
-        let bytes = stride(from: 0, to: digits.count - 1, by: 2).compactMap { index in
-            UInt8(String(digits[index...index + 1]), radix: 16)
-        }
-        let name = String(decoding: bytes, as: UTF8.self)
+        let name = Self.decoded(calibre: hexadecimal)
         switch name {
         case "Nseries": self = .allSeries
         case "Otitle": self = .allBooks
         case _ where name.hasPrefix("N") || name.hasPrefix("O"): self = .selection
         default: return nil
         }
+    }
+
+    /// Calibre writes in hexadecimal what a list holds: "O" with an order for all books, or "N" with the
+    /// field that the books are listed by.
+    private static func decoded(calibre hexadecimal: String) -> String {
+        let digits = Array(hexadecimal)
+        let bytes = stride(from: 0, to: digits.count - 1, by: 2).compactMap { index in
+            UInt8(String(digits[index...index + 1]), radix: 16)
+        }
+        return String(decoding: bytes, as: UTF8.self)
     }
 }

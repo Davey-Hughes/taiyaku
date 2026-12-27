@@ -66,6 +66,7 @@ public struct OPDS1Parser: Sendable {
 
 private final class AtomXMLDelegate: NSObject, XMLParserDelegate {
     private static let pseNamespaceURI = "http://vaemendis.net/opds-pse/ns"
+    private static let threadNamespaceURI = "http://purl.org/syndication/thread/1.0"
 
     let baseURL: URL
     var sawFeedRoot = false
@@ -85,6 +86,11 @@ private final class AtomXMLDelegate: NSObject, XMLParserDelegate {
     private var currentEntry: EntryBuilder?
     private var insideAuthor = false
     private var publicationIndex = 0
+
+    /// Whether the parser is in the `content` of an entry, which can have elements of its own.
+    private var isInContent: Bool {
+        currentEntry != nil && elementStack.count >= 3 && elementStack[2] == "content"
+    }
 
     init(baseURL: URL) {
         self.baseURL = baseURL
@@ -123,6 +129,7 @@ private final class AtomXMLDelegate: NSObject, XMLParserDelegate {
         let localName = elementName.lowercased()
         elementStack.append(localName)
         currentText = ""
+        separateContent()
 
         if elementStack.count == 1 && localName == "feed" {
             sawFeedRoot = true
@@ -159,13 +166,23 @@ private final class AtomXMLDelegate: NSObject, XMLParserDelegate {
     }
 
     func parser(_ parser: XMLParser, foundCharacters string: String) {
-        currentText.append(string)
+        append(string)
     }
 
     func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) {
         if let text = String(data: CDATABlock, encoding: .utf8) {
-            currentText.append(text)
+            append(text)
         }
+    }
+
+    private func append(_ text: String) {
+        currentText.append(text)
+        if isInContent { currentEntry?.content.append(text) }
+    }
+
+    /// Keeps the text of two elements apart, or the numbers of two list items would read as one.
+    private func separateContent() {
+        if isInContent { currentEntry?.content.append(" ") }
     }
 
     func parser(
@@ -176,6 +193,7 @@ private final class AtomXMLDelegate: NSObject, XMLParserDelegate {
     ) {
         let localName = elementName.lowercased()
         let text = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
+        separateContent()
 
         if var entry = currentEntry {
             if insideAuthor {
@@ -268,8 +286,20 @@ private final class AtomXMLDelegate: NSObject, XMLParserDelegate {
             templated: resolved.isTemplated,
             pageCount: pseCount,
             lastRead: pseLastRead,
-            lastReadDate: pseLastReadDate
+            lastReadDate: pseLastReadDate,
+            listedCount: threadCount(in: attributes)
         )
+    }
+
+    private func threadCount(in attributes: [String: String]) -> Int? {
+        let prefixes = prefixStack.filter { $0.uri == Self.threadNamespaceURI }.map(\.prefix)
+        return prefixes.lazy.compactMap { attributes["\($0):count"].flatMap(Int.init) }.first
+    }
+
+    /// The text's whole number, or nil when it has none or several.
+    private static func onlyNumber(in text: String) -> Int? {
+        let numbers = text.split { !("0"..."9").contains($0) }
+        return numbers.count == 1 ? Int(numbers[0]) : nil
     }
 
     private static func rels(of attributes: [String: String]) -> [String] {
@@ -360,7 +390,9 @@ private final class AtomXMLDelegate: NSObject, XMLParserDelegate {
             height: navLink.height,
             numberOfItems: navLink.numberOfItems,
             coverURL: coverURL,
-            identifier: entry.id
+            identifier: entry.id,
+            updated: entry.updated,
+            listedCount: navLink.listedCount ?? Self.onlyNumber(in: entry.content)
         )
         navigationLinks.append(normalizedNav)
     }
@@ -382,6 +414,7 @@ private struct EntryBuilder {
     var title = ""
     var updated: String?
     var summary: String?
+    var content = ""
     var authors: [String] = []
     var pageCount: Int?
     var links: [OPDSLink] = []

@@ -18,6 +18,20 @@ public struct OPDSLibraryIndex: Sendable {
     public let seriesLibraryIDs: [String: Set<String>]
     /// Over all libraries. Nil when the crawl found no list of series.
     public var seriesCount: SeriesCount?
+    /// What the crawl read of each series that a list of series names, once for each library that lists it. The books
+    /// of one whose own list was not read are missing, and it is not whole.
+    public var readings: [OPDSSeriesReading]
+    /// How many lists were read that hold books and belong to no series.
+    public var otherListCount: Int
+    /// Whether the crawl read every list that it can ask for, apart from those of single series. A limit that was reached
+    /// makes it false, and so does any other list or page that failed. What the crawl passes over does not: a link that it
+    /// cannot follow, or the rest of a group that the server cut off (`OPDSCrawlGaps.passedOverLists`).
+    public var hasReadAllLists: Bool
+    /// `nil` if the root links to no such list, or if it could not be read.
+    public var newestBooks: OPDSNewestBooks?
+    /// Whether the dates in the lists of series are the time of the request, and so say nothing of the series. `nil` if
+    /// it could not be told. The readings have the dates in any case.
+    public var datesAreOfTheRequest: Bool?
 
     /// How many series the lists of series name, and how many of those could be read. One that two libraries have
     /// counts in both.
@@ -40,7 +54,12 @@ public struct OPDSLibraryIndex: Sendable {
         servers: Set<WebOrigin> = [],
         libraries: [OPDSLibrary] = [],
         seriesLibraryIDs: [String: Set<String>] = [:],
-        seriesCount: SeriesCount? = nil
+        seriesCount: SeriesCount? = nil,
+        readings: [OPDSSeriesReading] = [],
+        otherListCount: Int = 0,
+        hasReadAllLists: Bool = false,
+        newestBooks: OPDSNewestBooks? = nil,
+        datesAreOfTheRequest: Bool? = nil
     ) {
         self.series = series
         self.volumes = volumes
@@ -51,11 +70,29 @@ public struct OPDSLibraryIndex: Sendable {
         self.libraries = libraries
         self.seriesLibraryIDs = seriesLibraryIDs
         self.seriesCount = seriesCount
+        self.readings = readings
+        self.otherListCount = otherListCount
+        self.hasReadAllLists = hasReadAllLists
+        self.newestBooks = newestBooks
+        self.datesAreOfTheRequest = datesAreOfTheRequest
     }
 
     /// Otherwise an entry that is missing here may still be in the catalog, and a book may belong to another series.
     public var isComplete: Bool {
         gaps == OPDSCrawlGaps()
+    }
+}
+
+/// The first pages of a server's list of the books that were added last.
+public struct OPDSNewestBooks: Sendable {
+    /// Each book with the series that it names itself, if any. The IDs are as in `OPDSLibraryIndex.volumes`.
+    public let pages: [[(volumeID: String, seriesName: String?)]]
+    /// Whether the list goes on after these pages.
+    public let isCutOff: Bool
+
+    public init(pages: [[(volumeID: String, seriesName: String?)]], isCutOff: Bool) {
+        self.pages = pages
+        self.isCutOff = isCutOff
     }
 }
 

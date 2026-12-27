@@ -2766,6 +2766,11 @@ public final class AppEnvironment {
                     try catalogStore.clearLibraryGroups(sourceID: sourceID)
                 }
             }
+            if previous?.kind == .opds {
+                // The signals went with the record. A refresh for the address from before was cancelled above, so it
+                // stores no entry after this.
+                try catalogStore.deleteOPDSEntries(sourceID: sourceID)
+            }
             try catalogStore.upsertSources([source])
             if kind != .opds {
                 clearServerMove(ofSourceID: sourceID)
@@ -4346,6 +4351,19 @@ public final class AppEnvironment {
                 // address as well.
                 noteAddress(baseURL, ofSourceID: source.id)
             }
+            let signalsBefore = opdsRefreshRecords[source.id]?.signals ?? OPDSRefreshSignals()
+            index.dropDatesOfTheRequest(lastKnown: signalsBefore.datesAreOfTheRequest)
+            var read = OPDSRefreshSignals.Read(
+                index: index,
+                stored: try await catalogStore.opdsEntries(sourceID: source.id),
+                ids: try await catalogStore.opdsVolumeIDs(listedAs: index.volumes.map(\.id)),
+                firstSeen: try await catalogStore.opdsVolumesFirstSeen(sourceID: source.id),
+                isFull: index.hasReadAllLists,
+                startedAt: timestamp
+            )
+            let signalsBeforeTheSave = await signalsBefore.noting(read)
+            try Task.checkCancellation()
+            noteLostSignals(of: source, since: signalsBefore, after: signalsBeforeTheSave)
             let presentAddress = Self.serverAndPath(of: baseURL)
             let pendingMove = pendingServerMove(ofSourceID: source.id)
             var stored = try await catalogStore.addCrawled(
@@ -4376,10 +4394,17 @@ public final class AppEnvironment {
                     )
                 }
             }
-            for join in try await join(stored.duplicates, of: source) {
-                stored.note(join)
-            }
+            let joins = try await join(stored.duplicates, of: source)
+            stored.note(joins)
+            joins.forEach { read.note($0) }
             try await moveDownloads(of: stored.volumeIDs, in: source)
+            read.ids = stored.idsByListing
+            // Ahead of the entries, because with them the books are noted as seen, and a save that is cut off there would
+            // leave the signals without what they show. A loss can be missing above: the books that moved look new there, and
+            // lead on to a later page of the newest books, where a new one stands.
+            let signals = await signalsBefore.noting(read)
+            try Task.checkCancellation()
+            noteLostSignals(of: source, since: signalsBefore, after: signals)
             let missingVolumeIDs = try await catalogStore.missingVolumeIDs(
                 sourceID: source.id,
                 foundVolumeIDs: stored.volumeIDs
@@ -4396,6 +4421,26 @@ public final class AppEnvironment {
                     crawledSeriesIDs: Set(index.series.map(\.id))
                 )
             }
+            // At once, because the refresh can still be cancelled or fail. A book that it found would otherwise stay among
+            // those missed, and go the next time that it is missed. No edit can have come since the check above. Without a
+            // record nothing was missed before, and a new one would say that the source is not on its first read.
+            if let before = opdsRefreshRecords[source.id], before != record {
+                opdsRefreshRecords[source.id] = record
+            }
+            // Last of what goes into the database, because an entry promises that the library has the books of its series.
+            // While it waits nobody can close a notice of the source, which would be lost with `record`: a refresh hides
+            // them.
+            try await catalogStore.storeOPDSReadings(
+                index.readings,
+                otherVolumeIDs: index.readings.reduce(into: Set(index.volumes.map(\.id))) { $0.subtract($1.volumeIDs) },
+                ids: stored.idsByListing,
+                sourceID: source.id,
+                isFull: read.isFull,
+                at: read.startedAt
+            )
+            // After an edit the evidence is about the address from before.
+            try Task.checkCancellation()
+            record.signals = signals
             try refreshSavedDownloadDirectionContexts(for: source)
             let wasAskedFor = opdsRefreshesAskedFor.remove(source.id) != nil
             let date = refreshDate(startedAt: timestamp, departures: departures)
@@ -4444,6 +4489,18 @@ public final class AppEnvironment {
             interruptedOPDSRefreshes.remove(source.id)
             throw error
         }
+    }
+
+    /// Saves the signals that a read has lost, before its books and again before its entries are stored, so that a save that
+    /// is cut off can only cost time. What the read has gained is left for the end, when all of it is stored.
+    private func noteLostSignals(
+        of source: Source, since before: OPDSRefreshSignals, after: OPDSRefreshSignals
+    ) {
+        let withLosses = before.withLosses(of: after)
+        guard withLosses != before else { return }
+        // Not in a record made here: a source without one has nothing proven, and a new record would say that it is not on
+        // its first read.
+        opdsRefreshRecords[source.id]?.signals = withLosses
     }
 
     /// Nil when the source is not on its first read, or when a book of it can be in the library under another address:

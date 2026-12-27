@@ -739,6 +739,37 @@ public final class DatabaseManager: Sendable {
             )
         }
 
+        migrator.registerMigration("v21_opds_series_entries") { db in
+            try db.create(table: "opds_series_entries", options: [.ifNotExists]) { t in
+                t.column("sourceID", .text).notNull().references("sources", onDelete: .cascade)
+                // Refers to no library, because it is "" for a series outside the libraries.
+                t.column("libraryID", .text).notNull()
+                t.column("address", .text).notNull()
+                t.column("title", .text).notNull()
+                t.column("updated", .text)
+                t.column("count", .integer)
+                // When a list had it last.
+                t.column("listedAt", .double).notNull()
+                t.column("booksReadAt", .double)
+                t.primaryKey(["sourceID", "libraryID", "address"])
+            }
+
+            // Its address refers to no entry, because a series in two libraries has two, and a sighting outlasts them.
+            try db.create(table: "opds_volume_sightings", options: [.ifNotExists]) { t in
+                t.primaryKey("volumeID", .text).notNull().references("volumes", onDelete: .cascade)
+                t.column("sourceID", .text).notNull().references("sources", onDelete: .cascade)
+                t.column("address", .text)
+                t.column("foundAt", .double).notNull()
+                t.column("goneAt", .double)
+            }
+            try db.create(
+                index: "idx_opds_volume_sightings_sourceID",
+                on: "opds_volume_sightings",
+                columns: ["sourceID"],
+                ifNotExists: true
+            )
+        }
+
         return migrator
     }
 }
