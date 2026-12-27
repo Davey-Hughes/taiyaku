@@ -3413,6 +3413,87 @@ extension ReaderOnScreenTests {
             }
         }
 
+        /// A sentence, with where the pages have put it.
+        private struct LaidSentence {
+            let edition: String
+            let index: Int
+            /// The pages that it has boxes on, counted from the one on screen.
+            let pages: Set<Int>
+            /// A point of its text on the page on screen, in shares of the page's size.
+            let point: CGPoint?
+
+            var key: String { "\(edition):\(index)" }
+        }
+
+        /// Every sentence of the book, by `edition:sentence`.
+        private func laidSentences(in reader: PagedBook) async throws -> [String: LaidSentence] {
+            let found = try #require(await reader.controller.evaluateBridgeJSForTesting("""
+            (function() {
+              var found = {};
+              document.querySelectorAll('[data-edition] [data-sentence]').forEach(function(element) {
+                var edition = element.closest('[data-edition]').getAttribute('data-edition');
+                var key = edition + ':' + element.getAttribute('data-sentence');
+                var laid = found[key] || (found[key] = { pages: [], point: [] });
+                Array.from(element.getClientRects()).forEach(function(box) {
+                  if (box.width <= 0) { return; }
+                  var x = (box.left + box.right) / 2, y = (box.top + box.bottom) / 2;
+                  var page = Math.floor(x / innerWidth);
+                  if (laid.pages.indexOf(page) < 0) { laid.pages.push(page); }
+                  var hit = document.elementFromPoint(x, y);
+                  if (!laid.point.length && hit && hit.closest('[data-sentence]') === element) {
+                    laid.point = [x / innerWidth, y / innerHeight];
+                  }
+                });
+              });
+              return found;
+            })()
+            """) as? [String: [String: [Double]]])
+            var sentences: [String: LaidSentence] = [:]
+            for (key, laid) in found {
+                let parts = key.split(separator: ":")
+                let point = laid["point"] ?? []
+                sentences[key] = LaidSentence(
+                    edition: String(parts[0]),
+                    index: try #require(Int(parts[1])),
+                    pages: Set((laid["pages"] ?? []).map { Int($0) }),
+                    point: point.count == 2 ? CGPoint(x: point[0], y: point[1]) : nil
+                )
+            }
+            return sentences
+        }
+
+        /// A sentence, with text to tap, for which `holds` is true on the first page that has one, looking from the page
+        /// on screen through the whole book. The reader is left at that page.
+        private func laidSentence(
+            in reader: PagedBook,
+            sourceLocation: SourceLocation = #_sourceLocation,
+            where holds: (LaidSentence, [String: LaidSentence]) -> Bool
+        ) async throws -> LaidSentence {
+            let start = reader.page
+            let pageCount = reader.controller.currentSnapshot.pageCount
+            // Every page of the book, from the one on screen on.
+            for step in 0..<pageCount {
+                if step > 0 {
+                    reader.swipe(toPage: (start + step) % pageCount)
+                    _ = try await standing(of: reader, sourceLocation: sourceLocation)
+                    // Far enough from the swipe for a tap not to be taken for a part of it.
+                    try await Task.sleep(for: .milliseconds(300))
+                }
+                let laid = try await laidSentences(in: reader)
+                let found = laid.values
+                    .filter { $0.point != nil && holds($0, laid) }
+                    .min { ($0.edition, $0.index) < ($1.edition, $1.index) }
+                if let found { return found }
+            }
+            return try #require(nil as LaidSentence?, "no such sentence", sourceLocation: sourceLocation)
+        }
+
+        /// The lit sentences that have a box on the page on screen, as `edition:sentence`.
+        private func litSentencesOnScreen(in reader: PagedBook) async throws -> Set<String> {
+            let onScreen = try await laidSentences(in: reader).values.filter { $0.pages.contains(0) }.map(\.key)
+            return try #require(await litSentences(in: reader)).intersection(onScreen)
+        }
+
         @Test("Highlight match starts the mode, and a choice with no text selected does not")
         func highlightMatchStartsTheMode() async throws {
             let (book, editions) = makeShiftedBook()
@@ -3465,6 +3546,82 @@ extension ReaderOnScreenTests {
             #expect(toggles == 0)
         }
 
+        @Test("In the mode a match on the next page is lit there", arguments: [1024.0, 700.0])
+        func aMatchOnTheNextPageIsLitThere(_ width: Double) async throws {
+            let (reader, window) = try await openInTheMode(width: width)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            func match(of sentence: LaidSentence) -> String? {
+                Self.shiftedPair(sentence.edition, sentence.index).first { $0 != sentence.key }
+            }
+            let tapped = try await laidSentence(in: reader) { sentence, all in
+                sentence.pages == [0] && match(of: sentence).flatMap { all[$0] }?.pages == [1]
+            }
+            let matched = try #require(match(of: tapped))
+            let point = try #require(tapped.point)
+            let page = reader.page
+            // A tap that does nothing must not pass.
+            try #require(await litSentences(in: reader) != Self.shiftedPair(tapped.edition, tapped.index))
+
+            reader.tap(at: point.x, height: point.y)
+            await tapIsAnswered(in: reader)
+
+            #expect(await litSentences(in: reader) == Self.shiftedPair(tapped.edition, tapped.index))
+            #expect(reader.page == page)
+
+            reader.swipe(toPage: page + 1)
+            _ = try await standing(of: reader)
+            #expect(try await litSentencesOnScreen(in: reader).contains(matched))
+
+            reader.swipe(toPage: page)
+            _ = try await standing(of: reader)
+            #expect(try await litSentencesOnScreen(in: reader).contains(tapped.key))
+        }
+
+        @Test("In the mode a sentence over two pages is lit on both, from either", arguments: [1024.0, 700.0])
+        func aSentenceOverTwoPagesLightsOnBoth(_ width: Double) async throws {
+            var first: (page: Int, key: String)?
+            for isOnTheSecondPage in [false, true] {
+                let (reader, window) = try await openInTheMode(width: width)
+                defer {
+                    reader.controller.cleanup()
+                    window.isHidden = true
+                }
+                if let first {
+                    reader.swipe(toPage: first.page + 1)
+                    _ = try await standing(of: reader)
+                    // Far enough from the swipe for a tap not to be taken for a part of it.
+                    try await Task.sleep(for: .milliseconds(300))
+                }
+                let tapped = try await laidSentence(in: reader) { sentence, _ in
+                    if let first { return sentence.key == first.key }
+                    return sentence.pages == [0, 1]
+                }
+                let point = try #require(tapped.point)
+                let pages = first ?? (page: reader.page, key: tapped.key)
+                first = pages
+                let page = pages.page + (isOnTheSecondPage ? 1 : 0)
+                try #require(reader.page == page)
+                let pair = Self.shiftedPair(tapped.edition, tapped.index)
+                // A tap that does nothing must not pass.
+                try #require(await litSentences(in: reader) != pair)
+
+                reader.tap(at: point.x, height: point.y)
+                await tapIsAnswered(in: reader)
+
+                #expect(await litSentences(in: reader) == pair)
+                #expect(try await litSentencesOnScreen(in: reader).contains(tapped.key))
+                #expect(reader.page == page)
+
+                reader.swipe(toPage: isOnTheSecondPage ? pages.page : pages.page + 1)
+                _ = try await standing(of: reader)
+                #expect(await litSentences(in: reader) == pair)
+                #expect(try await litSentencesOnScreen(in: reader).contains(tapped.key))
+            }
+        }
+
         @Test("In the mode a tap on a sentence without a match lights it alone")
         func modeLightsASentenceWithoutAMatchAlone() async throws {
             let (reader, window) = try await openInTheMode()
@@ -3484,9 +3641,9 @@ extension ReaderOnScreenTests {
             #expect(reader.controller.currentSnapshot.isHighlightMatchModeOn)
         }
 
-        @Test("In the mode a tap on a sentence goes by its place while the menu is open, and lights it beside an open panel")
-        func modeLeavesSentencesToTheOpenMenu() async throws {
-            let (reader, window) = try await openInTheMode()
+        @Test("In the mode a tap on a sentence closes an open menu, and lights it beside an open panel", arguments: [1024.0, 700.0])
+        func modeLeavesSentencesToTheOpenMenu(_ width: Double) async throws {
+            let (reader, window) = try await openInTheMode(width: width)
             defer {
                 reader.controller.cleanup()
                 window.isHidden = true
@@ -3508,15 +3665,15 @@ extension ReaderOnScreenTests {
 
             reader.tap(at: 0.9, height: try await sentence(at: 0.9, in: reader).height)
             await tapIsAnswered(in: reader)
-            #expect(reader.page == page + 1)
-            #expect(await litSentences(in: reader) == [])
+            #expect(toggles == 2)
+            #expect(reader.page == page)
+            #expect(await litSentences(in: reader) == lit)
             #expect(controller.currentSnapshot.isHighlightMatchModeOn)
-            _ = try await standing(of: reader)
 
             // As with the menu closed over a docked search panel.
             controller.isMenuOpen = false
             _ = try await expectATapLightsASentence(at: 0.4, in: reader)
-            #expect(toggles == 1)
+            #expect(toggles == 2)
         }
 
         @Test("In the mode Highlight match moves the light to another sentence")
@@ -3549,11 +3706,13 @@ extension ReaderOnScreenTests {
             }
 
             let page = reader.page
+            let opening = try #require(await litSentences(in: reader))
+            try #require(!opening.isEmpty)
             reader.tap(at: 0.995)
             await tapIsAnswered(in: reader)
-            #expect(reader.page == page + 1)
-            #expect(await litSentences(in: reader) == [])
-            #expect(!controller.currentSnapshot.hasHighlightedSentencePair)
+            #expect(reader.page == page)
+            #expect(await litSentences(in: reader) == opening)
+            #expect(controller.currentSnapshot.hasHighlightedSentencePair)
             expectTheModeOn(after: "a tap in the margin")
 
             _ = try await standing(of: reader)
@@ -3572,7 +3731,8 @@ extension ReaderOnScreenTests {
 
             controller.navigateToBlock(9)
             _ = try await standing(of: reader)
-            #expect(await litSentences(in: reader) == [])
+            #expect(await litSentences(in: reader) == pair)
+            #expect(controller.currentSnapshot.hasHighlightedSentencePair)
             expectTheModeOn(after: "a jump")
 
             _ = try await expectATapLightsASentence(at: 0.9, in: reader)
@@ -3628,7 +3788,7 @@ extension ReaderOnScreenTests {
             }
         }
 
-        @Test("Taps while a swap is under way light, turn and open nothing, and the next one lights a pair")
+        @Test("Taps while a swap is under way light and open nothing, and the next one lights a pair")
         func modeDropsTapsDuringASwap() async throws {
             let (reader, window) = try await openInTheMode()
             defer {
@@ -3643,8 +3803,7 @@ extension ReaderOnScreenTests {
             var wasReady: Bool?
             try await controller.during("putFirst") {
                 wasReady = controller.isDocumentReadyForTesting
-                // In the margin, between the two columns and on a sentence.
-                reader.tap(at: 0.995)
+                // Between the two columns and on a sentence. A tap in the margin does nothing in the mode at any time.
                 reader.tap(at: 0.5)
                 reader.tap(at: 0.9, height: height)
             }
@@ -3682,6 +3841,158 @@ extension ReaderOnScreenTests {
             #expect(!controller.currentSnapshot.hasHighlightedSentencePair)
             #expect(await litSentences(in: reader) == [])
             _ = try await expectATapLightsASentence(at: 0.9, in: reader)
+        }
+
+        @Test("In the mode a jump, the way back and the slider keep the pair lit", arguments: [1024.0, 700.0])
+        func jumpsInTheModeKeepTheLight(_ width: Double) async throws {
+            let (reader, window) = try await openInTheMode(width: width)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            let controller = reader.controller
+            var pair = try #require(await litSentences(in: reader))
+            try #require(!pair.isEmpty)
+            func expectThePairLit(after change: String, sourceLocation: SourceLocation = #_sourceLocation) async {
+                let lit = await litSentences(in: reader)
+                #expect(lit == pair, "after \(change)", sourceLocation: sourceLocation)
+                #expect(
+                    controller.currentSnapshot.hasHighlightedSentencePair,
+                    "after \(change)",
+                    sourceLocation: sourceLocation
+                )
+            }
+            // Side by side, the way back has to end on the page that was left, with the pair lit there on screen again. That
+            // page has to begin inside a paragraph, or a way back to the paragraph's start would end on it too.
+            var seen: Set<String> = []
+            if width == 1024 {
+                while try #require(await reader.firstCharacter()).offset == 0 {
+                    try #require(reader.page + 1 < controller.currentSnapshot.pageCount)
+                    reader.swipe(toPage: reader.page + 1)
+                    _ = try await standing(of: reader)
+                    // Far enough from the swipe for a tap not to be taken for a part of it.
+                    try await Task.sleep(for: .milliseconds(300))
+                }
+                pair = try await expectATapLightsASentence(at: 0.4, in: reader)
+                seen = try await litSentencesOnScreen(in: reader)
+                try #require(!seen.isEmpty)
+            }
+            let start = reader.page
+
+            controller.navigateToBlock(9, recordBackStack: true)
+            _ = try await standing(of: reader)
+            try #require(reader.page != start)
+            await expectThePairLit(after: "a jump")
+
+            let jumped = reader.page
+            controller.navigateBack()
+            _ = try await standing(of: reader)
+            try #require(reader.page != jumped)
+            await expectThePairLit(after: "the way back")
+            // Stacked, a page can hold the companion's text alone. The place kept for it is in the active edition's next
+            // paragraph, on a later page, so the way back need not end on the page that was left.
+            if width == 1024 {
+                #expect(reader.page == start)
+                #expect(try await litSentencesOnScreen(in: reader) == seen)
+            }
+
+            let back = reader.page
+            controller.scrubToBookProgress(0.8)
+            try await wait { reader.page != back }
+            _ = try await standing(of: reader)
+            await expectThePairLit(after: "the slider")
+        }
+
+        @Test("In the mode a followed link moves the light to where it lands", arguments: [1024.0, 700.0])
+        func aFollowedLinkInTheModeMovesTheLight(_ width: Double) async throws {
+            let (reader, window) = try await openInTheMode(width: width)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            let landing = Self.shiftedPair("en", 9 * Self.sentencesInAShiftedBlock)
+            try #require(await litSentences(in: reader) != landing)
+
+            reader.controller.navigateToBlock(9, recordBackStack: true, highlight: true)
+            _ = try await standing(of: reader)
+            #expect(await litSentences(in: reader) == landing)
+            #expect(reader.controller.currentSnapshot.hasHighlightedSentencePair)
+
+            reader.controller.navigateBack()
+            _ = try await standing(of: reader)
+            #expect(await litSentences(in: reader) == landing)
+            #expect(reader.controller.currentSnapshot.hasHighlightedSentencePair)
+            #expect(reader.controller.currentSnapshot.isHighlightMatchModeOn)
+        }
+
+        @Test("In the mode a followed link with nothing to light where it lands leaves no pair lit")
+        func aLandingWithNothingToLightPutsThePairOut() async throws {
+            let (whole, editions) = makeShiftedBook()
+            let target = 9
+            let english = try #require(whole.editions["en"])
+            var blocks = english.blocks
+            blocks[target] = TaiyakuBookBlock(text: blocks[target].text, heading: false, sentences: [])
+            let bare = TaiyakuBookEdition(
+                label: english.label,
+                language: english.language,
+                pageProgressionDirection: english.pageProgressionDirection,
+                blocks: blocks,
+                documentStarts: english.documentStarts
+            )
+            let book = TaiyakuBookDocument(
+                title: whole.title,
+                hub: whole.hub,
+                editions: whole.editions.merging(["en": bare]) { $1 },
+                alignments: whole.alignments
+            )
+            let (reader, window) = try await openInTheMode(.paged, (book, editions))
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            try #require(await litSentences(in: reader)?.isEmpty == false)
+
+            reader.controller.navigateToBlock(target, recordBackStack: true, highlight: true)
+            _ = try await standing(of: reader)
+
+            #expect(await litSentences(in: reader) == [])
+            #expect(!reader.controller.currentSnapshot.hasHighlightedSentencePair)
+            #expect(reader.controller.currentSnapshot.isHighlightMatchModeOn)
+        }
+
+        @Test("In the mode a tap at the edge of the last page asks for no volume, and a pull past it does", arguments: [1024.0, 700.0])
+        func anEdgeTapOnTheLastPageInTheModeAsksForNothing(_ width: Double) async throws {
+            let (reader, window) = try await openInTheMode(width: width)
+            defer {
+                reader.controller.cleanup()
+                window.isHidden = true
+            }
+            let lastPage = reader.controller.currentSnapshot.pageCount - 1
+            reader.swipe(toPage: lastPage)
+            _ = try await standing(of: reader)
+            // Long enough for a tap not to be taken for a part of that swipe.
+            try await Task.sleep(for: .milliseconds(300))
+            try #require(reader.page == lastPage)
+            let pair = try #require(await litSentences(in: reader))
+            try #require(!pair.isEmpty)
+
+            reader.tap(at: 0.995)
+            await tapIsAnswered(in: reader)
+            #expect(reader.boundaryReports == 0)
+            #expect(reader.page == lastPage)
+            #expect(await litSentences(in: reader) == pair)
+
+            reader.pull(pastBy: 0.11)
+            #expect(reader.boundaries.map(\.direction) == [.next])
+            #expect(reader.boundaries.map(\.interaction) == [.swipe])
+            // Long enough for a tap not to be taken for a part of that pull.
+            try await Task.sleep(for: .milliseconds(300))
+
+            reader.controller.endHighlightMatchMode()
+            reader.tap(at: 0.995)
+            await tapIsAnswered(in: reader)
+            #expect(reader.boundaries.map(\.direction) == [.next, .next])
+            #expect(reader.boundaries.map(\.interaction) == [.swipe, .tap])
         }
 
         @Test("The mode outlasts a link followed into the other edition")
@@ -4245,7 +4556,7 @@ extension ReaderOnScreenTests {
             #expect(reader.page == 5)
         }
 
-        @Test("A document loaded anew in Compare editions has no pair lit, and lights the landing it was asked for")
+        @Test("A document loaded anew in Compare editions keeps the mode, has no pair lit, and lights the landing asked for")
         func aReloadInCompareClearsTheHighlight() async throws {
             let (book, editions) = makeSampleBook()
             let reader = PagedBook(book, editions, .instant, comparedWith: "ja")
@@ -4263,6 +4574,7 @@ extension ReaderOnScreenTests {
             reader.controller.applyPreferences(scrolling)
             try await wait { reader.controller.isDocumentReadyForTesting }
             #expect(reader.controller.currentSnapshot.effectiveViewMode == .compare)
+            #expect(reader.controller.currentSnapshot.isHighlightMatchModeOn)
             #expect(!reader.controller.currentSnapshot.hasHighlightedSentencePair)
             #expect(await litSentences(in: reader) == [])
             reader.tap(at: 0.5)
@@ -4285,7 +4597,9 @@ extension ReaderOnScreenTests {
                 reader.controller.cleanup()
                 window.isHidden = true
             }
-            try await light(sentence: try await openForTaps(reader), in: reader)
+            // As after a followed link, with the mode off.
+            _ = try await lightALanding(in: reader)
+            try #require(!reader.controller.currentSnapshot.isHighlightMatchModeOn)
 
             reader.controller.navigateToBlock(9)
             #expect(await litSentences(in: reader) == [])

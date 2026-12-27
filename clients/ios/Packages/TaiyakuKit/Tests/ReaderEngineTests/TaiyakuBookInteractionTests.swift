@@ -68,10 +68,17 @@ struct TaiyakuBookInteractionTests {
         }
     }
 
+    @Test(arguments: views, [sentence, margin])
+    func openMenuLeavesTapsAsTheyAreWithTheModeOff(_ mode: BookEditionViewMode, _ hit: TaiyakuBookTapHit) {
+        #expect(decide(x: 900, mode, isLit: false, isMenuOpen: true, hit) == .turnPage(forward: true))
+        #expect(decide(x: 80, mode, isLit: false, isMenuOpen: true, hit) == .turnPage(forward: false))
+        #expect(decide(x: 512, mode, isLit: false, isMenuOpen: true, hit) == .toggleHUD)
+    }
+
     @Test(arguments: [false, true])
-    func modeLeavesTapsOffTheTextAlone(_ isLit: Bool) {
-        #expect(decide(x: 900, .compare, isLit: isLit, isInTheMode: true, Self.margin) == .turnPage(forward: true))
-        #expect(decide(x: 80, .compare, isLit: isLit, isInTheMode: true, Self.margin) == .turnPage(forward: false))
+    func modeTurnsNoPageByATap(_ isLit: Bool) {
+        #expect(decide(x: 900, .compare, isLit: isLit, isInTheMode: true, Self.margin) == .none)
+        #expect(decide(x: 80, .compare, isLit: isLit, isInTheMode: true, Self.margin) == .none)
         #expect(decide(x: 512, .compare, isLit: isLit, isInTheMode: true, Self.margin) == .toggleHUD)
         for x in [80.0, 512, 900] {
             #expect(decide(x: x, .compare, .scroll, isLit: isLit, isInTheMode: true, Self.margin) == .toggleHUD, "at \(x)")
@@ -79,16 +86,14 @@ struct TaiyakuBookInteractionTests {
     }
 
     @Test(arguments: [BookLayoutMode.paged, .scroll], [false, true])
-    func modeLeavesSentencesToTheMenuWhileItIsOpen(_ layout: BookLayoutMode, _ isLit: Bool) {
-        let byPlace: [(Double, TaiyakuBookTapDecision)] = [
-            (80, .turnPage(forward: false)), (512, .toggleHUD), (900, .turnPage(forward: true)),
-        ]
-        for (x, decision) in byPlace {
-            #expect(
-                decide(x: x, .compare, layout, isLit: isLit, isInTheMode: true, isMenuOpen: true, Self.sentence)
-                    == (layout == .paged ? decision : .toggleHUD),
-                "at \(x)"
-            )
+    func modeClosesTheMenuWithAnyTap(_ layout: BookLayoutMode, _ isLit: Bool) {
+        for hit in [Self.sentence, Self.margin] {
+            for x in [80.0, 512, 900] {
+                #expect(
+                    decide(x: x, .compare, layout, isLit: isLit, isInTheMode: true, isMenuOpen: true, hit) == .toggleHUD,
+                    "\(hit) at \(x)"
+                )
+            }
         }
     }
 
@@ -107,9 +112,10 @@ struct TaiyakuBookInteractionTests {
         ]
         for (hit, decision) in kept {
             for x in [80.0, 512, 900] {
-                for isInTheMode in [false, true] {
+                for (isInTheMode, isMenuOpen) in [(false, false), (false, true), (true, false), (true, true)] {
                     #expect(
-                        decide(x: x, .compare, layout, isLit: isLit, isInTheMode: isInTheMode, hit) == decision,
+                        decide(x: x, .compare, layout, isLit: isLit, isInTheMode: isInTheMode, isMenuOpen: isMenuOpen, hit)
+                            == decision,
                         "\(hit) at \(x)"
                     )
                 }

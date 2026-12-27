@@ -592,10 +592,14 @@ private final class ProbeRun {
     }
 
     /// Taps for the next page on the page that the book opens at, in the mode that Highlight match starts: on a
-    /// sentence, on a screen of 1032 by 1376 points, and in the outer margin.
+    /// sentence, on a screen of 1032 by 1376 points, and in the outer margin. Neither turns a page there, and the
+    /// swipe after them does.
     func tapsInTheMode() {
-        let steps = [("a tap on a sentence at the page's edge in the mode", at(0.9, 0.546), pages: 0, lit: 1.0),
-                     ("a tap in the margin at the page's edge in the mode", at(0.99, 0.5), pages: 1, lit: 0.0)]
+        let steps: [(String, () -> Void, pages: Int, lit: Double)] = [
+            ("a tap on a sentence at the page's edge in the mode", { self.at(0.9, 0.546).tap() }, pages: 0, lit: 1.0),
+            ("a tap in the margin at the page's edge in the mode", { self.at(0.99, 0.5).tap() }, pages: 0, lit: 1.0),
+            ("a swipe forward in the mode", { self.swipeForward() }, pages: 1, lit: 1.0),
+        ]
         guard steps.contains(where: { isPicked($0.0, required: true) }) else { return }
         let highlight = app.menuItems["Highlight match"]
         holdAWordOnTheOpeningPage()
@@ -603,13 +607,13 @@ private final class ProbeRun {
         if !highlight.waitForExistence(timeout: 2) { holdAWordOnTheOpeningPage() }
         if highlight.waitForExistence(timeout: 2) { highlight.tap() }
         let isReady = wait({ $0["lit"] == [1] }) != nil
-        for (name, point, pages, lit) in steps where isPicked(name, required: true) {
+        for (name, send, pages, lit) in steps where isPicked(name, required: true) {
             guard isReady else {
                 print("STEP \(name): NOT SENT, no pair was lit")
                 failures.append("\(name): not sent, no pair was lit")
                 continue
             }
-            guard let after = step(name, expect: pages, { point.tap() }), after["lit"] != [lit] || after["mode"] != [1] else { continue }
+            guard let after = step(name, expect: pages, { send() }), after["lit"] != [lit] || after["mode"] != [1] else { continue }
             let found = "a sentence \(after["lit"] == [1] ? "is" : "is not") lit, the mode is \(after["mode"] == [1] ? "on" : "off")"
             print("STEP \(name): \(found)  <-- FAILS")
             failures.append("\(name): \(found)")

@@ -169,8 +169,10 @@ public enum TaiyakuBookTapDecision: Sendable, Equatable {
 }
 
 /// Pure-Swift tap decision engine for `/book` reading modes: links, figures and hidden interlinear lines
-/// take their own taps, in the highlight match mode a sentence does too while the menu is closed, and every other tap
-/// goes by its place on the page.
+/// take their own taps, and every other tap goes by its place on the page.
+///
+/// In the highlight match mode no tap turns a page. A sentence is lit, a tap off the text does nothing where it would
+/// turn and opens the menu elsewhere, and while the menu is open either one closes it.
 public enum TaiyakuBookTapRouter: Sendable {
     /// A touch held this long on text, a link or margin is a hold and not a tap: the finger is choosing a word. It is
     /// UIKit's default for a long press. `TouchDownRecorder.longestTap` is another limit, for telling a tap made
@@ -200,11 +202,17 @@ public enum TaiyakuBookTapRouter: Sendable {
 
         case let .sentence(editionKey, _, sentenceIndex):
             // Text can fill the page between the menu's bars, and a tap there has to close the menu.
-            guard context.isHighlightMatchModeOn, !context.isMenuOpen else { return zoneDecision(for: context) }
+            guard context.isHighlightMatchModeOn else { return zoneDecision(for: context) }
+            if context.isMenuOpen { return .toggleHUD }
             return .lightSentencePair(editionKey: editionKey, sentenceIndex: sentenceIndex)
 
         case .page(hasSelection: false):
-            return zoneDecision(for: context)
+            let byPlace = zoneDecision(for: context)
+            guard context.isHighlightMatchModeOn else { return byPlace }
+            if context.isMenuOpen { return .toggleHUD }
+            // A tap that just misses a sentence must not take the reader off its page.
+            if case .turnPage = byPlace { return .none }
+            return byPlace
         }
     }
 
@@ -353,8 +361,9 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     private var currentScrollMaxOffset: Double?
     private var currentScrollProgress: Double = 0.0
     private var currentSentenceHighlight: TaiyakuBookSentenceRef?
-    /// Whether one tap on a sentence lights it and its match. A state of its own and not the light's: a tap's page
-    /// turn, a jump, an exchange of the sides and a new document put the light out and leave the mode on.
+    /// Whether one tap on a sentence lights it and its match. A state of its own and not the light's: an exchange of the
+    /// sides, a new document, another companion and a landing with nothing to light put the light out and leave the mode
+    /// on.
     private var isHighlightMatchModeOn = false
     /// Goes up with every Highlight match, every search result that opens and every end of the mode by its ✕, so that the
     /// web page's answer to a Highlight match is dropped when one of them has come since.
@@ -1172,7 +1181,11 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             blockIndex: clampedBlock,
             charOffsetInBlock: clampedOffset
         )
-        putOutSentenceHighlight()
+        // The highlight match mode's pair stays lit, for the reader to come back to. A landing takes its place, and so
+        // does one that has nothing to light.
+        if !isHighlightMatchModeOn || highlight {
+            putOutSentenceHighlight()
+        }
         progressReportGate.reset()
         emitSnapshot()
 
