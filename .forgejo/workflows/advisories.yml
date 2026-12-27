@@ -75,10 +75,10 @@ env:
 jobs:
   cargo-deny:
     runs-on: docker
-    # Twice `ci.yml`'s bound. This job compiles nothing, so its only ways to
-    # hang are a stalled download — the release tarball, the advisory database,
-    # the crates `cargo metadata` reads — but those are cold every run: nothing
-    # is cached.
+    # Below `ci.yml`'s bound, because this job compiles nothing. Its only ways
+    # to hang are a stalled download — the release tarball, the advisory
+    # database, the crates `cargo metadata` reads — and those are cold every
+    # run: nothing is cached.
     timeout-minutes: 20
     container:
       image: rust:1-trixie

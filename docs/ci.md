@@ -526,18 +526,23 @@ which is what makes a `slow-timeout` advisory rather than a kill:
 minutes, and a global kill would destroy that measurement every time
 someone ran one.
 
-`timeout-minutes: 20` on every job but `docker` bounds a **job** — the only thing that
+`timeout-minutes: 30` on every job but `docker` bounds a **job** — the only thing that
 can catch a hang outside a test, such as a stalled `curl` in one of the six
 tool-install steps across this file or a `cargo build` that never finishes.
-It is 20 minutes by the owner's ruling of 2026-12-08, applied uniformly
+It is 30 minutes by the owner's ruling of 2026-12-26, applied uniformly
 rather than tuned per job. It was 10 by the ruling of 2026-11-20 (O415), when
 the slowest job in the forge's runs that "Build volumes, and what a run keeps"
 times was `test` on the storage server's runner: 8 min 25 s with its build volume empty
-(run 1026) and 6 min 44 s with it kept (run 1028). In fourteen `ci.yml` runs
-between 1471 and 1538, `test` and `default-features` on that runner took 7.6
-to 9.1 minutes where they finished, and in runs 1471, 1497 and 1538 one of
-them reached 10 and was stopped; the desktop runner ran the same jobs in 2.4
-to 4.1 minutes. A job the bound stops ends on
+(run 1026) and 6 min 44 s with it kept (run 1028). It was 20 by the ruling of
+2026-12-08: in fourteen `ci.yml` runs between 1471 and 1538, `test` and `default-features` on that runner took 7.6 to 9.1 minutes where they finished, and
+in runs 1471, 1497 and 1538 one of them reached 10 and was stopped; the desktop
+runner ran the same jobs in 2.4 to 4.1 minutes. On 2026-12-26 one of the two
+reached 20 on the storage server runner and was stopped four times, in runs 3189, 3193
+(twice) and 3197: in 3189 and 3197 all 8,048 tests had passed and only the
+coverage report and later steps were left. A second try in 3197 and
+`default-features` in 3206 finished there in 15.5 and 16.0 minutes; the desktop
+runner took 4.0 to 9.2 for the same jobs that day. A stopped `test` job on `main` also means no image, since `docker` needs
+it. A job the bound stops ends on
 `context deadline exceeded` from the runner's reads of
 `/var/run/act/workflow/SUMMARY.md` and `pathcmd.txt`, which reads like a
 Docker fault and is not one. Neither bound subsumes the other: the per-test
@@ -2707,9 +2712,9 @@ directory has therefore been seen only on a development machine, in the local
 runs below.
 
 **The job bound.** `timeout-minutes: 10` was sized before these figures, from a
-worst job of 134 s. It stayed 10 minutes by the owner's ruling (O415) and is 20
-by the owner's ruling of 2026-12-08; "Bounding a test's runtime" gives the
-reasons.
+worst job of 134 s. It stayed 10 minutes by the owner's ruling (O415), was 20
+by the ruling of 2026-12-08 and is 30 by that of 2026-12-26; "Bounding a test's
+runtime" gives the reasons.
 
 **What was checked locally.** The script was run case by case in
 `rust:1-trixie` on scratch volumes:
@@ -2923,7 +2928,7 @@ a token with package write access. Without them the job fails at
 the `Log in to the forge's registry` step, which runs `docker login` after the
 build and the probe have passed; nothing is pushed.
 
-**Its timeout is 60 minutes**, unlike the others' 10. Either runner can take
+**Its timeout is 60 minutes**, unlike the others' 30. Either runner can take
 the job, and nothing has timed a cold image build on the storage server,
 which is slower per core than the workstation and carries other
 load. A first run also pulls three base images and installs the toolchain

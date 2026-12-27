@@ -41,14 +41,14 @@ env:
 # need either a composite action, which reintroduces the node problem, or a
 # script from the repository, which is not on disk until after the clone.
 #
-# Every job but `docker` carries `timeout-minutes: 20` (that one builds an
+# Every job but `docker` carries `timeout-minutes: 30` (that one builds an
 # image, takes 60, and says why where it sets it), and it is the outer half of a bound
 # that has two halves. `.config/nextest.toml` bounds a *test* — precisely, by
 # name, at 90 s. This bounds a *job*, which is the only thing that can catch a
 # hang outside a test: a stalled `curl` in one of the six tool-install steps
 # below, or a `cargo build` that never finishes. Neither subsumes the other.
 #
-# 20 minutes is the owner's ruling, sized to the Rust jobs on the storage
+# 30 minutes is the owner's ruling, sized to the Rust jobs on the storage
 # server; see docs/ci.md, "Bounding a test's runtime". Uniform across those
 # jobs, because a number tuned per job has to be re-tuned as jobs shift.
 
@@ -61,7 +61,7 @@ jobs:
   # required check for the same reason. See docs/ci.md, "What a pull request runs".
   changes:
     runs-on: docker
-    timeout-minutes: 20
+    timeout-minutes: 30
     container:
       image: node:26-trixie
     outputs:
@@ -147,7 +147,7 @@ jobs:
     needs: changes
     if: always() && needs.changes.outputs.rust != 'false'
     runs-on: docker
-    timeout-minutes: 20
+    timeout-minutes: 30
     container:
       image: rust:1-trixie
       # The three names must match each runner's `container.valid_volumes`
@@ -242,7 +242,7 @@ jobs:
     needs: changes
     if: always() && needs.changes.outputs.rust != 'false'
     runs-on: docker
-    timeout-minutes: 20
+    timeout-minutes: 30
     container:
       image: rust:1-trixie
       # As in `lint`, whose `volumes:` comment gives the reasons.
@@ -473,7 +473,7 @@ jobs:
     needs: changes
     if: always() && needs.changes.outputs.rust != 'false'
     runs-on: docker
-    timeout-minutes: 20
+    timeout-minutes: 30
     container:
       image: rust:1-trixie
       # As in `lint`, whose `volumes:` comment gives the reasons.
@@ -570,7 +570,7 @@ jobs:
     needs: changes
     if: always() && needs.changes.outputs.rust != 'false'
     runs-on: docker
-    timeout-minutes: 20
+    timeout-minutes: 30
     container:
       image: rust:1-trixie
       # As in `lint`, whose `volumes:` comment gives the reasons.
@@ -647,7 +647,7 @@ jobs:
     needs: changes
     if: always() && needs.changes.outputs.web != 'false'
     runs-on: docker
-    timeout-minutes: 20
+    timeout-minutes: 30
     container:
       image: node:26-trixie
     steps:
