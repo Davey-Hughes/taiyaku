@@ -1,13 +1,14 @@
 import Foundation
 
-/// Keeps work waiting while the app is not in front, where the system soon suspends it and drops its connections.
+/// Keeps work waiting while the app may not work: it is not in front, where the system soon suspends it and drops its
+/// connections, and no background task runs.
 @MainActor
 final class ForegroundGate {
     private(set) var isOpen = true
-    /// How often the app has left. When this changes during a request, the app was away in between, even if it is
-    /// back by the end.
+    /// How often the gate has closed. When this changes during a request, the app can have been suspended in between,
+    /// even if the gate is open again by the end.
     private(set) var departures = 0
-    /// When the app last came back from an absence.
+    /// When the gate last opened: at a return, or when a background task began during an absence.
     private(set) var lastReturnDate = Date.distantPast
     /// Called after each change of `isOpen`.
     var didChange: (@MainActor () -> Void)?
@@ -16,11 +17,11 @@ final class ForegroundGate {
 
     var waiterCount: Int { waiters.count }
 
-    /// How often the app has left, or nil while it is away. What began under another number has probably lost its
-    /// connection in an absence since.
+    /// How often the gate has closed, or nil while it is closed. What began under another number has probably lost its
+    /// connection since.
     var departuresInFront: Int? { isOpen ? departures : nil }
 
-    /// Does nothing when the app was in front already.
+    /// Does nothing when the gate is open already.
     func open(at date: Date = Date()) {
         guard !isOpen else { return }
         isOpen = true
@@ -35,16 +36,21 @@ final class ForegroundGate {
         guard isOpen else { return }
         isOpen = false
         departures += 1
-        let waiting = waitersForDeparture.values
-        waitersForDeparture = [:]
-        waiting.forEach { $0.resume() }
+        endWaitsForDeparture()
         didChange?()
     }
 
-    /// Returns once the app is in front, with how often it has left. Throws when the task is cancelled.
+    /// For when the app leaves and the gate stays open, because a background task runs.
+    func endWaitsForDeparture() {
+        let waiting = waitersForDeparture.values
+        waitersForDeparture = [:]
+        waiting.forEach { $0.resume() }
+    }
+
+    /// Returns once the gate is open, with how often it has closed. Throws when the task is cancelled.
     func wait() async throws -> Int {
         try Task.checkCancellation()
-        // The app can leave again before a waiter gets its turn.
+        // The gate can close again before a waiter gets its turn.
         while !isOpen {
             await waitForChange()
             try Task.checkCancellation()
@@ -53,7 +59,7 @@ final class ForegroundGate {
     }
 
     /// Returns when the work has ended, the app leaves or the limit has passed, whichever comes first, and at once
-    /// while the app is away. The work goes on in any case, and so does the wait when its own task is cancelled.
+    /// while the gate is closed. The work goes on in any case, and so does the wait when its own task is cancelled.
     func waitUntilDeparture(orEndOf work: Task<Void, Never>, atMost limit: Duration? = nil) async {
         guard isOpen else { return }
         let id = UUID()

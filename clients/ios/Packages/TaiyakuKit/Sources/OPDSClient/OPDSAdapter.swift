@@ -222,10 +222,12 @@ public struct OPDSAdapter: Sendable {
     ///
     /// Throws when the root cannot be read. Any other feed that fails leaves a gap in the result.
     ///
-    /// - Parameter awaitForeground: Returns once the app is in front, with how often it has left. The crawl calls it
-    ///   before each request, and a try without an answer during which that number changed does not count.
+    /// - Parameter awaitForeground: Returns once the app may work, with how often it has had to stop. The crawl calls
+    ///   it before each request, and a try without an answer during which that number changed does not count.
     /// - Parameter reportProgress: Called with each change, in order and from any thread. The requests wait for it, so
     ///   it has to return at once.
+    /// - Parameter listsRead: Called with the number of lists read so far, the root included, each time that it grows, as
+    ///   `reportProgress` is.
     /// - Parameter seriesFinished: Called with each series once its own list is read, in order and from any thread.
     ///   The crawl waits for it. A series that is not certain to be whole comes with the index alone. The index has all
     ///   of the books handed over, but a book can be in another series there, if only a list read later names its
@@ -242,6 +244,7 @@ public struct OPDSAdapter: Sendable {
         authHeader: SourceAuthorization?,
         awaitForeground: @escaping @Sendable () async throws -> Int = { 0 },
         reportProgress: @escaping @Sendable (OPDSCrawlProgress) -> Void = { _ in },
+        listsRead: @escaping @Sendable (Int) -> Void = { _ in },
         seriesFinished: (@Sendable (OPDSFinishedSeries) -> Void)? = nil,
         libraryToReadFirst: @escaping @Sendable () async -> String? = { nil }
     ) async throws -> OPDSLibraryIndex {
@@ -249,7 +252,8 @@ public struct OPDSAdapter: Sendable {
             maxRequestsToALinkedServer: Self.maxRequestsToALinkedServer,
             maxPauseInAll: maxPauseInAll,
             awaitForeground: awaitForeground,
-            reportProgress: reportProgress
+            reportProgress: reportProgress,
+            listsRead: listsRead
         ))
         state.handover = seriesFinished.map { SeriesHandover(sourceID: sourceID, seriesFinished: $0) }
         state.addOwnServer(of: rootURL)
@@ -545,23 +549,24 @@ public struct OPDSAdapter: Sendable {
             maxRequestsToALinkedServer: Int,
             maxPauseInAll: TimeInterval,
             awaitForeground: @escaping @Sendable () async throws -> Int,
-            reportProgress: @escaping @Sendable (OPDSCrawlProgress) -> Void
+            reportProgress: @escaping @Sendable (OPDSCrawlProgress) -> Void,
+            listsRead: @escaping @Sendable (Int) -> Void
         ) {
             foreground = awaitForeground
-            progress = CrawlProgressCounter(report: reportProgress)
+            progress = CrawlProgressCounter(report: reportProgress, listsRead: listsRead)
             self.maxRequestsToALinkedServer = maxRequestsToALinkedServer
             pauses = CrawlPauses(maxInAll: maxPauseInAll)
         }
 
-        /// Returns once the app is in front, with how often it has left.
+        /// Returns once the app may work, with how often it has had to stop.
         nonisolated func awaitForeground() async throws -> Int {
             let departures = try await foreground()
             times.noteDepartures(departures)
             return departures
         }
 
-        /// Waits while the app is not in front or the server has asked for a pause, and returns how often the app
-        /// has left. Throws `ServerLimitReached` when the server has had all the requests it may get.
+        /// Waits while the app may not work or the server has asked for a pause, and returns how often the app has
+        /// had to stop. Throws `ServerLimitReached` when the server has had all the requests it may get.
         func admitRequest(to url: URL, isOnOwnServer: Bool) async throws -> Int {
             var departures = try await awaitForeground()
             // The app can leave during a pause, and a server can ask for one while the app is away.
@@ -1623,7 +1628,7 @@ public struct OPDSAdapter: Sendable {
         state.noteEndOfReadingAgain()
     }
 
-    /// Ends only after a whole wait with the app in front, because the device can lose its network in an absence.
+    /// Ends only after a whole wait in which the app may work, because the device can lose its network in an absence.
     private func waitForTheNetwork(traffic: CrawlTraffic) async throws {
         var departures = try await traffic.awaitForeground()
         while true {

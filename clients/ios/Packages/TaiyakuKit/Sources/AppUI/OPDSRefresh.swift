@@ -52,6 +52,13 @@ struct OPDSRefreshRecord: Codable, Equatable {
     private(set) var crawledAt: Date?
     /// How long after it the next one can run by itself.
     private(set) var wait: TimeInterval = 0
+    /// How many lists the last crawl asked for, or nil if it missed something, because a failure shortens the wait that
+    /// this is read from.
+    var listsOfLastCrawl: Int? {
+        guard crawledAt != nil, problem == nil else { return nil }
+        return Int(wait / Self.secondsPerFeed)
+    }
+
     /// The volumes that the last complete refresh did not find and none has found since, as digests of
     /// their IDs. An ID can be a whole address, and those of a large library would fill megabytes of the
     /// preferences.

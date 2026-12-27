@@ -2241,6 +2241,7 @@ struct OPDSClientTests {
         patience: OPDSCrawlPatience = .withoutPauses,
         awaitForeground: @escaping @Sendable () async throws -> Int = { 0 },
         reportProgress: @escaping @Sendable (OPDSCrawlProgress) -> Void = { _ in },
+        listsRead: @escaping @Sendable (Int) -> Void = { _ in },
         seriesFinished: (@Sendable (OPDSFinishedSeries) -> Void)? = nil,
         rootPath: String = "/opds",
         signsIn: Bool = false,
@@ -2298,6 +2299,7 @@ struct OPDSClientTests {
             authHeader: signsIn ? SourceAuthorization(headerValue: "Basic cmVhZGVyOmh1bnRlcjI=", sourceURL: root) : nil,
             awaitForeground: awaitForeground,
             reportProgress: reportProgress,
+            listsRead: listsRead,
             seriesFinished: seriesFinished,
             libraryToReadFirst: libraryToReadFirst
         )
@@ -4341,6 +4343,34 @@ struct OPDSClientTests {
         reports.compactMap { report in
             if case .series(_, let listed, _) = report.stage { listed } else { nil }
         }.max()
+    }
+
+    @Test("A crawl counts the lists it has read")
+    func listsRead() async throws {
+        let feeds = [
+            "/opds": StubFeed(links: [("One", "/s/1"), ("Lost", "/s/lost"), ("Two", "/s/2")]),
+            "/s/1": StubFeed(books: ["b1"]), "/s/lost": StubFeed(status: 404), "/s/2": StubFeed(books: ["b2"]),
+        ]
+        let counts = LockedBox<[Int]>([])
+        let (index, requests) = try await crawl(
+            feeds, listsRead: { count in counts.modify { $0.append(count) } }, failure: { _, _ in nil }
+        )
+        #expect(counts.get() == [1, 2, 3])
+        #expect(requests["/s/lost"] != nil)
+        #expect(index.gaps.failedFeeds == 1)
+    }
+
+    /// What the first pass has read is gone through again from the answers kept.
+    @Test("A crawl that reads a later library first counts each list once")
+    func listsReadWithALibraryFirst() async throws {
+        let counts = LockedBox<[Int]>([])
+        let (index, requests) = try await crawl(
+            Self.twoLibraries, listsRead: { count in counts.modify { $0.append(count) } },
+            libraryToReadFirst: { Self.libraryID("b") }, failure: { _, _ in nil }
+        )
+        #expect(index.isComplete)
+        #expect(counts.get() == Array(1...Self.twoLibraries.count))
+        #expect(requests.values.allSatisfy { $0.reads == 1 })
     }
 
     /// A catalog whose list of series names three.

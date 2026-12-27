@@ -153,6 +153,9 @@ final class AppDependencies {
                 localStorageDirectory: localLibraryURL,
                 userDefaults: userDefaults
             )
+            if #available(iOS 26.0, *), let bundleID = Bundle.main.bundleIdentifier {
+                environment.allowBackgroundRefresh(through: ContinuedProcessing(bundleID: bundleID))
+            }
             self.environment = environment
             self.startupError = nil
             if let pendingURL = pendingIncomingURL {

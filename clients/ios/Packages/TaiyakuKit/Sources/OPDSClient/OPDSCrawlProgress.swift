@@ -70,9 +70,11 @@ final class CrawlProgressCounter: Sendable {
 
     private let counts = OSAllocatedUnfairLock(initialState: Counts())
     private let report: @Sendable (OPDSCrawlProgress) -> Void
+    private let reportListsRead: @Sendable (Int) -> Void
 
-    init(report: @escaping @Sendable (OPDSCrawlProgress) -> Void) {
+    init(report: @escaping @Sendable (OPDSCrawlProgress) -> Void, listsRead: @escaping @Sendable (Int) -> Void) {
         self.report = report
+        reportListsRead = listsRead
         update { _ in }
     }
 
@@ -156,8 +158,10 @@ final class CrawlProgressCounter: Sendable {
     /// Reports under the lock, because the requests of a crawl run side by side, and a report that overtook a newer
     /// one would stay as the last.
     private func update(_ change: @Sendable (inout Counts) -> Void) {
-        counts.withLock { [report] in
+        counts.withLock { [report, reportListsRead] in
+            let listsBefore = $0.listsRead
             change(&$0)
+            if $0.listsRead > listsBefore { reportListsRead($0.listsRead) }
             let progress = $0.progress
             guard !$0.isSilent, progress != $0.reported else { return }
             $0.reported = progress
