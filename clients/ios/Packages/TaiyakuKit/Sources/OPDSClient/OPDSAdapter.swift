@@ -24,7 +24,7 @@ public struct OPDSAdapter: Sendable {
     private static let laterTryTimeout: TimeInterval = 30
     private static let crawlLog = Logger(subsystem: "dev.taiyaku", category: "OPDSCrawl")
     /// What OPDS Authentication 1.0 and its drafts call a sign-in document.
-    private static let signInTypes: Set<String> = [
+    static let signInTypes: Set<String> = [
         "application/opds-authentication+json", "application/vnd.opds.authentication.v1.0+json",
     ]
 
@@ -117,7 +117,7 @@ public struct OPDSAdapter: Sendable {
         return nil
     }
 
-    private static func mediaType(of contentType: String) -> String {
+    static func mediaType(of contentType: String) -> String {
         contentType
             .split(separator: ";", maxSplits: 1)
             .first
@@ -134,7 +134,7 @@ public struct OPDSAdapter: Sendable {
         return try readFeed(data, response: response, requestedURL: url)
     }
 
-    private func requestFeed(
+    func requestFeed(
         url: URL,
         authHeader: SourceAuthorization?,
         allowCookies: Bool,
@@ -458,7 +458,8 @@ public struct OPDSAdapter: Sendable {
             otherListCount: state.otherLists.count,
             hasReadAllLists: !hasReachedLimit && !state.hasMissedOtherList,
             newestBooks: newestBooks,
-            datesAreOfTheRequest: datesAreOfTheRequest
+            datesAreOfTheRequest: datesAreOfTheRequest,
+            search: OPDSSearchSupport(rootFeed: root)
         )
     }
 
@@ -3067,6 +3068,13 @@ public struct OPDSAdapter: Sendable {
                 return "\(sourceID):series:\(rawKey)"
             }
         }
+        return seriesID(sourceID: sourceID, contextID: contextID, contextTitle: contextTitle)
+            ?? "\(sourceID):standalone:\(publication.id)"
+    }
+
+    /// The `Series.id` that a list of books gives to those that name no series: from the ID of the list, or else from
+    /// its title. Nil when it has neither.
+    public static func seriesID(sourceID: String, contextID: String?, contextTitle: String?) -> String? {
         if let contextID {
             let trimmedID = contextID.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmedID.isEmpty {
@@ -3079,12 +3087,18 @@ public struct OPDSAdapter: Sendable {
                 return "\(sourceID):series:\(trimmedTitle.lowercased())"
             }
         }
-        return "\(sourceID):standalone:\(publication.id)"
+        return nil
+    }
+
+    /// The number of a book in its series: the position that its feed gives, or else the number in its title.
+    public static func volumeNumber(of publication: OPDSPublication) -> Double? {
+        publication.series?.position ?? extractVolumeNumber(from: publication.title)
     }
 
     // MARK: - Library Normalization
 
-    private static func volumeID(of publication: OPDSPublication, sourceID: String) -> String {
+    /// The `Volume.id` that a crawl gives a publication. A volume that has moved has another one in the library.
+    public static func volumeID(of publication: OPDSPublication, sourceID: String) -> String {
         "\(sourceID):vol:\(publication.id)"
     }
 
@@ -3107,7 +3121,7 @@ public struct OPDSAdapter: Sendable {
 
         for item in collected {
             let pub = item.publication
-            let volumeNumber = pub.series?.position ?? Self.extractVolumeNumber(from: pub.title)
+            let volumeNumber = Self.volumeNumber(of: pub)
             let volumeID = Self.volumeID(of: pub, sourceID: sourceID)
             let primaryAuthor = pub.primaryAuthor
             let resolvedSeriesID = Self.seriesID(
@@ -3334,7 +3348,7 @@ public struct OPDSAdapter: Sendable {
         return OPDSFeedNumber.value(of: title[numRange])
     }
 
-    fileprivate static func validateSuccess(_ response: HTTPURLResponse, data: Data) throws {
+    static func validateSuccess(_ response: HTTPURLResponse, data: Data) throws {
         if response.statusCode == 401 {
             throw OPDSError.unauthorized
         }

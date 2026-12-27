@@ -58,6 +58,23 @@ struct LibraryRefreshButtonTests {
         #expect(try text(now: date(day: 23, hour: 0, minute: 0)) == "Since 22 Dec at 20:14")
     }
 
+    @Test("What is told while an alert is up comes after it, and does not change its text")
+    func messageWaitsForTheOpenAlert() async throws {
+        let defaults = InMemoryUserDefaults(suiteName: "taiyaku.test.\(UUID().uuidString)")
+        let environment = AppEnvironment(database: try DatabaseManager.inMemory(), userDefaults: defaults)
+        environment.rootAlertDismissDelay = .zero
+        environment.tell("The first.")
+        #expect(environment.lastErrorMessage == "The first.")
+        environment.tell("The second.")
+        environment.tell("The third.")
+        #expect(environment.lastErrorMessage == "The first.")
+
+        environment.lastErrorMessage = nil
+        #expect(environment.lastErrorMessage == nil)
+        try await eventually("The others are lost") { environment.canPresentRootAlert }
+        #expect(environment.lastErrorMessage == "The second.\nThe third.")
+    }
+
     @Test("An alert that comes while the list is open waits until the list has closed, and is not lost")
     func alertWaitsForTheList() throws {
         let defaults = InMemoryUserDefaults(suiteName: "taiyaku.test.\(UUID().uuidString)")

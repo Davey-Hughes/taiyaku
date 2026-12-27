@@ -32,6 +32,8 @@ public struct OPDSLibraryIndex: Sendable {
     /// Whether the dates in the lists of series are the time of the request, and so say nothing of the series. `nil` if
     /// it could not be told. The readings have the dates in any case.
     public var datesAreOfTheRequest: Bool?
+    /// How the server is searched, as the first feed says. Nil when that is not known.
+    public var search: OPDSSearchSupport?
 
     /// How many series the lists of series name, and how many of those could be read. One that two libraries have
     /// counts in both.
@@ -59,7 +61,8 @@ public struct OPDSLibraryIndex: Sendable {
         otherListCount: Int = 0,
         hasReadAllLists: Bool = false,
         newestBooks: OPDSNewestBooks? = nil,
-        datesAreOfTheRequest: Bool? = nil
+        datesAreOfTheRequest: Bool? = nil,
+        search: OPDSSearchSupport? = nil
     ) {
         self.series = series
         self.volumes = volumes
@@ -75,6 +78,7 @@ public struct OPDSLibraryIndex: Sendable {
         self.hasReadAllLists = hasReadAllLists
         self.newestBooks = newestBooks
         self.datesAreOfTheRequest = datesAreOfTheRequest
+        self.search = search
     }
 
     /// Otherwise an entry that is missing here may still be in the catalog, and a book may belong to another series.

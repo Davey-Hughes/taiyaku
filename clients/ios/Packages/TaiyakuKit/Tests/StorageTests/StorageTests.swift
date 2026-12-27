@@ -649,6 +649,42 @@ struct StorageTests {
         #expect(Set(try catalog.fetchSeries(sourceID: otherSource.id, includeEPUBOnly: true).map(\.id)) == ["ser-other", "ser-inc"])
     }
 
+    @Test("A volume is added only when the library has neither it nor one with its edition", arguments: [
+        (volumeID: "stored", editionID: "new:default"), (volumeID: "other", editionID: "listing:default"),
+    ])
+    func addVolumeChangesNoStoredBook(volumeID: String, editionID: String) throws {
+        let catalog = CatalogStore(database: try DatabaseManager.inMemory())
+        let source = Source(id: "src", kind: .opds, name: "OPDS")
+        try catalog.upsertSources([source])
+        func book(
+            _ id: String, editionID: String, title: String, number: Double, in series: String
+        ) -> (volume: Volume, series: Series) {
+            let edition = Edition(
+                id: editionID, key: "default", label: title, pageCount: 10, isDefault: true, volumeID: id
+            )
+            return (
+                Volume(
+                    id: id, sourceID: source.id, seriesID: series, title: title, volumeNumber: number,
+                    editions: [edition], author: title
+                ),
+                Series(id: series, sourceID: source.id, title: series, volumeCount: 1, unreadCount: 1)
+            )
+        }
+        let first = book("stored", editionID: "listing:default", title: "First", number: 1, in: "a")
+        #expect(try catalog.addVolume(first.volume, in: first.series))
+        let volume = try #require(try catalog.fetchVolume(id: "stored"))
+        #expect(volume.title == "First")
+        #expect(volume.editions.map(\.id) == ["listing:default"])
+        let series = try catalog.fetchSeries(sourceID: source.id, includeEPUBOnly: true)
+        #expect(series.map(\.id) == ["a"])
+
+        let second = book(volumeID, editionID: editionID, title: "Second", number: 2, in: "b")
+        #expect(try !catalog.addVolume(second.volume, in: second.series))
+        #expect(try catalog.fetchVolume(id: "stored") == volume)
+        #expect(try catalog.fetchVolume(id: "other") == nil)
+        #expect(try catalog.fetchSeries(sourceID: source.id, includeEPUBOnly: true) == series)
+    }
+
     @Test func testMarkSyncedRespectsTimestampGuardAndRecalculateUnreadCounts() throws {
         let db = try DatabaseManager.inMemory()
         let catalog = CatalogStore(database: db)

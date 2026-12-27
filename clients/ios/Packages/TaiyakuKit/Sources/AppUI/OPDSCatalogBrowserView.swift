@@ -1,5 +1,6 @@
 import CoreModels
 import Foundation
+import Observation
 import OPDSClient
 
 /// Filters OPDS navigation links to prevent self-pointing loops (e.g. Komga's "Recommended")
@@ -161,6 +162,26 @@ public enum OPDSRootSectionTabs: Sendable {
     }
 }
 
+/// The series that a list of books belongs to, for those that do not name one.
+struct OPDSSeriesContext: Sendable, Hashable {
+    let id: String?
+    let title: String
+    let coverURL: URL?
+}
+
+extension OPDSSeriesContext {
+    /// The series that `link` leads to. Nil when it leads to another list, or when it has no title, because a refresh
+    /// then takes it for no series either.
+    init?(link: OPDSLink) {
+        guard link.leadsToOneSeries,
+              let title = link.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty
+        else {
+            return nil
+        }
+        self.init(id: link.identifier, title: title, coverURL: link.coverURL)
+    }
+}
+
 /// Pure-Swift capability checks for OPDS publication Read and Download row buttons.
 public enum OPDSPublicationActions: Sendable {
     public static func canOpenForReading(_ publication: OPDSPublication) -> Bool {
@@ -188,6 +209,43 @@ public enum OPDSPublicationActions: Sendable {
     }
 }
 
+/// Opens one book of a server at a time for a page that shows which one is on its way.
+@MainActor
+@Observable
+final class PublicationOpener {
+    /// What the page calls the book that is on its way.
+    private(set) var openingID: String?
+    @ObservationIgnored private var task: Task<Void, Never>?
+
+    /// Runs `work` in the place of any other that is still under way. `onFailure` is not called for one that was
+    /// cancelled.
+    func open(
+        _ id: String,
+        _ work: @escaping @MainActor () async throws -> Void,
+        onFailure: @escaping @MainActor (any Error) -> Void
+    ) {
+        cancel()
+        openingID = id
+        task = Task {
+            do {
+                try await work()
+            } catch {
+                if !Task.isCancelled, !AppEnvironment.isCancellationError(error) { onFailure(error) }
+            }
+            // The one that took the place of a cancelled one has set these for itself.
+            guard !Task.isCancelled else { return }
+            openingID = nil
+            task = nil
+        }
+    }
+
+    func cancel() {
+        task?.cancel()
+        task = nil
+        openingID = nil
+    }
+}
+
 #if canImport(UIKit)
 import SwiftUI
 import TaiyakuDesign
@@ -200,6 +258,7 @@ public struct OPDSCatalogBrowserView: View {
         let url: URL
         let title: String
         let ancestorURLs: Set<String>
+        let series: OPDSSeriesContext?
     }
 
     @Environment(AppEnvironment.self) private var environment
@@ -209,6 +268,7 @@ public struct OPDSCatalogBrowserView: View {
     private let initialTitle: String
     private let isRootBrowser: Bool
     private let ancestorURLs: Set<String>
+    private let series: OPDSSeriesContext?
 
     @State private var activeFeedURL: URL
     @State private var loadedFeedURL: URL?
@@ -223,9 +283,7 @@ public struct OPDSCatalogBrowserView: View {
     @State private var isLoading = false
     @State private var isLoadingMore = false
     @State private var errorMessage: String?
-    @State private var openingPublicationID: String?
-    @State private var openingTask: Task<Void, Never>?
-    @State private var openingAttemptID: UUID?
+    @State private var opener = PublicationOpener()
     @State private var statusBanner: String?
     @State private var loadGeneration: UInt64 = 0
     @State private var activeRefreshTask: Task<Void, Never>?
@@ -233,7 +291,14 @@ public struct OPDSCatalogBrowserView: View {
     @State private var activeRefreshID: UUID?
 
     public init(source: Source, feedURL: URL, title: String? = nil) {
-        self.init(source: source, feedURL: feedURL, title: title, isRootBrowser: true, ancestorURLs: [])
+        self.init(source: source, feedURL: feedURL, title: title, series: nil)
+    }
+
+    /// `series` is the one whose books `feedURL` lists, if it lists those of one.
+    init(source: Source, feedURL: URL, title: String?, series: OPDSSeriesContext?) {
+        self.init(
+            source: source, feedURL: feedURL, title: title, isRootBrowser: true, ancestorURLs: [], series: series
+        )
     }
 
     private init(
@@ -241,13 +306,15 @@ public struct OPDSCatalogBrowserView: View {
         feedURL: URL,
         title: String?,
         isRootBrowser: Bool,
-        ancestorURLs: Set<String>
+        ancestorURLs: Set<String>,
+        series: OPDSSeriesContext?
     ) {
         self.source = source
         self.feedURL = feedURL
         self.initialTitle = title ?? source.name
         self.isRootBrowser = isRootBrowser
         self.ancestorURLs = ancestorURLs
+        self.series = series
         _activeFeedURL = State(initialValue: feedURL)
     }
 
@@ -301,7 +368,7 @@ public struct OPDSCatalogBrowserView: View {
             await loadFeed(for: activeFeedURL)
         }
         .onDisappear {
-            cancelOpeningPublication()
+            opener.cancel()
         }
     }
 
@@ -334,7 +401,7 @@ public struct OPDSCatalogBrowserView: View {
                         )
                         Button {
                             guard !isSelected else { return }
-                            cancelOpeningPublication()
+                            opener.cancel()
                             activeFeedURL = tab.href
                         } label: {
                             Text(title)
@@ -368,7 +435,8 @@ public struct OPDSCatalogBrowserView: View {
                     feedURL: dest.url,
                     title: dest.title,
                     isRootBrowser: false,
-                    ancestorURLs: dest.ancestorURLs
+                    ancestorURLs: dest.ancestorURLs,
+                    series: dest.series
                 )
             }
         } else {
@@ -380,6 +448,17 @@ public struct OPDSCatalogBrowserView: View {
 
     private var feedSelfURL: URL? {
         feed?.links.first(where: { $0.hasRel("self") })?.href
+    }
+
+    /// The series of the books on the page. A section tab puts another list in the place of the one that `series` is for.
+    private var seriesOfLoadedFeed: OPDSSeriesContext? {
+        guard let loadedFeedURL,
+              OPDSNavigationLinkFilter.normalizedURLString(loadedFeedURL)
+                  == OPDSNavigationLinkFilter.normalizedURLString(feedURL)
+        else {
+            return nil
+        }
+        return series
     }
 
     private var effectiveAncestorURLs: Set<String> {
@@ -537,7 +616,10 @@ public struct OPDSCatalogBrowserView: View {
             currentFeedURL: activeFeedURL,
             feedSelfURL: feedSelfURL
         )
-        NavigationLink(value: FeedDestination(url: link.href, title: title, ancestorURLs: nextAncestors)) {
+        let destination = FeedDestination(
+            url: link.href, title: title, ancestorURLs: nextAncestors, series: OPDSSeriesContext(link: link)
+        )
+        NavigationLink(value: destination) {
             HStack(spacing: 12) {
                 if let coverURL = link.coverURL {
                     AuthenticatedCoverImage(
@@ -658,9 +740,9 @@ public struct OPDSCatalogBrowserView: View {
         // Use explicit HStacks instead of Label so List row label styling does not tint
         // the icon with the accent color (invisible on borderedProminent) or add list icon gaps.
         if canRead {
-            let isOpeningThis = openingPublicationID == publication.id
+            let isOpeningThis = opener.openingID == publication.id
             Button {
-                guard openingPublicationID == nil else { return }
+                guard opener.openingID == nil else { return }
                 startOpeningPublication(publication)
             } label: {
                 ZStack {
@@ -686,8 +768,8 @@ public struct OPDSCatalogBrowserView: View {
             .buttonStyle(.borderedProminent)
             .buttonBorderShape(.capsule)
             .controlSize(.small)
-            .allowsHitTesting(openingPublicationID == nil)
-            .disabled(openingPublicationID != nil && !isOpeningThis)
+            .allowsHitTesting(opener.openingID == nil)
+            .disabled(opener.openingID != nil && !isOpeningThis)
         }
 
         if canDownload {
@@ -719,7 +801,7 @@ public struct OPDSCatalogBrowserView: View {
         isLoadingMore = false
         errorMessage = nil
         if clearExisting {
-            cancelOpeningPublication()
+            opener.cancel()
             activeRefreshTask = nil
             activeRefreshURL = nil
             activeRefreshID = nil
@@ -806,45 +888,16 @@ public struct OPDSCatalogBrowserView: View {
     }
 
     private func startOpeningPublication(_ publication: OPDSPublication) {
-        cancelOpeningPublication()
-        let attemptID = UUID()
-        openingAttemptID = attemptID
-        openingPublicationID = publication.id
-        openingTask = Task { @MainActor in
-            await streamPublication(publication, attemptID: attemptID)
-        }
-    }
-
-    private func cancelOpeningPublication() {
-        openingTask?.cancel()
-        openingTask = nil
-        openingAttemptID = nil
-        openingPublicationID = nil
-    }
-
-    private func streamPublication(_ publication: OPDSPublication, attemptID: UUID) async {
-        defer {
-            if openingAttemptID == attemptID {
-                openingTask = nil
-                openingAttemptID = nil
-                openingPublicationID = nil
-            }
-        }
-
-        do {
-            try await environment.openOPDSPublication(publication, source: source)
-        } catch {
-            guard !Task.isCancelled,
-                  !AppEnvironment.isCancellationError(error),
-                  openingAttemptID == attemptID
-            else { return }
+        opener.open(publication.id) {
+            try await environment.openOPDSPublication(publication, source: source, in: seriesOfLoadedFeed)
+        } onFailure: { error in
             statusBanner = error.localizedDescription
         }
     }
 
     private func downloadPublication(_ publication: OPDSPublication) {
         do {
-            try environment.enqueueOPDSPublicationDownload(publication, source: source)
+            try environment.enqueueOPDSPublicationDownload(publication, source: source, in: seriesOfLoadedFeed)
             statusBanner = "Queued “\(publication.title)” for offline download."
         } catch {
             statusBanner = error.localizedDescription

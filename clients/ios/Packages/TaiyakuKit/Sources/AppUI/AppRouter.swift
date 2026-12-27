@@ -1034,6 +1034,26 @@ public struct PendingConnectRequest: Identifiable, Sendable, Equatable {
     }
 }
 
+/// What the server of an OPDS source found.
+struct OPDSSearchAnswer: Sendable {
+    let hits: [OPDSSearchHit]
+    /// The series of each book among the hits that the library has, by the publication's ID.
+    let savedSeriesIDs: [String: String]
+}
+
+extension OPDSSearchAnswer {
+    /// Looks up which of the books the library has by now.
+    init(hits: [OPDSSearchHit], sourceID: String, catalog: CatalogStore) async throws {
+        let books = hits.compactMap { hit -> (id: String, listing: String)? in
+            guard case .book(let publication) = hit else { return nil }
+            return (publication.id, OPDSAdapter.volumeID(of: publication, sourceID: sourceID))
+        }
+        let seriesIDs = try await catalog.seriesIDs(ofListings: books.map { $0.listing }, sourceID: sourceID)
+        let saved = books.compactMap { book in seriesIDs[book.listing].map { (book.id, $0) } }
+        self.init(hits: hits, savedSeriesIDs: Dictionary(saved, uniquingKeysWith: { first, _ in first }))
+    }
+}
+
 /// Central observable application state coordinating storage, sync, downloads, and reader launch.
 @MainActor
 @Observable
@@ -1041,6 +1061,7 @@ public final class AppEnvironment {
     private static let preferencesDefaultsKey = "dev.taiyaku.readerPreferences.v1"
     static let unshownPositionsDefaultsKey = "dev.taiyaku.unshownServerPositions.v1"
     private static let opdsRefreshDefaultsKey = "dev.taiyaku.opdsRefreshes.v1"
+    private static let opdsSearchSupportDefaultsKey = "taiyaku.opdsSearchSupport"
     private static let unfinishedFirstReadsDefaultsKey = "dev.taiyaku.unfinishedFirstReads.v1"
     private static let formerAddressesDefaultsKey = "dev.taiyaku.opdsFormerAddresses.v1"
     private static let pendingServerMoveDefaultsKey = "dev.taiyaku.opdsPendingServerMove.v1"
@@ -1146,6 +1167,12 @@ public final class AppEnvironment {
             userDefaults.set(try? JSONEncoder().encode(opdsRefreshRecords), forKey: Self.opdsRefreshDefaultsKey)
         }
     }
+    /// How each OPDS source is searched, by source ID. A source without an entry was not checked.
+    private(set) var opdsSearchSupport: [String: OPDSSearchSupport] = [:] {
+        didSet {
+            userDefaults.set(try? JSONEncoder().encode(opdsSearchSupport), forKey: Self.opdsSearchSupportDefaultsKey)
+        }
+    }
     /// What came of the last refresh of a source that the person asked for in its row, or of its last connection test, by
     /// source ID. A new read takes it out, because the row would show it as what came of that read. An edit or a deletion
     /// does too, because it is about the source from before.
@@ -1195,7 +1222,8 @@ public final class AppEnvironment {
     public var lastErrorMessage: String? {
         didSet {
             // One that waited behind a sheet was not on the screen.
-            guard oldValue != nil, lastErrorMessage == nil, !heldBackFailures.isEmpty, !isModalInTheWay else { return }
+            guard oldValue != nil, lastErrorMessage == nil, !heldBackMessages.isEmpty || !heldBackFailures.isEmpty,
+                  !isModalInTheWay else { return }
             // Closing the alert can clear this twice, so a message put here at once could be lost unseen.
             isAwaitingRootAlertDismiss = true
             scheduleRootAlertDismissCompletion()
@@ -1328,6 +1356,12 @@ public final class AppEnvironment {
             return "Something Went Wrong"
         }
         return headedMessage.heading
+    }
+
+    /// Shows `message` in the root alert once nothing is in its way, such as an alert that is up.
+    func tell(_ message: String) {
+        heldBackMessages.append(message)
+        tellHeldBackFailures()
     }
 
     public func presentRootAlert(title: String, message: String) {
@@ -1657,6 +1691,8 @@ public final class AppEnvironment {
     /// nothing is in the way of the alert, and in an absence until the return has read the source or left it out. A read
     /// that is saved drops it.
     @ObservationIgnored private var heldBackFailures: [String: String] = [:]
+    /// What `tell` still has to show.
+    @ObservationIgnored private var heldBackMessages: [String] = []
     /// How often there was news of each source that makes the loss of an earlier read not worth telling: a read was
     /// saved, a read failed for another reason, a failure was told, or the source was edited or deleted. By ID, and never
     /// reset, because a read under way compares it with the number from its start.
@@ -1813,6 +1849,11 @@ public final class AppEnvironment {
            let records = try? JSONDecoder().decode([String: OPDSRefreshRecord].self, from: data)
         {
             self.opdsRefreshRecords = records
+        }
+        if let data = userDefaults.data(forKey: Self.opdsSearchSupportDefaultsKey),
+           let support = try? JSONDecoder().decode([String: OPDSSearchSupport].self, from: data)
+        {
+            self.opdsSearchSupport = support
         }
 
         foregroundGate.didChange = { [weak self] in self?.updateScreenAwake() }
@@ -2039,6 +2080,55 @@ public final class AppEnvironment {
             session: customURLSession
         )
         return try await client.searchLibrary(query: query, libraryID: target.libraryID, groupID: target.groupID)
+    }
+
+    /// Asks the server of an OPDS source. Nil when it has no search. Throws `CancellationError` when the source is
+    /// edited or removed before the answer is here, because the answer is then about the source from before.
+    func searchOPDS(sourceID: String, query: String) async throws -> OPDSSearchAnswer? {
+        guard let source = source(id: sourceID), source.kind == .opds, let baseURL = source.baseURL else {
+            throw AppEnvironmentError.invalidURL
+        }
+        let revision = sourceRevision(for: sourceID)
+        let adapter = makeOPDSAdapter()
+        let authorization = authHeader(for: source)
+        /// The state that this search started from, or itself stored last.
+        var known = opdsSearchSupport[sourceID]
+        func store(_ support: OPDSSearchSupport?) {
+            // After an edit or a removal, what this search learns is about the source from before. A refresh changes no
+            // revision, and what it stored since is newer than what this search went by.
+            guard sourceRevision(for: sourceID) == revision, opdsSearchSupport[sourceID] == known else { return }
+            opdsSearchSupport[sourceID] = support
+            known = support
+        }
+        let answer: OPDSSearchAnswer
+        do {
+            var support: OPDSSearchSupport
+            if let known {
+                support = known
+            } else {
+                support = try await adapter.searchSupport(rootURL: baseURL, authHeader: authorization)
+                store(support)
+            }
+            if case .description = support {
+                support = try await adapter.resolved(support, authHeader: authorization)
+                store(support)
+            }
+            guard case .template(let template) = support else {
+                try checkUnchanged(source, since: revision)
+                return nil
+            }
+            let hits = try await adapter.search(query, template: template, authHeader: authorization)
+            answer = try await OPDSSearchAnswer(hits: hits, sourceID: sourceID, catalog: catalogStore)
+        } catch {
+            // The server may have moved its search since it was learned, so the next search looks again.
+            if case OPDSError.httpStatus(let code, _) = error, code == 404 || code == 410 {
+                store(nil)
+            }
+            try checkUnchanged(source, since: revision)
+            throw error
+        }
+        try checkUnchanged(source, since: revision)
+        return answer
     }
 
     public func scopedSeries(
@@ -2950,6 +3040,7 @@ public final class AppEnvironment {
         readsAndEdits[id, default: 0] += 1
         dropResult(of: id)
         noteChange(of: id)
+        opdsSearchSupport[id] = nil
         // An edit is followed by a request of its own, and a deleted source has none to make.
         opdsRefreshesAskedFor.remove(id)
         interruptedOPDSRefreshes.remove(id)
@@ -3363,7 +3454,13 @@ public final class AppEnvironment {
     /// Waits while something is in the way of the alert. In a sheet the person can be correcting the address, and an
     /// alert that is up keeps the text and heading it opened with, whatever is written to `lastErrorMessage`.
     private func tellHeldBackFailures(exceptOf chosen: [Source] = [], evenOf failed: Set<String> = []) {
-        guard departuresAnswered == foregroundGate.departures, lastErrorMessage == nil, !isModalInTheWay else { return }
+        guard lastErrorMessage == nil, !isModalInTheWay else { return }
+        if !heldBackMessages.isEmpty {
+            lastErrorMessage = heldBackMessages.joined(separator: "\n")
+            heldBackMessages = []
+            return
+        }
+        guard departuresAnswered == foregroundGate.departures else { return }
         let due = heldBackFailures.filter { id, _ in
             failed.contains(id) || activeReads[id] == nil && !chosen.contains { $0.id == id }
         }
@@ -4346,6 +4443,9 @@ public final class AppEnvironment {
             }
             // The source may be gone by now, and its addresses with it.
             try Task.checkCancellation()
+            if let search = index.search, sourceRevision(for: source.id) == revision {
+                opdsSearchSupport[source.id] = search
+            }
             if !index.volumes.isEmpty {
                 // Before they are stored, because that can end halfway. The books of a partial crawl are under this
                 // address as well.
@@ -5460,7 +5560,9 @@ public final class AppEnvironment {
         if let seriesID {
             recalculateUnreadCount(forSeriesID: seriesID)
         }
-        reloadFromStore()
+        // Reading takes no series away, so the results of a search are still there, and in their place, when the reader
+        // closes.
+        reloadFromStore(preservingLibraryMembership: true)
     }
 
     /// Marks the active volume completed during an in-place next-volume handoff, syncs immediately,
@@ -8635,27 +8737,16 @@ public final class AppEnvironment {
     /// Resolves a source-scoped OPDS `Series.id`, preferring an existing catalog series grouping
     /// over partial direct feed metadata so browsing flat or search feeds never drops crawled grouping.
     ///
-    /// `volumeID` and `standaloneSeriesID` are the IDs that the library has for the publication.
+    /// `volumeID` and `standaloneSeriesID` are the IDs that the library has for the publication. What its manifest names
+    /// does not count, because a refresh reads no manifest and would give the book another series.
     private func resolvedOPDSSeriesID(
         for publication: OPDSPublication,
-        fallbackPublication: OPDSPublication? = nil,
+        in series: OPDSSeriesContext?,
         source: Source,
         volumeID: String,
         standaloneSeriesID: String
     ) -> String {
-        let catalogVolume: Volume? =
-            (try? catalogStore.fetchVolume(id: volumeID, includeEPUB: true))
-            ?? fallbackPublication.flatMap { fallback in
-                guard fallback.id != publication.id,
-                      let ids = try? catalogStore.ids(
-                          listedAs: "\(source.id):vol:\(fallback.id)", title: fallback.title, sourceID: source.id
-                      )
-                else {
-                    return nil
-                }
-                return try? catalogStore.fetchVolume(id: ids.volume, includeEPUB: true)
-            }
-
+        let catalogVolume = try? catalogStore.fetchVolume(id: volumeID, includeEPUB: true)
         let seriesPrefix = "\(source.id):series:"
         if let catalogVolume,
            catalogVolume.sourceID == source.id,
@@ -8664,31 +8755,28 @@ public final class AppEnvironment {
             return catalogVolume.seriesID
         }
 
-        let metadataPublication: OPDSPublication
-        if let series = publication.series, !series.name.isEmpty {
-            metadataPublication = publication
-        } else if let fallback = fallbackPublication,
-                  let series = fallback.series,
-                  !series.name.isEmpty
-        {
-            metadataPublication = fallback
-        } else {
-            metadataPublication = publication
-        }
-
+        // The page that a book is found on must not alone move one that is saved by itself: the entry would stay behind,
+        // empty.
+        let context = catalogVolume == nil ? series : nil
         let seriesID = OPDSAdapter.seriesID(
             sourceID: source.id,
-            publication: metadataPublication,
-            contextID: nil,
-            contextTitle: nil
+            publication: publication,
+            contextID: context?.id,
+            contextTitle: context?.title
         )
         return seriesID.hasPrefix(seriesPrefix) ? seriesID : standaloneSeriesID
     }
 
-    /// Streams or opens an `OPDSPublication` directly from `OPDSCatalogBrowserView`, fetching
+    /// Streams or opens an `OPDSPublication` from the catalog browser or a search of Library, fetching
     /// its WebPub/Divina manifest first for comics or creating an EPUB reader session backed by
-    /// the publication's acquisition URL.
-    public func openOPDSPublication(_ publication: OPDSPublication, source: Source) async throws {
+    /// the publication's acquisition URL. Also saves the book when the library lacks it.
+    ///
+    /// `series` is the one whose list the book was found in, if any.
+    func openOPDSPublication(
+        _ publication: OPDSPublication,
+        source: Source,
+        in series: OPDSSeriesContext? = nil
+    ) async throws {
         guard !Task.isCancelled else { return }
         readerOpenGeneration &+= 1
         let openGeneration = readerOpenGeneration
@@ -8705,15 +8793,11 @@ public final class AppEnvironment {
                 throw AppEnvironmentError.streamingUnavailable
             }
 
-            let listing = "\(source.id):vol:\(publication.id)"
-            let (volumeID, standaloneSeriesID) = try catalogStore.ids(
-                listedAs: listing, title: publication.title, sourceID: source.id
-            )
-            let seriesID = resolvedOPDSSeriesID(
-                for: publication, source: source, volumeID: volumeID, standaloneSeriesID: standaloneSeriesID
+            let (volumeID, seriesID) = try saveOpenedOPDSPublication(
+                publication, in: series, source: source, fileURL: acquisitionURL
             )
             let edition = Edition(
-                id: "\(listing):default",
+                id: "\(OPDSAdapter.volumeID(of: publication, sourceID: source.id)):default",
                 key: "default",
                 label: "EPUB",
                 pageCount: publication.effectivePageCount,
@@ -8729,7 +8813,7 @@ public final class AppEnvironment {
                 sourceID: source.id,
                 seriesID: seriesID,
                 title: publication.title,
-                volumeNumber: publication.series?.position,
+                volumeNumber: OPDSAdapter.volumeNumber(of: publication),
                 coverURL: publication.coverURL,
                 mediaKind: .epub,
                 editions: [edition],
@@ -8747,7 +8831,6 @@ public final class AppEnvironment {
                 source: source,
                 editionKey: "default"
             )
-            guard !Task.isCancelled, openGeneration == readerOpenGeneration else { return }
             activeReaderSession = ReaderSession(
                 volume: volume,
                 editions: [edition],
@@ -8787,19 +8870,15 @@ public final class AppEnvironment {
 
         guard !Task.isCancelled, openGeneration == readerOpenGeneration else { return }
 
-        let listing = "\(source.id):vol:\(resolvedPublication.id)"
-        let (volumeID, standaloneSeriesID) = try catalogStore.ids(
-            listedAs: listing, title: publication.title, sourceID: source.id
-        )
-        let seriesID = resolvedOPDSSeriesID(
-            for: resolvedPublication,
-            fallbackPublication: publication,
+        // The manifest can have another ID than the feed, by which a refresh stores the book.
+        let (volumeID, seriesID) = try saveOpenedOPDSPublication(
+            publication,
+            in: series,
             source: source,
-            volumeID: volumeID,
-            standaloneSeriesID: standaloneSeriesID
+            fileURL: publication.primaryAcquisitionLink?.href ?? resolvedPublication.primaryAcquisitionLink?.href
         )
         let edition = Edition(
-            id: "\(listing):default",
+            id: "\(OPDSAdapter.volumeID(of: publication, sourceID: source.id)):default",
             key: "default",
             label: "OPDS Stream",
             pageCount: provider.pageCount,
@@ -8815,7 +8894,8 @@ public final class AppEnvironment {
             sourceID: source.id,
             seriesID: seriesID,
             title: resolvedPublication.title,
-            volumeNumber: resolvedPublication.series?.position,
+            // Not the manifest's, which the saved book does not have.
+            volumeNumber: OPDSAdapter.volumeNumber(of: publication),
             coverURL: resolvedPublication.coverURL,
             mediaKind: .comic,
             editions: [edition],
@@ -8829,7 +8909,6 @@ public final class AppEnvironment {
             source: source,
             editionKey: "default"
         )
-        guard !Task.isCancelled, openGeneration == readerOpenGeneration else { return }
         activeReaderSession = ReaderSession(
             volume: volume,
             editions: [edition],
@@ -8846,33 +8925,107 @@ public final class AppEnvironment {
         )
     }
 
+    /// Saves a book that a person opens from a feed, unless the library has it already: a feed can tell less of a book
+    /// than the library knows. A failure to save is shown and does not keep the book from opening.
+    ///
+    /// Returns the IDs to open the book under. Those of a saved book are the ones it has in the library, whatever
+    /// series the feed names, because reading it recounts the series that it is opened in.
+    private func saveOpenedOPDSPublication(
+        _ publication: OPDSPublication,
+        in series: OPDSSeriesContext?,
+        source: Source,
+        fileURL: URL?
+    ) throws -> (volumeID: String, seriesID: String) {
+        let listing = OPDSAdapter.volumeID(of: publication, sourceID: source.id)
+        let (volumeID, standaloneSeriesID) = try catalogStore.ids(
+            listedAs: listing, title: publication.title, sourceID: source.id
+        )
+        let seriesID = resolvedOPDSSeriesID(
+            for: publication, in: series, source: source, volumeID: volumeID, standaloneSeriesID: standaloneSeriesID
+        )
+        if !hasMoved(source) {
+            do {
+                let entry = opdsCatalogEntry(
+                    for: publication, in: series, source: source, volumeID: volumeID, seriesID: seriesID, fileURL: fileURL
+                )
+                if try catalogStore.addVolume(entry.volume, in: entry.series) {
+                    // A new book takes no series away. The results of a search that it was found in stand, and only its
+                    // cloud goes.
+                    reloadFromStore(preservingLibraryMembership: true)
+                }
+            } catch {
+                tell(error.localizedDescription)
+            }
+        }
+        // Looked up again, because a refresh can have stored the book meanwhile.
+        guard let ids = try? catalogStore.ids(listedAs: listing, title: publication.title, sourceID: source.id),
+              let saved = try? catalogStore.fetchVolume(id: ids.volume, includeEPUB: true)
+        else {
+            return (volumeID, seriesID)
+        }
+        return (saved.id, saved.seriesID)
+    }
+
     /// Enqueues a raw `OPDSPublication` for offline download and persists it in `CatalogStore`
     /// so it appears cleanly in both Downloads and Library.
-    public func enqueueOPDSPublicationDownload(_ publication: OPDSPublication, source: Source) throws {
+    ///
+    /// `series` is the one whose list the book was found in, if any.
+    func enqueueOPDSPublicationDownload(
+        _ publication: OPDSPublication,
+        source: Source,
+        in series: OPDSSeriesContext? = nil
+    ) throws {
         let mediaKind = publication.mediaKind
         guard (mediaKind == .comic || mediaKind == .epub),
               let primaryAcquisition = publication.primaryAcquisitionLink
         else {
             throw AppEnvironmentError.invalidURL
         }
-        let acquisitionURL = primaryAcquisition.href
 
-        let listing = "\(source.id):vol:\(publication.id)"
         let (volumeID, standaloneSeriesID) = try catalogStore.ids(
-            listedAs: listing, title: publication.title, sourceID: source.id
+            listedAs: OPDSAdapter.volumeID(of: publication, sourceID: source.id),
+            title: publication.title,
+            sourceID: source.id
         )
         let seriesID = resolvedOPDSSeriesID(
-            for: publication, source: source, volumeID: volumeID, standaloneSeriesID: standaloneSeriesID
+            for: publication, in: series, source: source, volumeID: volumeID, standaloneSeriesID: standaloneSeriesID
         )
-        let isGroupedSeries = seriesID.hasPrefix("\(source.id):series:")
-        let seriesTitle: String
-        if let seriesInfo = publication.series, !seriesInfo.name.isEmpty {
-            seriesTitle = seriesInfo.name
-        } else {
-            seriesTitle = publication.title
-        }
+        let entry = opdsCatalogEntry(
+            for: publication,
+            in: series,
+            source: source,
+            volumeID: volumeID,
+            seriesID: seriesID,
+            fileURL: primaryAcquisition.href
+        )
+        try catalogStore.upsertCatalog(
+            sourceID: source.id,
+            series: [entry.series],
+            volumes: [entry.volume],
+            pruneMissing: false,
+            volumeAuthorUpdate: .preserveIfMissing
+        )
+        try enqueueDownload(volume: entry.volume, editions: entry.volume.editions)
+        reloadFromStore()
+    }
 
-        let existingSeries = series.first { $0.id == seriesID }
+    /// What the library is to have of a publication: its volume and its series, under the IDs given.
+    private func opdsCatalogEntry(
+        for publication: OPDSPublication,
+        in series: OPDSSeriesContext?,
+        source: Source,
+        volumeID: String,
+        seriesID: String,
+        fileURL: URL?
+    ) -> (series: Series, volume: Volume) {
+        let mediaKind = publication.mediaKind
+        let isGroupedSeries = seriesID.hasPrefix("\(source.id):series:")
+        let namesOfSeries = [publication.series?.name, series?.title]
+        let seriesTitle = namesOfSeries.lazy
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty } ?? publication.title
+
+        let existingSeries = self.series.first { $0.id == seriesID }
             ?? (try? catalogStore.fetchSeries(sourceID: source.id, includeEPUBOnly: true))?.first { $0.id == seriesID }
         let existingVolumes = (try? catalogStore.fetchVolumes(seriesID: seriesID, includeEPUB: true)) ?? []
         let alreadyIndexed = existingVolumes.contains { $0.id == volumeID }
@@ -8890,7 +9043,7 @@ public final class AppEnvironment {
             id: seriesID,
             sourceID: source.id,
             title: existingSeries?.title ?? seriesTitle,
-            coverURL: existingSeries?.coverURL ?? publication.coverURL,
+            coverURL: existingSeries?.coverURL ?? (isGroupedSeries ? series?.coverURL : nil) ?? publication.coverURL,
             volumeCount: volumeCount,
             unreadCount: unreadCount,
             updatedAt: publication.updatedAt ?? existingSeries?.updatedAt ?? Date(),
@@ -8900,7 +9053,7 @@ public final class AppEnvironment {
             author: seriesAuthor
         )
         let editionLabel: String
-        if let media = primaryAcquisition.normalizedMediaType {
+        if let media = publication.primaryAcquisitionLink?.normalizedMediaType {
             switch media {
             case "application/epub+zip", "application/epub":
                 editionLabel = "EPUB"
@@ -8918,7 +9071,7 @@ public final class AppEnvironment {
         }
 
         let edition = Edition(
-            id: "\(listing):default",
+            id: "\(OPDSAdapter.volumeID(of: publication, sourceID: source.id)):default",
             key: "default",
             label: editionLabel,
             pageCount: publication.effectivePageCount,
@@ -8926,7 +9079,7 @@ public final class AppEnvironment {
             mediaKind: mediaKind,
             downloadState: .remote,
             volumeID: volumeID,
-            remoteURL: acquisitionURL,
+            remoteURL: fileURL,
             streamMetadata: publication.streamMetadata
         )
         let volume = Volume(
@@ -8934,23 +9087,13 @@ public final class AppEnvironment {
             sourceID: source.id,
             seriesID: seriesID,
             title: publication.title,
-            volumeNumber: publication.series?.position,
+            volumeNumber: OPDSAdapter.volumeNumber(of: publication),
             coverURL: publication.coverURL,
             mediaKind: mediaKind,
             editions: [edition],
             author: primaryAuthor
         )
-
-        try catalogStore.upsertCatalog(
-            sourceID: source.id,
-            series: [resolvedSeries],
-            volumes: [volume],
-            editions: [edition],
-            pruneMissing: false,
-            volumeAuthorUpdate: .preserveIfMissing
-        )
-        try enqueueDownload(volume: volume, editions: [edition])
-        reloadFromStore()
+        return (resolvedSeries, volume)
     }
 
     private struct EPUBCacheMetadata: Codable, Sendable, Equatable {

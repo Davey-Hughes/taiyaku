@@ -437,6 +437,34 @@ public struct CatalogStore: Sendable {
         }
     }
 
+    /// Stores a volume with its editions and its series, unless the library has that volume or one with such an edition.
+    /// Returns whether it stored them.
+    ///
+    /// The check is in the write itself, because a refresh can store the book at any moment and knows more of it.
+    public func addVolume(_ volume: Volume, in series: Series) throws -> Bool {
+        try database.dbQueue.write { db in
+            guard try db.seriesID(ofVolume: volume.id) == nil else { return false }
+            for edition in volume.editions {
+                let isStored = try Bool.fetchOne(
+                    db, sql: "SELECT EXISTS (SELECT 1 FROM editions WHERE id = ?)", arguments: [edition.id]
+                )
+                if isStored == true { return false }
+            }
+            try upsertCatalog(
+                sourceID: volume.sourceID,
+                series: [series],
+                volumes: [volume],
+                editions: [],
+                pruneMissing: false,
+                pruneVolumesOnlyForSeriesIDs: nil,
+                volumeAuthorUpdate: .replace,
+                volumeServerReadStateUpdate: .preserveExisting,
+                db: db
+            )
+            return true
+        }
+    }
+
     /// Writes a Taiyaku catalog snapshot and its library memberships off the caller's thread in one
     /// atomic transaction. Throws `CancellationError` without committing when `shouldWrite` returns
     /// `false` or `sourceID` is no longer present in `sources`.
@@ -1127,6 +1155,25 @@ public struct CatalogStore: Sendable {
         try database.dbQueue.read { db in
             let id = try db.listedVolumeID(listing) ?? db.freeVolumeID(for: listing, orVolumeTitled: title)
             return (id, try db.standaloneSeriesID(volumeID: id, sourceID: sourceID))
+        }
+    }
+
+    /// Whether the library has the book that a feed lists as `listing`.
+    public func hasVolume(listedAs listing: String) throws -> Bool {
+        try database.dbQueue.read { try $0.listedVolumeID(listing) != nil }
+    }
+
+    /// The series of each book that a feed lists as one of `listings` and the library has, by its listing.
+    public func seriesIDs(ofListings listings: [String], sourceID: String) async throws -> [String: String] {
+        try await database.dbQueue.read { db in
+            var seriesIDs: [String: String] = [:]
+            for listing in listings {
+                guard let id = try db.listedVolumeID(listing) else { continue }
+                seriesIDs[listing] = try String.fetchOne(
+                    db, sql: "SELECT seriesID FROM volumes WHERE id = ? AND sourceID = ?", arguments: [id, sourceID]
+                )
+            }
+            return seriesIDs
         }
     }
 

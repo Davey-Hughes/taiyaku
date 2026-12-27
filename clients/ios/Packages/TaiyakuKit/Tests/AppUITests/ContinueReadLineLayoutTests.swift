@@ -1,5 +1,6 @@
 #if canImport(UIKit)
 import CoreModels
+import OPDSClient
 import Storage
 import SwiftUI
 import TaiyakuDesign
@@ -191,6 +192,17 @@ struct CoverCaptionLayoutTests {
         #expect(try image(read: 10) != image(read: 11))
     }
 
+    @Test("The name of a book's series is cut off after two lines, and does not shrink", arguments: DynamicTypeSize.allCases)
+    func longSeriesNamesAreCutOff(textSize: DynamicTypeSize) throws {
+        let stage = try Stage()
+        let book = Series(id: "book", sourceID: "s", title: "Volume 12", volumeCount: 1, unreadCount: 1, itemKind: .book)
+        // A name that shrank, or took a third line, would draw its end too.
+        let images = try ["", " Again"].map {
+            try stage.image(Stage.seriesTile(book, seriesName: Stage.longName + $0).frame(width: 132), textSize: textSize)
+        }
+        #expect(images[0] == images[1])
+    }
+
     @Test("Covers in one row of a grid stay level, however tall the captions under them", arguments: DynamicTypeSize.allCases)
     func coversStayLevel(textSize: DynamicTypeSize) throws {
         let stage = try Stage()
@@ -212,40 +224,98 @@ struct CoverCaptionLayoutTests {
     }
 
     @Test(
-        "Every cover in a row of search results is as large, whatever its caption",
-        arguments: DynamicTypeSize.allCases, [[5, 112, 0], [0, 112, 5]]
+        "Every tile and every cover in a row of search results is as large, whatever its caption",
+        arguments: DynamicTypeSize.allCases, [
+            (own: [5, 112, 0], onServer: []), ([0, 112, 5], []), ([112], [5, 0, 112]), ([0], [112, 5, 0]), ([], [0, 112, 5]),
+        ]
     )
-    func searchRowCoversAreEqual(textSize: DynamicTypeSize, volumeCounts: [Int]) throws {
+    func searchRowTilesAreEqual(textSize: DynamicTypeSize, volumeCounts: (own: [Int], onServer: [Int])) throws {
         let stage = try Stage()
         let blue = stage.cover("blue", size: CGSize(width: 200, height: 300), color: .blue)
         // In the library's scroll view the row is as tall as its first tile: one with a short caption, or with none, as
-        // a series without volumes has. "112 volumes · 108 read" takes two lines from the default size up.
-        let items = volumeCounts.map {
+        // a series without volumes has. "112 volumes · 108 read" takes two lines from the default size up, and the
+        // "112 volumes" of a server's series from a larger one. The name of a book's series can be longer still.
+        let items = volumeCounts.own.map {
             Series(id: "\($0)", sourceID: "s", title: "Tale", volumeCount: $0, unreadCount: $0 == 112 ? 4 : $0)
         }
-        let source = Source(id: "s", kind: .opds, name: "Server", baseURL: URL(string: "https://books.local"))
-        let row = SourceSearchRow(row: .init(source: source, items: items), columns: []) {
-            Stage.seriesTile($0, cover: blue)
+        let address = try #require(URL(string: "https://books.local"))
+        let hits = volumeCounts.onServer.map {
+            ServerHit(
+                id: "hit \($0)", sourceID: "s", title: "Tale", author: nil, coverURL: nil,
+                content: .series(OPDSLink(href: address, title: "Tale", numberOfItems: $0))
+            )
+        } + [ServerHit(
+            id: "book", sourceID: "s", title: "Volume 12", author: nil, coverURL: nil,
+            content: .book(OPDSPublication(id: "book", title: "Volume 12", series: .init(name: Stage.longName)))
+        )]
+        let source = Source(id: "s", kind: .opds, name: "Server", baseURL: address)
+        let red = Color(red: 1, green: 0, blue: 0)
+        let row = SourceSearchRow(row: .init(source: source, items: items, serverHits: hits), columns: []) {
+            Stage.seriesTile($0, cover: blue).background(red)
+        } hitTile: {
+            Stage.seriesTile($0.shownAsSeries, seriesName: $0.seriesName, cover: blue).background(red)
         }
         let page = ScrollView { row }.environment(\.dynamicTypeSize, textSize)
-        let pixels = try stage.draw(page, width: 480, height: 700)
+        // Tiles 132 pt wide and 14 pt apart, the first 16 pt from the window's side.
+        let lefts = (0..<items.count + hits.count).map { 16 + $0 * 146 }
+        let pixels = try stage.draw(page, width: CGFloat(lefts.count * 146 + 42), height: 700)
         func isBlue(_ x: Int, _ y: Int) -> Bool {
             let c = pixels.rgb(x, y)
             return c.blue > 200 && c.red < 60 && c.green < 60
         }
-        // Three tiles 132 pt wide and 14 pt apart, the first 16 pt from the window's side.
-        let covers = try [16, 162, 308].map { left in
+        func isRed(_ x: Int, _ y: Int) -> Bool {
+            let c = pixels.rgb(x, y)
+            return c.red > 200 && c.green < 60 && c.blue < 60
+        }
+        let tiles = try lefts.map { left in
             let rows = (0..<pixels.height).filter { isBlue((left + 66) * Stage.scale, $0) }
             let middle = try #require(rows.first) + rows.count / 2
             let columns = ((left - 7) * Stage.scale..<(left + 139) * Stage.scale).filter { isBlue($0, middle) }
-            return (top: rows[0], width: columns.count, height: rows.count)
+            let inTile = left * Stage.scale..<(left + 132) * Stage.scale
+            let foot = try #require((0..<pixels.height).last { y in inTile.contains { isRed($0, y) } })
+            return (top: rows[0], width: columns.count, height: rows.count, foot: foot)
         }
-        for cover in covers {
-            #expect(cover == covers[0])
+        for tile in tiles {
+            #expect(tile == tiles[0])
         }
         // An edge that lies between two pixels blends one away.
-        #expect(abs(covers[0].width - 132 * Stage.scale) <= 1)
-        #expect(abs(covers[0].height - 198 * Stage.scale) <= 1)
+        #expect(abs(tiles[0].width - 132 * Stage.scale) <= 1)
+        #expect(abs(tiles[0].height - 198 * Stage.scale) <= 1)
+    }
+
+    /// A server's answer can add a digit to the number beside the name, and the button for the grid.
+    @Test("A source's name has the same lines before its server's results and after", arguments: [
+        DynamicTypeSize.large, .accessibility1,
+    ])
+    func searchRowNamesKeepTheirLines(textSize: DynamicTypeSize) async throws {
+        let stage = try Stage()
+        let text = "Reading Room on the Second Floor of the Old Library by the Harbour Wall"
+        let names = (1...text.count).map { String(text.prefix($0)) }
+        func heights(kind: SourceKind, items: Int = 1, hits: Int = 0) async throws -> [CGFloat] {
+            let hits = (0..<hits).map { number in
+                ServerHit(
+                    id: "\(number)", sourceID: "s", title: "Tale", author: nil, coverURL: nil,
+                    content: .book(OPDSPublication(id: "\(number)", title: "Tale"))
+                )
+            }
+            let items = (0..<items).map { Series(id: "own \($0)", sourceID: "s", title: "Tale") }
+            return try await stage.heightsInWindow(names, textSize: textSize) { name in
+                let source = Source(id: "s", kind: kind, name: name)
+                SourceSearchRow(row: .init(source: source, items: items, serverHits: hits), columns: []) { _ in
+                    Color.clear.frame(height: 10)
+                } hitTile: { _ in
+                    Color.clear.frame(height: 10)
+                }
+            }
+        }
+        let before = try await heights(kind: .opds)
+        let after = try await heights(kind: .opds, hits: 11)
+        for (name, (old, new)) in zip(names, zip(before, after)) {
+            #expect(old == new, "\(name)")
+        }
+        // No server adds to the files on the device, so without the button their name has the whole line.
+        let (alone, many) = try await (heights(kind: .local), heights(kind: .local, items: 12))
+        #expect(zip(alone, many).contains { $0 < $1 })
     }
 
     @Test("A tile outside a row of search results is only as tall as its own caption needs")
@@ -504,7 +574,9 @@ final class Stage {
         )
     }
 
-    static func seriesTile(_ series: Series, cover: URL? = nil) -> SeriesGridTile {
+    static let longName = "The Harbour Master Who Was Reborn as a Lighthouse and Kept the Whole Fleet Waiting"
+
+    static func seriesTile(_ series: Series, seriesName: String? = nil, cover: URL? = nil) -> SeriesGridTile {
         SeriesGridTile(
             series: series,
             coverURL: cover,
@@ -513,7 +585,8 @@ final class Stage {
             source: nil,
             standaloneVolume: nil,
             isOffline: false,
-            showsProgress: true
+            showsProgress: true,
+            seriesName: seriesName
         )
     }
 
@@ -541,6 +614,34 @@ final class Stage {
     func height(of view: some View, textSize: DynamicTypeSize) -> CGFloat {
         UIHostingController(rootView: view.environment(environment).environment(\.dynamicTypeSize, textSize))
             .sizeThatFits(in: CGSize(width: 402, height: CGFloat.infinity)).height
+    }
+
+    private final class Heights {
+        var byName: [String: CGFloat] = [:]
+    }
+
+    /// How tall each view is in a window, where one can also know its own width.
+    func heightsInWindow(
+        _ names: [String],
+        textSize: DynamicTypeSize,
+        @ViewBuilder view: @escaping (String) -> some View
+    ) async throws -> [CGFloat] {
+        let heights = Heights()
+        let page = ScrollView {
+            VStack(spacing: 0) {
+                ForEach(names, id: \.self) { name in
+                    view(name).onGeometryChange(for: CGFloat.self) { $0.size.height } action: { heights.byName[name] = $0 }
+                }
+            }
+        }
+        let window = show(page.environment(\.dynamicTypeSize, textSize), height: 874)
+        defer { window.isHidden = true }
+        // A view that learns its width is laid out once more.
+        for _ in 0..<10 {
+            try await Task.sleep(for: .milliseconds(20))
+            window.layoutIfNeeded()
+        }
+        return try names.map { try #require(heights.byName[$0]) }
     }
 
     func image(_ view: some View, textSize: DynamicTypeSize) throws -> Data {

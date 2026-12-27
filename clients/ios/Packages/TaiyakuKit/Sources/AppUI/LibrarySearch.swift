@@ -1,6 +1,7 @@
 import CoreModels
 import Foundation
 import Observation
+import OPDSClient
 import Storage
 import TaiyakuAPI
 
@@ -244,6 +245,33 @@ private func lowercasedLikeRust(_ text: ArraySlice<UInt8>) -> [UInt8] {
     }
 }
 
+/// Something that the server of an OPDS source found and the device lacks.
+struct ServerHit: Identifiable, Sendable, Hashable {
+    /// What a refresh would give the series or the volume, so it is the same in every answer.
+    let id: String
+    let sourceID: String
+    let title: String
+    let author: String?
+    let coverURL: URL?
+    let content: OPDSSearchHit
+
+    var itemKind: CatalogItemKind {
+        switch content {
+        case .series: .series
+        case .book: .book
+        }
+    }
+
+    /// The series that a book is of, for its tile. Nil when nothing names it, and when the book's own title does.
+    var seriesName: String? {
+        guard case .book(let publication) = content,
+              let name = publication.series?.name.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty,
+              title.range(of: name, options: .caseInsensitive) == nil
+        else { return nil }
+        return name
+    }
+}
+
 struct LibrarySearchLookup: Sendable {
     struct MatchRank: Comparable, Sendable {
         let tier: Int
@@ -324,9 +352,29 @@ struct LibrarySearchLookup: Sendable {
         }
     }
 
+    /// The series that the device has of one OPDS source.
+    private struct SavedSeries: Sendable {
+        let ids: Set<String>
+        /// Without the books that are no part of a series: one can have the title of a series that is not saved.
+        let idsByTitle: [String: String]
+
+        init(_ series: [Series]) {
+            ids = Set(series.map(\.id))
+            idsByTitle = Dictionary(
+                series.filter { $0.itemKind == .series }.map { (LibrarySearchLookup.titleKey($0.title), $0.id) },
+                uniquingKeysWith: { first, _ in first }
+            )
+        }
+    }
+
     let targets: [Target]
+    /// The IDs of the OPDS sources to search. None for one OPDS library, because a server searches all of its libraries
+    /// and does not say which of them a hit is in.
+    let opdsTargets: [String]
     private let series: [Series]
     private let metadata: [Metadata]
+    private let savedSeries: [String: SavedSeries]
+    private let catalog: CatalogStore
 
     init?(
         scope: LibraryScope,
@@ -368,6 +416,8 @@ struct LibrarySearchLookup: Sendable {
 
         targets = sources.filter { $0.kind == .taiyaku && (sourceID == nil || $0.id == sourceID) }
             .map { Target(sourceID: $0.id, libraryID: library?.remoteID, groupID: group?.remoteID) }
+        opdsTargets = opdsLibraryID == nil
+            ? sources.filter { $0.kind == .opds && (sourceID == nil || $0.id == sourceID) }.map(\.id) : []
         // A missing scoped author must not match a credit from another library's cover.
         series = try catalog.fetchSeries(
             sourceID: sourceID,
@@ -385,6 +435,96 @@ struct LibrarySearchLookup: Sendable {
         )
         metadata = series.map { Metadata(seriesID: $0.id, title: $0.title, titleField: 0, author: $0.author) }
             + volumes.map { Metadata(seriesID: $0.seriesID, title: $0.title, titleField: 2, author: $0.author) }
+        self.catalog = catalog
+        let asked = Set(opdsTargets)
+        savedSeries = Dictionary(grouping: series.filter { asked.contains($0.sourceID) }, by: \.sourceID)
+            .mapValues(SavedSeries.init)
+    }
+
+    private static func titleKey(_ title: String) -> String {
+        title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    /// The same answer with the series that the device has its books in by now. Over OPDS 1.2 nothing else connects a
+    /// book to a series that is saved after the answer came.
+    func updated(_ answer: OPDSSearchAnswer, sourceID: String) async throws -> OPDSSearchAnswer {
+        try await OPDSSearchAnswer(hits: answer.hits, sourceID: sourceID, catalog: catalog)
+    }
+
+    /// Tells what the device has of an OPDS server's answer from what it lacks, both in the order of the answer.
+    func place(_ answer: OPDSSearchAnswer, sourceID: String) -> (savedIDs: [String], unsaved: [ServerHit]) {
+        let saved = savedSeries[sourceID] ?? SavedSeries([])
+        func series(at link: OPDSLink) -> (id: String, title: String)? {
+            // A refresh takes a list without a title for no series, whatever its ID.
+            guard let title = link.title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty,
+                  let id = OPDSAdapter.seriesID(sourceID: sourceID, contextID: link.identifier, contextTitle: title)
+            else { return nil }
+            return (id, title)
+        }
+        func libraryID(ofSeries id: String, titled title: String) -> String? {
+            saved.ids.contains(id) ? id : saved.idsByTitle[Self.titleKey(title)]
+        }
+        // The series that get a hit of their own, whose page has their books. That of a saved series lacks what the device
+        // lacks, so a new book of it needs its own hit.
+        var unsavedIDs: Set<String> = []
+        var unsavedTitles: Set<String> = []
+        for case .series(let link) in answer.hits {
+            guard let (id, title) = series(at: link), libraryID(ofSeries: id, titled: title) == nil else { continue }
+            unsavedIDs.insert(id)
+            unsavedTitles.insert(Self.titleKey(title))
+        }
+
+        var savedIDs: [String] = []
+        var unsaved: [ServerHit] = []
+        var seen: Set<String> = []
+        func addSaved(_ id: String) {
+            if seen.insert(id).inserted { savedIDs.append(id) }
+        }
+        func addUnsaved(_ hit: ServerHit) {
+            if seen.insert(hit.id).inserted { unsaved.append(hit) }
+        }
+        for hit in answer.hits {
+            switch hit {
+            case .series(let link):
+                guard let (id, title) = series(at: link) else { continue }
+                if let savedID = libraryID(ofSeries: id, titled: title) {
+                    addSaved(savedID)
+                } else {
+                    addUnsaved(ServerHit(
+                        id: id,
+                        sourceID: sourceID,
+                        title: title,
+                        author: nil,
+                        coverURL: link.coverURL,
+                        content: hit
+                    ))
+                }
+            case .book(let publication):
+                // Over OPDS 1.2 a book does not name its series, but the device knows what it has the book in.
+                let savedSeriesID = answer.savedSeriesIDs[publication.id]
+                let ids = [
+                    savedSeriesID,
+                    OPDSAdapter.seriesID(sourceID: sourceID, publication: publication),
+                ].compactMap(\.self)
+                let title = publication.series.map { Self.titleKey($0.name) }
+                if let savedSeriesID, saved.ids.contains(savedSeriesID) {
+                    addSaved(savedSeriesID)
+                } else if unsavedIDs.isDisjoint(with: ids), !(title.map(unsavedTitles.contains) ?? false),
+                          // A tap on a hit reads it, and the results offer no download.
+                          OPDSPublicationActions.canOpenForReading(publication)
+                {
+                    addUnsaved(ServerHit(
+                        id: OPDSAdapter.volumeID(of: publication, sourceID: sourceID),
+                        sourceID: sourceID,
+                        title: publication.title,
+                        author: publication.primaryAuthor,
+                        coverURL: publication.coverURL,
+                        content: hit
+                    ))
+                }
+            }
+        }
+        return (savedIDs, unsaved)
     }
 
     func localMatchRanks(query: String) -> [String: MatchRank] {
@@ -419,7 +559,9 @@ struct LibrarySearchLookup: Sendable {
 
     func items(localRanks: [String: MatchRank], remoteMatches: [String: RemoteMatches]) -> [Series] {
         // Keep the current scope's cards and counts; rank within each source so sourceRows preserves order.
+        // Sources go by the first hit that the device found itself, so that what a server adds moves none of those.
         var sourceOrder: [String] = []
+        var sourcesWithOwnHits: [String] = []
         var bySource: [String: [(index: Int, item: Series)]] = [:]
         for (index, item) in series.enumerated() {
             let remote = remoteMatches[item.sourceID]
@@ -431,11 +573,14 @@ struct LibrarySearchLookup: Sendable {
             }
             guard keep else { continue }
             if bySource[item.sourceID] == nil { sourceOrder.append(item.sourceID) }
+            if localRanks[item.id] != nil, !sourcesWithOwnHits.contains(item.sourceID) {
+                sourcesWithOwnHits.append(item.sourceID)
+            }
             bySource[item.sourceID, default: []].append((index, item))
         }
 
         var result: [Series] = []
-        for sourceID in sourceOrder {
+        for sourceID in sourcesWithOwnHits + sourceOrder.filter({ !sourcesWithOwnHits.contains($0) }) {
             guard let entries = bySource[sourceID] else { continue }
             let remote = remoteMatches[sourceID]
             if remote?.isComplete == true, remote?.hasServerOrder == true, let rankIndex = remote?.rankIndex {
@@ -502,8 +647,12 @@ final class LibrarySearch {
         /// Whether typing, deleting or correcting letters at the end leads from one query to the other. An input method
         /// can replace the last two letters at once.
         func continuesTyping(of other: Self) -> Bool {
-            let shared = query.commonPrefix(with: other.query).count
-            return shared > 0 && shared >= min(query.count, other.query.count) - 2
+            continuesTyping(of: other.query)
+        }
+
+        func continuesTyping(of otherQuery: String) -> Bool {
+            let shared = query.commonPrefix(with: otherQuery).count
+            return shared > 0 && shared >= min(query.count, otherQuery.count) - 2
         }
 
         /// Whether every series that `other` found can still be shown for this one.
@@ -520,43 +669,56 @@ final class LibrarySearch {
     struct SourceRow: Identifiable {
         let source: Source
         let items: [Series]
-        /// The query that found `items`.
+        /// Comes after `items`.
+        var serverHits: [ServerHit] = []
+        /// The query that found the row.
         var query = ""
         var id: String { source.id }
+        var count: Int { items.count + serverHits.count }
     }
 
     struct Presentation {
         var items: [Series] = []
+        /// What OPDS servers found and the device lacks. Comes after `items`.
+        var serverHits: [ServerHit] = []
         var isSearching = false
         var isIncomplete = false
         var hasUncachedMatches = false
-        /// The query that found `items`, which is the one before while the next still looks.
+        /// The query that found the results, which is the one before while the next still looks.
         var query = ""
         /// For each source whose row stands from an earlier query, the query that found the row.
         var heldQueries: [String: String] = [:]
         /// Whether this is the whole outcome of the query before, and stands while the next still looks.
         var isHeldOutcome = false
 
+        var hasResults: Bool {
+            !items.isEmpty || !serverHits.isEmpty
+        }
+
         /// Whether nothing is found yet and nothing stands from before.
         var isBlank: Bool {
-            items.isEmpty && isSearching && !isHeldOutcome
+            !hasResults && isSearching && !isHeldOutcome
         }
 
         var showsInlineRefresh: Bool {
-            hasUncachedMatches && !items.isEmpty
+            hasUncachedMatches && hasResults
         }
 
         func sourceRows(scope: LibraryScope, sources: [Source]) -> [SourceRow]? {
             guard scope == .all, sources.count > 1 else { return nil }
             let groups = Dictionary(grouping: items, by: \.sourceID)
+            let serverGroups = Dictionary(grouping: serverHits, by: \.sourceID)
             return sources.compactMap { source in
-                guard let matches = groups[source.id] else { return nil }
-                return SourceRow(source: source, items: matches, query: heldQueries[source.id] ?? query)
+                let (matches, serverMatches) = (groups[source.id] ?? [], serverGroups[source.id] ?? [])
+                guard !matches.isEmpty || !serverMatches.isEmpty else { return nil }
+                return SourceRow(
+                    source: source, items: matches, serverHits: serverMatches, query: heldQueries[source.id] ?? query
+                )
             }
         }
 
         func emptyState() -> LibraryEmptyState? {
-            guard items.isEmpty, !isBlank else { return nil }
+            guard !hasResults, !isBlank else { return nil }
             if hasUncachedMatches { return .searchNeedsRefresh }
             return isIncomplete ? .searchUnavailable(query: query) : .searchNoMatches(query: query)
         }
@@ -564,22 +726,39 @@ final class LibrarySearch {
 
     private enum RemoteOutcome: Sendable {
         case matches(LibrarySearchLookup.RemoteMatches)
+        case answer(OPDSSearchAnswer)
+        case noSearch
         case denied
         case unavailable
+    }
+
+    /// The whole answer is kept, and not only the hits made from it, because a newer lookup can have series that were
+    /// not saved when it came.
+    private struct ServerAnswer {
+        let query: String
+        var content: OPDSSearchAnswer
+        /// The data that `content` names the saved series of.
+        var dataVersion: Int
+        /// That of the request which this answers. A later request that fails leaves it, so that the next one asks again.
+        let membershipVersion: Int
+
+        /// Whether a search with other data need not ask the server again. Its answer does not depend on what the device
+        /// has, and a first read raises `dataVersion` alone with each batch that it saves from the same server.
+        func settles(_ request: Request) -> Bool {
+            query == request.query && membershipVersion == request.membershipVersion
+        }
     }
 
     private actor CatalogWorker {
         struct Match: Sendable {
             let lookup: LibrarySearchLookup
             let ranks: [String: LibrarySearchLookup.MatchRank]
-            let items: [Series]
         }
 
         private var cached: (scope: LibraryScope, dataVersion: Int, sourceVersion: Int, lookup: LibrarySearchLookup?)?
 
         func search(
             _ request: Request,
-            retaining remoteMatches: [String: LibrarySearchLookup.RemoteMatches],
             load: @Sendable () throws -> LibrarySearchLookup?
         ) throws -> Match? {
             try Task.checkCancellation()
@@ -589,8 +768,7 @@ final class LibrarySearch {
             }
             try Task.checkCancellation()
             guard let lookup = cached?.lookup else { return nil }
-            let ranks = lookup.localMatchRanks(query: request.query)
-            return Match(lookup: lookup, ranks: ranks, items: lookup.items(localRanks: ranks, remoteMatches: remoteMatches))
+            return Match(lookup: lookup, ranks: lookup.localMatchRanks(query: request.query))
         }
 
         func items(for match: Match, remoteMatches: [String: LibrarySearchLookup.RemoteMatches]) -> [Series] {
@@ -601,6 +779,7 @@ final class LibrarySearch {
     private struct CachedResult {
         let presentation: Presentation
         let remoteMatchesBySource: [String: LibrarySearchLookup.RemoteMatches]
+        let answersBySource: [String: ServerAnswer]
     }
 
     private static let maxCachedResults = 24
@@ -610,6 +789,8 @@ final class LibrarySearch {
     private var currentRequest: Request?
     private var current = Presentation()
     @ObservationIgnored private var remoteMatchesBySource: [String: LibrarySearchLookup.RemoteMatches] = [:]
+    /// The answers of OPDS servers that `current` shows. One of an earlier query stands in for the one still to come.
+    @ObservationIgnored private var answersBySource: [String: ServerAnswer] = [:]
     private var cachedResults: [Request: CachedResult] = [:]
     @ObservationIgnored private var cacheOrder: [Request] = []
     @ObservationIgnored private var generation: UInt64 = 0
@@ -674,7 +855,8 @@ final class LibrarySearch {
     func run(
         _ request: Request,
         load: @Sendable () throws -> LibrarySearchLookup?,
-        fetch: @escaping @Sendable (LibrarySearchLookup.Target, String) async throws -> TaiyakuLibraryGridDTO?
+        fetch: @escaping @Sendable (LibrarySearchLookup.Target, String) async throws -> TaiyakuLibraryGridDTO?,
+        fetchOPDS: @escaping @Sendable (String, String) async throws -> OPDSSearchAnswer? = { _, _ in nil }
     ) async {
         guard !Task.isCancelled else { return }
         generation &+= 1
@@ -686,6 +868,7 @@ final class LibrarySearch {
             currentRequest = nil
             current = Presentation()
             remoteMatchesBySource.removeAll()
+            answersBySource.removeAll()
             return
         }
         pruneCache(matching: request)
@@ -693,6 +876,7 @@ final class LibrarySearch {
             currentRequest = request
             current = cached.presentation
             remoteMatchesBySource = cached.remoteMatchesBySource
+            answersBySource = cached.answersBySource
             return
         }
         let revalidating = currentRequest.map { request.sharesSearch(with: $0) } ?? false
@@ -708,19 +892,44 @@ final class LibrarySearch {
         }
         guard isCurrent() else { return }
 
+        // What is known of the query before stands until there is something of this one to put in its place, unless the
+        // two have nothing to do with each other.
+        let continuesPage = currentRequest.map {
+            request.canHoldResults(of: $0) && request.continuesTyping(of: $0)
+        } ?? false
         var remoteMatches = revalidating ? remoteMatchesBySource : [:]
+        // Unlike a Taiyaku server's, these stand beside the device's own hits too: what follows those would otherwise go
+        // and come back at each letter. Each query can continue the one before while the last has nothing to do with the
+        // first, so an answer goes by its own.
+        var answers = answersBySource.filter { _, answer in
+            continuesPage && request.continuesTyping(of: answer.query) || revalidating && answer.query == request.query
+        }
+        /// Whether what the server of an OPDS source found stands from an earlier query.
+        func isHeld(_ sourceID: String) -> Bool {
+            answers[sourceID].map { $0.query != request.query } ?? false
+        }
         func show(_ presentation: Presentation) {
             currentRequest = request
             current = presentation
             remoteMatchesBySource = remoteMatches
+            answersBySource = answers
+        }
+        func storeCurrent() {
+            storeCache(
+                CachedResult(
+                    presentation: current, remoteMatchesBySource: remoteMatchesBySource, answersBySource: answersBySource
+                ),
+                for: request
+            )
         }
 
         let local: CatalogWorker.Match?
         do {
-            local = try await catalogWorker.search(request, retaining: remoteMatches, load: load)
+            local = try await catalogWorker.search(request, load: load)
         } catch {
             if isCurrent() {
                 remoteMatches.removeAll()
+                answers.removeAll()
                 show(Presentation(isIncomplete: true, query: request.query))
                 removeCache(for: request)
             }
@@ -729,44 +938,93 @@ final class LibrarySearch {
         guard isCurrent() else { return }
         guard let local else {
             remoteMatches.removeAll()
+            answers.removeAll()
             show(Presentation(query: request.query))
             removeCache(for: request)
             return
         }
 
         let lookup = local.lookup
-        var next = Presentation(items: local.items, isSearching: !lookup.targets.isEmpty, query: request.query)
-        guard !lookup.targets.isEmpty else {
+        // The same search runs again when someone comes back to the page, and the server can have more by then.
+        let opdsAsked = lookup.opdsTargets.filter { !isAnotherSearch || answers[$0]?.settles(request) != true }
+        let asked = lookup.targets.map(\.sourceID) + opdsAsked
+        var unsavedHits: [String: [ServerHit]] = [:]
+        func place(_ answer: ServerAnswer, of sourceID: String) async {
+            var answer = answer
+            // After a failure the answer keeps its version, so that the next run looks again.
+            if answer.dataVersion != request.dataVersion,
+               let content = try? await lookup.updated(answer.content, sourceID: sourceID)
+            {
+                answer.content = content
+                answer.dataVersion = request.dataVersion
+            }
+            let placed = lookup.place(answer.content, sourceID: sourceID)
+            answers[sourceID] = answer
+            unsavedHits[sourceID] = placed.unsaved
+            // The first page of a server's answer is not all that matches, so it only adds to what the device finds.
+            remoteMatches[sourceID] = LibrarySearchLookup.RemoteMatches(
+                orderedIDs: placed.savedIDs, isComplete: false, hasServerOrder: false
+            )
+        }
+        func dropMatches(of sourceID: String) {
+            answers[sourceID] = nil
+            unsavedHits[sourceID] = nil
+            remoteMatches[sourceID] = nil
+        }
+        for sourceID in lookup.opdsTargets {
+            if let answer = answers[sourceID] {
+                await place(answer, of: sourceID)
+            } else {
+                dropMatches(of: sourceID)
+            }
+        }
+
+        var next = Presentation(isSearching: !asked.isEmpty, query: request.query)
+        func collect() async {
+            next.items = await catalogWorker.items(for: local, remoteMatches: remoteMatches)
+            next.serverHits = lookup.opdsTargets.flatMap { unsavedHits[$0] ?? [] }
+        }
+        await collect()
+        guard isCurrent() else { return }
+        guard !asked.isEmpty else {
             show(next)
-            storeCache(CachedResult(presentation: current, remoteMatchesBySource: remoteMatchesBySource), for: request)
+            storeCurrent()
             return
         }
 
-        // What is known of the query before stands until there is something of this one to put in its place, unless the
-        // two have nothing to do with each other.
-        let continuesPage = currentRequest.map {
-            request.canHoldResults(of: $0) && request.continuesTyping(of: $0)
-        } ?? false
         if continuesPage {
             // What stands over the results goes only when this search has ended without it.
             next.isIncomplete = current.isIncomplete
             next.hasUncachedMatches = current.hasUncachedMatches
         }
+        /// Whether this query found it, and not only an earlier one whose answer still stands.
+        func isFound(_ item: Series) -> Bool {
+            local.ranks[item.id] != nil || !isHeld(item.sourceID)
+        }
+        func hasFoundAny() -> Bool {
+            next.items.contains(where: isFound) || next.serverHits.contains { !isHeld($0.sourceID) }
+        }
         // A source that only its server can search for this query keeps its row until that server has answered, or the
         // row would go and come back at each letter.
-        var awaited = Set(lookup.targets.map(\.sourceID)).subtracting(local.items.map(\.sourceID))
+        var awaited = Set(asked).subtracting(next.items.filter(isFound).map(\.sourceID))
         let before = continuesPage ? current : Presentation()
         func page() -> Presentation {
             var page = next
-            for item in before.items where awaited.contains(item.sourceID) {
-                page.items.append(item)
-                page.heldQueries[item.sourceID] = before.heldQueries[item.sourceID] ?? before.query
+            let standing = before.items.filter { awaited.contains($0.sourceID) }
+            let standingIDs = Set(standing.map(\.id))
+            // A series that stood as a hit of the server can be saved since, and belongs to the row that stands.
+            let savedSince = next.items.filter { awaited.contains($0.sourceID) && !standingIDs.contains($0.id) }
+            page.items = next.items.filter { !awaited.contains($0.sourceID) } + standing + savedSince
+            let standingHits = next.serverHits.filter { awaited.contains($0.sourceID) && isHeld($0.sourceID) }
+            for sourceID in Set((standing + savedSince).map(\.sourceID) + standingHits.map(\.sourceID)) {
+                page.heldQueries[sourceID] = before.heldQueries[sourceID] ?? before.query
             }
             return page
         }
+        let showsDroppedHits = current.serverHits.contains { answers[$0.sourceID] == nil }
         // The device's own hits do not wait for the servers: each letter begins a new search, so the page would stay
         // behind for as long as someone types.
-        if !next.items.isEmpty || !continuesPage || current.isBlank {
+        if hasFoundAny() || !continuesPage || showsDroppedHits || current.isBlank {
             show(page())
         } else if currentRequest == request {
             current.isHeldOutcome = current.isHeldOutcome || !current.isSearching
@@ -794,7 +1052,21 @@ final class LibrarySearch {
                     }
                 }
             }
-            var unanswered = lookup.targets.count
+            for sourceID in opdsAsked {
+                group.addTask {
+                    do {
+                        guard let answer = try await fetchOPDS(sourceID, request.query) else {
+                            return (sourceID, .noSearch)
+                        }
+                        return (sourceID, .answer(answer))
+                    } catch OPDSError.unauthorized, OPDSError.httpStatus(403, _) {
+                        return (sourceID, .denied)
+                    } catch {
+                        return (sourceID, .unavailable)
+                    }
+                }
+            }
+            var unanswered = asked.count
             var isIncomplete = false
             var hasUncachedMatches = false
             for await (sourceID, outcome) in group {
@@ -807,28 +1079,42 @@ final class LibrarySearch {
                 switch outcome {
                 case .matches(let matches):
                     remoteMatches[sourceID] = matches
-                case .denied:
-                    remoteMatches.removeValue(forKey: sourceID)
+                case .answer(let answer):
+                    // A new answer names the series that are saved by now.
+                    await place(
+                        ServerAnswer(
+                            query: request.query, content: answer, dataVersion: request.dataVersion,
+                            membershipVersion: request.membershipVersion
+                        ),
+                        of: sourceID
+                    )
+                case .noSearch, .denied:
+                    dropMatches(of: sourceID)
                 case .unavailable:
+                    if isHeld(sourceID) { dropMatches(of: sourceID) }
                     remoteMatches[sourceID]?.isComplete = false
                 }
-                next.items = await catalogWorker.items(for: local, remoteMatches: remoteMatches)
+                await collect()
                 guard isCurrent() else {
                     group.cancelAll()
                     return
                 }
-                if case .matches(let matches) = outcome {
+                switch outcome {
+                case .matches(let matches):
                     // Refresh can add a missing card before the next server reply.
                     // Keep its ID; the scoped catalog still decides which cards can be shown.
                     if !matches.ids.isSubset(of: next.items.lazy.map(\.id)) {
                         hasUncachedMatches = true
                     }
-                } else {
+                case .answer, .noSearch:
+                    break
+                case .denied, .unavailable:
                     isIncomplete = true
                 }
                 // Another server can still have hits, so nothing found so far does not empty the page.
-                if unanswered > 0, !next.items.isEmpty || current.isBlank {
-                    show(page())
+                let shown = page()
+                if unanswered > 0, shown.hasResults || current.isBlank {
+                    show(shown)
                 }
             }
             guard isCurrent() else { return }
@@ -837,7 +1123,7 @@ final class LibrarySearch {
             next.hasUncachedMatches = hasUncachedMatches
             show(next)
             if !current.isIncomplete {
-                storeCache(CachedResult(presentation: current, remoteMatchesBySource: remoteMatchesBySource), for: request)
+                storeCurrent()
             } else {
                 removeCache(for: request)
             }

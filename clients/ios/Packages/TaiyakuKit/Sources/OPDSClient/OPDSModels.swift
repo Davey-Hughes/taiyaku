@@ -166,6 +166,11 @@ public struct OPDSLink: Sendable, Hashable, Codable {
             || lower == "cover"
     }
 
+    /// `true` when this link leads to the list of the books of one series.
+    public var leadsToOneSeries: Bool {
+        CatalogList.isOneSeries(at: href)
+    }
+
     /// `true` when this link likely points to another OPDS feed.
     public var isFeedLink: Bool {
         if let mediaType = normalizedMediaType {

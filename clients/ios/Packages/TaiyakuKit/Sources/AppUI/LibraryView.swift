@@ -321,14 +321,18 @@ public enum BrowseLabelFormatter: Sendable {
     }
 
     public static func gridCountSummary(for items: [Series]) -> String {
-        guard !items.isEmpty else { return "" }
-        if items.allSatisfy({ $0.itemKind == .book }) {
-            return items.count == 1 ? "1 book" : "\(items.count) books"
+        gridCountSummary(ofKinds: items.map(\.itemKind))
+    }
+
+    static func gridCountSummary(ofKinds kinds: [CatalogItemKind]) -> String {
+        guard !kinds.isEmpty else { return "" }
+        if kinds.allSatisfy({ $0 == .book }) {
+            return kinds.count == 1 ? "1 book" : "\(kinds.count) books"
         }
-        if items.allSatisfy({ $0.itemKind == .series }) {
-            return "\(items.count) series"
+        if kinds.allSatisfy({ $0 == .series }) {
+            return "\(kinds.count) series"
         }
-        return items.count == 1 ? "1 item" : "\(items.count) items"
+        return kinds.count == 1 ? "1 item" : "\(kinds.count) items"
     }
 
     public static func seriesDetailVolumeCountText(
@@ -795,6 +799,7 @@ public enum CompactScopeModel: Sendable {
 
 #if canImport(UIKit)
 import DownloadEngine
+import OPDSClient
 import SwiftUI
 import TaiyakuDesign
 import UIKit
@@ -828,6 +833,8 @@ public struct LibraryView: View {
     /// Whether the list of the refresh button is open.
     @State private var isReadListOpen = false
     @State private var readListModalID: UUID?
+    /// Opens the book of a hit, under the ID of the hit.
+    @State private var opener = PublicationOpener()
 
     private let gridColumns = [
         GridItem(.adaptive(minimum: 122, maximum: 172), spacing: 14, alignment: .top),
@@ -934,6 +941,9 @@ public struct LibraryView: View {
                 taiyakuLibraryID: activeTaiyakuLibraryID,
                 taiyakuGroupID: activeTaiyakuGroupID
             )
+        }
+        .navigationDestination(for: ServerHit.self) { hit in
+            ServerSeriesPage(hit: hit)
         }
         .searchable(
             text: $environment.librarySearchText,
@@ -1064,6 +1074,7 @@ public struct LibraryView: View {
         }
         .onChange(of: activeScope) { _, _ in
             exitLocalSelectionMode()
+            opener.cancel()
         }
         .onChange(of: isViewingLocalScope) { _, isLocal in
             // Local Imports has no refresh button, so nothing else would close its list.
@@ -1108,7 +1119,21 @@ public struct LibraryView: View {
                 )
             }, fetch: { [environment] target, query in
                 try await environment.searchLibrary(target: target, query: query)
+            }, fetchOPDS: { [environment] sourceID, query in
+                try await environment.searchOPDS(sourceID: sourceID, query: query)
             })
+        }
+        // A reader that opens later would cover what the person has gone to meanwhile.
+        .onDisappear { opener.cancel() }
+        .onChange(of: hasLostOpeningHit(request)) { _, isLost in
+            guard isLost, let id = opener.openingID else { return }
+            // The hit of a book that a refresh has just saved goes too, and whoever tapped it still waits for the book.
+            let isSaved = (try? environment.catalogStore.hasVolume(listedAs: id)) ?? false
+            if !isSaved { opener.cancel() }
+        }
+        .onChange(of: environment.activeReaderSession?.id) { _, session in
+            // Nor does its failure matter any more to who reads another book.
+            if session != nil { opener.cancel() }
         }
         .task(id: environment.dataVersion) {
             await environment.loadLibraryMetadataIfNeeded()
@@ -1295,18 +1320,22 @@ public struct LibraryView: View {
             }
             .padding(.horizontal, 16)
         }
-        if !result.items.isEmpty {
+        if result.hasResults {
             if let rows = result.sourceRows(scope: request.scope, sources: environment.sources) {
                 // No `id` of the query here: when it changes together with the rows, the old ones stay drawn.
                 ForEach(rows) { row in
                     SourceSearchRow(row: row, columns: gridColumns) { item in
                         libraryTile(item, source: nil)
                             .accessibilityHint("Source: \(row.source.name)")
+                    } hitTile: { hit in
+                        serverHitTile(hit)
+                            .accessibilityHint("Source: \(row.source.name)")
                     }
                 }
             } else {
                 seriesGridSection(
                     items: result.items,
+                    serverHits: result.serverHits,
                     heading: LibrarySearch.resultsHeading(inGroup: group),
                     isSelecting: false
                 )
@@ -1379,8 +1408,15 @@ public struct LibraryView: View {
 
     // MARK: - Series Grid
 
-    private func seriesGridSection(items: [Series], heading: String, isSelecting: Bool) -> some View {
-        let countSummary = BrowseLabelFormatter.gridCountSummary(for: items)
+    private func seriesGridSection(
+        items: [Series],
+        serverHits: [ServerHit] = [],
+        heading: String,
+        isSelecting: Bool
+    ) -> some View {
+        let countSummary = BrowseLabelFormatter.gridCountSummary(
+            ofKinds: items.map(\.itemKind) + serverHits.map(\.itemKind)
+        )
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -1399,9 +1435,62 @@ public struct LibraryView: View {
                 ForEach(items) { item in
                     libraryTile(item, source: environment.gridSource(for: item), isSelecting: isSelecting)
                 }
+                ForEach(serverHits) { serverHitTile($0) }
             }
             .padding(.horizontal, 16)
         }
+    }
+
+    /// A series opens as its list of books on the server, and a book in the reader.
+    @ViewBuilder
+    private func serverHitTile(_ hit: ServerHit) -> some View {
+        let isOpening = opener.openingID == hit.id
+        let tile = SeriesGridTile(
+            series: hit.shownAsSeries,
+            coverURL: hit.coverURL,
+            fallbackCoverURL: nil,
+            authHeader: environment.authHeader(for: hit.sourceID),
+            source: nil,
+            standaloneVolume: nil,
+            isOffline: false,
+            showsProgress: false,
+            seriesName: hit.seriesName,
+            isOnServer: true,
+            isOpening: isOpening
+        )
+        Group {
+            switch hit.content {
+            case .series:
+                NavigationLink(value: hit) { tile }
+            case .book(let publication):
+                Button {
+                    open(publication, of: hit)
+                } label: {
+                    tile
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .accessibilityValue(isOpening ? "Opening" : "On the server, not in your library")
+    }
+
+    /// Another book that is on its way gives its place to this one.
+    private func open(_ publication: OPDSPublication, of hit: ServerHit) {
+        guard opener.openingID != hit.id, let source = environment.source(id: hit.sourceID) else { return }
+        opener.open(hit.id) {
+            try await environment.openOPDSPublication(publication, source: source)
+        } onFailure: { error in
+            environment.tell(error.localizedDescription)
+        }
+    }
+
+    /// Whether the results lack the hit whose book is on its way.
+    private func hasLostOpeningHit(_ request: LibrarySearch.Request) -> Bool {
+        guard let id = opener.openingID else { return false }
+        let result = environment.librarySearch.presentation(for: request)
+        // While the library is read again, there are no results of any query for a moment.
+        guard request.query.isEmpty || !result.query.isEmpty else { return false }
+        return !result.serverHits.contains { $0.id == id }
     }
 
     @ViewBuilder
@@ -1825,6 +1914,38 @@ public struct LibraryView: View {
 
 // MARK: - Subviews
 
+/// The books that a server has of a series among the results of a search.
+private struct ServerSeriesPage: View {
+    let hit: ServerHit
+
+    @Environment(AppEnvironment.self) private var environment
+    /// Where the source was when the page opened. Its books are from there, and one that is opened after an edit would be
+    /// saved as a book of the server at the new address. The series itself can be on a server that the catalog links to.
+    @State private var address: URL?
+
+    var body: some View {
+        let source = environment.source(id: hit.sourceID)
+        if case .series(let link) = hit.content, let source, address == nil || address == source.baseURL {
+            OPDSCatalogBrowserView(
+                source: source, feedURL: link.href, title: hit.title, series: OPDSSeriesContext(link: link)
+            )
+            .onAppear { address = source.baseURL }
+        } else {
+            ContentUnavailableView(
+                source == nil ? "Source Removed" : "Source Changed",
+                systemImage: "server.rack",
+                description: Text(
+                    source == nil
+                        ? "This series was on a source that is no longer in Sources."
+                        : "This series was at the address that the source had before."
+                )
+            )
+            .navigationTitle(hit.title)
+            .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+}
+
 private extension EnvironmentValues {
     /// Whether a `SeriesGridTile` is as tall with a short caption or none as with one of two lines. A lazy row takes
     /// its height from its first tile, and a taller one after it would shrink its cover to fit.
@@ -1832,10 +1953,11 @@ private extension EnvironmentValues {
 }
 
 @MainActor
-struct SourceSearchRow<Tile: View>: View {
+struct SourceSearchRow<Tile: View, HitTile: View>: View {
     let row: LibrarySearch.SourceRow
     let columns: [GridItem]
     @ViewBuilder let tile: (Series) -> Tile
+    @ViewBuilder let hitTile: (ServerHit) -> HitTile
 
     @State private var isExpanded = false
     @State private var availableWidth: CGFloat = 0
@@ -1843,25 +1965,38 @@ struct SourceSearchRow<Tile: View>: View {
     private let spacing: CGFloat = 14
 
     var body: some View {
-        let overflows = CGFloat(row.items.count) * (tileWidth + spacing) > availableWidth + spacing
-        let canExpand = availableWidth > 0 && row.items.count > 1 && overflows
+        let overflows = CGFloat(row.count) * (tileWidth + spacing) > availableWidth + spacing
+        let canExpand = availableWidth > 0 && row.count > 1 && overflows
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
                 Label(row.source.name, systemImage: LibraryView.icon(for: row.source.kind))
                     .font(.headline)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityAddTraits(.isHeader)
-                Text("\(row.items.count)")
-                    .font(.subheadline.monospacedDigit())
-                    .foregroundStyle(.secondary)
+                ZStack(alignment: .leading) {
+                    // A server's answer often takes the number from one digit to two.
+                    Text(verbatim: "00").hidden()
+                    Text("\(row.count)")
+                }
+                .font(.subheadline.monospacedDigit())
+                .foregroundStyle(.secondary)
                 Spacer(minLength: 0)
-                if canExpand {
-                    Button(isExpanded ? "Show Row" : "Show Grid") {
-                        isExpanded.toggle()
+                // A server's answer can also make the row long enough for the button. If the button took its room only
+                // then, a long name would wrap and push the tiles down.
+                if canExpand || row.source.kind != .local {
+                    ZStack(alignment: .trailing) {
+                        Text("Show Grid").hidden()
+                        if canExpand {
+                            Button(isExpanded ? "Show Row" : "Show Grid") {
+                                isExpanded.toggle()
+                            }
+                            .accessibilityLabel(
+                                isExpanded ? "Show \(row.source.name) as a row" : "Show \(row.source.name) as a grid"
+                            )
+                        }
                     }
                     .font(.subheadline.weight(.medium))
                     .layoutPriority(1)
-                    .accessibilityLabel(isExpanded ? "Show \(row.source.name) as a row" : "Show \(row.source.name) as a grid")
                 }
             }
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { availableWidth = $0 }
@@ -1870,6 +2005,7 @@ struct SourceSearchRow<Tile: View>: View {
             if canExpand && isExpanded {
                 LazyVGrid(columns: columns, spacing: 18) {
                     ForEach(row.items) { tile($0) }
+                    ForEach(row.serverHits) { hitTile($0) }
                 }
                 .padding(.horizontal, 16)
             } else {
@@ -1878,6 +2014,9 @@ struct SourceSearchRow<Tile: View>: View {
                         LazyHStack(alignment: .top, spacing: spacing) {
                             ForEach(row.items) { item in
                                 tile(item).frame(width: tileWidth)
+                            }
+                            ForEach(row.serverHits) { hit in
+                                hitTile(hit).frame(width: tileWidth)
                             }
                         }
                         .environment(\.reservesCaptionLines, true)
@@ -1888,8 +2027,8 @@ struct SourceSearchRow<Tile: View>: View {
                     .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
                     .onChange(of: row.query) {
                         // The best hits of the new query are at the start.
-                        if let first = row.items.first {
-                            list.scrollTo(first.id, anchor: .leading)
+                        if let first = row.items.first?.id ?? row.serverHits.first?.id {
+                            list.scrollTo(first, anchor: .leading)
                         }
                     }
                 }
@@ -2319,6 +2458,33 @@ struct NameGivesWayFirst: Layout {
     }
 }
 
+/// The mark in a cover's corner that says the library does not have it yet.
+private struct ServerCloud: View {
+    var body: some View {
+        Image(systemName: "cloud")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.white)
+            .padding(5)
+            .background(.black.opacity(0.55), in: Circle())
+            .padding(4)
+            .accessibilityHidden(true)
+    }
+}
+
+extension ServerHit {
+    /// What its tile shows, so that it has the caption and the size of a saved one's.
+    var shownAsSeries: Series {
+        let bookCount = switch content {
+        case .series(let link): link.numberOfItems ?? 0
+        case .book: 1
+        }
+        return Series(
+            id: id, sourceID: sourceID, title: title, coverURL: coverURL,
+            volumeCount: bookCount, unreadCount: bookCount, itemKind: itemKind, author: author
+        )
+    }
+}
+
 /// The mark in a cover's corner that says the volume can be read offline.
 private struct OfflineArrow: View {
     var body: some View {
@@ -2341,8 +2507,14 @@ struct SeriesGridTile: View {
     let isOffline: Bool
     /// Whether the tile says how much is read: a book's line, a series' count.
     let showsProgress: Bool
+    /// The series of a book, which the tile says in place of "Book".
+    var seriesName: String? = nil
     var isSelecting: Bool = false
     var isSelected: Bool = false
+    /// Whether only the server has it.
+    var isOnServer: Bool = false
+    /// Whether it is on its way from the server to the reader.
+    var isOpening: Bool = false
 
     @Environment(\.reservesCaptionLines) private var reservesCaptionLines
 
@@ -2375,10 +2547,23 @@ struct SeriesGridTile: View {
                         .strokeBorder(TaiyakuTheme.accent, lineWidth: 2.5)
                 }
             }
+            .overlay {
+                if isOpening {
+                    ProgressView()
+                        .tint(.white)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(
+                            .black.opacity(0.35),
+                            in: RoundedRectangle(cornerRadius: TaiyakuTheme.cardCornerRadius, style: .continuous)
+                        )
+                }
+            }
             .overlay(alignment: .topTrailing) {
                 if isSelecting {
                     selectionBadge
                         .padding(6)
+                } else if isOnServer {
+                    ServerCloud()
                 } else if isOffline {
                     OfflineArrow()
                 }
@@ -2413,7 +2598,13 @@ struct SeriesGridTile: View {
                                 .lineLimit(2, reservesSpace: true)
                                 .hidden()
                         }
-                        if let subtitle {
+                        if let seriesName {
+                            // Cut off like the title above, because a long name would shrink too far to be read.
+                            Text(seriesName)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else if let subtitle {
                             CoverCaption(text: subtitle)
                         }
                     }
