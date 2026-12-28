@@ -15,6 +15,8 @@ final class SourceReadProgress: Identifiable {
         case taiyaku
         case opds(OPDSCrawlProgress)
         case saving
+        /// With the requests done.
+        case checkingForRemovedBooks(Int)
     }
 
     /// The source's ID.
@@ -71,6 +73,12 @@ final class SourceReadProgress: Identifiable {
         if needsUpdate { update() }
     }
 
+    /// For after the save. Can be called from anywhere, and is shown as `report` is.
+    nonisolated func reportCheck(requestsDone: Int) {
+        let needsUpdate = unshown.withLock { $0.keep(.checkingForRemovedBooks(requestsDone)) }
+        if needsUpdate { update() }
+    }
+
     /// Call before a crawl reports. The source can be crawled again before everyone who waited for the crawl before has
     /// gone on, and then the line is still the same.
     func noteCrawl() {
@@ -94,6 +102,16 @@ final class SourceReadProgress: Identifiable {
         case .taiyaku: "\(sourceName): reading the library"
         case .opds(let progress): "\(sourceName): \(Self.text(of: progress, locale: locale))"
         case .saving: "\(sourceName): saving"
+        case .checkingForRemovedBooks(let requests):
+            "\(sourceName): checking for removed books\(Self.text(ofRequests: requests, locale: locale))"
+        }
+    }
+
+    private static func text(ofRequests count: Int, locale: Locale) -> String {
+        switch count {
+        case 0: ""
+        case 1: ", 1 request done"
+        default: ", \(count.formatted(.number.locale(locale))) requests done"
         }
     }
 

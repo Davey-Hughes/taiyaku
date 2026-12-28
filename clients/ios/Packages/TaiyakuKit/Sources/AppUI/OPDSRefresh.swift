@@ -4,6 +4,83 @@ import Foundation
 import OPDSClient
 import Storage
 
+/// How much of an OPDS catalog a refresh reads.
+enum OPDSReadKind: Equatable {
+    case full
+    /// What changed, as far as the signal tells.
+    case quick(OPDSRefreshSignals.Signal)
+    /// Some of the series, those whose books were read longest ago.
+    case rotation
+
+    /// Whether the crawl reads the list of newest books, and that only as far as the first page without a new one.
+    var goesByNewestBooks: Bool {
+        self == .quick(.newest) || self == .quick(.newestWithSeries)
+    }
+
+    /// Whether the crawl also reads each series that a book moved to, because the entry of that series changed. A rotation
+    /// may not have come to it, and a book that moved is not among the newest.
+    var findsMovedBooks: Bool {
+        self == .quick(.date) || self == .quick(.count)
+    }
+}
+
+/// A read of an OPDS source that is under way, until it is stored or given up.
+///
+/// A person can want more than it reads. It then goes on with a full read itself, so that whoever waits for the source
+/// waits for one refresh, which one Cancel ends.
+@MainActor
+final class OPDSReadUnderWay {
+    /// Of the last crawl begun.
+    private(set) var kind: OPDSReadKind
+    /// Whether a person asked for more since that crawl began.
+    private(set) var isFollowedByFullRead = false
+    private var endWork: (() -> Void)?
+
+    init(kind: OPDSReadKind) {
+        self.kind = kind
+    }
+
+    /// Call when a person asks for the source. Returns whether a full read has to follow for them. Ends a crawl that does
+    /// not give them what they want, and the look for books that seem gone, but no save: that would leave some of the books
+    /// it found for later.
+    func noteRequest(forEverything: Bool) -> Bool {
+        // Nothing has shown what a rotation leaves out to be unchanged. One that goes by a signal is what the person would
+        // get anyway.
+        guard kind == .rotation || forEverything && kind != .full else { return false }
+        isFollowedByFullRead = true
+        endWork?()
+        return true
+    }
+
+    /// Returns `nil` if everything has to be read instead: because `crawl` did, or because a person asked for that.
+    func readChanges(
+        _ crawl: @escaping @MainActor () async throws -> OPDSLibraryIndex?
+    ) async throws -> OPDSLibraryIndex? {
+        try await unlessAllIsAskedFor(crawl) ?? nil
+    }
+
+    /// Does work that a full read makes needless, and returns `nil` if a person asked for that.
+    ///
+    /// The work has a task of its own, because a cancelled task stays cancelled, and that of the refresh has to go on.
+    func unlessAllIsAskedFor<Value: Sendable>(
+        _ work: @escaping @MainActor () async throws -> Value
+    ) async throws -> Value? {
+        let task = Task { try await work() }
+        endWork = { task.cancel() }
+        let result = await withTaskCancellationHandler { await task.result } onCancel: { task.cancel() }
+        endWork = nil
+        // The refresh itself was cancelled, so nothing follows, whatever a person asked for before. After an edit the record
+        // of the source is that of another address, and the full read must not be noted as due there.
+        try Task.checkCancellation()
+        return isFollowedByFullRead ? nil : try result.get()
+    }
+
+    func beginFullRead() {
+        kind = .full
+        isFollowedByFullRead = false
+    }
+}
+
 /// What the app remembers about the refreshes of an OPDS source, across launches.
 struct OPDSRefreshRecord: Codable, Equatable {
     struct Problem: Codable, Equatable {
@@ -52,19 +129,31 @@ struct OPDSRefreshRecord: Codable, Equatable {
     private(set) var crawledAt: Date?
     /// How long after it the next one can run by itself.
     private(set) var wait: TimeInterval = 0
-    /// How many lists the last crawl asked for, or nil if it missed something, because a failure shortens the wait that
-    /// this is read from.
-    var listsOfLastCrawl: Int? {
-        guard crawledAt != nil, problem == nil else { return nil }
-        return Int(wait / Self.secondsPerFeed)
-    }
+    /// How many lists the last full read asked for, or nil if it missed something: it can then have asked for fewer than
+    /// the next one will.
+    private(set) var listsOfLastFullRead: Int?
+    /// Whether a refresh that was not a full read found more to do than it can, a person asked for more than it reads, or
+    /// a full read did not count and can have left out a book. A full read that counts takes it away.
+    var needsFullRead: Bool?
+    /// Whether too many books that seem gone have made a full read due, and none has been complete since. They make no other
+    /// one due until then, or full reads and quick ones would go on in turn while an entry cannot be read. The weekly full
+    /// read comes all the same. A refresh that finds fewer such books settles nothing: it can have left out their series.
+    var fullReadIsForGoneBooks: Bool?
+    /// Whether some new books can have been stored as found while older ones, which stand behind them in the list of newest
+    /// books, are still to be read. The next refresh by that list would stop before those. Apart from `needsFullRead`, because
+    /// the save that sets this takes it away again, and must not take away what a person asked for meanwhile.
+    var newBooksCanHide: Bool?
+    /// Whether the last crawl ended at one of the limits of the adapter.
+    private(set) var reachedLimit: Bool?
 
     /// The volumes that the last complete refresh did not find and none has found since, as digests of
     /// their IDs. An ID can be a whole address, and those of a large library would fill megabytes of the
     /// preferences.
     private var missedVolumes: Set<UInt64> = []
-    /// What was wrong with the last refresh.
+    /// What was wrong with the last refresh, or what an earlier one missed that no later one has settled.
     private(set) var problem: Problem?
+    /// What the source lacked before it could not be read at all. A refresh that reads only what changed does not settle it.
+    private var problemBeforeFailure: Problem?
     /// The kinds of problem the person has read and closed since the last refresh that had none.
     private var closed: Set<Problem.Kind> = []
     /// When the last refresh that missed nothing began.
@@ -79,10 +168,7 @@ struct OPDSRefreshRecord: Codable, Equatable {
     /// When the person cancelled a refresh, until the source is read again.
     private(set) var cancelledAt: Date?
     /// How far the source has shown that its server tells of changes.
-    var signals: OPDSRefreshSignals? {
-        get { storedSignals?.signals }
-        set { storedSignals = newValue.map(StoredSignals.init) }
-    }
+    var signals: OPDSRefreshSignals? { storedSignals?.signals }
 
     private var storedSignals: StoredSignals?
 
@@ -108,6 +194,15 @@ struct OPDSRefreshRecord: Codable, Equatable {
     /// by itself it waits this long for each feed the last one took: about an hour for 1,000 series and 6 hours
     /// for 5,000. A refresh the person asks for never waits.
     private static let secondsPerFeed: TimeInterval = 4
+    /// A quick refresh reads so few lists that the next one would follow within a minute.
+    private static let shortestWaitAfterPartOfCatalog: TimeInterval = 15 * 60
+    /// The first has nothing to compare its entries with.
+    private static let fullReadsBeforeOthers = 2
+    /// What no signal tells of, such as a book that was swapped for another, is found by then.
+    private static let longestTimeWithoutFullRead: TimeInterval = 7 * 24 * 60 * 60
+    /// A refresh that is not a full read asks for each list outside the series all the same, so too many of them only cost
+    /// time. Up to this many are never too many, and in a large source up to a tenth of all lists.
+    private static let otherListsOfAnySource = 20
     /// Lists that failed may be well again long before that.
     private static let longestWaitAfterFailures: TimeInterval = 30 * 60
     /// A server at home gives no answer whenever the person is out, and the library is hardly older for that.
@@ -160,17 +255,60 @@ struct OPDSRefreshRecord: Codable, Equatable {
         return now < crawledAt || now.timeIntervalSince(crawledAt) >= wait
     }
 
+    /// What the next refresh reads.
+    func nextRead(wasAskedFor: Bool, wantsEverything: Bool, now: Date) -> OPDSReadKind {
+        guard !wantsEverything, needsFullRead != true, newBooksCanHide != true, reachedLimit != true,
+              let signals, signals.fullReads >= Self.fullReadsBeforeOthers, let lastFullReadAt = signals.lastFullReadAt,
+              // One from the future means that the clock was set back.
+              now >= lastFullReadAt, now.timeIntervalSince(lastFullReadAt) < Self.longestTimeWithoutFullRead
+        else { return .full }
+        guard canGoBySeries else {
+            // Without lists of series nothing tells which to read, and with too many others a read of what changed saves too
+            // little, because it asks for each of those. The newest books can still show that none is new. One that is new
+            // can be in any of the lists, whatever series it names.
+            return signals.newest == .proven ? .quick(.newest) : .full
+        }
+        if let signal = signals.best { return .quick(signal) }
+        // A person who asks wants to see what is new, and the rotation can be days from it.
+        return wasAskedFor ? .full : .rotation
+    }
+
+    /// Whether dates and counts can tell what to read: the source has lists of series, and not too many others.
+    private var canGoBySeries: Bool {
+        guard let signals, signals.listsSeries == true else { return false }
+        return signals.otherListCount <= max(Self.otherListsOfAnySource, (listsOfLastFullRead ?? 0) / 10)
+    }
+
+    /// Takes in how many lists a full read asked for. `counts` is whether the signals count it as one.
+    private mutating func noteFullRead(lists: Int?, counts: Bool) {
+        listsOfLastFullRead = lists
+        // It can have stored a new book and missed an older one, and so can the reads by dates or counts before it. The list
+        // of newest books would then end at the first. Without that signal no read ends at a known book, and another full one
+        // would only cost time.
+        if !counts, signals?.newest == .proven { needsFullRead = true }
+    }
+
+    /// Takes in the signals after a read, or what is left of them. Once they count another full read, nothing makes one due
+    /// any more: only the signals know which full reads count.
+    mutating func noteSignals(_ new: OPDSRefreshSignals) {
+        if new.fullReads > signals?.fullReads ?? 0 { (needsFullRead, newBooksCanHide) = (nil, nil) }
+        storedSignals = StoredSignals(new)
+    }
+
     /// Takes in which of the stored volumes a crawl did not find, and returns those that are gone.
+    /// `notedAsGone` are those of which the server itself said so long enough ago (`opdsVolumesNotedAsGone`).
     ///
     /// A catalog can change while it is read, and a list can be empty for a moment, so a volume is gone
-    /// only when two complete crawls in a row did not find it. An incomplete one settles nothing about
-    /// what it did not find.
-    mutating func noteMissing(_ volumeIDs: [String], isComplete: Bool) -> [String] {
+    /// only when two complete crawls in a row did not find it, or one after the server's own answer. An incomplete one
+    /// settles nothing about what it did not find.
+    mutating func noteMissing(_ volumeIDs: [String], isComplete: Bool, notedAsGone: Set<String> = []) -> [String] {
         let digests = volumeIDs.map(Self.digest(of:))
         let missedBefore = missedVolumes
         missedVolumes = isComplete ? Set(digests) : missedBefore.intersection(digests)
         guard isComplete else { return [] }
-        return zip(volumeIDs, digests).filter { missedBefore.contains($0.1) }.map(\.0)
+        // Another one takes away what this one was the first to miss, so it is worth asking for.
+        fullReadIsForGoneBooks = nil
+        return zip(volumeIDs, digests).filter { missedBefore.contains($0.1) || notedAsGone.contains($0.0) }.map(\.0)
     }
 
     private static func digest(of volumeID: String) -> UInt64 {
@@ -178,18 +316,36 @@ struct OPDSRefreshRecord: Codable, Equatable {
     }
 
     /// `wasAskedFor` is for a person who is waiting for the answer, and hears it again.
-    mutating func note(_ index: OPDSLibraryIndex, isFirstRead: Bool, startedAt date: Date, wasAskedFor: Bool) {
+    mutating func note(
+        _ index: OPDSLibraryIndex, after kind: OPDSReadKind, isFirstRead: Bool, startedAt date: Date,
+        wasAskedFor: Bool
+    ) {
         // The short wait is not for lists that were only read late. A server that is late every time would be read in
         // full every half hour.
-        waitAfterCrawl(of: index.feedCount, startedAt: date, hadFailures: index.gaps.failedFeeds > 0)
+        waitAfterCrawl(of: index.feedCount, kind: kind, startedAt: date, hadFailures: index.gaps.failedFeeds > 0)
         lastTryGotNoAnswer = nil
+        reachedLimit = index.gaps.reachedLimit || !index.gaps.limitedServers.isEmpty
+        if kind == .full {
+            noteFullRead(
+                lists: index.gaps.hidesNothing ? index.feedCount : nil,
+                counts: index.hasReadAllLists && !index.volumes.isEmpty
+            )
+        }
         if index.gaps.hidesNothing {
-            problem = nil
+            if kind == .full {
+                (problem, problemBeforeFailure) = (nil, nil)
+                lateInARow = index.gaps.readOutOfTurn ? (lateInARow ?? 0) + 1 : 0
+            } else {
+                // It did not look at what an earlier refresh missed.
+                closed.remove(.failed)
+                if problem?.kind == .failed { (problem, problemBeforeFailure) = (problemBeforeFailure, nil) }
+            }
+            guard problem == nil else { return }
             closed = []
             lastGoodAt = date
             wasOnFirstReadBeforeEdit = nil
-            lateInARow = index.gaps.readOutOfTurn ? (lateInARow ?? 0) + 1 : 0
         } else {
+            problemBeforeFailure = nil
             lateInARow = 0
             let count = Self.seriesCount(of: index)
             let problem = Problem(
@@ -206,7 +362,8 @@ struct OPDSRefreshRecord: Codable, Equatable {
     /// `feedCount` is that of a catalog that was read and could not be saved. `hasSeries` is nil when nobody knows
     /// whether the library has series of the source.
     mutating func note(
-        _ error: any Error, feedCount: Int?, isFirstRead: Bool, hasSeries: Bool?, startedAt date: Date, wasAskedFor: Bool
+        _ error: any Error, after kind: OPDSReadKind, feedCount: Int?, isFirstRead: Bool, hasSeries: Bool?,
+        startedAt date: Date, wasAskedFor: Bool
     ) {
         if lastGoodAt == nil, problem == nil {
             // A record of an earlier version has only the time of the last crawl, which missed nothing if there is no
@@ -214,8 +371,11 @@ struct OPDSRefreshRecord: Codable, Equatable {
             lastGoodAt = crawledAt
         }
         lastTryGotNoAnswer = nil
+        if kind == .full {
+            noteFullRead(lists: nil, counts: false)
+        }
         if let feedCount {
-            waitAfterCrawl(of: feedCount, startedAt: date, hadFailures: true)
+            waitAfterCrawl(of: feedCount, kind: kind, startedAt: date, hadFailures: true)
             lateInARow = 0
         } else {
             // One request tells whether the server is well again.
@@ -268,15 +428,21 @@ struct OPDSRefreshRecord: Codable, Equatable {
         }
     }
 
-    private mutating func waitAfterCrawl(of feedCount: Int, startedAt date: Date, hadFailures: Bool) {
+    private mutating func waitAfterCrawl(
+        of feedCount: Int, kind: OPDSReadKind, startedAt date: Date, hadFailures: Bool
+    ) {
         crawledAt = date
         wait = Self.secondsPerFeed * Double(feedCount)
         if hadFailures {
             wait = min(wait, Self.longestWaitAfterFailures)
         }
+        if kind != .full {
+            wait = max(wait, Self.shortestWaitAfterPartOfCatalog)
+        }
     }
 
     private mutating func set(_ newProblem: Problem, wasAskedFor: Bool) {
+        if newProblem.kind == .failed, problem?.kind == .partial { problemBeforeFailure = problem }
         problem = newProblem
         if wasAskedFor {
             closed.remove(newProblem.kind)

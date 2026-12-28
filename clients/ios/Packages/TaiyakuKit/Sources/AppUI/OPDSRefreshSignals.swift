@@ -72,10 +72,21 @@ struct OPDSRefreshSignals: Codable, Equatable {
     private(set) var lastFullReadAt: Date?
     /// How many lists with books that belong to no series the last of them read.
     private(set) var otherListCount = 0
+    /// Whether the last of them found a list of series. A server can list its series without a sign that they are, and
+    /// then its dates and counts are not known.
+    private(set) var listsSeries: Bool?
+    /// `OPDSLibraryIndex.newestBooksNotFound` of the last of them. No later read stores these books either, so they would
+    /// look new each time that the list of newest books is asked.
+    private(set) var newestBooksNotFound: Set<String>?
+    /// Whether more than a tenth of the series had no date of their own (`OPDSSeriesDates`) in the last of them. Only full
+    /// reads may change it, because it can make the newest books take over from the dates. Books that the reads by dates
+    /// stored could then hide older ones that they missed, and a full read finds those.
+    private(set) var manySeriesHaveNoDate: Bool?
 
     /// The proven signal that saves the most.
     var best: Signal? {
-        if date == .proven { return .date }
+        // A refresh by dates reads each series without one, every time.
+        if date == .proven, !(manySeriesHaveNoDate == true && newest == .proven) { return .date }
         if count == .proven { return .count }
         guard newest == .proven else { return nil }
         return newestNamesSeries ? .newestWithSeries : .newest
@@ -96,6 +107,9 @@ struct OPDSRefreshSignals: Codable, Equatable {
         guard read.isFull, !read.index.volumes.isEmpty else { return }
         fullReads += 1
         otherListCount = read.index.otherListCount
+        listsSeries = !read.index.readings.isEmpty
+        newestBooksNotFound = read.index.newestBooksNotFound
+        manySeriesHaveNoDate = Self.manyHaveNoDate(read.index.readings.map(\.entry))
         // As the store keeps the time at which a volume was found. The way there and back can round a date up, and the
         // books of this read would be newer than it.
         lastFullReadAt = Date(timeIntervalSince1970: read.startedAt.timeIntervalSince1970)
@@ -144,12 +158,15 @@ struct OPDSRefreshSignals: Codable, Equatable {
         for stored in read.stored where stored.booksReadAt != nil {
             entries[stored.entry.libraryID, default: [:]][stored.entry.address] = stored.entry
         }
+        // A read of what changed has readings of that alone.
+        let present = read.index.readings.map(\.entry) + read.index.unchanged
+        let (datesBefore, datesNow) = (OPDSSeriesDates(of: read.stored.lazy.map(\.entry)), OPDSSeriesDates(of: present))
         /// The new books of each series whose date moved, by its address.
         var moved: [String: Set<Read.Book>] = [:]
         for reading in read.index.readings where reading.isWhole {
             // One without a date, now or before, says nothing of the others. It has to be read each time whatever they prove.
-            guard let before = entries[reading.entry.libraryID]?[reading.entry.address]?.updated,
-                  let now = reading.entry.updated
+            guard let before = entries[reading.entry.libraryID]?[reading.entry.address].flatMap(datesBefore.date),
+                  let now = datesNow.date(of: reading.entry)
             else {
                 continue
             }
@@ -162,18 +179,32 @@ struct OPDSRefreshSignals: Codable, Equatable {
             moved[reading.entry.address, default: []].formUnion(new.map(read.book))
         }
         // One date for all is that of the catalog, not of a series.
-        guard Set(read.index.readings.compactMap(\.entry.updated)).count > 1 else { return }
+        guard Set(present.compactMap(\.updated)).count > 1 else { return }
         // Lists can name one series under two addresses, and both then have its new books. Those of the series that an
         // earlier read counted come first, or the other address would count in this one.
         var counted = Set(
             read.index.readings.filter { seriesWithMovedDate.contains($0.entry.address) }.flatMap(\.volumeIDs).map(read.book)
         )
-        for (address, books) in moved.sorted(by: { $0.key < $1.key }) where books.isDisjoint(with: counted) {
+        // The list at the address that counted can have failed or been left out, and then the title is all that tells.
+        let titles = Dictionary(grouping: read.stored.map(\.entry) + present, by: \.address)
+            .mapValues { Set($0.map(\.title)) }
+        var countedTitles = seriesWithMovedDate.reduce(into: Set<String>()) { $0.formUnion(titles[$1] ?? []) }
+        for (address, books) in moved.sorted(by: { $0.key < $1.key }) {
             guard seriesWithMovedDate.count < Self.seriesThatProveDates else { break }
+            let titles = titles[address] ?? []
+            guard books.isDisjoint(with: counted), titles.isDisjoint(with: countedTitles) else { continue }
             seriesWithMovedDate.insert(address)
             counted.formUnion(books)
+            countedTitles.formUnion(titles)
         }
         if seriesWithMovedDate.count == Self.seriesThatProveDates { date = .proven }
+    }
+
+    private static func manyHaveNoDate(_ entries: [OPDSSeriesEntry]) -> Bool {
+        let dates = OPDSSeriesDates(of: entries)
+        // By address, because a series in two libraries is one.
+        let undated = Set(entries.filter { dates.date(of: $0) == nil }.map(\.address))
+        return undated.count * 10 > Set(entries.map(\.address)).count
     }
 
     private mutating func noteCounts(_ read: Read) {
@@ -226,14 +257,8 @@ extension OPDSLibraryIndex {
     mutating func dropDatesOfTheRequest(lastKnown: Bool?) {
         guard datesAreOfTheRequest ?? lastKnown == true else { return }
         readings = readings.map { reading in
-            let entry = reading.entry
-            return OPDSSeriesReading(
-                entry: OPDSSeriesEntry(
-                    libraryID: entry.libraryID, address: entry.address, title: entry.title, updated: nil,
-                    count: entry.count
-                ),
-                volumeIDs: reading.volumeIDs,
-                isWhole: reading.isWhole
+            OPDSSeriesReading(
+                entry: reading.entry.withoutDate, volumeIDs: reading.volumeIDs, isWhole: reading.isWhole
             )
         }
     }

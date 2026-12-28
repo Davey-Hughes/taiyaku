@@ -1,8 +1,67 @@
 import CoreModels
 import Foundation
 
+/// Which lists a crawl of an OPDS catalog reads.
+public enum OPDSReadingPlan: Sendable {
+    case everything
+    /// The lists of series, and of the single series only those that changed.
+    case changes(OPDSKnownCatalog)
+}
+
+/// What is known of a catalog from earlier crawls, by which a crawl leaves out the series that did not change.
+///
+/// The crawl takes each entry at its word. Where a series is to be read each time, because its entry lacks what the server
+/// tells of changes by, the caller leaves it out of `entries`.
+public struct OPDSKnownCatalog: Sendable {
+    /// What the crawl does with the list of the books that were added last.
+    public enum Use: Sendable {
+        case ignore
+        /// The series that a new book names are read, whatever their entries say.
+        case readTheirSeries
+        /// A new book ends the crawl, because nothing tells which series has it.
+        case stopIfAnyIsNew
+    }
+
+    /// Only those whose books were read, with what the lists of series said of them then.
+    public let entries: Set<OPDSSeriesEntry>
+    /// The addresses of series to be read whether they changed or not, as entries have them.
+    public let alsoRead: Set<String>
+    public let newestBooks: Use
+    /// The books that are not new, for `newestBooks`, with IDs as in `OPDSLibraryIndex.volumes`. The caller has to take them
+    /// from the sightings of earlier crawls. A book that was stored in another way, such as by opening it from a search,
+    /// would end the list too early, and hide that its series has new books. Those of
+    /// `OPDSLibraryIndex.newestBooksNotFound` belong here too, or each crawl would take them for new.
+    public let knownVolumeIDs: Set<String>
+    /// The last known answer to `OPDSLibraryIndex.datesAreOfTheRequest`. If it is true, the crawl leaves the dates out of
+    /// its entries before it compares them, so those in `entries` have to be without one too.
+    public let datesAreOfTheRequest: Bool
+
+    public init(
+        entries: Set<OPDSSeriesEntry>,
+        alsoRead: Set<String> = [],
+        newestBooks: Use = .ignore,
+        knownVolumeIDs: Set<String> = [],
+        datesAreOfTheRequest: Bool = false
+    ) {
+        self.entries = entries
+        self.alsoRead = alsoRead
+        self.newestBooks = newestBooks
+        self.knownVolumeIDs = knownVolumeIDs
+        self.datesAreOfTheRequest = datesAreOfTheRequest
+    }
+}
+
 /// What a crawl of an OPDS catalog found.
 public struct OPDSLibraryIndex: Sendable {
+    public enum Outcome: Sendable, Equatable {
+        case full
+        /// Of the series only those that changed were read, and `unchanged` has the others.
+        case changes
+        /// The changes cannot be told, so the crawl ended before it read any series. The index has nothing but `feedCount`
+        /// and `gaps`.
+        case needsFullRead
+    }
+
     public let series: [Series]
     public let volumes: [Volume]
     public let editions: [Edition]
@@ -16,24 +75,36 @@ public struct OPDSLibraryIndex: Sendable {
     public let libraries: [OPDSLibrary]
     /// Maps each normalized `Series.id` to the `OPDSLibrary.id` values under which it was reached.
     public let seriesLibraryIDs: [String: Set<String>]
-    /// Over all libraries. Nil when the crawl found no list of series.
+    /// Over all libraries. Nil when the crawl found no list of series, or left out the series that did not change.
     public var seriesCount: SeriesCount?
     /// What the crawl read of each series that a list of series names, once for each library that lists it. The books
-    /// of one whose own list was not read are missing, and it is not whole.
+    /// of one whose own list was not read are missing, and it is not whole. Those in `unchanged` are not here.
     public var readings: [OPDSSeriesReading]
     /// How many lists were read that hold books and belong to no series.
     public var otherListCount: Int
     /// Whether the crawl read every list that it can ask for, apart from those of single series. A limit that was reached
     /// makes it false, and so does any other list or page that failed. What the crawl passes over does not: a link that it
-    /// cannot follow, or the rest of a group that the server cut off (`OPDSCrawlGaps.passedOverLists`).
+    /// cannot follow, or the rest of a group that the server cut off (`OPDSCrawlGaps.passedOverLists`). Always false unless
+    /// `outcome` is `.full`.
     public var hasReadAllLists: Bool
-    /// `nil` if the root links to no such list, or if it could not be read.
+    /// `nil` if the root links to no such list, if it could not be read, or if `outcome` is not `.full`.
     public var newestBooks: OPDSNewestBooks?
     /// Whether the dates in the lists of series are the time of the request, and so say nothing of the series. `nil` if
-    /// it could not be told. The readings have the dates in any case.
+    /// it could not be told, or if `outcome` is not `.full`. The readings have the dates in any case, unless
+    /// `OPDSKnownCatalog.datesAreOfTheRequest` kept them out.
     public var datesAreOfTheRequest: Bool?
     /// How the server is searched, as the first feed says. Nil when that is not known.
     public var search: OPDSSearchSupport?
+    public var outcome: Outcome
+    /// The entries of the series that were left out. They are still listed. The index lacks their books, but for those that
+    /// another list has, such as that of a library that lists its books alone.
+    public var unchanged: Set<OPDSSeriesEntry>
+    /// Whether a series that no list names is not in the catalog any more. Not if a list that can name series was missed, or if
+    /// the server cut one off (`OPDSCrawlGaps.passedOverLists`).
+    public var namesAllSeries: Bool
+    /// The books by which the crawl told what changed (`OPDSKnownCatalog.Use.readTheirSeries`), each with the address of the
+    /// series that it names. The list of that series can have failed, or lack the book.
+    public var newBooks: [String: String]
 
     /// How many series the lists of series name, and how many of those could be read. One that two libraries have
     /// counts in both.
@@ -62,7 +133,11 @@ public struct OPDSLibraryIndex: Sendable {
         hasReadAllLists: Bool = false,
         newestBooks: OPDSNewestBooks? = nil,
         datesAreOfTheRequest: Bool? = nil,
-        search: OPDSSearchSupport? = nil
+        search: OPDSSearchSupport? = nil,
+        outcome: Outcome = .full,
+        unchanged: Set<OPDSSeriesEntry> = [],
+        namesAllSeries: Bool = false,
+        newBooks: [String: String] = [:]
     ) {
         self.series = series
         self.volumes = volumes
@@ -79,22 +154,39 @@ public struct OPDSLibraryIndex: Sendable {
         self.newestBooks = newestBooks
         self.datesAreOfTheRequest = datesAreOfTheRequest
         self.search = search
+        self.outcome = outcome
+        self.unchanged = unchanged
+        self.namesAllSeries = namesAllSeries
+        self.newBooks = newBooks
+    }
+
+    /// The books of `newestBooks` that the crawl found in no list that it stores books of. Empty unless `hasReadAllLists`,
+    /// because a list that was missed can have such a book.
+    ///
+    /// That does not cover the list of a single series that failed, whose new books are here too. The next crawl finds them
+    /// only because it reads that series in any case: its reading is not whole, so it is stored without a `booksReadAt`, and
+    /// the caller must not pass its entry in `OPDSKnownCatalog.entries`.
+    public var newestBooksNotFound: Set<String> {
+        guard hasReadAllLists, let newestBooks else { return [] }
+        return Set(newestBooks.pages.joined().map(\.volumeID)).subtracting(volumes.map(\.id))
     }
 
     /// Otherwise an entry that is missing here may still be in the catalog, and a book may belong to another series.
     public var isComplete: Bool {
-        gaps == OPDSCrawlGaps()
+        outcome == .full && gaps == OPDSCrawlGaps()
     }
 }
 
 /// The first pages of a server's list of the books that were added last.
 public struct OPDSNewestBooks: Sendable {
-    /// Each book with the series that it names itself, if any. The IDs are as in `OPDSLibraryIndex.volumes`.
-    public let pages: [[(volumeID: String, seriesName: String?)]]
+    /// A book with the series that it names itself, if any. The ID is as in `OPDSLibraryIndex.volumes`.
+    public typealias Book = (volumeID: String, seriesName: String?)
+
+    public let pages: [[Book]]
     /// Whether the list goes on after these pages.
     public let isCutOff: Bool
 
-    public init(pages: [[(volumeID: String, seriesName: String?)]], isCutOff: Bool) {
+    public init(pages: [[Book]], isCutOff: Bool) {
         self.pages = pages
         self.isCutOff = isCutOff
     }

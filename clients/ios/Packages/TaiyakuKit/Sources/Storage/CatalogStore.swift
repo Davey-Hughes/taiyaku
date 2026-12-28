@@ -702,19 +702,24 @@ public struct CatalogStore: Sendable {
     /// `finishCompleteCrawl` after a complete crawl.
     ///
     /// An incomplete crawl can come across a volume without the list that says which series it is in, or in
-    /// another list only. The volume then stays in the series it has.
+    /// another list only. The volume then stays in the series it has. One that no refresh has found goes into the series
+    /// that a crawl with `partial` finds it in all the same.
     ///
     /// An ID that holds an address changes with that of the server. A book that is in the library under another
     /// ID keeps that. `formerAddresses` are those the source had before, which tell the path its server was
     /// under. `servers` are those that the catalog has lists on. Volumes that turned out to be one book are left for
     /// `join`. A series gets a new ID, and takes its volumes and the direction chosen for it along. All of them do so in
     /// one step, before anything else is stored, and `seriesDidMove` is called after it.
+    ///
+    /// `partial` is for a crawl that read only what changed. Without it, the books that such a crawl left out would count as
+    /// gone from their servers. It has to be a full crawl if `findsNewServer` says so.
     @discardableResult
     public func addCrawled(
         series: [Series],
         volumes: [Volume],
         sourceID: String,
         isComplete: Bool,
+        partial: OPDSPartialCrawl? = nil,
         servers: Set<WebOrigin> = [],
         formerAddresses: [URL] = [],
         serversBeforeMove: Set<WebOrigin>? = nil,
@@ -724,7 +729,7 @@ public struct CatalogStore: Sendable {
         seriesDidMove: @MainActor () -> Void = {}
     ) async throws -> StoredCrawl {
         let moved = try await movedVolumes(
-            among: volumes, series: series, sourceID: sourceID, isComplete: isComplete, servers: servers,
+            among: volumes, series: series, sourceID: sourceID, isComplete: isComplete, partial: partial, servers: servers,
             formerAddresses: formerAddresses, serversBeforeMove: serversBeforeMove,
             serverMoveIsConfirmed: serverMoveIsConfirmed
         )
@@ -763,8 +768,8 @@ public struct CatalogStore: Sendable {
             recognisedExistingBook: moved.recognisedExistingBook
         )
         stored.idsByListing = try await addInSteps(
-            series: series, volumes: volumes, sourceID: sourceID, isComplete: isComplete, moved: moved,
-            libraries: libraries, seriesLibraryIDs: seriesLibraryIDs
+            series: series, volumes: volumes, sourceID: sourceID, isComplete: isComplete, isPartial: partial != nil,
+            moved: moved, libraries: libraries, seriesLibraryIDs: seriesLibraryIDs
         )
         stored.volumeIDs = Set(stored.idsByListing.values)
         return stored
@@ -822,6 +827,7 @@ public struct CatalogStore: Sendable {
         volumes: [Volume],
         sourceID: String,
         isComplete: Bool,
+        isPartial: Bool = false,
         moved: MovedVolumes,
         libraries: [OPDSLibrary],
         seriesLibraryIDs: [String: Set<String>]
@@ -861,7 +867,9 @@ public struct CatalogStore: Sendable {
                             volumes[index].seriesID = item.id
                         }
                     }
-                    let storedSeriesIDs = try addCrawled(item, volumes: volumes, sourceID: sourceID, isComplete: isComplete, db: db)
+                    let storedSeriesIDs = try addCrawled(
+                        item, volumes: volumes, sourceID: sourceID, isComplete: isComplete, isPartial: isPartial, db: db
+                    )
                     if hasLibrarySnapshot {
                         let targetLibraryIDs = (seriesLibraryIDs[originalSeriesID] ?? []).intersection(knownLibraryIDs)
                         for targetSeriesID in storedSeriesIDs {
@@ -918,12 +926,41 @@ public struct CatalogStore: Sendable {
         let remoteURL: String?
         let pageCount: Int?
         let seriesTitle: String?
+        /// Whether a refresh has found it, and in the list of which series, if any.
+        let isSighted: Bool
+        let sightedAt: String?
     }
 
     private static func listingOrigin(_ listing: String, sourceID: String) -> WebOrigin? {
         let prefix = "\(sourceID):vol:"
         guard listing.hasPrefix(prefix) else { return nil }
         return URL(string: String(listing.dropFirst(prefix.count))).flatMap(WebOrigin.init)
+    }
+
+    /// Whether a crawl found books on a server that the library has none on, by their addresses.
+    ///
+    /// Only a crawl that read everything can tell whether other books moved there. Books that one of what changed stored there
+    /// as new would show that server as one that was there beside the old, and then no later crawl would recognise the rest.
+    public func findsNewServer(among volumes: [Volume], sourceID: String) async throws -> Bool {
+        let found = Set(volumes.compactMap { volume -> WebOrigin? in
+            guard let server = Self.listingOrigin(volume.id, sourceID: sourceID) else { return nil }
+            // An identifier can look like an address too.
+            if let file = volume.editions.first?.remoteURL, WebOrigin(file) != server { return nil }
+            return server
+        })
+        guard !found.isEmpty else { return false }
+        let listings = try await database.dbQueue.read { db in
+            try String.fetchAll(
+                db,
+                sql: """
+                SELECT COALESCE(e.id, v.id) FROM volumes v
+                LEFT JOIN editions e ON e.volumeID = v.id AND e.editionKey = 'default'
+                WHERE v.sourceID = ?
+                """,
+                arguments: [sourceID]
+            )
+        }
+        return !found.isSubset(of: listings.lazy.compactMap { Self.listingOrigin($0, sourceID: sourceID) })
     }
 
     /// Finds the volumes of a crawl that the library has under another address, and the series whose addresses changed
@@ -933,6 +970,7 @@ public struct CatalogStore: Sendable {
         series: [Series],
         sourceID: String,
         isComplete: Bool,
+        partial: OPDSPartialCrawl?,
         servers: Set<WebOrigin>,
         formerAddresses: [URL],
         serversBeforeMove: Set<WebOrigin>?,
@@ -946,10 +984,12 @@ public struct CatalogStore: Sendable {
                 sql: """
                 SELECT v.id, v.seriesID, v.title, v.mediaKind, v.author, v.volumeNumber, e.id AS editionID, e.remoteURL,
                     NULLIF(e.pageCount, 0) AS pageCount,
-                    CASE s.itemKind WHEN 'series' THEN s.title END AS seriesTitle
+                    CASE s.itemKind WHEN 'series' THEN s.title END AS seriesTitle,
+                    g.volumeID IS NOT NULL AS isSighted, g.address AS sightedAt
                 FROM volumes v
                 INNER JOIN series s ON s.id = v.seriesID
                 LEFT JOIN editions e ON e.volumeID = v.id AND e.editionKey = 'default'
+                LEFT JOIN opds_volume_sightings g ON g.volumeID = v.id
                 WHERE v.sourceID = ?
                 ORDER BY v.id
                 """,
@@ -966,7 +1006,9 @@ public struct CatalogStore: Sendable {
                     editionID: row["editionID"],
                     remoteURL: row["remoteURL"],
                     pageCount: row["pageCount"],
-                    seriesTitle: row["seriesTitle"]
+                    seriesTitle: row["seriesTitle"],
+                    isSighted: row["isSighted"],
+                    sightedAt: row["sightedAt"]
                 ))
             }
             return (address, storedRows)
@@ -977,6 +1019,9 @@ public struct CatalogStore: Sendable {
         let catalog = address.flatMap(URL.init(string:))
         var listedIDs: [String: String] = [:]
         var unlisted: [MovedVolumes.Book] = []
+        var leftOut: [MovedVolumes.Book] = []
+        // One can have its books in another series too, so that the crawl found all of them.
+        var seriesLeftOut = partial?.idsOfOthers(sourceID: sourceID) ?? []
         var known: [String: (listing: String, seriesID: String)] = [:]
         var seriesBeforeMove: Set<String> = []
         var volumesBeforeMove: Set<String> = []
@@ -1005,11 +1050,18 @@ public struct CatalogStore: Sendable {
                     recognisedListedBook = true
                 }
             } else if let mediaKind = MediaKind(rawValue: row.mediaKind) {
-                unlisted.append(MovedVolumes.Book(
+                let book = MovedVolumes.Book(
                     listing: listing, id: row.id, title: row.title, mediaKind: mediaKind, author: row.author,
                     seriesTitle: row.seriesTitle, number: row.volumeNumber, pageCount: row.pageCount,
                     file: file
-                ))
+                )
+                // Nothing tells in which series a book is that no refresh has found, so it can be in one left out.
+                if let partial, !(row.isSighted && partial.shows(missingFrom: row.sightedAt)) {
+                    leftOut.append(book)
+                    seriesLeftOut.insert(row.seriesID)
+                } else {
+                    unlisted.append(book)
+                }
             }
         }
         let seriesTitles = Dictionary(
@@ -1024,7 +1076,7 @@ public struct CatalogStore: Sendable {
             )
         }
         var moved = MovedVolumes(
-            crawled: crawled, listedIDs: listedIDs, unlisted: unlisted, sourceID: sourceID, catalog: catalog,
+            crawled: crawled, listedIDs: listedIDs, unlisted: unlisted, leftOut: leftOut, sourceID: sourceID, catalog: catalog,
             formerCatalogs: formerAddresses, servers: servers, isComplete: isComplete,
             serversBeforeMove: serversBeforeMove
         )
@@ -1044,7 +1096,7 @@ public struct CatalogStore: Sendable {
         }
         if let catalog {
             moved.findSeries(
-                of: volumes, listedIDs: listedIDs, known: known, sourceID: sourceID, catalog: catalog,
+                of: volumes, listedIDs: listedIDs, known: known, leftOut: seriesLeftOut, sourceID: sourceID, catalog: catalog,
                 formerCatalogs: formerAddresses
             )
         }
@@ -1193,12 +1245,22 @@ public struct CatalogStore: Sendable {
         volumes: [Volume],
         sourceID: String,
         isComplete: Bool,
+        isPartial: Bool,
         db: Database
     ) throws -> Set<String> {
         var volumes = volumes
+        var seriesLeft: Set<String> = []
         if !isComplete {
             for index in volumes.indices {
-                volumes[index].seriesID = try db.seriesID(ofVolume: volumes[index].id) ?? item.id
+                let id = volumes[index].id
+                guard let present = try db.seriesID(ofVolume: id), present != item.id else { continue }
+                // The series of a book that was only opened is no more than the feed said that it was opened from, and that
+                // can have named none. The next complete crawl can be a week away.
+                if isPartial, item.itemKind == .series, try !db.hasSighting(ofVolume: id) {
+                    seriesLeft.insert(present)
+                } else {
+                    volumes[index].seriesID = present
+                }
             }
         }
         if item.itemKind == .series {
@@ -1214,6 +1276,16 @@ public struct CatalogStore: Sendable {
         try upsertVolumes(volumes, sourceID: sourceID, db: db)
         let editions = Self.collectEditions(from: volumes, explicitEditions: [])
         try upsertEditions(editions, encoder: JSONEncoder(), db: db)
+        for id in seriesLeft {
+            try db.execute(
+                sql: """
+                DELETE FROM series
+                WHERE id = ? AND NOT EXISTS (SELECT 1 FROM volumes WHERE volumes.seriesID = series.id)
+                """,
+                arguments: [id]
+            )
+            try Self.recalculateSeriesCounts(seriesID: id, db: db)
+        }
         // The crawl counts only the volumes it found itself.
         try Self.recalculateSeriesCounts(seriesID: item.id, db: db)
         return Set(volumes.map(\.seriesID))
@@ -1227,12 +1299,32 @@ public struct CatalogStore: Sendable {
         }
     }
 
-    /// Removes what complete crawls have shown to be gone from a source.
+    /// For a row of `volumes`: whether the person has it neither downloaded, nor downloading, nor read in.
+    static let isNotInUse = """
+        NOT EXISTS (
+            SELECT 1 FROM downloads WHERE downloads.volumeID = volumes.id AND stateKind != 'remote'
+        )
+        AND NOT EXISTS (
+            SELECT 1
+            FROM (SELECT *, CAST(bookLocator AS TEXT) AS locator FROM reading_progress) progress
+            WHERE progress.volumeID = volumes.id AND (
+                isCompleted OR pageIndex > 0 OR CASE WHEN json_valid(locator) THEN
+                    json_extract(locator, '$.chapterIndex') > 0
+                    OR json_extract(locator, '$.chapterProgress') > 0
+                    OR json_extract(locator, '$.bookProgress') > 0
+                END
+            )
+        )
+        """
+
+    /// Removes what complete crawls, or the server itself, have shown to be gone from a source.
     ///
     /// Of `goneVolumeIDs` those stay that the person has downloaded, is downloading, has read in or has
     /// open. Marking a volume as unread puts its progress back to the start, which then no longer counts. The
     /// direction chosen for a series goes with its last volume. The series whose lists had a volume that goes are to be
     /// read again.
+    /// Without `crawledLibraryIDs` and `crawledSeriesIDs` nothing else goes but the series that this leaves empty, because
+    /// a crawl that did not read everything cannot tell of the others.
     /// Call it on the main actor, where nothing can start a download or open a volume between reading
     /// `openVolumeIDs` and the deletion.
     public func finishCompleteCrawl(
@@ -1252,20 +1344,7 @@ public struct CatalogStore: Sendable {
                 sql: """
                 SELECT id, seriesID FROM volumes
                 WHERE sourceID = ? AND id IN (SELECT value FROM json_each(?))
-                    AND NOT EXISTS (
-                        SELECT 1 FROM downloads WHERE downloads.volumeID = volumes.id AND stateKind != 'remote'
-                    )
-                    AND NOT EXISTS (
-                        SELECT 1
-                        FROM (SELECT *, CAST(bookLocator AS TEXT) AS locator FROM reading_progress) progress
-                        WHERE progress.volumeID = volumes.id AND (
-                            isCompleted OR pageIndex > 0 OR CASE WHEN json_valid(locator) THEN
-                                json_extract(locator, '$.chapterIndex') > 0
-                                OR json_extract(locator, '$.chapterProgress') > 0
-                                OR json_extract(locator, '$.bookProgress') > 0
-                            END
-                        )
-                    )
+                    AND \(Self.isNotInUse)
                 """,
                 arguments: [sourceID, gone]
             )
@@ -1277,10 +1356,14 @@ public struct CatalogStore: Sendable {
                 db,
                 sql: """
                 DELETE FROM series
-                WHERE sourceID = ? AND NOT EXISTS (SELECT 1 FROM volumes WHERE volumes.seriesID = series.id)
+                WHERE sourceID = :source AND (:all OR id IN (SELECT value FROM json_each(:gone)))
+                    AND NOT EXISTS (SELECT 1 FROM volumes WHERE volumes.seriesID = series.id)
                 RETURNING id
                 """,
-                arguments: [sourceID]
+                arguments: [
+                    "source": sourceID, "all": crawledSeriesIDs != nil,
+                    "gone": try Self.encodeJSONIDList(Array(seriesIDsOfGone)),
+                ]
             )
             let emptySeriesOfGone = emptySeriesIDs.filter { seriesIDsOfGone.contains($0) }
             if !emptySeriesOfGone.isEmpty {
@@ -2377,7 +2460,7 @@ public struct CatalogStore: Sendable {
         return result
     }
 
-    private static func encodeJSONIDList(_ ids: [String]) throws -> String {
+    static func encodeJSONIDList(_ ids: [String]) throws -> String {
         let data = try JSONEncoder().encode(ids)
         return String(decoding: data, as: UTF8.self)
     }

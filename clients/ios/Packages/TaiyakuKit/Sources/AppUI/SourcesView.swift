@@ -452,6 +452,14 @@ public struct SourcesView: View {
                     Label("Refresh Catalog", systemImage: "arrow.clockwise")
                 }
 
+                if source.kind == .opds {
+                    Button {
+                        Task { await environment.refreshForRow(of: source, everything: true) }
+                    } label: {
+                        Label("Read Everything Again", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                }
+
                 if environment.canCancelRefresh(of: source) {
                     Button {
                         environment.cancelRefresh(of: source)

@@ -492,6 +492,159 @@ struct AddressedVolumesTests {
         #expect(counter.downloadQueries <= 1)
     }
 
+    /// What a series had in a crawl: its address, and those of its books. All series and all books have one title.
+    private typealias Listed = (series: String, books: [String])
+
+    /// Stores a crawl as a refresh does, and returns the IDs of its volumes by those of the crawl, without what all have
+    /// in common.
+    private func store(
+        _ listed: [Listed], leftOut: [String] = [], cutShort: [String] = [], namesAllSeries: Bool = true,
+        isPartial: Bool = true, in catalog: CatalogStore
+    ) async throws -> [String: String] {
+        func entry(_ address: String) -> OPDSSeriesEntry {
+            OPDSSeriesEntry(libraryID: "", address: address, title: "Alpha", updated: nil, count: nil)
+        }
+        let volumes = listed.flatMap { item in
+            item.books.map { book in
+                Volume(
+                    id: "src:vol:\(book)", sourceID: "src", seriesID: "src:series:\(item.series)", title: "One",
+                    editions: [Edition(
+                        id: "src:vol:\(book):default", key: "default", label: "CBZ", pageCount: 10, isDefault: true,
+                        remoteURL: URL(string: book)
+                    )]
+                )
+            }
+        }
+        let readings = listed.map { item in
+            OPDSSeriesReading(
+                entry: entry(item.series), volumeIDs: Set(item.books.map { "src:vol:\($0)" }), isWhole: true
+            )
+        } + cutShort.map { OPDSSeriesReading(entry: entry($0), volumeIDs: [], isWhole: false) }
+        let unchanged = Set(leftOut.map(entry))
+        let stored = try await catalog.addCrawled(
+            series: listed.map { Series(id: "src:series:\($0.series)", sourceID: "src", title: "Alpha") },
+            volumes: volumes, sourceID: "src", isComplete: !isPartial,
+            partial: isPartial
+                ? OPDSPartialCrawl(readings: readings, unchanged: unchanged, namesAllSeries: namesAllSeries) : nil
+        )
+        try await catalog.storeOPDSReadings(
+            readings, unchanged: unchanged, otherVolumeIDs: [], ids: stored.idsByListing, sourceID: "src",
+            isFull: !isPartial, at: Date(timeIntervalSince1970: isPartial ? 2_000 : 1_000)
+        )
+        return Dictionary(uniqueKeysWithValues: stored.idsByListing.map {
+            (String($0.dropFirst("src:vol:".count)), String($1.dropFirst("src:vol:".count)))
+        })
+    }
+
+    private func makeCatalog() throws -> (catalog: CatalogStore, progress: ProgressStore) {
+        let database = try DatabaseManager.inMemory()
+        let catalog = CatalogStore(database: database)
+        try catalog.upsertSources([
+            Source(id: "src", kind: .opds, name: "Server", baseURL: URL(string: "http://a/opds")),
+        ])
+        return (catalog, ProgressStore(database: database))
+    }
+
+    /// Why a crawl of what changed did not come across a book.
+    enum Unseen: CaseIterable, Sendable {
+        case seriesLeftOut, listOfTheSeriesFailed, listOfAllSeriesFailed, foundByNoRefresh, bookIsGone, seriesIsGone
+        /// The book is gone, and its server has another in a series that was left out.
+        case serverIsThere
+    }
+
+    @Test("A book keeps its server unless the crawl of what changed shows that it is there no more", arguments: Unseen.allCases)
+    func booksThatACrawlLeftOut(unseen: Unseen) async throws {
+        let (catalog, _) = try makeCatalog()
+        let (book, copy) = ("http://files/b/1", "http://mirror/b/1")
+        let other = unseen == .serverIsThere ? "http://files/b/2" : "http://a/b/2"
+        _ = try await store(
+            [("http://a/series/1", unseen == .foundByNoRefresh ? [] : [book]), ("http://a/series/2", [other])],
+            isPartial: false, in: catalog
+        )
+        if unseen == .foundByNoRefresh {
+            let id = "src:vol:\(book)"
+            try catalog.upsertCatalog(
+                sourceID: "src", series: [Series(id: "src:series:http://a/series/1", sourceID: "src", title: "Alpha")],
+                volumes: [Volume(
+                    id: id, sourceID: "src", seriesID: "src:series:http://a/series/1", title: "One",
+                    editions: [Edition(
+                        id: "\(id):default", key: "default", label: "CBZ", pageCount: 10, isDefault: true,
+                        remoteURL: URL(string: book)
+                    )]
+                )],
+                pruneMissing: false
+            )
+        }
+        let ids = try await store(
+            [("http://a/series/3", [copy])] + ([.bookIsGone, .serverIsThere].contains(unseen) ? [("http://a/series/1", [])] : []),
+            leftOut: ["http://a/series/2"] + ([.seriesLeftOut, .foundByNoRefresh].contains(unseen) ? ["http://a/series/1"] : []),
+            cutShort: unseen == .listOfTheSeriesFailed ? ["http://a/series/1"] : [],
+            namesAllSeries: unseen != .listOfAllSeriesFailed, in: catalog
+        )
+        let hasMoved = [.bookIsGone, .seriesIsGone].contains(unseen)
+        #expect(ids == [copy: hasMoved ? book : copy])
+        let stored = try await catalog.opdsVolumeIDs(listedAs: ["src:vol:\(book)"])
+        #expect(stored == (hasMoved ? [:] : ["src:vol:\(book)": "src:vol:\(book)"]))
+    }
+
+    @Test("A place in a book of a series that was left out stays with it")
+    func placeInABookLeftOut() async throws {
+        let (catalog, progress) = try makeCatalog()
+        let (book, copy) = ("http://files/b/1", "http://mirror/b/1")
+        _ = try await store([("http://a/series/1", [book])], isPartial: false, in: catalog)
+        try progress.saveProgress(ReadingProgress(
+            volumeID: "src:vol:\(book)", editionKey: "default", pageIndex: 7, totalPages: 10, isCompleted: false,
+            updatedAt: Date(timeIntervalSince1970: 1_500)
+        ))
+        _ = try await store([("http://a/series/2", [copy])], leftOut: ["http://a/series/1"], in: catalog)
+        #expect(try progress.fetchProgress(volumeID: "src:vol:\(book)", editionKey: "default")?.pageIndex == 7)
+        #expect(try progress.fetchProgress(volumeID: "src:vol:\(copy)", editionKey: "default") == nil)
+        #expect(try await catalog.opdsVolumeIDs(listedAs: ["src:vol:\(book)", "src:vol:\(copy)"]).count == 2)
+    }
+
+    @Test("A linked server that moved takes its books along, and its series unless they were left out", arguments: [false, true])
+    func seriesThatACrawlLeftOut(isLeftOut: Bool) async throws {
+        let (catalog, _) = try makeCatalog()
+        _ = try await store(
+            [("http://old/series/1", ["http://old/b/1"]), ("http://old/series/2", ["http://old/b/2"])],
+            isPartial: false, in: catalog
+        )
+        // The book is where it was, but in a series on another server.
+        let ids = try await store(
+            [("http://new/series/1", [isLeftOut ? "http://old/b/1" : "http://new/b/1"])],
+            leftOut: isLeftOut ? ["http://old/series/2"] : [], in: catalog
+        )
+        #expect(Array(ids.values) == ["http://old/b/1"])
+        let series = try catalog.fetchVolume(id: "src:vol:http://old/b/2")?.seriesID
+        #expect(series == "src:series:http://\(isLeftOut ? "old" : "new")/series/2")
+    }
+
+    @Test("A series that was left out keeps its address, though a series on another server has all of its books")
+    func twinThatACrawlLeftOut() async throws {
+        let (catalog, _) = try makeCatalog()
+        let (book, twin) = ("http://files/b/1", "http://mirror/series/1")
+        _ = try await store([(twin, [book])], isPartial: false, in: catalog)
+        let ids = try await store([("http://a/series/1", [book])], leftOut: [twin], in: catalog)
+        #expect(ids == [book: book])
+        #expect(try catalog.fetchVolume(id: "src:vol:\(book)")?.seriesID == "src:series:\(twin)")
+    }
+
+    @Test("Only an address of a book on a server that the library has none on tells of a new server", arguments: [
+        ("http://files/b/9", nil, false), ("http://mirror/b/1", nil, true), ("http://files:81/b/1", nil, true),
+        ("urn:isbn:1", nil, false), ("http://ids/1", "http://files/b/9", false),
+    ])
+    func newServer(address: String, file: String?, isNew: Bool) async throws {
+        let (catalog, _) = try makeCatalog()
+        _ = try await store([("http://a/series/1", ["http://files/b/1"])], isPartial: false, in: catalog)
+        let id = "src:vol:\(address)"
+        let volume = Volume(id: id, sourceID: "src", seriesID: "s", title: "One", editions: [Edition(
+            id: "\(id):default", key: "default", label: "CBZ", pageCount: 10, isDefault: true,
+            remoteURL: URL(string: file ?? address)
+        )])
+        #expect(try await catalog.findsNewServer(among: [volume], sourceID: "src") == isNew)
+        #expect(try await !catalog.findsNewServer(among: [], sourceID: "src"))
+    }
+
     @Test("The longest matching series address change applies first")
     func longestSeriesAddressChangeFirst() throws {
         let sourceID = "src"

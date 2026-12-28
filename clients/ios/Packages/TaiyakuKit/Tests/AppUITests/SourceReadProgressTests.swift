@@ -36,6 +36,15 @@ struct SourceReadProgressTests {
         try await eventually("Saving is not shown") { opds.stage == .saving }
         #expect(Self.text(of: opds) == "Stump: saving")
 
+        for (requests, text) in [
+            (0, "checking for removed books"), (1, "checking for removed books, 1 request done"),
+            (1200, "checking for removed books, 1,200 requests done"),
+        ] {
+            opds.reportCheck(requestsDone: requests)
+            try await eventually("The look is not shown") { opds.stage == .checkingForRemovedBooks(requests) }
+            #expect(Self.text(of: opds) == "Stump: \(text)")
+        }
+
         let home = Source(id: "home", kind: .taiyaku, name: "Home", baseURL: nil)
         let taiyaku = SourceReadProgress(source: home, startedAt: .now)
         #expect(taiyaku.text(sourceName: "Home") == "Home: reading the library")

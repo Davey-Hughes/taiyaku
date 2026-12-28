@@ -31,15 +31,28 @@ public enum BackgroundTaskEnding: Equatable, Sendable {
     public var isSuccess: Bool { self != .failed }
 }
 
-/// How many lists one crawl has read.
+/// How many lists one crawl has read, and how far the look for removed books after it is.
 final class ListCount: Sendable {
-    private let stored = OSAllocatedUnfairLock(initialState: 0)
+    struct Check {
+        let done: Int
+        /// The books that are still to be asked for.
+        let left: Int
+    }
 
-    var listsRead: Int { stored.withLock { $0 } }
+    private let stored = OSAllocatedUnfairLock(initialState: (lists: 0, check: Check?.none))
+
+    var listsRead: Int { stored.withLock { $0.lists } }
+    /// Nil until the look begins.
+    var check: Check? { stored.withLock { $0.check } }
 
     /// Can be called from any thread and under another lock, so it must call nothing else.
     func note(_ listsRead: Int) {
-        stored.withLock { $0 = listsRead }
+        stored.withLock { $0.lists = listsRead }
+    }
+
+    /// As `note`.
+    func noteCheck(done: Int, left: Int) {
+        stored.withLock { $0.check = Check(done: done, left: left) }
     }
 }
 
@@ -52,7 +65,7 @@ final class BackgroundRefresh {
     struct Item: Equatable {
         let id: String
         let name: String
-        /// How many lists the last complete refresh asked for.
+        /// How many lists the last full read asked for, or nil if the one to come is not a full read, or nobody knows.
         let expectedLists: Int?
     }
 
@@ -83,7 +96,8 @@ final class BackgroundRefresh {
     private var showing: Task<Void, Never>?
     /// What the running task has shown last.
     private var shownFraction = 0.0
-    private var shownLists = 0
+    /// Lists and requests for removed books.
+    private var shownSteps = 0
 
     func update(asked: [Item], active: Set<String>) {
         self.active = active
@@ -175,7 +189,7 @@ final class BackgroundRefresh {
         pending = nil
         task = newTask
         shownFraction = 0
-        shownLists = listsRead
+        shownSteps = stepsDone
         newTask.onExpiration = { [weak self, weak newTask] in
             guard let self, let newTask, task === newTask else { return }
             finish(.failed)
@@ -204,16 +218,20 @@ final class BackgroundRefresh {
     }
 
     private func show() {
-        let lists = listsRead
+        let steps = stepsDone
         // There are fewer than before when a source is read again.
-        let new = Double(max(0, lists - shownLists))
-        shownLists = lists
+        let new = Double(max(0, steps - shownSteps))
+        shownSteps = steps
         // Goes on by what is still to come, not as a share of a sum, which falls when a source joins or ends. The bar
         // would then stand, and iOS can end a task that seems to stall.
         if new > 0 {
-            shownFraction += (0.99 - shownFraction) * new / (new + listsToCome)
+            shownFraction += (0.99 - shownFraction) * new / (new + stepsToCome)
         }
-        task?.show(title: title, subtitle: subtitle(listsRead: lists), fraction: shownFraction)
+        let isChecking = !followed.isEmpty && followed.allSatisfy { counts[$0]?.check != nil }
+        task?.show(
+            title: title, subtitle: isChecking ? "Checking for removed books" : subtitle(listsRead: listsRead),
+            fraction: shownFraction
+        )
     }
 
     private var title: String {
@@ -239,6 +257,10 @@ final class BackgroundRefresh {
         sinceRequest.keys.reduce(0) { $0 + (counts[$1]?.listsRead ?? 0) }
     }
 
+    private var stepsDone: Int {
+        sinceRequest.keys.reduce(listsRead) { $0 + (counts[$1]?.check?.done ?? 0) }
+    }
+
     private func subtitle(listsRead: Int) -> String {
         switch listsRead {
         case 0: "Reading the catalog"
@@ -247,9 +269,12 @@ final class BackgroundRefresh {
         }
     }
 
-    /// How many lists the sources still have to come, as an estimate. Always above zero while one is being read.
-    private var listsToCome: Double {
+    /// How many lists and requests for removed books the sources still have to come, as an estimate. Always above zero while
+    /// one is being read.
+    private var stepsToCome: Double {
         followed.reduce(0) { sum, id in
+            // After the crawl there are no more lists to come.
+            if let check = counts[id]?.check { return sum + Double(max(1, check.left)) }
             let read = Double(counts[id]?.listsRead ?? 0)
             guard let lists = sinceRequest[id]?.expectedLists, lists > 0 else { return sum + read + 500 }
             let expected = Double(lists)

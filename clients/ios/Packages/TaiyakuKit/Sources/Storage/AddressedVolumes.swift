@@ -50,6 +50,43 @@ public struct StoredCrawl: Sendable {
     }
 }
 
+/// Which series a crawl read that asked only for what changed. The books of the others are not in it, and that does not make
+/// them gone.
+public struct OPDSPartialCrawl: Sendable {
+    /// The addresses of the series that were read to the end.
+    let read: Set<String>
+    /// Those of the other series that are listed.
+    let others: Set<String>
+    let namesAllSeries: Bool
+
+    /// `namesAllSeries` tells whether a series that no list named is not in the catalog any more.
+    public init(readings: [OPDSSeriesReading], unchanged: Set<OPDSSeriesEntry>, namesAllSeries: Bool) {
+        let read = Set(readings.filter(\.isWhole).map(\.entry.address))
+        self.read = read
+        others = Set(readings.map(\.entry.address)).union(unchanged.map(\.address)).subtracting(read)
+        self.namesAllSeries = namesAllSeries
+    }
+
+    /// The IDs of the series that are listed and were not read, where the ID of a series is its address.
+    func idsOfOthers(sourceID: String) -> Set<String> {
+        Set(others.map { "\(sourceID):series:\($0)" })
+    }
+
+    /// Whether the crawl went where it would have found a book, for one that it did not find.
+    ///
+    /// `address` is that of the series whose list last had the book, or `nil` if it was in a list of no series. Those are
+    /// all read each time.
+    public func shows(missingFrom address: String?) -> Bool {
+        guard let address else { return namesAllSeries }
+        return read.contains(address) || namesAllSeries && !others.contains(address)
+    }
+
+    /// Whether a series is listed that the crawl did not read.
+    public func leftOutSeries(at address: String) -> Bool {
+        others.contains(address)
+    }
+}
+
 /// How to make one volume of two.
 public struct VolumeJoin: Sendable {
     public let keptID: String
@@ -129,13 +166,14 @@ struct MovedVolumes: Sendable {
 
     init() {}
 
-    /// `listedIDs` has the stored volumes that the crawl found under the address they had, and `unlisted` the
-    /// others. `catalog` is the address of the source, and `formerCatalogs` those it had before. `servers` are those
-    /// that the catalog has lists on, the one at its own address aside.
+    /// `listedIDs` has the stored volumes that the crawl found under the address they had, `leftOut` those that it did not
+    /// look for, and `unlisted` the others. `catalog` is the address of the source, and `formerCatalogs` those it had
+    /// before. `servers` are those that the catalog has lists on, the one at its own address aside.
     init(
         crawled: [Book],
         listedIDs: [String: String],
         unlisted: [Book],
+        leftOut: [Book] = [],
         sourceID: String,
         catalog: URL?,
         formerCatalogs: [URL],
@@ -148,12 +186,16 @@ struct MovedVolumes: Sendable {
         }
         let found = crawled.compactMap { book in Address(of: book, sourceID: sourceID).map { (book: book, address: $0) } }
         var stored: [WebOrigin: Set<WebOrigin>] = [:]
-        for (listing, id) in unlisted.map({ ($0.listing, $0.id) }) + listedIDs.map({ ($0.key, $0.value) }) {
+        for (listing, id) in (unlisted + leftOut).map({ ($0.listing, $0.id) }) + listedIDs.map({ ($0.key, $0.value) }) {
             guard let server = firstServer(of: listing) else { continue }
             stored[server, default: []].insert(listing == id ? server : firstServer(of: id) ?? server)
         }
+        // They count as found where they were. Their server would look gone otherwise, and another one with the same books
+        // would get what belongs to it.
+        let serversLeftOut = leftOut.compactMap { Address(of: $0, sourceID: sourceID)?.server }
         let servers = Servers(
-            own: catalog.flatMap(WebOrigin.init), withLists: servers, withBooks: Set(found.map(\.address.server)),
+            own: catalog.flatMap(WebOrigin.init), withLists: servers,
+            withBooks: Set(found.map(\.address.server) + serversLeftOut),
             stored: stored, isComplete: isComplete, beforeMove: serversBeforeMove
         )
 
@@ -228,17 +270,19 @@ struct MovedVolumes: Sendable {
     /// Finds out from the books that are in the library how the addresses of a catalog changed, and what those of all its
     /// series are then. The catalog need not list a series any more, or give it a book that the library knows.
     ///
-    /// `known` has the stored volumes by their IDs, with the IDs under which the catalog listed them last.
+    /// `known` has the stored volumes by their IDs, with the IDs under which the catalog listed them last. The series in
+    /// `leftOut` are still listed, or have books that the crawl did not look for, so they are still where they were.
     mutating func findSeries(
         of crawled: [Volume],
         listedIDs: [String: String],
         known: [String: (listing: String, seriesID: String)],
+        leftOut: Set<String> = [],
         sourceID: String,
         catalog: URL,
         formerCatalogs: [URL]
     ) {
         let listedSeriesIDs = Set(crawled.map(\.seriesID))
-        let former = Set(known.values.map(\.seriesID)).subtracting(listedSeriesIDs).filter {
+        let former = Set(known.values.map(\.seriesID)).subtracting(listedSeriesIDs).subtracting(leftOut).filter {
             SeriesAddress(ofSeries: $0, sourceID: sourceID) != nil
         }
         guard !former.isEmpty else { return }
@@ -305,7 +349,7 @@ struct MovedVolumes: Sendable {
         let own: WebOrigin?
         /// Those that the catalog has lists on, the one at its own address aside.
         let withLists: Set<WebOrigin>
-        /// Those that the crawl found books on.
+        /// Those that the crawl found books on, or did not look at all of whose books.
         let withBooks: Set<WebOrigin>
         /// Those that the library has books on, each with the servers where these were first found.
         let stored: [WebOrigin: Set<WebOrigin>]

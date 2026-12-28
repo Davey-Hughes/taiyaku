@@ -487,6 +487,28 @@ struct BackgroundRefreshTests {
         }
     }
 
+    @Test("The look for removed books after a crawl moves the progress by the books that are left")
+    func progressOfTheLook() async throws {
+        let (count, other) = (refresh.beginCount(of: stump.id), refresh.beginCount(of: komga.id))
+        read(stump, komga)
+        let task = system.begin()
+        count.note(10)
+        other.note(10)
+        let before = try await fraction(of: task, at: 20)
+        count.noteCheck(done: 0, left: 4)
+        try await shownAgain(task)
+        // The other source still reads its lists.
+        #expect(task.shows.last?.subtitle == "20 lists read" && task.shows.last?.fraction == before)
+        read(stump)
+        try await eventually("The look is not told") { task.shows.last?.subtitle == "Checking for removed books" }
+        count.noteCheck(done: 1, left: 3)
+        try await shownAgain(task)
+        try await shownAgain(task)
+        #expect(isClose(task.shows.last?.fraction, to: before + (0.99 - before) / 4))
+        read()
+        #expect(task.ending == .done)
+    }
+
     @Test("The progress goes on when a large source joins one that is nearly read")
     func progressAfterASourceJoins() async throws {
         let small = BackgroundRefresh.Item(id: "a", name: "Stump", expectedLists: 100)
@@ -579,28 +601,28 @@ struct BackgroundRefreshTests {
         #expect(isClose(shown, to: 0.495))
     }
 
-    @Test("A record tells the lists of a crawl only if it missed nothing")
+    @Test("A record tells the lists of a full read only if it missed nothing")
     func record() {
         var record = OPDSRefreshRecord()
-        #expect(record.listsOfLastCrawl == nil)
+        #expect(record.listsOfLastFullRead == nil)
         func note(_ gaps: OPDSCrawlGaps) {
             let index = OPDSLibraryIndex(series: [], volumes: [], editions: [], feedCount: 1324, gaps: gaps)
             record.note(index, isFirstRead: false, startedAt: Date(), wasAskedFor: true)
         }
         for gaps in [OPDSCrawlGaps(), OPDSCrawlGaps(readOutOfTurn: true)] {
             note(gaps)
-            #expect(record.listsOfLastCrawl == 1324)
+            #expect(record.listsOfLastFullRead == 1324)
         }
         note(OPDSCrawlGaps(failedFeeds: 1))
-        #expect(record.listsOfLastCrawl == nil)
+        #expect(record.listsOfLastFullRead == nil)
         note(OPDSCrawlGaps(unreadableItems: 1))
-        #expect(record.listsOfLastCrawl == nil)
+        #expect(record.listsOfLastFullRead == nil)
         note(OPDSCrawlGaps())
         record.note(
             URLError(.timedOut), feedCount: nil, isFirstRead: false, hasSeries: true, startedAt: Date(),
             wasAskedFor: true
         )
-        #expect(record.listsOfLastCrawl == nil)
+        #expect(record.listsOfLastFullRead == nil)
     }
 
     // MARK: - In the app
@@ -641,7 +663,7 @@ struct BackgroundRefreshTests {
         #expect(task.ended == true)
         #expect(wasOpenAtTheEnd == false)
         #expect(!environment.foregroundGate.isOpen)
-        #expect(environment.opdsRefreshRecords[library.source.id]?.listsOfLastCrawl == 2)
+        #expect(environment.opdsRefreshRecords[library.source.id]?.listsOfLastFullRead == 2)
     }
 
     @Test("The task shows how many lists the refresh has read")

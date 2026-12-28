@@ -9,7 +9,7 @@ public struct OPDSAdapter: Sendable {
     /// Request timeout for OPDS catalog feeds and publication manifests.
     public static let defaultMetadataTimeout: TimeInterval = 12
 
-    private static let acceptHeader =
+    static let acceptHeader =
         "application/opds+json, application/atom+xml;q=0.9, application/xml;q=0.8, */*;q=0.5"
     private static let maxCrawlConcurrency = 6
     /// Two rounds of requests at once before giving up on an unresponsive server.
@@ -28,15 +28,15 @@ public struct OPDSAdapter: Sendable {
         "application/opds-authentication+json", "application/vnd.opds.authentication.v1.0+json",
     ]
 
-    private let session: URLSession?
-    private let sessions: AuthenticatedSessionPool
+    let session: URLSession?
+    let sessions: AuthenticatedSessionPool
     private let maxDepth: Int
     private let maxFeeds: Int
     private let maxPagesPerFeed: Int
     /// How long a crawl waits in all for servers that ask it to slow down.
-    private let maxPauseInAll: TimeInterval
+    let maxPauseInAll: TimeInterval
     private let metadataTimeout: TimeInterval
-    private let patience: OPDSCrawlPatience
+    let patience: OPDSCrawlPatience
     private let v2Parser = OPDS2Parser()
     private let v1Parser = OPDS1Parser()
 
@@ -62,7 +62,7 @@ public struct OPDSAdapter: Sendable {
         self.patience = patience
     }
 
-    private func effectiveMetadataTimeout(_ timeout: TimeInterval? = nil) -> TimeInterval {
+    func effectiveMetadataTimeout(_ timeout: TimeInterval? = nil) -> TimeInterval {
         let timeout = timeout ?? metadataTimeout
         guard let sessionTimeout = session?.configuration.timeoutIntervalForRequest,
               sessionTimeout > 0
@@ -228,6 +228,9 @@ public struct OPDSAdapter: Sendable {
     /// After all lists it looks again at one list of series, to see whether its dates are those of the request, and reads
     /// the first pages of the newest books. These fail without a gap, because the index has nothing of them.
     ///
+    /// - Parameter reading: With `.changes`, a series is left out if each list of series that names it has a known entry
+    ///   for it. The lists beside those of single series are read as always. The newest books are read right after the
+    ///   root then, or not at all, and there is no second look at a list of series.
     /// - Parameter awaitForeground: Returns once the app may work, with how often it has had to stop. The crawl calls
     ///   it before each request, and a try without an answer during which that number changed does not count.
     /// - Parameter reportProgress: Called with each change, in order and from any thread. The requests wait for it, so
@@ -248,12 +251,14 @@ public struct OPDSAdapter: Sendable {
         rootURL: URL,
         sourceID: String,
         authHeader: SourceAuthorization?,
+        reading: OPDSReadingPlan = .everything,
         awaitForeground: @escaping @Sendable () async throws -> Int = { 0 },
         reportProgress: @escaping @Sendable (OPDSCrawlProgress) -> Void = { _ in },
         listsRead: @escaping @Sendable (Int) -> Void = { _ in },
         seriesFinished: (@Sendable (OPDSFinishedSeries) -> Void)? = nil,
         libraryToReadFirst: @escaping @Sendable () async -> String? = { nil }
     ) async throws -> OPDSLibraryIndex {
+        let known: OPDSKnownCatalog? = if case .changes(let catalog) = reading { catalog } else { nil }
         var state = CrawlState(
             traffic: CrawlTraffic(
                 maxRequestsToALinkedServer: Self.maxRequestsToALinkedServer,
@@ -262,7 +267,8 @@ public struct OPDSAdapter: Sendable {
                 reportProgress: reportProgress,
                 listsRead: listsRead
             ),
-            handover: SeriesHandover(sourceID: sourceID, seriesFinished: seriesFinished)
+            handover: SeriesHandover(sourceID: sourceID, seriesFinished: seriesFinished),
+            known: known
         )
         state.addOwnServer(of: rootURL)
         let times = state.traffic.times
@@ -296,6 +302,26 @@ public struct OPDSAdapter: Sendable {
             authHeader: authHeader,
             state: &state
         )
+        let linksOfRoot = root.links + links.navigation + links.groups.flatMap(\.navigation)
+        var newBooks: [String: String] = [:]
+        if let known, known.newestBooks != .ignore {
+            guard let new = try await newBooksWithSeries(
+                since: known,
+                linkedFrom: linksOfRoot,
+                groups: links.groups,
+                sourceID: sourceID,
+                authHeader: authHeader,
+                state: &state
+            ) else {
+                isFinished = true
+                return OPDSLibraryIndex(
+                    series: [], volumes: [], editions: [], feedCount: state.requestedFeedCount, gaps: state.gaps,
+                    outcome: .needsFullRead
+                )
+            }
+            state.readAlso(Set(new.values))
+            newBooks = new
+        }
         let discovered = try await discoverRootLibraries(
             rootURL: rootURL,
             links: links,
@@ -430,12 +456,12 @@ public struct OPDSAdapter: Sendable {
         var datesAreOfTheRequest: Bool?
         var newestBooks: OPDSNewestBooks?
         // A crawl that a limit ended has asked for all that it may.
-        if !hasReachedLimit {
+        if known == nil, !hasReachedLimit {
             datesAreOfTheRequest = try await lookAgainAtDates(authHeader: authHeader, state: &state)
             // A server that gave no answer to that look has stopped answering, and the crawl is to be saved.
             if state.datedList.map({ state.unansweredInARow(on: $0.address) == 0 }) ?? true {
                 newestBooks = try await readNewestBooks(
-                    linkedFrom: root.links + links.navigation + links.groups.flatMap(\.navigation),
+                    linkedFrom: linksOfRoot,
                     groups: links.groups,
                     sourceID: sourceID,
                     authHeader: authHeader,
@@ -453,13 +479,18 @@ public struct OPDSAdapter: Sendable {
             servers: Set(addresses.compactMap(WebOrigin.init)),
             libraries: discovered.libraries,
             seriesLibraryIDs: catalog.seriesLibraryIDs,
-            seriesCount: progress.seriesCount,
+            // Of those that were read alone, it would read as if the source had no others.
+            seriesCount: known == nil ? progress.seriesCount : nil,
             readings: state.readings(sourceID: sourceID),
             otherListCount: state.otherLists.count,
-            hasReadAllLists: !hasReachedLimit && !state.hasMissedOtherList,
+            hasReadAllLists: known == nil && !hasReachedLimit && !state.hasMissedOtherList,
             newestBooks: newestBooks,
             datesAreOfTheRequest: datesAreOfTheRequest,
-            search: OPDSSearchSupport(rootFeed: root)
+            search: OPDSSearchSupport(rootFeed: root),
+            outcome: known == nil ? .full : .changes,
+            unchanged: state.unchangedEntries,
+            namesAllSeries: !hasReachedLimit && !state.hasMissedOtherList && !state.gaps.passedOverLists,
+            newBooks: newBooks
         )
     }
 
@@ -700,6 +731,16 @@ public struct OPDSAdapter: Sendable {
 
     private struct CrawlState {
         let traffic: CrawlTraffic
+        /// `nil` for a crawl that reads everything.
+        private let known: OPDSKnownCatalog?
+        /// The addresses of the series to be read whether they changed or not.
+        private var seriesToRead: Set<String>
+        /// By address, whether any library so far has an entry for the series that is not known, or the series is to be read
+        /// in any case. Empty for a crawl that reads everything.
+        private var hasChangedEntry: [String: Bool] = [:]
+        /// The series whose lists are not read because no entry of them changed, by address, each as the first list that
+        /// names it leads to it. They count as visited, so that no other link reads them under another name.
+        private var leftOut: [String: NavigationTarget] = [:]
         /// Behind a proxy, a server can write its own links with another scheme or port than the person
         /// typed, so only the host tells whose server it is.
         private var ownHosts: Set<String> = []
@@ -770,9 +811,11 @@ public struct OPDSAdapter: Sendable {
         /// `crawlInCatalogOrder`. That takes each out as it comes to the list, which costs no request then.
         private var keptAnswers: [String: Result<OPDSFeed, any Error>] = [:]
 
-        init(traffic: CrawlTraffic, handover: SeriesHandover) {
+        init(traffic: CrawlTraffic, handover: SeriesHandover, known: OPDSKnownCatalog?) {
             self.traffic = traffic
             self.handover = handover
+            self.known = known
+            seriesToRead = known?.alsoRead ?? []
         }
 
         var requestedFeedCount: Int { requestedURLs.count }
@@ -853,6 +896,10 @@ public struct OPDSAdapter: Sendable {
         /// set aside, the places of the series by address, the lists beside the series, whether one of those was missed,
         /// and the list with dates. The second way through the libraries notes it again, so that none of it depends on the
         /// library that was read first. The places of the books hold only for the `collected` of the same way.
+        ///
+        /// Which series changed and which were left out is taken back as well. What is known of the catalog is the same for
+        /// both ways, so the second leaves out the same series. One that only a later library has a changed entry for then
+        /// gets the name that the first library has for it, as in a full read.
         mutating func goBack(to start: CrawlState) {
             var state = start
             state.keptAnswers = keptAnswers
@@ -901,7 +948,7 @@ public struct OPDSAdapter: Sendable {
             handover.noteGap()
         }
 
-        private mutating func takeBackVisit(of key: String) {
+        mutating func takeBackVisit(of key: String) {
             guard visitedURLs.remove(key) != nil else { return }
             if let basePath = OPDSAdapter.basePathKey(of: key), let count = visitedBasePaths[basePath] {
                 visitedBasePaths[basePath] = count > 1 ? count - 1 : nil
@@ -959,7 +1006,8 @@ public struct OPDSAdapter: Sendable {
                         }
                     }
                 }
-                if unansweredURLs.contains(key) {
+                // One that was left out can still be read, if another library has a changed entry for it.
+                if unansweredURLs.contains(key) || leftOut[key] != nil {
                     pendingLibraryIDsByFeedURL[key, default: []].insert(libraryID)
                 }
                 if let children = childFeedURLsByFeedURL[key] {
@@ -1114,14 +1162,54 @@ public struct OPDSAdapter: Sendable {
             for link in links {
                 let address = OPDSAdapter.canonicalURLKey(link.href)
                 guard entryAddresses[libraryID, default: []].insert(address).inserted else { continue }
-                seriesEntries.append(OPDSSeriesEntry(
+                let entry = OPDSSeriesEntry(
                     libraryID: libraryID,
                     address: address,
                     title: (link.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
-                    updated: link.updated,
+                    updated: known?.datesAreOfTheRequest == true ? nil : link.updated,
                     count: link.listedCount
-                ))
+                )
+                seriesEntries.append(entry)
+                if let known, hasChangedEntry[address] != true {
+                    hasChangedEntry[address] = seriesToRead.contains(address) || !known.entries.contains(entry)
+                }
             }
+        }
+
+        mutating func readAlso(_ series: Set<String>) {
+            seriesToRead.formUnion(series)
+        }
+
+        /// Whether a list of series named the series at this address, and all that did so far have a known entry for it.
+        func isUnchanged(_ address: String) -> Bool {
+            hasChangedEntry[address] == false
+        }
+
+        /// Notes a series that is not read. It counts as visited, because another link to its list would have it read after
+        /// all, and maybe under a name that is not that of the series.
+        ///
+        /// - Parameter parentKeys: The addresses of the list that names the series, and of the list above that.
+        mutating func leaveOut(_ series: NavigationTarget, underParentKeys parentKeys: [String]) {
+            let key = OPDSAdapter.canonicalURLKey(series.url)
+            leftOut[key] = series
+            noteVisited(key)
+            // A library that leads to the list has to reach this series too, if another one has it read.
+            if series.activeLibraryID != nil { recordChildFeed(childKeys: [key], underParentKeys: parentKeys) }
+        }
+
+        /// For a series that a list has a changed entry for. If an earlier list had it left out, it is no longer, and this
+        /// returns it as that list leads to it, because the first list names a series. It counts as visited until the caller
+        /// takes that back.
+        mutating func takeUpLeftOut(at address: String) -> NavigationTarget? {
+            isUnchanged(address) ? nil : leftOut.removeValue(forKey: address)
+        }
+
+        var unchangedEntries: Set<OPDSSeriesEntry> {
+            Set(seriesEntries.filter(isLeftOut))
+        }
+
+        private func isLeftOut(_ entry: OPDSSeriesEntry) -> Bool {
+            leftOut[entry.address] != nil && known?.entries.contains(entry) == true
         }
 
         /// - Parameter addresses: The one that was asked for, and the one that it redirected to. A list that was read by
@@ -1142,7 +1230,7 @@ public struct OPDSAdapter: Sendable {
         }
 
         func readings(sourceID: String) -> [OPDSSeriesReading] {
-            seriesEntries.map { entry in
+            seriesEntries.filter { !isLeftOut($0) }.map { entry in
                 let series = placesOfReadSeries[entry.address].map { readSeries[$0] }
                 let books = (series?.books ?? []).map { collected[$0].publication }
                 return OPDSSeriesReading(
@@ -1789,18 +1877,20 @@ public struct OPDSAdapter: Sendable {
         state.noteEndOfReadingAgain()
     }
 
-    /// Reads a list after the crawl, which looks for nothing that is missing in the index. So a failure is no gap, and
-    /// gives `nil`. It gets one try, because what the crawl found is not saved until then.
-    private func readAfterTheCrawl(
-        _ url: URL, authHeader: SourceAuthorization?, state: inout CrawlState
+    /// Reads a list before or after the crawl, which looks for nothing that is missing in the index. So a failure is no gap,
+    /// and gives `nil`.
+    ///
+    /// - Parameter isAfterTheCrawl: It gets one try then, because what the crawl found is not saved until it ends.
+    private func readBesideTheCrawl(
+        _ url: URL, isAfterTheCrawl: Bool, authHeader: SourceAuthorization?, state: inout CrawlState
     ) async throws -> OPDSFeed? {
         guard state.fetchedFeedCount < maxFeeds, !state.hasGivenUp(on: url), !state.isAtLimit(url) else { return nil }
         state.noteRequest(for: url)
         let result = try await fetchFeed(
             url: url,
             isOnOwnServer: state.isOnOwnServer(url),
-            pauses: [],
-            waitsIfAsked: false,
+            pauses: isAfterTheCrawl ? [] : pauses(for: url, isNeeded: true, state: state),
+            waitsIfAsked: !isAfterTheCrawl,
             authHeader: authHeader,
             traffic: state.traffic
         )
@@ -1813,7 +1903,9 @@ public struct OPDSAdapter: Sendable {
         guard let list = state.datedList else { return nil }
         let wait = Self.leastWaitForASecondLook - list.read.duration(to: .now)
         if wait > .zero { try await patience.pause(wait) }
-        guard let page = try await readAfterTheCrawl(list.address, authHeader: authHeader, state: &state) else { return nil }
+        guard let page = try await readBesideTheCrawl(
+            list.address, isAfterTheCrawl: true, authHeader: authHeader, state: &state
+        ) else { return nil }
         let datesNow = Self.dates(of: page.navigation + page.groups.flatMap(\.navigation))
         let hasMoved = list.dates.compactMap { address, date in datesNow[address].map { $0 != date } }
         // One alone tells nothing, because a series can get a book between the two looks.
@@ -1829,12 +1921,61 @@ public struct OPDSAdapter: Sendable {
         )
     }
 
+    /// The new books in the list of newest ones, each with the address of the series that it names, or `nil` if that list
+    /// cannot tell which series have new books.
+    private func newBooksWithSeries(
+        since known: OPDSKnownCatalog,
+        linkedFrom links: [OPDSLink],
+        groups: [OPDSGroup],
+        sourceID: String,
+        authHeader: SourceAuthorization?,
+        state: inout CrawlState
+    ) async throws -> [String: String]? {
+        // One series can stand in several libraries, so its addresses count and not its entries.
+        let addresses = known.newestBooks == .readTheirSeries
+            ? Dictionary(grouping: known.entries, by: \.title).mapValues { Set($0.map(\.address)) } : [:]
+        func series(of book: OPDSNewestBooks.Book) -> String? {
+            guard let name = book.seriesName, let found = addresses[name], found.count == 1 else { return nil }
+            return found.first
+        }
+        func newBooks(on page: [OPDSNewestBooks.Book]) -> [OPDSNewestBooks.Book] {
+            page.filter { !known.knownVolumeIDs.contains($0.volumeID) }
+        }
+        let newest = try await readNewestBooks(
+            linkedFrom: links,
+            groups: groups,
+            sourceID: sourceID,
+            goesOnAfter: { page in
+                let new = newBooks(on: page)
+                return !new.isEmpty && new.allSatisfy { series(of: $0) != nil }
+            },
+            isAfterTheCrawl: false,
+            authHeader: authHeader,
+            state: &state
+        )
+        guard let newest, !newest.isCutOff else { return nil }
+        // A list that ends without one of the known books can be cut off by the server, and hide older new ones.
+        guard known.knownVolumeIDs.isEmpty
+            || newest.pages.joined().contains(where: { known.knownVolumeIDs.contains($0.volumeID) })
+        else { return nil }
+        var found: [String: String] = [:]
+        for book in newest.pages.flatMap(newBooks) {
+            guard let address = series(of: book) else { return nil }
+            found[book.volumeID] = address
+        }
+        return found
+    }
+
     /// Reads the first pages of the root's list of the books that were added last, or gives `nil` if there is none or one
     /// of them fails.
+    ///
+    /// - Parameter goesOnAfter: Whether the page after this one is to be read as well.
     private func readNewestBooks(
         linkedFrom links: [OPDSLink],
         groups: [OPDSGroup],
         sourceID: String,
+        goesOnAfter: ([OPDSNewestBooks.Book]) -> Bool = { _ in true },
+        isAfterTheCrawl: Bool = true,
         authHeader: SourceAuthorization?,
         state: inout CrawlState
     ) async throws -> OPDSNewestBooks? {
@@ -1842,7 +1983,7 @@ public struct OPDSAdapter: Sendable {
         let lists = links.filter(isCrawlableNavigationLink)
             + groups.flatMap(\.links).filter { $0.isFeedLink && !$0.templated }
         var nextURL = lists.first(where: CatalogList.isNewestBooks)?.href
-        var pages: [[(volumeID: String, seriesName: String?)]] = []
+        var pages: [[OPDSNewestBooks.Book]] = []
         var isCutOff = false
         var visited: Set<String> = []
         // A page that was read before closes a circle.
@@ -1851,11 +1992,15 @@ public struct OPDSAdapter: Sendable {
                 isCutOff = true
                 break
             }
-            guard let page = try await readAfterTheCrawl(url, authHeader: authHeader, state: &state) else { return nil }
-            pages.append((page.publications + page.groups.flatMap(\.publications)).map { book in
+            guard let page = try await readBesideTheCrawl(
+                url, isAfterTheCrawl: isAfterTheCrawl, authHeader: authHeader, state: &state
+            ) else { return nil }
+            let books: [OPDSNewestBooks.Book] = (page.publications + page.groups.flatMap(\.publications)).map { book in
                 let name = book.series?.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 return (Self.volumeID(of: book, sourceID: sourceID), name.isEmpty ? nil : name)
-            })
+            }
+            pages.append(books)
+            guard goesOnAfter(books) else { break }
             nextURL = page.nextURL
         }
         return pages.isEmpty ? nil : OPDSNewestBooks(pages: pages, isCutOff: isCutOff)
@@ -2551,10 +2696,18 @@ public struct OPDSAdapter: Sendable {
                 state: state
             )
             let keys = found.map { Self.canonicalURLKey($0.href) }
-            // Not taken from `targets`, which lack the series that another list led to first.
-            state.traffic.progress.noteSeries(keys, in: activeLibraryID)
             state.noteEntries(found, in: activeLibraryID)
+            // Not taken from `targets`, which lack the series that another list led to first.
+            state.traffic.progress.noteSeries(keys.filter { !state.isUnchanged($0) }, in: activeLibraryID)
             series = Set(keys)
+        }
+        // What counts as visited changes only once all links are gone through, as with those that are read. A path that
+        // counts as visited keeps the crawl from each link that has it and a facet.
+        var leftOut: [NavigationTarget] = []
+        var takenUp: [String] = []
+        defer {
+            leftOut.forEach { state.leaveOut($0, underParentKeys: ownKeys) }
+            takenUp.forEach { state.takeBackVisit(of: $0) }
         }
         func queue(_ links: [OPDSLink], areSelections: Bool, groupHoldsSeries: Bool) {
             let inSeriesList = holdsSeries || groupHoldsSeries
@@ -2574,6 +2727,11 @@ public struct OPDSAdapter: Sendable {
                     state.passOver(link.href)
                     continue
                 }
+                let asFirstNamed = state.takeUpLeftOut(at: key)
+                if asFirstNamed != nil {
+                    queuedKeys.remove(key)
+                    takenUp.append(key)
+                }
                 guard queuedKeys.insert(key).inserted else {
                     if state.visitedURLs.contains(key) { state.noteLinkToVisited(link.href, from: activeLibraryID) }
                     continue
@@ -2585,7 +2743,7 @@ public struct OPDSAdapter: Sendable {
                 if activeLibraryID != nil, canNameSeries, context != nil {
                     state.hasLibrarySeriesStructure = true
                 }
-                targets.append(NavigationTarget(
+                let target = NavigationTarget(
                     url: link.href,
                     seriesContext: context,
                     namesSeries: canNameSeries,
@@ -2593,7 +2751,17 @@ public struct OPDSAdapter: Sendable {
                     activeLibraryID: activeLibraryID,
                     isInSeries: isInSeries || series.contains(key),
                     isInSelection: leadsToSelection(link, key: key)
-                ))
+                )
+                if let asFirstNamed {
+                    if let activeLibraryID {
+                        state.recordPendingLibraryMembership(forURL: link.href, libraryID: activeLibraryID)
+                    }
+                    targets.append(asFirstNamed)
+                } else if state.isUnchanged(key) {
+                    leftOut.append(target)
+                } else {
+                    targets.append(target)
+                }
             }
         }
         queue(navigation, areSelections: false, groupHoldsSeries: false)

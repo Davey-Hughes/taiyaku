@@ -47,11 +47,13 @@ struct OPDSEntryStoreTests {
 
     /// Stores readings of a crawl that gave the volumes the IDs that they have in the library.
     private func store(
-        _ readings: [OPDSSeriesReading], others: Set<String> = [], isFull: Bool = true, at date: Date = first
+        _ readings: [OPDSSeriesReading], unchanged: Set<OPDSSeriesEntry> = [], others: Set<String> = [],
+        isFull: Bool = true, at date: Date = first
     ) async throws {
         let found = readings.reduce(into: others) { $0.formUnion($1.volumeIDs) }
         try await catalog.storeOPDSReadings(
-            readings, otherVolumeIDs: others, ids: Dictionary(uniqueKeysWithValues: found.map { ($0, $0) }),
+            readings, unchanged: unchanged, otherVolumeIDs: others,
+            ids: Dictionary(uniqueKeysWithValues: found.map { ($0, $0) }),
             sourceID: Self.sourceID, isFull: isFull, at: date
         )
     }
@@ -272,6 +274,19 @@ struct OPDSEntryStoreTests {
         #expect(try await sightings()["c-1"] == Sighting(address: Self.address("c"), foundAt: 1_000))
     }
 
+    /// More of them than a step takes.
+    @Test func entriesLeftOutAsUnchangedCountAsListed() async throws {
+        func reading(_ key: String, in library: String = "") -> OPDSSeriesReading { Self.reading(Self.entry(key, in: library), []) }
+        let kept = (1...450).map { reading("a\($0)") } + [reading("b", in: "manga")]
+        try await store(kept + [reading("b", in: "comics"), reading("c")])
+        let later = Self.first.addingTimeInterval(15 * 86_400)
+        try await store([reading("new")], unchanged: Set(kept.map(\.entry)), isFull: false, at: later)
+        let stored = try await catalog.opdsEntries(sourceID: Self.sourceID)
+        #expect(Set(stored.map(\.entry)) == Set(kept.map(\.entry) + [Self.entry("new")]))
+        // They were not read again.
+        #expect(stored.allSatisfy { $0.booksReadAt == ($0.entry.title == "new" ? later : Self.first) })
+    }
+
     /// Nearly every refresh finds nearly every volume where it was.
     @Test func unchangedStoreWritesOnlyTheEntries() async throws {
         try Self.addVolumes((1...30).map { "a-\($0)" } + ["shared", "loose"], to: catalog)
@@ -463,6 +478,110 @@ struct OPDSEntryStoreTests {
         }
     }
 
+    // MARK: - Volumes that seem gone
+
+    @Test func goneTwiceAnHourApart() async throws {
+        try Self.addVolumes(["a-1", "a-2", "unseen"], to: catalog)
+        try await store([Self.reading(Self.entry("a"), ["a-1", "a-2"])])
+        func note(_ ids: [String], _ time: Double) async throws -> [String] {
+            try await catalog.noteGone(ids, sourceID: Self.sourceID, at: Date(timeIntervalSince1970: time))
+        }
+        #expect(try await note(["a-1", "unseen"], 5_000) == [])
+        #expect(try await sightings().mapValues(\.goneAt) == ["a-1": 5_000, "a-2": nil])
+        #expect(try await note(["a-1", "a-2"], 8_599) == [])
+        #expect(try await note(["a-1", "a-2", "unseen"], 8_600) == ["a-1"])
+        #expect(try await sightings().mapValues(\.goneAt) == ["a-1": 5_000, "a-2": 8_599])
+
+        func noted(_ time: Double) async throws -> Set<String> {
+            try await catalog.opdsVolumesNotedAsGone(
+                sourceID: Self.sourceID, anHourBefore: Date(timeIntervalSince1970: time)
+            )
+        }
+        #expect(try await [noted(4_000), noted(8_599), noted(8_600), noted(12_199)] == [[], [], ["a-1"], ["a-1", "a-2"]])
+
+        // The clock was set back.
+        #expect(try await note(["a-2"], 8_000) == [])
+        #expect(try await sightings()["a-2"]?.goneAt == 8_000)
+
+        try await catalog.forgetGone("a-1", sourceID: Self.sourceID)
+        #expect(try await catalog.opdsSightings(sourceID: Self.sourceID).map(\.isNotedAsGone) == [false, true])
+        #expect(try await catalog.opdsSightings(sourceID: Self.sourceID).map(\.seriesAddress) == [Self.address("a"), Self.address("a")])
+        #expect(try await note(["a-1"], 20_000) == [])
+        // Found again, it starts from nothing too.
+        try await store([Self.reading(Self.entry("a"), ["a-1", "a-2"])], isFull: false, at: Self.second)
+        #expect(try await sightings().values.allSatisfy { $0.goneAt == nil })
+    }
+
+    @Test func filesAndVolumesInUse() async throws {
+        let page = "https://books.example/page/1"
+        let template = "https://books.example/pages/{pageNumber}"
+        let volumes: [(id: String, file: String?, stream: OPDSStreamMetadata?)] = [
+            ("file", "https://books.example/files/1", nil),
+            ("file and pages", "https://books.example/files/2", OPDSStreamMetadata(
+                pseStreamTemplate: template, readingOrder: [OPDSReadingOrderLink(url: URL(string: page)!)]
+            )),
+            ("nothing", nil, nil),
+            ("template", "https://books.example/pages/%7BpageNumber%7D", nil),
+            ("page", page, OPDSStreamMetadata(readingOrder: [OPDSReadingOrderLink(url: URL(string: page)!)])),
+            ("downloaded", "https://books.example/files/3", nil),
+            ("begun", "https://books.example/files/4", nil),
+            ("not asked", "https://books.example/files/5", nil),
+        ]
+        let series = Series(id: "all", sourceID: Self.sourceID, title: "All")
+        try catalog.upsertCatalog(sourceID: Self.sourceID, series: [series], volumes: volumes.map { volume in
+            Volume(
+                id: volume.id, sourceID: Self.sourceID, seriesID: series.id, title: volume.id,
+                editions: [Edition(
+                    id: "\(volume.id):default", key: "default", label: "CBZ", pageCount: 20, isDefault: true,
+                    volumeID: volume.id, remoteURL: volume.file.flatMap(URL.init(string:)), streamMetadata: volume.stream
+                )]
+            )
+        })
+        try await store([Self.reading(Self.entry("a"), Set(volumes.map(\.id)))])
+        try DownloadStore(database: database).enqueue(sourceID: Self.sourceID, volumeID: "downloaded", editionKey: "default")
+        try ProgressStore(database: database).saveProgress(
+            ReadingProgress(volumeID: "begun", editionKey: "default", pageIndex: 3, totalPages: 20)
+        )
+        let files = try await catalog.opdsFiles(sourceID: Self.sourceID)
+        #expect(Set(files.keys) == ["file", "file and pages", "downloaded", "begun", "not asked"])
+        #expect(files["file"]?.absoluteString == "https://books.example/files/1")
+        let notInUse = try await catalog.opdsVolumesNotInUse(
+            among: ["file", "downloaded", "begun", "page"], sourceID: Self.sourceID
+        )
+        #expect(notInUse == ["file", "page"])
+    }
+
+    /// What a crawl that did not read everything can tell is only of the volumes.
+    @Test func goneVolumesTakeNothingElseAlong() async throws {
+        try catalog.upsertCatalog(
+            sourceID: Self.sourceID,
+            series: ["a", "b", "empty"].map { Series(id: $0, sourceID: Self.sourceID, title: $0) },
+            volumes: ["a-1", "b-1", "b-2"].map {
+                Volume(id: $0, sourceID: Self.sourceID, seriesID: String($0.prefix(1)), title: $0)
+            },
+            pruneMissing: false
+        )
+        let library = OPDSLibrary(sourceID: Self.sourceID, remoteKey: "manga", name: "Manga")
+        try await database.dbQueue.write { db in
+            try db.execute(
+                sql: "INSERT INTO opds_libraries (id, sourceID, remoteKey, name) VALUES (?, ?, ?, ?)",
+                arguments: [library.id, library.sourceID, library.remoteKey, library.name]
+            )
+        }
+        func seriesIDs() async throws -> [String] {
+            try await database.dbQueue.read { try String.fetchAll($0, sql: "SELECT id FROM series ORDER BY id") }
+        }
+        try catalog.finishCompleteCrawl(sourceID: Self.sourceID, goneVolumeIDs: ["a-1", "b-1"], openVolumeIDs: [])
+        #expect(try await seriesIDs() == ["b", "empty"])
+        #expect(try catalog.fetchVolume(id: "b-2") != nil && catalog.fetchVolume(id: "b-1") == nil)
+        #expect(try catalog.fetchOPDSLibraries(sourceID: Self.sourceID) == [library])
+        // A complete one takes an empty series away.
+        try catalog.finishCompleteCrawl(
+            sourceID: Self.sourceID, goneVolumeIDs: [], openVolumeIDs: [], crawledSeriesIDs: ["b"]
+        )
+        #expect(try await seriesIDs() == ["b"])
+    }
+
     // MARK: - The IDs of a crawl
 
     /// Stores a complete crawl of one series with these books, all of them named by their addresses on a server.
@@ -494,6 +613,22 @@ struct OPDSEntryStoreTests {
         let after = try await crawl("https://books.example", [1, 2])
         #expect(after.idsByListing == [new + "1": old + "1", new + "2": new + "2"])
         #expect(after.volumeIDs == [old + "1", new + "2"])
+    }
+
+    /// The one at its former address would be a new book.
+    @Test func movedBookIsKnown() async throws {
+        let (old, new) = ("\(Self.sourceID):vol:https://old.example/books/", "\(Self.sourceID):vol:https://books.example/books/")
+        _ = try await crawl("https://old.example", [1])
+        #expect(try await catalog.opdsListingsOfFoundVolumes(sourceID: Self.sourceID).isEmpty)
+        let after = try await crawl("https://books.example", [1, 2, 3])
+        try #require(after.idsByListing[new + "1"] == old + "1")
+        // The library has the third, and no refresh has found it.
+        try await catalog.storeOPDSReadings(
+            [Self.reading(Self.entry("a"), [new + "1"])], otherVolumeIDs: [new + "2"], ids: after.idsByListing,
+            sourceID: Self.sourceID, isFull: true, at: Self.first
+        )
+        #expect(try await catalog.opdsListingsOfFoundVolumes(sourceID: Self.sourceID) == [new + "1", new + "2"])
+        #expect(try await catalog.opdsListingsOfFoundVolumes(sourceID: "opds-2").isEmpty)
     }
 
     @Test func firstSeenIsTheTimeOfTheFirstSighting() async throws {

@@ -1552,6 +1552,8 @@ public final class AppEnvironment {
     @ObservationIgnored let customURLSession: URLSession?
     /// Tests of a server that fails on purpose set this, so that they wait through no pause.
     @ObservationIgnored internal var opdsCrawlPatience: OPDSCrawlPatience = .standard
+    /// The clock by which the answers of servers are noted that say that a book is gone. Tests set this.
+    @ObservationIgnored internal var clockOfGoneBooks: @Sendable () -> Date = { Date() }
     private enum ProgressSyncOutcome: Sendable {
         case done(adoptedServerPosition: Bool)
         case unreachable
@@ -1654,6 +1656,15 @@ public final class AppEnvironment {
     /// asks for all sources after the cancel has these read beside it, so nothing asked for before a cancel outlives
     /// it.
     @ObservationIgnored private var leftOutOfRefreshAll: Set<String> = []
+    /// The sources of which the refresh of all under way has read no more than a rotation does. Whoever asks for all
+    /// sources has these read beside it. A source is among them until that read has ended well, so that everyone who asks
+    /// meanwhile waits for it.
+    @ObservationIgnored private var rotatedInRefreshAll: Set<String> = []
+    /// The sources that the refresh of all under way has not come to yet. It can pass over them, and come back to them once
+    /// a person asks.
+    @ObservationIgnored private var leftInRefreshAll: Set<String> = []
+    /// The sources that a person is about to have read beside it.
+    @ObservationIgnored private var leftBesideRefreshAll: Set<String> = []
     /// The refreshes of Taiyaku sources that are part of a refresh of several sources, by source ID. The refresh of one
     /// source alone is not among them.
     @ObservationIgnored private var activeTaiyakuRefreshes: [String: ActiveTaiyakuRefresh] = [:]
@@ -1665,6 +1676,8 @@ public final class AppEnvironment {
             updateBackgroundRefresh()
         }
     }
+    /// The reads of OPDS sources that are under way, by source ID.
+    @ObservationIgnored private(set) var opdsReadsUnderWay: [String: OPDSReadUnderWay] = [:]
     /// The batches of the first reads that are under way, by source ID.
     @ObservationIgnored private(set) var firstReadBatches: [String: FirstReadBatches] = [:]
     /// Whether Library is scrolled away from its top, so that series put in above would move what the person looks at.
@@ -3022,7 +3035,11 @@ public final class AppEnvironment {
         }
         backgroundRefresh.update(
             asked: asked.map {
-                .init(id: $0.id, name: $0.name, expectedLists: opdsRefreshRecords[$0.id]?.listsOfLastCrawl)
+                .init(
+                    id: $0.id, name: $0.name,
+                    expectedLists: nextRead(of: $0, at: Date()) == .full
+                        ? opdsRefreshRecords[$0.id]?.listsOfLastFullRead : nil
+                )
             },
             active: Set(activeOPDSRefreshes.keys)
         )
@@ -3033,6 +3050,10 @@ public final class AppEnvironment {
         sourceRevisions.withLock { $0[id, default: 0] += 1 }
         // Before the removal, which can end the task.
         backgroundRefresh.forget(id)
+        opdsReadsUnderWay[id] = nil
+        rotatedInRefreshAll.remove(id)
+        leftInRefreshAll.remove(id)
+        leftBesideRefreshAll.remove(id)
         activeOPDSRefreshes.removeValue(forKey: id)?.cancel()
         endingOPDSRefreshes[id] = nil
         activeTaiyakuRefreshes[id] = nil
@@ -3617,7 +3638,7 @@ public final class AppEnvironment {
 
     private func refreshAllSources(reportErrors: Bool, timestamp: Date, onlyInterrupted: Bool = false) async {
         if reportErrors {
-            opdsRefreshesAskedFor.formUnion(sources.filter { $0.kind == .opds }.map(\.id))
+            noteRequest(for: sources.filter { $0.kind == .opds })
         }
         let refresh: ActiveRefresh
         if let existing = activeRefreshAll {
@@ -3631,7 +3652,9 @@ public final class AppEnvironment {
                 }
                 // Also those cancelled before it began, which it would otherwise read a second time.
                 leftOutOfRefreshAll.formUnion(cancelled.map(\.id))
-                await refreshSeparately(cancelled, now: timestamp)
+                let rotated = sources.filter { rotatedInRefreshAll.contains($0.id) && !cancelled.contains($0) }
+                leftBesideRefreshAll.formUnion((cancelled + rotated).map(\.id))
+                await refreshSeparately(cancelled + rotated, now: timestamp)
             }
         } else {
             shouldReportActiveRefreshAllErrors = reportErrors
@@ -3646,9 +3669,11 @@ public final class AppEnvironment {
                         Set(self.activeOPDSRefreshes.keys).union(self.endingOPDSRefreshes.keys)
                             .union(self.interruptedOPDSRefreshes)
                             // A read beside the run may be about to begin.
-                            .union(self.leftOutOfRefreshAll)
+                            .union(self.leftOutOfRefreshAll).union(self.rotatedInRefreshAll)
                     )
                     self.leftOutOfRefreshAll = []
+                    self.rotatedInRefreshAll = []
+                    self.leftInRefreshAll = []
                 }
                 await self.runRefreshAllSources(timestamp: timestamp, onlyInterrupted: onlyInterrupted)
             }
@@ -3657,6 +3682,7 @@ public final class AppEnvironment {
                 isOnlyInterrupted: onlyInterrupted
             )
             activeRefreshAll = refresh
+            leftInRefreshAll = Set(sources.map(\.id))
         }
         await refresh.task.value
     }
@@ -3763,6 +3789,9 @@ public final class AppEnvironment {
     ) async -> SourceOutcome {
         // Not left to the group, which would do it only after the screens have heard of the new series.
         defer { endRead(read) }
+        // Nothing comes between this and the look for a read that is under way.
+        leftInRefreshAll.remove(source.id)
+        leftBesideRefreshAll.remove(source.id)
         guard source.kind == .taiyaku else { return await tryToRefresh(source, timestamp: timestamp) }
         // A return can ask for one whose refresh from before the absence is still under way.
         if let earlier = activeTaiyakuRefreshes[source.id] {
@@ -3821,15 +3850,40 @@ public final class AppEnvironment {
         )
     }
 
+    /// Notes that a person waits for these OPDS sources. What is read of them already goes on to a full read if they want
+    /// more than that.
+    private func noteRequest(for sources: [Source], everything: Bool = false) {
+        for source in sources {
+            let isFollowed = opdsReadsUnderWay[source.id]?.noteRequest(forEverything: everything) == true
+            // At once, because the full read can be cut off, also by the end of the app. Until one has counted, the next
+            // refresh would leave out books again.
+            if everything || isFollowed { noteFullReadIsDue(of: source) }
+        }
+        opdsRefreshesAskedFor.formUnion(sources.map(\.id))
+    }
+
+    /// Takes the mark of whoever asked for a source as a read of it ends, and returns whether somebody had. It stays for
+    /// those whose refresh has not come to the source yet: they do not get this read, and without the mark theirs could be
+    /// a rotation.
+    private func takeRequest(for sourceID: String) -> Bool {
+        let wasAskedFor = opdsRefreshesAskedFor.contains(sourceID)
+        let isToCome = leftBesideRefreshAll.contains(sourceID)
+            || shouldReportActiveRefreshAllErrors && leftInRefreshAll.contains(sourceID)
+        if !isToCome { opdsRefreshesAskedFor.remove(sourceID) }
+        return wasAskedFor
+    }
+
     /// An OPDS source's failure is also in `refreshNotices`, and so is a refresh that got only part of it.
-    public func refreshSource(_ source: Source) async throws {
+    ///
+    /// `everything` is for an OPDS source, whose refresh can otherwise leave out what it takes for unchanged.
+    public func refreshSource(_ source: Source, everything: Bool = false) async throws {
         beginRefresh()
         defer {
             endRefresh()
             bumpCoverRefreshToken()
         }
         if source.kind == .opds {
-            opdsRefreshesAskedFor.insert(source.id)
+            noteRequest(for: [source], everything: everything)
         }
         try await refreshSourceInternal(source, timestamp: Date())
         reloadFromStore()
@@ -4028,10 +4082,10 @@ public final class AppEnvironment {
     }
 
     /// Refreshes a single source for its row in Sources, which then says what came of that.
-    func refreshForRow(of source: Source) async {
+    func refreshForRow(of source: Source, everything: Bool = false) async {
         let changesBefore = changesOfSources[source.id, default: 0]
         do {
-            try await refreshSource(source)
+            try await refreshSource(source, everything: everything)
             noteResult(refreshProblem(of: source) == nil ? .synced(.now) : nil, of: source)
         } catch {
             // After a later read was saved, the failure would stand over a source that was just read well.
@@ -4057,6 +4111,8 @@ public final class AppEnvironment {
         activeOPDSRefreshes[source.id] = nil
         endingOPDSRefreshes[source.id] = EndingRefresh(task: refresh, cancelledAt: Date())
         opdsRefreshesAskedFor.remove(source.id)
+        leftInRefreshAll.remove(source.id)
+        leftBesideRefreshAll.remove(source.id)
         interruptedOPDSRefreshes.remove(source.id)
         cancelsOfSources[source.id, default: 0] += 1
         if activeRefreshAll != nil { leftOutOfRefreshAll.insert(source.id) }
@@ -4345,17 +4401,7 @@ public final class AppEnvironment {
                 )
             }
             activeOPDSRefreshes[source.id] = refresh
-            defer {
-                noteEnd(ofCancelled: refresh, of: source.id)
-                if activeOPDSRefreshes[source.id] == refresh {
-                    activeOPDSRefreshes[source.id] = nil
-                    // Someone can have asked between the end of the crawl and here. A refresh that is to be done again
-                    // still has whoever asked waiting.
-                    if !interruptedOPDSRefreshes.contains(source.id) {
-                        opdsRefreshesAskedFor.remove(source.id)
-                    }
-                }
-            }
+            defer { noteEnd(ofCancelled: refresh, of: source.id) }
             try await refresh.value
 
         case .local:
@@ -4396,13 +4442,55 @@ public final class AppEnvironment {
     /// Runs in the source's entry of `activeOPDSRefreshes`, which is cancelled when the source changes or a person asks
     /// for that. `revision` is that of the source when the entry was made.
     ///
-    /// A refresh whose save failed counts as cancelled too, if the foreground gate was closed when the save began or
-    /// closed during it.
+    /// Takes the entry away itself. Whoever waits for it goes on only later, and somebody who asks for the source before
+    /// that would join a refresh that reads nothing any more.
     private func crawlAndStoreCatalog(
         of source: Source, revision: Int?, timestamp: Date, progress: SourceReadProgress?
     ) async throws {
+        // The source can have been edited or deleted before this began, and then nothing takes the entry below away again.
+        try checkUnchanged(source, since: revision)
+        let read = OPDSReadUnderWay(kind: nextRead(of: source, at: timestamp))
+        opdsReadsUnderWay[source.id] = read
+        defer {
+            // An edit has taken the entries away, and they can be those of the read that follows it.
+            if sourceRevision(for: source.id) == revision { endOPDSRead(read, of: source.id) }
+        }
+        let departures = foregroundGate.departures
+        try await carryOut(read, of: source, revision: revision, timestamp: timestamp, progress: progress)
+        if read.isFollowedByFullRead {
+            // Nobody else shows what was stored until the full read has ended, which can take long and can be cancelled.
+            reloadFromStore()
+            read.beginFullRead()
+            updateBackgroundRefresh()
+            try await carryOut(
+                read, of: source, revision: revision,
+                // An absence can lie in the first part. With a time from before it the source would be due again at once.
+                timestamp: refreshDate(startedAt: timestamp, departures: departures), progress: progress
+            )
+        }
+        if read.kind != .rotation { rotatedInRefreshAll.remove(source.id) }
+    }
+
+    private func endOPDSRead(_ read: OPDSReadUnderWay, of sourceID: String) {
+        opdsReadsUnderWay[sourceID] = nil
+        if read.kind == .rotation, activeRefreshAll != nil { rotatedInRefreshAll.insert(sourceID) }
+        // A cancelled one has no entry any more, and who asks for the source then waits for the read that follows.
+        guard activeOPDSRefreshes.removeValue(forKey: sourceID) != nil else { return }
+        // A refresh that is to be done again still has whoever asked waiting.
+        if !interruptedOPDSRefreshes.contains(sourceID) { _ = takeRequest(for: sourceID) }
+    }
+
+    /// Crawls a catalog for what `read` says, and stores what that found.
+    ///
+    /// A refresh whose save failed counts as cancelled too, if the foreground gate was closed when the save began or
+    /// closed during it.
+    private func carryOut(
+        _ read: OPDSReadUnderWay, of source: Source, revision: Int?, timestamp: Date, progress: SourceReadProgress?
+    ) async throws {
         progress?.noteCrawl()
         let listCount = backgroundRefresh.beginCount(of: source.id)
+        // What this read misses was missed at this time at the earliest.
+        let beganAt = clockOfGoneBooks()
         let departures = foregroundGate.departures
         // Taken before this refresh saves anything, because it is about the state that the refresh began with. Without a
         // record the marker tells: a save that was cut off can leave series and no record. A source without series has
@@ -4422,23 +4510,26 @@ public final class AppEnvironment {
         var departuresAtSave: Int?
         do {
             guard let baseURL = source.baseURL else { throw AppEnvironmentError.invalidURL }
-            var index = try await FirstReadBatches.read(with: batches) { seriesFinished -> OPDSLibraryIndex in
-                try await makeOPDSAdapter().buildLibraryIndex(
-                    rootURL: baseURL,
-                    sourceID: source.id,
-                    authHeader: authHeader(for: source),
-                    awaitForeground: { [foregroundGate] in try await foregroundGate.wait() },
-                    reportProgress: { progress?.report($0) },
-                    listsRead: { listCount.note($0) },
-                    seriesFinished: seriesFinished,
-                    // Weak, so that this closure is not what keeps the environment.
-                    libraryToReadFirst: { [weak self] in await self?.libraryToReadFirst(ofSourceID: source.id) }
-                )
+            var index = try await readCatalog(of: source, by: read) { [self] plan in
+                try await FirstReadBatches.read(with: batches) { seriesFinished -> OPDSLibraryIndex in
+                    try await makeOPDSAdapter().buildLibraryIndex(
+                        rootURL: baseURL,
+                        sourceID: source.id,
+                        authHeader: authHeader(for: source),
+                        reading: plan,
+                        awaitForeground: { [foregroundGate] in try await foregroundGate.wait() },
+                        reportProgress: { progress?.report($0) },
+                        listsRead: { listCount.note($0) },
+                        seriesFinished: seriesFinished,
+                        // Weak, so that this closure is not what keeps the environment.
+                        libraryToReadFirst: { [weak self] in await self?.libraryToReadFirst(ofSourceID: source.id) }
+                    )
+                }
             }
             progress?.noteSaving()
             feedCount = index.feedCount
             departuresAtSave = foregroundGate.departuresInFront
-            if index.gaps.hidesNothing, index.volumes.isEmpty {
+            if read.kind == .full, index.gaps.hidesNothing, index.volumes.isEmpty {
                 index.gaps.foundNothing = try catalogStore.hasSeries(sourceID: source.id)
             }
             // The source may be gone by now, and its addresses with it.
@@ -4453,7 +4544,7 @@ public final class AppEnvironment {
             }
             let signalsBefore = opdsRefreshRecords[source.id]?.signals ?? OPDSRefreshSignals()
             index.dropDatesOfTheRequest(lastKnown: signalsBefore.datesAreOfTheRequest)
-            var read = OPDSRefreshSignals.Read(
+            var evidence = OPDSRefreshSignals.Read(
                 index: index,
                 stored: try await catalogStore.opdsEntries(sourceID: source.id),
                 ids: try await catalogStore.opdsVolumeIDs(listedAs: index.volumes.map(\.id)),
@@ -4461,7 +4552,7 @@ public final class AppEnvironment {
                 isFull: index.hasReadAllLists,
                 startedAt: timestamp
             )
-            let signalsBeforeTheSave = await signalsBefore.noting(read)
+            let signalsBeforeTheSave = await signalsBefore.noting(evidence)
             try Task.checkCancellation()
             noteLostSignals(of: source, since: signalsBefore, after: signalsBeforeTheSave)
             let presentAddress = Self.serverAndPath(of: baseURL)
@@ -4471,6 +4562,7 @@ public final class AppEnvironment {
                 volumes: index.volumes,
                 sourceID: source.id,
                 isComplete: index.isComplete,
+                partial: index.partial,
                 servers: index.servers,
                 formerAddresses: (formerAddresses[source.id] ?? []).filter { $0 != presentAddress }
                     .compactMap(URL.init(string:)),
@@ -4496,22 +4588,26 @@ public final class AppEnvironment {
             }
             let joins = try await join(stored.duplicates, of: source)
             stored.note(joins)
-            joins.forEach { read.note($0) }
+            joins.forEach { evidence.note($0) }
             try await moveDownloads(of: stored.volumeIDs, in: source)
-            read.ids = stored.idsByListing
+            evidence.ids = stored.idsByListing
             // Ahead of the entries, because with them the books are noted as seen, and a save that is cut off there would
             // leave the signals without what they show. A loss can be missing above: the books that moved look new there, and
             // lead on to a later page of the newest books, where a new one stands.
-            let signals = await signalsBefore.noting(read)
+            let signals = await signalsBefore.noting(evidence)
             try Task.checkCancellation()
             noteLostSignals(of: source, since: signalsBefore, after: signals)
             let missingVolumeIDs = try await catalogStore.missingVolumeIDs(
                 sourceID: source.id,
                 foundVolumeIDs: stored.volumeIDs
             )
+            let notedAsGone = index.isComplete
+                ? try await catalogStore.opdsVolumesNotedAsGone(sourceID: source.id, anHourBefore: beganAt) : []
             try Task.checkCancellation()
             var record = opdsRefreshRecords[source.id] ?? OPDSRefreshRecord()
-            let goneVolumeIDs = record.noteMissing(missingVolumeIDs, isComplete: index.isComplete)
+            let goneVolumeIDs = record.noteMissing(
+                missingVolumeIDs, isComplete: index.isComplete, notedAsGone: notedAsGone
+            )
             if index.isComplete {
                 try catalogStore.finishCompleteCrawl(
                     sourceID: source.id,
@@ -4521,32 +4617,52 @@ public final class AppEnvironment {
                     crawledSeriesIDs: Set(index.series.map(\.id))
                 )
             }
+            if read.kind.goesByNewestBooks {
+                // Before the entries, because with them the books are noted as found one series after the other. Such a book can
+                // hide an older one of a series that the save does not reach, or whose own entry could not be read.
+                record.newBooksCanHide = true
+            }
             // At once, because the refresh can still be cancelled or fail. A book that it found would otherwise stay among
             // those missed, and go the next time that it is missed. No edit can have come since the check above. Without a
             // record nothing was missed before, and a new one would say that the source is not on its first read.
             if let before = opdsRefreshRecords[source.id], before != record {
                 opdsRefreshRecords[source.id] = record
+                // The next read can have another number of lists now.
+                updateBackgroundRefresh()
             }
             // Last of what goes into the database, because an entry promises that the library has the books of its series.
             // While it waits nobody can close a notice of the source, which would be lost with `record`: a refresh hides
             // them.
             try await catalogStore.storeOPDSReadings(
                 index.readings,
+                unchanged: index.unchanged,
                 otherVolumeIDs: index.readings.reduce(into: Set(index.volumes.map(\.id))) { $0.subtract($1.volumeIDs) },
                 ids: stored.idsByListing,
                 sourceID: source.id,
-                isFull: read.isFull,
-                at: read.startedAt
+                isFull: evidence.isFull,
+                at: evidence.startedAt
             )
             // After an edit the evidence is about the address from before.
             try Task.checkCancellation()
-            record.signals = signals
+            if read.kind.goesByNewestBooks, index.hasDealtWithNewBooks { record.newBooksCanHide = nil }
+            // It can have become due during the save.
+            record.needsFullRead = opdsRefreshRecords[source.id]?.needsFullRead
+            record.noteSignals(signals)
             try refreshSavedDownloadDirectionContexts(for: source)
-            let wasAskedFor = opdsRefreshesAskedFor.remove(source.id) != nil
+            // Whoever asked still waits for the full read that follows, and hears of that one. The mark stays in any case until
+            // the refresh has ended, because it keeps the app at work.
+            let wasAskedFor = !read.isFollowedByFullRead && opdsRefreshesAskedFor.contains(source.id)
             let date = refreshDate(startedAt: timestamp, departures: departures)
-            record.note(index, isFirstRead: isFirstRead, startedAt: date, wasAskedFor: wasAskedFor)
+            record.note(index, after: read.kind, isFirstRead: isFirstRead, startedAt: date, wasAskedFor: wasAskedFor)
             setRefreshRecord(record, of: source, wasAskedFor: wasAskedFor)
             interruptedOPDSRefreshes.remove(source.id)
+            // Last, because the refresh is good without it.
+            try await lookForGoneBooks(
+                of: source, after: read, index: index, foundVolumeIDs: stored.volumeIDs
+            ) { [listCount] done, left in
+                progress?.reportCheck(requestsDone: done)
+                listCount.noteCheck(done: done, left: left)
+            }
         } catch {
             // After an edit the entry can be that of a later read.
             let cancel = sourceRevision(for: source.id) == revision ? endingOPDSRefreshes[source.id] : nil
@@ -4573,11 +4689,12 @@ public final class AppEnvironment {
                 backgroundRefresh.noteFailure(of: source.id)
                 throw CancellationError()
             }
-            let wasAskedFor = opdsRefreshesAskedFor.remove(source.id) != nil
+            let wasAskedFor = takeRequest(for: source.id)
             let date = refreshDate(startedAt: timestamp, departures: departures)
             var record = opdsRefreshRecords[source.id] ?? OPDSRefreshRecord()
             record.note(
                 error,
+                after: read.kind,
                 feedCount: feedCount,
                 isFirstRead: isFirstRead,
                 hasSeries: try? catalogStore.hasSeries(sourceID: source.id),
@@ -4591,6 +4708,102 @@ public final class AppEnvironment {
         }
     }
 
+    /// Asks the server for the books that a read of what changed did not find where they were, and notes those that are gone.
+    /// Takes those away that were gone an hour before too, but only if the read has seen each series that such a book can
+    /// have moved to. A server can give a book that moved another address, and then the one from before is gone. After other
+    /// reads the next full read takes them away.
+    ///
+    /// Throws only when the refresh is cancelled. If anything else goes wrong, the books stay for a later refresh.
+    private func lookForGoneBooks(
+        of source: Source, after read: OPDSReadUnderWay, index: OPDSLibraryIndex, foundVolumeIDs: Set<String>,
+        report: @escaping @Sendable (_ done: Int, _ left: Int) -> Void
+    ) async throws {
+        // A list that was missed can have such a book.
+        guard let crawl = index.partial, index.gaps.failedFeeds == 0, !read.isFollowedByFullRead else { return }
+        do {
+            let gone = try await read.unlessAllIsAskedFor { [self] () -> [String] in
+                let books = try await OPDSGoneBooks.find(
+                    missingFrom: crawl, foundVolumeIDs: foundVolumeIDs, sourceID: source.id,
+                    authHeader: authHeader(for: source), catalogStore: catalogStore
+                )
+                try Task.checkCancellation()
+                if books.areTooMany { noteTooManyGoneBooks(of: source) }
+                guard !books.isEmpty, !books.areTooMany else { return [] }
+                // The person need not wait for a slow server to see what the refresh found.
+                reloadFromStore()
+                report(0, books.count)
+                let check = OPDSPresenceCheck(
+                    adapter: makeOPDSAdapter(), authHeader: authHeader(for: source),
+                    awaitForeground: { [foregroundGate] in try await foregroundGate.wait() }
+                )
+                return try await books.ask(
+                    by: check, sourceID: source.id, catalogStore: catalogStore, now: clockOfGoneBooks, report: report
+                )
+            }
+            // Not after an entry that could not be read either: it can be that of the book in its new place.
+            guard let gone, !gone.isEmpty, read.kind.findsMovedBooks, index.gaps.hidesNothing else { return }
+            try catalogStore.finishCompleteCrawl(sourceID: source.id, goneVolumeIDs: gone, openVolumeIDs: volumeIDsInReader)
+        } catch {
+            try Task.checkCancellation()
+            let details = error as NSError
+            OPDSGoneBooks.log.error("""
+                The look for removed books failed: \(details.domain, privacy: .public) \(details.code, privacy: .public)
+                """)
+        }
+    }
+
+    private func noteTooManyGoneBooks(of source: Source) {
+        guard opdsRefreshRecords[source.id]?.fullReadIsForGoneBooks != true else { return }
+        opdsRefreshRecords[source.id]?.fullReadIsForGoneBooks = true
+        noteFullReadIsDue(of: source)
+    }
+
+    /// What the next refresh of an OPDS source reads.
+    private func nextRead(of source: Source, at date: Date) -> OPDSReadKind {
+        guard let record = opdsRefreshRecords[source.id] else { return .full }
+        return record.nextRead(
+            wasAskedFor: opdsRefreshesAskedFor.contains(source.id),
+            // Its series are put in Library in batches as they are read. And one that has lost its series can have
+            // entries that would keep them out.
+            wantsEverything: unfinishedFirstReads.contains(source.id),
+            now: date
+        )
+    }
+
+    /// Until a full read has counted, every refresh of the source is one.
+    func noteFullReadIsDue(of source: Source) {
+        opdsRefreshRecords[source.id]?.needsFullRead = true
+        // It has another number of lists to come.
+        updateBackgroundRefresh()
+    }
+
+    /// Crawls a catalog for what `read` says, and for everything after that if it could not tell what changed or a person
+    /// asked for more. `read` is then a full one, also when this throws.
+    private func readCatalog(
+        of source: Source, by read: OPDSReadUnderWay,
+        crawl: @escaping @MainActor (OPDSReadingPlan) async throws -> OPDSLibraryIndex
+    ) async throws -> OPDSLibraryIndex {
+        if read.kind != .full {
+            let index = try await read.readChanges { [self, kind = read.kind] in
+                let index = try await crawl(OPDSReadingPlan.plan(
+                    for: kind,
+                    signals: opdsRefreshRecords[source.id]?.signals ?? OPDSRefreshSignals(),
+                    stored: catalogStore.opdsEntries(sourceID: source.id),
+                    foundVolumeIDs: catalogStore.opdsListingsOfFoundVolumes(sourceID: source.id)
+                ))
+                guard index.tellsWhatChanged,
+                      try await !catalogStore.findsNewServer(among: index.volumes, sourceID: source.id)
+                else { return nil }
+                return index
+            }
+            if let index { return index }
+            read.beginFullRead()
+            // At once, so that the full read is still due if it is cut off.
+            noteFullReadIsDue(of: source)
+        }
+        return try await crawl(.everything)
+    }
+
     /// Saves the signals that a read has lost, before its books and again before its entries are stored, so that a save that
     /// is cut off can only cost time. What the read has gained is left for the end, when all of it is stored.
     private func noteLostSignals(
@@ -4600,7 +4813,14 @@ public final class AppEnvironment {
         guard withLosses != before else { return }
         // Not in a record made here: a source without one has nothing proven, and a new record would say that it is not on
         // its first read.
-        opdsRefreshRecords[source.id]?.signals = withLosses
+        opdsRefreshRecords[source.id]?.noteSignals(withLosses)
+        // The reads by dates or counts did not look at the newest books. Those that they stored can hide older ones of a series
+        // whose date or count stood still.
+        if let last = before.best, !OPDSReadKind.quick(last).goesByNewestBooks,
+           let next = withLosses.best, OPDSReadKind.quick(next).goesByNewestBooks
+        {
+            noteFullReadIsDue(of: source)
+        }
     }
 
     /// Nil when the source is not on its first read, or when a book of it can be in the library under another address:

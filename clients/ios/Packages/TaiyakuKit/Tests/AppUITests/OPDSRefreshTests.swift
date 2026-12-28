@@ -3782,6 +3782,23 @@ final class OPDSLibrary {
     }
 }
 
+extension OPDSRefreshRecord {
+    /// After a full read.
+    mutating func note(_ index: OPDSLibraryIndex, isFirstRead: Bool, startedAt date: Date, wasAskedFor: Bool) {
+        note(index, after: .full, isFirstRead: isFirstRead, startedAt: date, wasAskedFor: wasAskedFor)
+    }
+
+    /// After a full read.
+    mutating func note(
+        _ error: any Error, feedCount: Int?, isFirstRead: Bool, hasSeries: Bool?, startedAt date: Date, wasAskedFor: Bool
+    ) {
+        note(
+            error, after: .full, feedCount: feedCount, isFirstRead: isFirstRead, hasSeries: hasSeries, startedAt: date,
+            wasAskedFor: wasAskedFor
+        )
+    }
+}
+
 extension AppEnvironment {
     /// Holds each save of a series back in the middle of its write, until the gate opens or the save is cancelled.
     /// Nothing else can use the database then, so what a test does on the main actor with it waits as well.
@@ -4012,8 +4029,9 @@ final class CatalogServer: @unchecked Sendable {
     }
 
     /// Calibre lists a book that has no file with its cover alone.
-    static func atomBook(_ name: String, hasFile: Bool = true) -> String {
-        let file = #"<link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="/get/\#(name)"/>"#
+    static func atomBook(_ name: String, hasFile: Bool = true, file path: String? = nil) -> String {
+        let href = path ?? "/get/\(name)"
+        let file = #"<link rel="http://opds-spec.org/acquisition" type="application/epub+zip" href="\#(href)"/>"#
         return """
         <entry><title>\(name)</title><id>\(name)</id>\(hasFile ? file : "")
          <link rel="http://opds-spec.org/image" type="image/jpeg" href="/cover"/></entry>

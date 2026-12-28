@@ -2302,6 +2302,8 @@ struct OPDSClientTests {
         seriesFinished: (@Sendable (OPDSFinishedSeries) -> Void)? = nil,
         rootPath: String = "/opds",
         signsIn: Bool = false,
+        host: String = newHost(),
+        reading: OPDSReadingPlan = .everything,
         libraryToReadFirst: @escaping @Sendable () async -> String? = { nil },
         failure: @escaping @Sendable (_ path: String, _ requests: [String: RequestCount]) -> StubFailure?
     ) async throws -> (index: OPDSLibraryIndex, requests: [String: RequestCount]) {
@@ -2343,7 +2345,7 @@ struct OPDSClientTests {
             let response = HTTPURLResponse(url: address, statusCode: feed.status, httpVersion: nil, headerFields: headers)!
             return (response, Data(body.utf8))
         }
-        let (session, host, cleanup) = makeMockSession(handler: answer)
+        let (session, _, cleanup) = makeMockSession(host: host, handler: answer)
         defer { cleanup() }
         OPDSMockURLProtocol.register(host: linkedHost, handler: answer)
         defer { OPDSMockURLProtocol.unregister(host: linkedHost) }
@@ -2355,6 +2357,7 @@ struct OPDSClientTests {
             rootURL: root,
             sourceID: "s",
             authHeader: signsIn ? SourceAuthorization(headerValue: "Basic cmVhZGVyOmh1bnRlcjI=", sourceURL: root) : nil,
+            reading: reading,
             awaitForeground: awaitForeground,
             reportProgress: reportProgress,
             listsRead: listsRead,
@@ -4381,10 +4384,12 @@ struct OPDSClientTests {
         }
     }
 
-    /// A list of series over OPDS 1.2 with a date for each. "<request>" in it stands for how often the list was asked for.
+    /// A list of series over OPDS 1.2 with a date for each, unless that is empty. "<request>" in it stands for how often the
+    /// list was asked for.
     private static func datedSeries(_ entries: [(title: String, path: String, date: String)]) -> StubFeed {
         let entries = entries.map { entry in
-            "<entry><title>\(entry.title)</title><updated>\(entry.date)</updated><id>\(entry.path)</id><content>1 book</content>"
+            "<entry><title>\(entry.title)</title>\(entry.date.isEmpty ? "" : "<updated>\(entry.date)</updated>")"
+                + "<id>\(entry.path)</id><content>1 book</content>"
                 + #"<link type="application/atom+xml;profile=opds-catalog;kind=navigation" rel="subsection" "#
                 + #"href="https://<host>\#(entry.path)"/></entry>"#
         }
@@ -4794,6 +4799,544 @@ struct OPDSClientTests {
             return try await crawl(Self.newestBooks(pages: 1), patience: patience) { _, _ in nil }.index.volumes.count
         }
         await #expect(throws: CancellationError.self) { try await crawling.value }
+    }
+
+    // MARK: - Only What Changed
+
+    /// A crawl of the whole catalog, and then one that knows what the first found.
+    private struct TwoReads {
+        let full: OPDSLibraryIndex
+        /// The addresses that it asked for.
+        let pathsOfFull: Set<String>
+        let index: OPDSLibraryIndex
+        /// The same of the second, in the order of asking.
+        let paths: [String]
+        let reports: [OPDSCrawlProgress]
+
+        /// The addresses of the lists of single series, by the entries of the first read.
+        var series: Set<String> { TwoReads.paths(of: full.readings.map(\.entry)) }
+        var unchanged: Set<String> { TwoReads.paths(of: index.unchanged) }
+
+        static func paths(of entries: some Sequence<OPDSSeriesEntry>) -> Set<String> {
+            Set(entries.compactMap { URL(string: $0.address)?.path })
+        }
+    }
+
+    /// - Parameter now: The catalog at the second read, if it is another one then.
+    /// - Parameter alsoRead: The paths of the series that are due.
+    /// - Parameter isKnown: Which entries the second read is given, of those whose books were read.
+    /// - Parameter failure: As in `crawl`, for the second read.
+    private func readTwice(
+        _ feeds: [String: StubFeed],
+        now later: [String: StubFeed]? = nil,
+        rootPath: String = "/opds",
+        alsoRead: [String] = [],
+        newestBooks: OPDSKnownCatalog.Use = .ignore,
+        knowsBooksNotFound: Bool = true,
+        datesAreOfTheRequest: Bool = false,
+        isKnown: (OPDSSeriesEntry) -> Bool = { _ in true },
+        libraryToReadFirst: String? = nil,
+        failure: @escaping @Sendable (_ path: String, _ requests: [String: RequestCount]) -> StubFailure? = { _, _ in nil }
+    ) async throws -> TwoReads {
+        let host = Self.newHost()
+        let full = try await crawl(feeds, rootPath: rootPath, host: host) { _, _ in nil }
+        #expect(full.index.outcome == .full)
+        #expect(full.index.unchanged.isEmpty)
+        let entries = full.index.readings.filter(\.isWhole).map(\.entry).filter(isKnown).map { entry in
+            OPDSSeriesEntry(
+                libraryID: entry.libraryID, address: entry.address, title: entry.title,
+                updated: datesAreOfTheRequest ? nil : entry.updated, count: entry.count
+            )
+        }
+        let books = Set(full.index.volumes.map(\.id))
+        let known = OPDSKnownCatalog(
+            entries: Set(entries),
+            alsoRead: Set(alsoRead.map { "https://\(host)\($0)" }),
+            newestBooks: newestBooks,
+            knownVolumeIDs: knowsBooksNotFound ? books.union(full.index.newestBooksNotFound) : books,
+            datesAreOfTheRequest: datesAreOfTheRequest
+        )
+        let paths = LockedBox<[String]>([])
+        let reports = LockedBox<[OPDSCrawlProgress]>([])
+        let (index, _) = try await crawl(
+            later ?? feeds,
+            reportProgress: { report in reports.modify { $0.append(report) } },
+            rootPath: rootPath,
+            host: host,
+            reading: .changes(known),
+            libraryToReadFirst: { libraryToReadFirst }
+        ) { path, requests in
+            paths.modify { $0.append(path) }
+            return failure(path, requests)
+        }
+        // A quick read must never pass for a whole one, or the app would remove what it left out.
+        #expect(index.outcome != .full)
+        #expect(!index.isComplete)
+        #expect(!index.hasReadAllLists)
+        #expect(index.seriesCount == nil)
+        #expect(index.newestBooks == nil)
+        #expect(index.datesAreOfTheRequest == nil)
+        #expect(index.feedCount == Set(paths.get()).count)
+        return TwoReads(
+            full: full.index, pathsOfFull: Set(full.requests.keys), index: index, paths: paths.get(), reports: reports.get()
+        )
+    }
+
+    /// A list of three series in which each has a date and a count.
+    private static func datedThreeSeries(dates: [String] = ["2026-12-01", "2026-12-02", "2026-12-03"]) -> [String: StubFeed] {
+        var feeds = threeSeries
+        feeds["/series"] = datedSeries([
+            ("One", "/s/1", dates[0]), ("Two", "/s/2", dates[1]), ("Three", "/s/3", dates[2]),
+        ])
+        return feeds
+    }
+
+    /// Neither the second look at the dates nor the newest books are asked for at the end.
+    @Test func testUnchangedSeriesAreLeftOut() async throws {
+        var feeds = Self.datedThreeSeries()
+        feeds["/opds"]?.links.append(("Latest Books", "/books/latest"))
+        feeds["/books/latest"] = StubFeed(books: ["n1"])
+        let reads = try await readTwice(feeds)
+        #expect(reads.pathsOfFull.contains("/books/latest"))
+        #expect(reads.paths == ["/opds", "/series"])
+        #expect(reads.index.outcome == .changes)
+        #expect(reads.index.unchanged == Set(reads.full.readings.map(\.entry)))
+        #expect(reads.index.readings.isEmpty)
+        #expect(reads.index.volumes.isEmpty)
+        #expect(reads.index.gaps == OPDSCrawlGaps())
+        #expect(reads.index.servers == reads.full.servers)
+    }
+
+    @Test(arguments: [
+        ("title", "<title>Two</title>", "<title>Second</title>"), ("date", "2026-12-02", "2026-12-04"),
+        ("count", "<id>/s/2</id><content>1 book", "<id>/s/2</id><content>2 books"),
+    ])
+    func testChangedTitleDateOrCountIsRead(change: String, before: String, after: String) async throws {
+        let feeds = Self.datedThreeSeries()
+        var later = feeds
+        later["/series"]?.text = feeds["/series"]?.text?.replacingOccurrences(of: before, with: after)
+        let reads = try await readTwice(feeds, now: later)
+        #expect(reads.paths == ["/opds", "/series", "/s/2"])
+        #expect(readings(in: reads.index) == ["/s/2 \(change == "title" ? "Second" : "Two"): b2"])
+        #expect(reads.unchanged == ["/s/1", "/s/3"])
+    }
+
+    @Test func testNewSeriesIsRead() async throws {
+        var later = Self.threeSeries
+        later["/series"]?.links.insert(("Four", "/s/4"), at: 1)
+        later["/s/4"] = StubFeed(books: ["b4"])
+        let reads = try await readTwice(Self.threeSeries, now: later)
+        #expect(reads.paths == ["/opds", "/series", "/s/4"])
+        #expect(titles(in: reads.index) == ["Four": ["b4"]])
+        #expect(reads.unchanged == reads.series)
+    }
+
+    /// The crawl compares entries and knows of no signal, so the caller does not give it such a one.
+    @Test func testSeriesWithoutADateIsReadEachTime() async throws {
+        let reads = try await readTwice(
+            Self.datedThreeSeries(dates: ["2026-12-01", "", "2026-12-03"]), isKnown: { $0.updated != nil }
+        )
+        #expect(reads.paths == ["/opds", "/series", "/s/2"])
+        #expect(reads.index.readings.map(\.entry) == reads.full.readings.map(\.entry).filter { $0.updated == nil })
+        #expect(reads.unchanged == ["/s/1", "/s/3"])
+    }
+
+    @Test func testSeriesThatShareADateAreReadEachTime() async throws {
+        let shared = "1970-01-01T00:00:00Z"
+        let reads = try await readTwice(
+            Self.datedThreeSeries(dates: [shared, "2026-12-02", shared]), isKnown: { $0.updated != shared }
+        )
+        #expect(Set(reads.paths) == ["/opds", "/series", "/s/1", "/s/3"])
+        #expect(readings(in: reads.index) == ["/s/1 One: b1", "/s/3 Three: b3"])
+        #expect(reads.unchanged == ["/s/2"])
+    }
+
+    @Test(arguments: [true, false])
+    func testDatesOfTheRequestAreNoChange(isKnown: Bool) async throws {
+        let feeds = Self.datedThreeSeries(dates: Array(repeating: "2026-12-01", count: 3))
+        var later = Self.datedThreeSeries(dates: Array(repeating: "2026-12-02", count: 3))
+        let list = later["/series"]?.text
+        later["/series"]?.text = list?.replacingOccurrences(of: ">Two<", with: ">Second<")
+        let reads = try await readTwice(feeds, now: later, datesAreOfTheRequest: isKnown)
+        #expect(Set(reads.paths) == (isKnown ? ["/opds", "/series", "/s/2"] : reads.pathsOfFull))
+        #expect(reads.unchanged == (isKnown ? ["/s/1", "/s/3"] : []))
+        // Neither those that were left out nor the others may bring the dates into the store.
+        let entries = reads.index.unchanged.union(reads.index.readings.map(\.entry))
+        #expect(entries.count == 3)
+        #expect(entries.allSatisfy { $0.updated == (isKnown ? nil : "2026-12-02") })
+    }
+
+    /// The list belongs to the first of them in a full read. That costs the count of the second, and misses no book.
+    @Test func testListOfTwoSeriesIsReadWithTheSecond() async throws {
+        var feeds = Self.threeSeries
+        for path in ["/s/1", "/s/2"] {
+            feeds[path]?.links = [("All Series", "\(path)/all"), ("More", "/more")]
+            feeds["\(path)/all"] = StubFeed()
+        }
+        feeds["/more"] = StubFeed(books: ["m1"])
+        let reads = try await readTwice(feeds, alsoRead: ["/s/2"])
+        #expect(readings(in: reads.full) == ["/s/1 One: b1 m1", "/s/2 Two: b2", "/s/3 Three: b3"])
+        #expect(readings(in: reads.index) == ["/s/2 Two: b2 m1"])
+        #expect(reads.paths == ["/opds", "/series", "/s/2", "/s/2/all", "/more"])
+        #expect(reads.index.otherListCount == 0)
+    }
+
+    @Test func testRotationReadsWhatIsDue() async throws {
+        let reads = try await readTwice(Self.threeSeries, alsoRead: ["/s/1", "/s/3", "/s/gone"])
+        #expect(Set(reads.paths) == ["/opds", "/series", "/s/1", "/s/3"])
+        #expect(readings(in: reads.index) == ["/s/1 One: b1", "/s/3 Three: b3"])
+        #expect(reads.unchanged == ["/s/2"])
+    }
+
+    /// Two libraries as Stump has them, with a preview of ten series at most beside the list of all.
+    private static func stump(ofSeries count: Int) -> [String: StubFeed] {
+        func series(_ library: String) -> [(title: String, href: String)] {
+            (1...count).map { ("\(library) \($0)", "/series/\(library)-\($0)") }
+        }
+        var feeds = [
+            "/opds": StubFeed(groups: "[\(group("Libraries", links: [("Manga", "/libraries/m"), ("Comics", "/libraries/c")]))]"),
+        ]
+        for library in ["m", "c"] {
+            let address = "/libraries/\(library)"
+            let preview = group(
+                "Library Series", links: Array(series(library).prefix(10)), total: count, address: "\(address)/series/preview"
+            )
+            let books = group("Library Books - All", links: [], total: count, address: "\(address)/books")
+            feeds[address] = StubFeed(links: [("All Series", "\(address)/series")], groups: "[\(books),\(preview)]")
+            feeds["\(address)/series"] = StubFeed(links: series(library))
+            feeds["\(address)/series/preview"] = StubFeed(links: series(library))
+            feeds["\(address)/books"] = StubFeed(books: (1...count).map { "\(library)\($0)" })
+            for (number, one) in series(library).enumerated() { feeds[one.href] = StubFeed(books: ["\(library)\(number + 1)"]) }
+        }
+        return feeds
+    }
+
+    /// The library has a book beside its series, which are all that keep the crawl from the list of all series.
+    private static let seriesAndABook = [
+        "/opds": StubFeed(links: [("Series", "/series"), ("Libraries", "/libraries")]),
+        "/libraries": StubFeed(links: [("Manga", "/libraries/a")]),
+        "/libraries/a": StubFeed(books: ["loose"], links: [("One", "/series/1"), ("Two", "/series/2")]),
+        "/series": StubFeed(links: [("One", "/series/1"), ("Two", "/series/2")]),
+        "/series/1": StubFeed(books: ["b1"]), "/series/2": StubFeed(books: ["b2"]),
+    ]
+
+    private static let catalogsWithSeries: [String: (feeds: [String: StubFeed], rootPath: String)] = {
+        func asSent(_ catalog: [String: String]) -> [String: StubFeed] { catalog.mapValues { StubFeed(text: $0) } }
+        return [
+            "Komga": (komga, "/opds"),
+            "Komga, as sent": (asSent(komgaCatalog), "/opds/v2/catalog"),
+            "Komga over Atom": (asSent(komgaAtomCatalog), "/opds/v1.2/catalog"),
+            "Stump with 8 series": (stump(ofSeries: 8), "/opds"),
+            "Stump with 12 series": (stump(ofSeries: 12), "/opds"),
+            "Kavita": (asSent(kavitaCatalog), "/opds/v1.2/catalog"),
+            "libraries of books only": (asSent(bookLoreCatalog), "/opds/v2/catalog"),
+            "a library with a book beside its series": (seriesAndABook, "/opds"),
+            "lists set aside": (twoLibraries(with: "lists set aside"), "/opds"),
+        ]
+    }()
+
+    /// Without its series a catalog looks as if it had none, and other lists that the crawl passes over would seem to tell
+    /// more.
+    @Test(arguments: catalogsWithSeries.keys.sorted())
+    func testLeavingOutReadsNoOtherList(catalog: String) async throws {
+        let (feeds, rootPath) = try #require(Self.catalogsWithSeries[catalog])
+        let reads = try await readTwice(feeds, rootPath: rootPath)
+        #expect(!reads.series.isEmpty)
+        #expect(reads.full.isComplete)
+        // A full read asks for the newest books at its end.
+        let lists = reads.pathsOfFull.subtracting(reads.series).filter { !$0.hasSuffix("/books/latest") }
+        #expect(Set(reads.paths) == lists)
+        #expect(reads.paths.count == lists.count)
+        #expect(reads.index.unchanged == Set(reads.full.readings.map(\.entry)))
+        #expect(reads.index.gaps == OPDSCrawlGaps())
+    }
+
+    /// In a full read these are read by their own names. The crawl comes to such a link below a series, or in a list that it
+    /// sets aside, only after it has the list of series.
+    @Test func testLinkToASeriesThatWasLeftOutIsNotFollowed() async throws {
+        var feeds = Self.threeSeries
+        feeds["/opds"]?.links.append(("Featured", "/s/3"))
+        feeds["/s/1"]?.links = [("Next", "/s/2")]
+        let reads = try await readTwice(feeds, alsoRead: ["/s/1"])
+        #expect(reads.paths == ["/opds", "/series", "/s/1"])
+        #expect(readings(in: reads.index) == ["/s/1 One: b1"])
+    }
+
+    /// The addresses have one path and a facet. Outside the libraries the crawl passes over such a link once it has visited
+    /// the path, so in another list the second is not read in a full read either.
+    @Test(arguments: [("one page", true), ("two pages", true), ("two lists", false)])
+    func testLeavingOutASeriesHidesNoneOfTheSamePath(place: String, isRead: Bool) async throws {
+        func feeds(title: String) -> [String: StubFeed] {
+            let one = (title: "One", href: "/browse?id=1&language=en"), two = (title: title, href: "/browse?id=2&language=en")
+            var feeds = [
+                "/opds": StubFeed(links: [("Series", "/series")]), "/series": StubFeed(links: [one]),
+                one.href: StubFeed(books: ["b1"]), two.href: StubFeed(books: ["b2"]),
+            ]
+            switch place {
+            case "one page": feeds["/series"]?.links.append(two)
+            case "two pages":
+                feeds["/series"]?.next = "/series?page=2"
+                feeds["/series?page=2"] = StubFeed(links: [two])
+            default:
+                feeds["/opds"]?.links.append(("More", "/more/series"))
+                feeds["/more/series"] = StubFeed(links: [two])
+            }
+            return feeds
+        }
+        let reads = try await readTwice(feeds(title: "Two"), now: feeds(title: "Second"))
+        #expect(reads.pathsOfFull.contains("/browse?id=1&language=en"))
+        #expect(Set(reads.paths) == reads.pathsOfFull.subtracting(["/browse?id=1&language=en"]))
+        #expect(titles(in: reads.index) == (isRead ? ["Second": ["b2"]] : [:]))
+        #expect(reads.index.unchanged.map(\.title) == ["One"])
+    }
+
+    /// The list outside the libraries has a changed entry for a series that Manga had left out, and a link that a full read
+    /// passes over because of that series.
+    @Test func testSeriesThatIsTakenUpAgainLeadsToNoOtherList() async throws {
+        var feeds = Self.twoLibraries
+        feeds["/libraries/a/series"]?.links = [("One", "/browse?id=1")]
+        feeds["/opds"]?.links.append(("More", "/more"))
+        feeds["/more"] = StubFeed(links: [("All Series", "/more/series")])
+        feeds["/more/series"] = StubFeed(links: [("Also one", "/browse?id=1"), ("English", "/browse?language=en")])
+        feeds["/browse?id=1"] = StubFeed(books: ["b1"])
+        feeds["/browse?language=en"] = StubFeed(books: ["e1"])
+        let reads = try await readTwice(feeds, isKnown: { $0.title != "Also one" })
+        #expect(titles(in: reads.index) == ["One": ["b1"]])
+        #expect(Set(reads.paths) == reads.pathsOfFull.subtracting(["/s/shared", "/s/3"]))
+    }
+
+    /// The shared series has another title in each library. Which of its entries changed is all that decides whether it is
+    /// read, and its name is that of the first library, as in a full read.
+    @Test(arguments: [[], ["a"], ["b"], ["a", "b"]])
+    func testLibraryReadFirstLeavesOutTheSame(changedIn libraries: [String]) async throws {
+        let feeds = Self.twoLibraries(with: "another title and cover in each")
+        let changed = Set(libraries.map(Self.libraryID))
+        for first in [nil, "a", "b"] {
+            let reads = try await readTwice(
+                feeds,
+                isKnown: { !($0.address.hasSuffix("/s/shared") && changed.contains($0.libraryID)) },
+                libraryToReadFirst: first.map(Self.libraryID)
+            )
+            let isRead = !libraries.isEmpty
+            let lists = reads.pathsOfFull.subtracting(reads.series)
+            #expect(Set(reads.paths) == lists.union(isRead ? ["/s/shared"] : []), "\(first ?? "none") first")
+            #expect(reads.paths.count == Set(reads.paths).count, "\(first ?? "none") first")
+            #expect(readings(in: reads.index) == (isRead ? ["Manga /s/shared Shared: x1", "Comics /s/shared Common: x1"] : []))
+            #expect(reads.unchanged == (isRead ? ["/s/1", "/s/3"] : ["/s/1", "/s/shared", "/s/3"]))
+            #expect(reads.index.series.map(\.id) == (isRead ? ["s:series:/s/shared"] : []))
+            #expect(reads.index.series.allSatisfy { $0.title == "Shared" && $0.coverURL?.path == "/covers/a" })
+            #expect(reads.index.series.allSatisfy {
+                reads.index.seriesLibraryIDs[$0.id] == [Self.libraryID("a"), Self.libraryID("b")]
+            })
+        }
+    }
+
+    /// The first two libraries left it out before the third has a changed entry for it.
+    @Test func testSeriesThatIsReadForALaterLibraryIsInAllOfThem() async throws {
+        var feeds = Self.twoLibraries
+        feeds["/libraries"]?.links.append(("Novels", "/libraries/c"))
+        feeds["/libraries/c"] = StubFeed(links: [("Series", "/libraries/c/series")])
+        feeds["/libraries/c/series"] = StubFeed(links: [("Also shared", "/s/shared")])
+        let reads = try await readTwice(feeds, isKnown: { $0.title != "Also shared" })
+        #expect(titles(in: reads.index) == ["Shared": ["x1"]])
+        let series = try #require(reads.index.series.first)
+        #expect(reads.index.seriesLibraryIDs[series.id] == Set(["a", "b", "c"].map(Self.libraryID)))
+        #expect(reads.index.seriesLibraryIDs[series.id] == reads.full.seriesLibraryIDs[series.id])
+    }
+
+    /// Comics has no list of its own, and leads to that of Manga, which had left the series out.
+    @Test func testSeriesThatIsReadForALaterLibraryIsInThoseThatShareAList() async throws {
+        var feeds = Self.twoLibraries
+        feeds["/libraries"]?.links.append(("Novels", "/libraries/c"))
+        feeds["/libraries/b"]?.links = [("Series", "/libraries/a/series")]
+        feeds["/libraries/c"] = StubFeed(links: [("Series", "/libraries/c/series")])
+        feeds["/libraries/c/series"] = StubFeed(links: [("Also shared", "/s/shared")])
+        let reads = try await readTwice(feeds, isKnown: { $0.title != "Also shared" })
+        let series = try #require(reads.index.series.first)
+        #expect(reads.full.seriesLibraryIDs[series.id] == Set(["a", "b", "c"].map(Self.libraryID)))
+        #expect(reads.index.seriesLibraryIDs == [series.id: Set(["a", "b", "c"].map(Self.libraryID))])
+    }
+
+    /// Three series, and a list of the newest books with these pages, each of books with the series that they name.
+    private static func threeSeries(newest pages: [[(book: String, series: String?)]]) -> [String: StubFeed] {
+        var feeds = threeSeries
+        feeds["/opds"]?.links.append(("Latest Books", "/books/latest"))
+        for (index, page) in pages.enumerated() {
+            feeds["/books/latest" + (index > 0 ? "?page=\(index + 1)" : "")] = StubFeed(
+                books: page.map(\.book),
+                seriesNames: page.reduce(into: [:]) { $0[$1.book] = $1.series },
+                next: index + 1 < pages.count ? "/books/latest?page=\(index + 2)" : nil
+            )
+        }
+        return feeds
+    }
+
+    /// Nothing else tells of the new books here. The third page is behind one with known books only.
+    @Test func testNewestBooksNameTheirSeries() async throws {
+        var later = Self.threeSeries(newest: [
+            [("n1", "One"), ("b2", "Two")], [("n3", " Three ")], [("b1", "One")], [("b3", "Three")],
+        ])
+        later["/s/1"]?.books = ["b1", "n1"]
+        later["/s/3"]?.books = ["b3", "n3"]
+        let reads = try await readTwice(
+            Self.threeSeries(newest: [[("b3", "Three")]]), now: later, newestBooks: .readTheirSeries
+        )
+        #expect(reads.paths.prefix(5) == [
+            "/opds", "/books/latest", "/books/latest?page=2", "/books/latest?page=3", "/series",
+        ])
+        #expect(Set(reads.paths.dropFirst(5)) == ["/s/1", "/s/3"])
+        #expect(readings(in: reads.index) == ["/s/1 One: b1 n1", "/s/3 Three: b3 n3"])
+        #expect(reads.unchanged == ["/s/2"])
+    }
+
+    /// Two libraries can have one series, which is still the only one of its name.
+    @Test func testNewBookOfASeriesInTwoLibrariesNamesIt() async throws {
+        var feeds = Self.twoLibraries
+        feeds["/opds"]?.links.append(("Latest Books", "/books/latest"))
+        feeds["/books/latest"] = StubFeed(books: ["x1"])
+        var later = feeds
+        later["/books/latest"] = StubFeed(books: ["x2", "x1"], seriesNames: ["x2": "Shared"])
+        later["/s/shared"]?.books = ["x1", "x2"]
+        let reads = try await readTwice(feeds, now: later, newestBooks: .readTheirSeries)
+        #expect(titles(in: reads.index) == ["Shared": ["x1", "x2"]])
+    }
+
+    @Test(arguments: [
+        "no series", "unknown series", "two series of the name", "one of two", "names are not to be used", "failed list",
+        "failed page", "no list", "empty list", "no known book", "empty page before a known book",
+    ])
+    func testNewBookWithoutSeriesNeedsAFullRead(reason: String) async throws {
+        var feeds = Self.threeSeries(newest: [[("b1", "One")]])
+        if reason == "two series of the name" { feeds["/series"]?.links[1].title = "One" }
+        let newest: [[(book: String, series: String?)]] = switch reason {
+        case "no series": [[("n1", nil)]]
+        case "unknown series": [[("n1", "Four")]]
+        case "one of two": [[("n1", "One"), ("n2", nil)]]
+        case "empty list": [[]]
+        case "no known book": [[("n1", "One")], [("n2", "Two")]]
+        case "empty page before a known book": [[("n1", "One")], [], [("b1", "One")]]
+        default: [[("n1", "One")], [("b1", "One")]]
+        }
+        var later = Self.threeSeries(newest: newest)
+        later["/series"] = feeds["/series"]
+        if reason == "no list" { later["/opds"] = Self.threeSeries["/opds"] }
+        let failing = ["failed list": "/books/latest", "failed page": "/books/latest?page=2"][reason]
+        let reads = try await readTwice(
+            feeds, now: later, newestBooks: reason == "names are not to be used" ? .stopIfAnyIsNew : .readTheirSeries,
+            failure: { path, _ in path == failing ? .status(500) : nil }
+        )
+        #expect(reads.index.outcome == .needsFullRead)
+        let hasTwoPages = ["failed page", "no known book", "empty page before a known book"].contains(reason)
+        #expect(reads.paths == ["/opds"] + (reason == "no list" ? [] : ["/books/latest"])
+            + (hasTwoPages ? ["/books/latest?page=2"] : []))
+        #expect(reads.index.volumes.isEmpty)
+        #expect(reads.index.readings.isEmpty)
+        #expect(reads.index.unchanged.isEmpty)
+    }
+
+    @Test(arguments: [nil, "/series", "/s/1"])
+    func testACrawlOfChangesTellsWhatItCouldNotSee(failing: String?) async throws {
+        let reads = try await readTwice(
+            Self.threeSeries(newest: [[("b1", "One")]]),
+            now: Self.threeSeries(newest: [[("n1", "One"), ("b1", "One")]]), newestBooks: .readTheirSeries,
+            failure: { path, _ in path == failing ? .status(500) : nil }
+        )
+        #expect(reads.index.outcome == .changes)
+        // One series that could not be read is named all the same.
+        #expect(reads.index.namesAllSeries == (failing != "/series"))
+        #expect(reads.index.newBooks.count == 1)
+        #expect(reads.index.newBooks.keys.first?.hasSuffix(":vol:n1") == true)
+    }
+
+    @Test(arguments: [OPDSKnownCatalog.Use.readTheirSeries, .stopIfAnyIsNew])
+    func testNothingNewReadsNoSeries(newestBooks: OPDSKnownCatalog.Use) async throws {
+        let feeds = Self.threeSeries(newest: [[("b3", "Three"), ("b2", nil)], [("b1", "One")]])
+        let reads = try await readTwice(feeds, newestBooks: newestBooks)
+        #expect(reads.paths == ["/opds", "/books/latest", "/series"])
+        #expect(reads.index.outcome == .changes)
+        #expect(reads.unchanged == reads.series)
+    }
+
+    /// A lost answer would cost a full read. At the end of one, a list gets a single try.
+    @Test func testNewestBooksReadBeforeTheCrawlGetAnotherTry() async throws {
+        let feeds = Self.threeSeries(newest: [[("b1", "One")]])
+        let reads = try await readTwice(feeds, newestBooks: .stopIfAnyIsNew, failure: { path, requests in
+            path == "/books/latest" && requests[path]!.tries == 1 ? .noAnswer : nil
+        })
+        #expect(reads.paths == ["/opds", "/books/latest", "/books/latest", "/series"])
+        #expect(reads.index.outcome == .changes)
+    }
+
+    /// - Parameter known: The page that has no new book, if any.
+    @Test(arguments: [(10, nil, false), (10, 10, true), (11, nil, false), (11, 10, true), (12, 11, false)])
+    func testTenPagesOfNewBooksNeedAFullRead(pages: Int, known: Int?, isEnough: Bool) async throws {
+        let newest: [[(book: String, series: String?)]] = (1...pages).map { page in
+            [(book: page == known ? "b1" : "n\(page)", series: "One")]
+        }
+        let later = Self.threeSeries(newest: newest)
+        let reads = try await readTwice(
+            Self.threeSeries(newest: [[("b1", "One")]]), now: later, newestBooks: .readTheirSeries
+        )
+        #expect(reads.index.outcome == (isEnough ? .changes : .needsFullRead))
+        #expect(reads.paths.filter { $0.hasPrefix("/books/latest") }.count == 10)
+        #expect(reads.paths.filter { !$0.hasPrefix("/books/latest") } == ["/opds"] + (isEnough ? ["/series", "/s/1"] : []))
+    }
+
+    /// Its list names a book that no list has which the crawl stores books of.
+    @Test(arguments: [true, false])
+    func testNewestBookThatIsNeverStoredIsNotNewEachTime(isKnown: Bool) async throws {
+        let feeds = Self.threeSeries(newest: [[("n1", nil), ("b1", "One")]])
+        let reads = try await readTwice(feeds, newestBooks: .stopIfAnyIsNew, knowsBooksNotFound: isKnown)
+        #expect(reads.full.newestBooksNotFound == ["s:vol:n1"])
+        #expect(reads.index.outcome == (isKnown ? .changes : .needsFullRead))
+    }
+
+    /// The book can be in the list that was missed, and would not count as new when that is read.
+    @Test func testReadThatMissedAListDoesNotTellWhichNewestBooksItLacks() async throws {
+        var feeds = Self.threeSeries(newest: [[("n1", nil)]])
+        feeds["/opds"]?.links.append(("More", "/more"))
+        feeds["/more"] = StubFeed(status: 500)
+        let index = try await crawl(feeds).index
+        #expect(index.newestBooks?.pages.count == 1)
+        #expect(!index.hasReadAllLists)
+        #expect(index.newestBooksNotFound.isEmpty)
+    }
+
+    /// Such a server gives each series another address at each read.
+    @Test func testAddressesWithATokenAreAllRead() async throws {
+        func feeds(token: String) -> [String: StubFeed] {
+            var feeds = ["/opds": StubFeed(links: [("Series", "/series?token=\(token)")])]
+            feeds["/series?token=\(token)"] = StubFeed(links: (1...3).map { ("S\($0)", "/s/\($0)?token=\(token)") })
+            for number in 1...3 { feeds["/s/\(number)?token=\(token)"] = StubFeed(books: ["b\(number)"]) }
+            return feeds
+        }
+        let later = feeds(token: "b")
+        let reads = try await readTwice(feeds(token: "a"), now: later)
+        #expect(Set(reads.paths) == Set(later.keys))
+        #expect(reads.index.volumes.map(\.id) == reads.full.volumes.map(\.id))
+        #expect(reads.index.unchanged.isEmpty)
+    }
+
+    /// What a refused list has is neither unchanged nor read.
+    @Test(arguments: ["/series", "/s/1"])
+    func testSignInThatExpiresDuringAReadOfChanges(refused: String) async throws {
+        let reads = try await readTwice(Self.threeSeries, alsoRead: ["/s/1"], failure: { path, _ in
+            path == refused ? .status(401) : nil
+        })
+        #expect(reads.index.outcome == .changes)
+        #expect(reads.index.gaps == OPDSCrawlGaps(failedFeeds: 1, failureReason: "The server refused access."))
+        #expect(readings(in: reads.index) == (refused == "/s/1" ? ["/s/1 One: ..."] : []))
+        #expect(reads.unchanged == (refused == "/s/1" ? ["/s/2", "/s/3"] : []))
+    }
+
+    @Test func testProgressCountsOnlyWhatIsRead() async throws {
+        let reads = try await readTwice(
+            Self.twoLibraries(with: "another title and cover in each"), isKnown: { $0.title != "Common" }
+        )
+        #expect(stages(of: reads.reports) == [
+            .catalog, .findingSeries(found: 2), .catalog, .findingSeries(found: 2),
+            .series(read: 0, listed: 1, library: "Comics"), .series(read: 1, listed: 1, library: "Comics"),
+        ])
     }
 
     // MARK: - Progress
@@ -7775,16 +8318,211 @@ struct OPDSClientTests {
         #expect(!CatalogList.isFacetQueryURL(try #require(URL(string: "https://old.example/opds/v2/libraries/1/browse?page=2"))))
     }
 
+    // MARK: - Asking for one address
+
+    /// An adapter whose server gives these answers in turn, each for a method, and then the last one again and again.
+    private func presence(
+        of path: String = "/books/7", sentTo final: String? = nil, headers: [String: String] = [:], _ statuses: Int...
+    ) async throws -> (presence: OPDSPresence, methods: [String]) {
+        let methods = LockedBox<[String]>([])
+        let (session, host, cleanup) = makeMockSession { request in
+            let count = methods.modify { $0.append(request.httpMethod ?? ""); return $0.count }
+            let url = final.map { URL(string: $0, relativeTo: request.url!)!.absoluteURL } ?? request.url!
+            let status = statuses[min(count, statuses.count) - 1]
+            return (HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: headers)!, Data("Book".utf8))
+        }
+        defer { cleanup() }
+        let presence = try await OPDSAdapter(session: session).presence(of: URL(string: "https://\(host)\(path)")!, authHeader: nil)
+        return (presence, methods.get())
+    }
+
+    @Test(arguments: [405, 501])
+    func testHeadRefused(status: Int) async throws {
+        #expect(try await presence(status, 200) == (.there, ["HEAD", "GET"]))
+        #expect(try await presence(status, 404) == (.gone, ["HEAD", "GET"]))
+        #expect(try await presence(status) == (.unknown, ["HEAD", "GET"]))
+    }
+
+    /// A book can have hundreds of megabytes.
+    @Test(.timeLimit(.minutes(1))) func testPresenceEndsTheGetAfterItsHeaders() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [EndlessBookURLProtocol.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let (stopped, stop) = AsyncStream<Void>.makeStream()
+        EndlessBookURLProtocol.stop.modify { $0 = stop }
+        let presence = try await OPDSAdapter(session: session)
+            .presence(of: URL(string: "https://books.example/books/7")!, authHeader: nil)
+        #expect(presence == .there)
+        for await _ in stopped { break }
+    }
+
+    @Test func testPresenceByTheAnswer() async throws {
+        for (status, expected) in [
+            (200, OPDSPresence.there), (206, .there), (404, .gone), (410, .gone), (304, .unknown), (400, .unknown),
+            (401, .unknown), (403, .unknown), (429, .unknown), (451, .unknown), (500, .unknown), (503, .unknown),
+        ] {
+            let answer = try await presence(status)
+            #expect(answer.presence == expected && answer.methods == ["HEAD"], "\(status)")
+        }
+        // What a server shows to whoever is not signed in, or for all that it does not know.
+        for type in ["text/html; charset=utf-8", "application/opds-authentication+json"] {
+            #expect(try await presence(headers: ["Content-Type": type], 200).presence == .unknown, "\(type)")
+        }
+        let (session, host, cleanup) = makeMockSession { _ in throw URLError(.cannotConnectToHost) }
+        defer { cleanup() }
+        let adapter = OPDSAdapter(session: session)
+        #expect(try await adapter.presence(of: URL(string: "https://\(host)/books/7")!, authHeader: nil) == .unknown)
+    }
+
+    @Test func testPresenceAfterARedirectCountsOnlyAtAnAddressOfTheBook() async throws {
+        for (path, final, isOfTheBook) in [
+            ("/books/7", "/files/7", true), ("/books/7", "/files/7.epub?token=1", true), ("/books/7", "/sign-in?next=/books/7", false),
+            ("/books/7", "/", false), ("/file?id=7", "/new/file?id=7", true), ("/file?id=7", "/file?id=8", false),
+            ("/file?id=7", "/file", false),
+        ] {
+            let gone = try await presence(of: path, sentTo: final, 404).presence
+            #expect(gone == (isOfTheBook ? .gone : .unknown), "\(path) to \(final)")
+            let there = try await presence(of: path, sentTo: final, 200).presence
+            #expect(there == (isOfTheBook ? .there : .unknown), "\(path) to \(final)")
+        }
+    }
+
+    @Test func testPresenceSendsNoSignInElsewhere() async throws {
+        let signIns = LockedBox<[String?]>([])
+        let handler: OPDSMockURLProtocol.Handler = { request in
+            signIns.modify { $0.append(request.value(forHTTPHeaderField: "Authorization")) }
+            return (HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        let (session, host, cleanup) = makeMockSession(handler: handler)
+        let elsewhere = Self.newHost()
+        OPDSMockURLProtocol.register(host: elsewhere, handler: handler)
+        defer {
+            cleanup()
+            OPDSMockURLProtocol.unregister(host: elsewhere)
+        }
+        let adapter = OPDSAdapter(session: session)
+        for asked in [host, elsewhere] {
+            let answer = try await adapter.presence(
+                of: URL(string: "https://\(asked)/books/7")!, authHeader: authorization("Basic abc", host: host)
+            )
+            #expect(answer == .gone)
+        }
+        #expect(signIns.get() == ["Basic abc", nil])
+    }
+
+    @Test(.needsLoopback, arguments: [200, 404])
+    func testPresenceKeepsNoSignInOverARedirectElsewhere(status: Int) async throws {
+        let signIns = LockedBox<[String?]>([])
+        let elsewhere = try LoopbackHTTPServer { _, headers in
+            signIns.modify { $0.append(headers["authorization"]) }
+            return (status, ["Content-Type": "application/epub+zip"], Data())
+        }
+        defer { elsewhere.stop() }
+        let target = "http://127.0.0.1:\(elsewhere.port)/books/7"
+        let server = try LoopbackHTTPServer { path, headers in
+            signIns.modify { $0.append(headers["authorization"]) }
+            switch path {
+            case "/books/7": return (302, ["Location": target], Data())
+            case "/books/8": return (302, ["Location": "/moved/8"], Data())
+            default: return (status, ["Content-Type": "application/epub+zip"], Data())
+            }
+        }
+        defer { server.stop() }
+        let root = URL(string: "http://127.0.0.1:\(server.port)")!
+        let adapter = OPDSAdapter(sessions: AuthenticatedSessionPool())
+        let signIn = SourceAuthorization(headerValue: "Basic abc", sourceURL: root)
+        // It is the answer of another server than the one asked.
+        #expect(try await adapter.presence(of: root.appending(path: "books/7"), authHeader: signIn) == .unknown)
+        #expect(signIns.get() == ["Basic abc", nil])
+        let atHome = try await adapter.presence(of: root.appending(path: "books/8"), authHeader: signIn)
+        #expect(atHome == (status == 404 ? .gone : .there))
+        #expect(signIns.get() == ["Basic abc", nil, "Basic abc", "Basic abc"])
+    }
+
+    @Test func testPresenceCheckHoldsToThePausesOfTheServer() async throws {
+        let count = LockedBox(0)
+        let waits = LockedBox<[Duration]>([])
+        let (session, host, cleanup) = makeMockSession { request in
+            let isRefused = count.modify { $0 += 1; return $0 != 2 }
+            return (HTTPURLResponse(
+                url: request.url!, statusCode: isRefused ? 503 : 404, httpVersion: nil, headerFields: ["Retry-After": "20"]
+            )!, Data())
+        }
+        defer { cleanup() }
+        let patience = OPDSCrawlPatience { wait in waits.modify { $0.append(wait) } }
+        var check = OPDSPresenceCheck(adapter: OPDSAdapter(session: session, patience: patience), authHeader: nil)
+        let url = URL(string: "https://\(host)/books/7")!
+        #expect(try await check.presence(of: url) == .gone)
+        // It asks for a pause again right after one, so it is left alone.
+        for _ in 1...2 { #expect(try await check.presence(of: url) == .unknown) }
+        #expect(count.get() == 4 && waits.get() == [.seconds(20), .seconds(20)])
+    }
+
+    @Test func testPresenceCheckGivesUpAServerThatDoesNotAnswer() async throws {
+        let count = LockedBox(0)
+        let (session, host, cleanup) = makeMockSession { request in
+            // The third one answers, and the others do not.
+            guard count.modify({ $0 += 1; return $0 }) == 3 else { throw URLError(.timedOut) }
+            return (HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { cleanup() }
+        var check = OPDSPresenceCheck(adapter: OPDSAdapter(session: session), authHeader: nil)
+        var answers: [OPDSPresence] = []
+        for _ in 1...8 { answers.append(try await check.presence(of: URL(string: "https://\(host)/books/7")!)) }
+        #expect(answers == [.unknown, .unknown, .gone] + Array(repeating: .unknown, count: 5))
+        #expect(count.get() == 6)
+    }
+
+    @Test func testPresenceCheckAsksAgainWhenTheAppWasAway() async throws {
+        let (count, departures) = (LockedBox(0), LockedBox(0))
+        let (session, host, cleanup) = makeMockSession { request in
+            guard count.modify({ $0 += 1; return $0 }) > 1 else {
+                departures.modify { $0 += 1 }
+                throw URLError(.networkConnectionLost)
+            }
+            return (HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { cleanup() }
+        var check = OPDSPresenceCheck(
+            adapter: OPDSAdapter(session: session), authHeader: nil, awaitForeground: { departures.get() }
+        )
+        #expect(try await check.presence(of: URL(string: "https://\(host)/books/7")!) == .gone)
+        #expect(count.get() == 2)
+    }
+
+    @Test func testCancelledPresenceTellsNothing() async throws {
+        let (isAsked, asked) = AsyncStream<Void>.makeStream()
+        let isOpen = DispatchSemaphore(value: 0)
+        let (session, host, cleanup) = makeMockSession { request in
+            asked.yield()
+            isOpen.wait()
+            return (HTTPURLResponse(url: request.url!, statusCode: 404, httpVersion: nil, headerFields: nil)!, Data())
+        }
+        defer { cleanup() }
+        let ask = Task {
+            try await OPDSAdapter(session: session).presence(of: URL(string: "https://\(host)/books/7")!, authHeader: nil)
+        }
+        for await _ in isAsked { break }
+        ask.cancel()
+        await #expect(throws: CancellationError.self) { try await ask.value }
+        isOpen.signal()
+    }
+
     // MARK: - Test Helpers
 
     private func authorization(_ headerValue: String, host: String) -> SourceAuthorization? {
         SourceAuthorization(headerValue: headerValue, sourceURL: URL(string: "https://\(host)"))
     }
 
+    private static func newHost() -> String {
+        "opds-test-\(UUID().uuidString.lowercased()).local"
+    }
+
     private func makeMockSession(
+        host: String = newHost(),
         handler: @escaping OPDSMockURLProtocol.Handler
     ) -> (URLSession, String, () -> Void) {
-        let host = "opds-test-\(UUID().uuidString.lowercased()).local"
         OPDSMockURLProtocol.register(host: host, handler: handler)
         let config = URLSessionConfiguration.ephemeral
         config.httpMaximumConnectionsPerHost = 16
@@ -7852,10 +8590,11 @@ private final class LockedBox<Value>: @unchecked Sendable {
         value = newValue
     }
 
-    func modify(_ body: (inout Value) -> Void) {
+    @discardableResult
+    func modify<Result>(_ body: (inout Value) -> Result) -> Result {
         lock.lock()
         defer { lock.unlock() }
-        body(&value)
+        return body(&value)
     }
 }
 
@@ -7932,6 +8671,31 @@ private final class OPDSMockURLProtocol: URLProtocol, @unchecked Sendable {
         stateLock.lock()
         defer { stateLock.unlock() }
         return isStopped
+    }
+}
+
+/// Sends the headers of a book for a GET, and never the end of its body.
+private final class EndlessBookURLProtocol: URLProtocol, @unchecked Sendable {
+    /// Yields when the GET is ended.
+    static let stop = LockedBox<AsyncStream<Void>.Continuation?>(nil)
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        let isGet = request.httpMethod == "GET"
+        // Without a type the system would wait for enough of the body to tell it.
+        let response = HTTPURLResponse(
+            url: request.url!, statusCode: isGet ? 200 : 405, httpVersion: nil,
+            headerFields: ["Content-Type": "application/epub+zip"]
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data("Book".utf8))
+        if !isGet { client?.urlProtocolDidFinishLoading(self) }
+    }
+
+    override func stopLoading() {
+        if request.httpMethod == "GET" { Self.stop.get()?.yield() }
     }
 }
 
