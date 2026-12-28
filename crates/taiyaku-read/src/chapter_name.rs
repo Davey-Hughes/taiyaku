@@ -147,7 +147,7 @@ enum Marked<'a> {
 }
 
 /// One kind of marker. Words match in any case; the letter tokens match in
-/// lower case only, so a translator such as `C9` is no chapter.
+/// lower case only, so a translator called `C9` is no chapter.
 struct Markers {
     words: [&'static str; 2],
     tokens: &'static [&'static str],

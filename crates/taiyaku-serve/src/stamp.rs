@@ -109,10 +109,10 @@ pub(crate) async fn plan(
     answer(
         tokio::task::spawn_blocking(move || -> Result<serde_json::Value, NoAnswer> {
             // **`working()`, not `conn()`.** A plan opens every member of the
-            // work to read its existing document, a seek apiece where the files are on a
-            // slow disk. Holding the shared `Mutex<Connection>` across that
-            // stalls every other request, which is the reasoning `config_api`'s
-            // own scan and save already act on.
+            // work to read its existing document, a seek apiece where the files
+            // are on a slow disk. Holding the shared `Mutex<Connection>`
+            // across that stalls every other request, which is the reasoning
+            // `config_api`'s own scan and save already act on.
             let conn = state.library.working().map_err(NoAnswer::Failed)?;
             let work_id = crate::metadata::work_by_slug(&conn, &principal.access, &slug)?;
             let planned =

@@ -398,11 +398,7 @@ fn numberless_chapter_and_entry_anchored_extra_stay_in_chapter_entry() {
     assert_eq!(report.between_volumes, 0);
     assert_eq!(
         entry_files(&conn, "Series"),
-        [
-            "Series - c100.cbz",
-            "Series - c100.5.cbz",
-            "C9_(1v0k).cbz",
-        ]
+        ["Series - c100.cbz", "Series - c100.5.cbz", "C9_(1v0k).cbz",]
     );
 }
 

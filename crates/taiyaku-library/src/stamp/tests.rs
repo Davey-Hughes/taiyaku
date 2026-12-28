@@ -2279,8 +2279,8 @@ fn a_stamp_writes_no_hand_document_for_a_work_nobody_has_edited() {
 /// beside the original and renames it over the top, and its own doc promises
 /// that "a crash leaves either the old archive or the new one, never a
 /// half-written file". That holds only for bytes that reached the disk: the
-/// rename can be journalled first, and on the storage server's XFS array nothing forces
-/// the data out ahead of it.
+/// rename can be journalled first, and on the storage server's XFS array
+/// nothing forces the data out ahead of it.
 ///
 /// The same ordering `atomic::write` is held to, asserted the same way — on
 /// the real syscalls, in a child process under strace — because a stamp is

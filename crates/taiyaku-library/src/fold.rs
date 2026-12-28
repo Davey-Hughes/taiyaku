@@ -227,8 +227,8 @@ pub enum Outcome {
 /// **Counted rather than moved, and that is a decision.** Each of these is the
 /// library's *description* of the material rather than a reader's state, and
 /// each would need its own merge rule against what the target already holds:
-/// `credit` has no unique constraint, so a move duplicates a credit
-/// rather than reconciling it; `collection_item`'s `(collection_id, ordinal)`
+/// `credit` has no unique constraint, so a move duplicates a credit rather than
+/// reconciling it; `collection_item`'s `(collection_id, ordinal)`
 /// key collides whenever the target sits in the same reading list;
 /// `edition.label`, `language` and `kind` would overwrite what this very derive
 /// just wrote onto the target's edition, and the next derive would write it

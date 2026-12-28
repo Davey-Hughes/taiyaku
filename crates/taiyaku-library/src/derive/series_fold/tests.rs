@@ -111,12 +111,13 @@ fn bocchi(label: &str, off: bool) -> (crate::tests::TempDir, Library) {
     (tree, library)
 }
 
-/// The case O884 is about: chapter files named `Bocchi the Rock - vN cM` beside
-/// volumes named `Bocchi the Rock!`. With matching off the two `v01` chapters
-/// join volume 1 by name and the `v03` one, whose volume holds no file, sits
-/// in `Bocchi the Rock!`'s chapter entry; no work stands in `Bocchi the Rock`.
-/// `c082`'s series is its directory's, which folds to no volume series', so it
-/// stays apart. A second derive writes nothing and reports the fold again.
+/// The case O884 is about: chapter files named
+/// `Bocchi the Rock - vN cM` beside volumes named `Bocchi the Rock!`. With
+/// matching off the two `v01` chapters join volume 1 by name and the `v03`
+/// one, whose volume holds no file, sits in `Bocchi the Rock!`'s chapter
+/// entry; no work stands in `Bocchi the Rock`. `c082`'s series is its
+/// directory's, which folds to no volume series', so it stays apart. A second
+/// derive writes nothing and reports the fold again.
 #[test]
 fn a_chapter_series_missing_only_punctuation_takes_its_volumes_series() {
     let (_tree, library) = bocchi("fold-bocchi-off", true);

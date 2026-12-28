@@ -474,9 +474,10 @@ pub(crate) async fn detail(
     let built = tokio::task::spawn_blocking(move || {
         // **`working()`, not `conn()`.** The evidence stats the scanned
         // members of each side's first volume and sniffs one that moved since
-        // its scan, a wait apiece where the files are on a slow disk. Holding the shared
-        // `Mutex<Connection>` across that stalls every other request, key
-        // and session authentication among them: `stamp::plan`'s reasoning.
+        // its scan, a wait apiece where the files are on a slow disk. Holding
+        // the shared `Mutex<Connection>` across that stalls every other
+        // request, key and session authentication among them: `stamp::plan`'s
+        // reasoning.
         let conn = state.library.working().map_err(NoAnswer::Failed)?;
         expanded(&conn, id)
     })

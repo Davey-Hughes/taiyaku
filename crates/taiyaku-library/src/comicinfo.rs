@@ -133,10 +133,10 @@ pub fn read(
 
 /// Which element each `credit.role` becomes.
 ///
-/// **`group` is a `Publisher`**: it is who published that
-/// edition, which is the fact `credit.edition_id` exists to hold and the one
-/// Komga has nowhere to put. A role this does not know is dropped rather than
-/// invented into an element name no reader would recognise.
+/// **`group` is a `Publisher`**: it is who published that edition, which is
+/// the fact `credit.edition_id` exists to hold and the one Komga has nowhere
+/// to put. A role this does not know is dropped rather than invented into an
+/// element name no reader would recognise.
 fn element_for(role: &str) -> Option<&'static str> {
     match role {
         "author" => Some("Writer"),

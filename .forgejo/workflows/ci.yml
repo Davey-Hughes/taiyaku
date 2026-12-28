@@ -720,9 +720,9 @@ jobs:
     timeout-minutes: 60
     # No `container:`, unlike every job above. The runner's default image
     # carries git and curl, and the runner's `docker_host` gives the job's
-    # container a Docker socket, which is all this job needs: the storage server's own
-    # by automount, or on the desktop its rootless daemon's. Either runner
-    # can take the job.
+    # container a Docker socket, which is all this job needs: the storage
+    # server's own by automount, or on the desktop its rootless daemon's.
+    # Either runner can take the job.
     steps:
       - name: Checkout
         env:
@@ -754,8 +754,8 @@ jobs:
       # volume outlives the container, which is why the stale container is
       # removed with `docker rm` and never `docker buildx rm`. The name is
       # this repository's alone: another project's job removes its own the same
-      # way. The CPU cap is here because BuildKit runs as its
-      # own container, outside the `--cpus` the runner gives the job.
+      # way. The CPU cap is here because BuildKit runs as its own container,
+      # outside the `--cpus` the runner gives the job.
       - name: Set up the isolated builder
         run: |
           docker rm -f buildx_buildkit_taiyaku-builder0 >/dev/null 2>&1 || true
@@ -804,10 +804,10 @@ jobs:
             -t "taiyaku-ci:$SHORT" .
       # The image is started here because nothing else ever starts it before
       # it is deployed: a health check that cannot pass would otherwise ship
-      # on a green pipeline, which is what another project's Dockerfile records.
-      # The `grep` of `/usr/local/bin/taiyaku` checks the binary holds the full
-      # commit. A build that lost the argument still compiles, starts and
-      # passes every probe, and its label reads "unknown build", so nothing
+      # on a green pipeline, which is what another project's Dockerfile
+      # records. The `grep` of `/usr/local/bin/taiyaku` checks the binary holds
+      # the full commit. A build that lost the argument still compiles, starts
+      # and passes every probe, and its label reads "unknown build", so nothing
       # else here would fail. `${SHA:?}` aborts on an empty value, which as a
       # pattern would match any file.
       - name: Run it until it is healthy, and probe it

@@ -21,7 +21,8 @@
 -- address, so the value arrives where it is needed with no new query. A
 -- `setting` table would have been new schema, a new accessor and a new cache,
 -- to hold strictly less. That it also lets a portable disk keep documents
--- while a backed-up storage server does not is a side effect rather than the reason.
+-- while a backed-up storage server does not is a side effect rather than the
+-- reason.
 --
 -- Existing rows take the default, which changes behaviour for any library
 -- already writing documents: it stops writing new ones. Nothing on disk is

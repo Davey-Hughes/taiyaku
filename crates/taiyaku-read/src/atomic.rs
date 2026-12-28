@@ -65,10 +65,10 @@ pub fn temp_path(path: &Path, extension: &str) -> PathBuf {
 /// **The temporary is synced before the rename, and the directory after it
 /// (O104).** A rename replaces the destination atomically only for bytes
 /// already on disk, and without the sync the rename can be journalled first —
-/// XFS, which the storage server's array disks run, does nothing to force the data out
-/// ahead of it — so a crash could leave `path` naming data never written, with
-/// the old file already gone. The directory sync is what makes the rename
-/// itself survive the crash.
+/// XFS, which the storage server's array disks run, does nothing to force the
+/// data out ahead of it — so a crash could leave `path` naming data never
+/// written, with the old file already gone. The directory sync is what makes
+/// the rename itself survive the crash.
 ///
 /// # Errors
 ///

@@ -1742,7 +1742,7 @@ struct DirectionCoordinatorTests {
 
         // 1. Unsupported no-auth Taiyaku source: renaming preserves isLocalOnly and unsupportedLocalChoices.
         let localOnlySource = try await env.saveTaiyakuSourceWithAutoMint(
-            name: "storage server",
+            name: "Storage server",
             baseURL: unsupportedServer.baseURL,
             authMode: .none
         )
@@ -1752,7 +1752,7 @@ struct DirectionCoordinatorTests {
 
         let renamedLocalOnly = try await env.saveTaiyakuSourceWithAutoMint(
             existingID: localOnlySource.id,
-            name: "storage server Renamed",
+            name: "Storage server Renamed",
             baseURL: unsupportedServer.baseURL,
             authMode: .none
         )

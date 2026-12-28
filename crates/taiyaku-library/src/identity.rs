@@ -1,8 +1,9 @@
 //! What makes a work the same work across a move, a rename or a remount.
 //!
 //! Content, with the path kept only as a hint. Keying on the canonical path
-//! would duplicate every work in the library when a storage server mounts at `/mnt/storage` on
-//! one host and `/Volumes/storage` on another, and orphan every note on it.
+//! would duplicate every work in the library when a storage server mounts at
+//! `/mnt/storage` on one host and `/Volumes/storage` on another, and orphan
+//! every note on it.
 
 use std::fmt::Write as _;
 

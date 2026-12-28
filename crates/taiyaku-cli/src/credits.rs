@@ -378,9 +378,9 @@ fn scan_information(entries: &[(String, Vec<u8>)]) -> Option<String> {
 /// which leaves every field before it positionally fixed —
 /// `duplicate-survey.sh` and `margin-survey.sh` established that discipline
 /// and `the_work_title_is_last_so_its_spaces_cannot_shift_another_field`
-/// holds it. `scan=` holds spaces too — "Group A" — so it is quoted
-/// and placed immediately before `work=`, and omitted entirely when absent so
-/// a collector reading positionally sees a stable prefix either way.
+/// holds it. `scan=` holds spaces too, so it is quoted and placed immediately
+/// before `work=`, and omitted entirely when absent so a collector reading
+/// positionally sees a stable prefix either way.
 #[allow(
     clippy::too_many_arguments,
     reason = "one argument per printed field, in the fixed order the line prints them in; a \

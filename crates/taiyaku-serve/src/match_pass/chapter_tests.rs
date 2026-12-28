@@ -65,9 +65,9 @@ const VOLUME_V02: &str = "Spy/Spy v02.cbz";
 const ORCHARD_C012: &str = "Spy/Spy c012.cbz";
 const VESPER_C012: &str = "Spy x Family/Spy x Family c012.cbz";
 
-/// Orchard's and Vesper Row's chapter 12 hold the same pages, in two directories,
-/// and volume 2 holds them 4 bits off, among three decoy volumes. Each
-/// chapter's twin is nearer each of its pages than volume 2 is, so votes
+/// Orchard's and Vesper Row's chapter 12 hold the same pages, in two
+/// directories, and volume 2 holds them 4 bits off, among three decoy volumes.
+/// Each chapter's twin is nearer each of its pages than volume 2 is, so votes
 /// counted over chapters too, then kept to volume files, would leave a chapter
 /// no leader; counted over volume files alone, each finds volume 2.
 #[test]
@@ -110,7 +110,11 @@ fn a_chapters_twin_does_not_take_its_volumes_votes() {
 
     kicked(&state);
 
-    let (orchard, vesper, volume) = (&paths[ORCHARD_C012], &paths[VESPER_C012], &paths[VOLUME_V02]);
+    let (orchard, vesper, volume) = (
+        &paths[ORCHARD_C012],
+        &paths[VESPER_C012],
+        &paths[VOLUME_V02],
+    );
     let pairs = chapter_pairs(&library);
     for chapter in [orchard, vesper] {
         let pair = (pairs.get(&(chapter.clone(), volume.clone())))
@@ -310,7 +314,12 @@ fn a_chapter_is_offered_no_file_of_a_library_it_does_not_share() {
                 VOLUME_V02,
                 pages(&v02),
             ),
-            ("Comics chapters", ("en", "official"), VESPER_C012, pages(&art)),
+            (
+                "Comics chapters",
+                ("en", "official"),
+                VESPER_C012,
+                pages(&art),
+            ),
             (
                 "Manga chapters",
                 ("en", "official"),
@@ -540,8 +549,8 @@ fn noting_lines(into: &Arc<Mutex<Vec<String>>>) -> LineHook {
 }
 
 /// Volume 2 holding chapter 12's 20 pages between 40 of its own, Orchard's
-/// chapter 12 under `en`, the volume's key, and Vesper Row's, the same pages, under
-/// `vesper`: answers the store and each digest by path.
+/// chapter 12 under `en`, the volume's key, and Vesper Row's, the same
+/// pages, under `vesper`: answers the store and each digest by path.
 fn chapter_12_twice_inside_volume_2(fixture: &Fixture) -> (Arc<Library>, BTreeMap<String, String>) {
     let art = pool(75_000)[..20].to_vec();
     let v02 = [&pool(76_000)[..20], &art[..], &pool(77_000)[..20]].concat();
@@ -550,16 +559,21 @@ fn chapter_12_twice_inside_volume_2(fixture: &Fixture) -> (Arc<Library>, BTreeMa
         &[
             ("Volumes", ("en", "official"), VOLUME_V02, pages(&v02)),
             ("Orchard", ("en", "official"), ORCHARD_C012, pages(&art)),
-            ("Vesper Row", ("vesper", "official"), VESPER_C012, pages(&art)),
+            (
+                "Vesper Row",
+                ("vesper", "official"),
+                VESPER_C012,
+                pages(&art),
+            ),
         ],
     )
 }
 
-/// Chapter 12 sits whole in volume 2, and Vesper Row's chapter 12, under a key of
-/// its own, is a copy of it: all three pairs are stored at C 1.0. Once the
-/// chapters are looked up the pass derives once, which places Orchard's
-/// chapter as the volume file's spare under its key and Vesper Row's as volume 2's
-/// edition `vesper`, so no entry holds a chapter 12.
+/// Chapter 12 sits whole in volume 2, and Vesper Row's chapter 12, under a
+/// key of its own, is a copy of it: all three pairs are stored at C 1.0.
+/// Once the chapters are looked up the pass derives once, which places
+/// Orchard's chapter as the volume file's spare under its key and Vesper
+/// Row's as volume 2's edition `vesper`, so no entry holds a chapter 12.
 #[test]
 fn chapter_pairs_at_their_bars_derive_once_the_chapters_are_looked_up() {
     let fixture = Fixture::new("match-pass-chapter-derive");
@@ -575,7 +589,11 @@ fn chapter_pairs_at_their_bars_derive_once_the_chapters_are_looked_up() {
 
     kicked(&state);
 
-    let (orchard, vesper, volume) = (&paths[ORCHARD_C012], &paths[VESPER_C012], &paths[VOLUME_V02]);
+    let (orchard, vesper, volume) = (
+        &paths[ORCHARD_C012],
+        &paths[VESPER_C012],
+        &paths[VOLUME_V02],
+    );
     let mut figures: Vec<(String, String, f64)> = (chapter_pairs(&library).into_values())
         .map(|pair| (pair.chapter, pair.other, pair.c))
         .collect();
@@ -640,8 +658,8 @@ fn a_chapter_derive_says_the_chapters_placed_by_their_pages() {
 
 /// What volume 2's work holds once [`chapter_12_twice_inside_volume_2`]'s
 /// chapters are placed by their pages: its own file under `en` with
-/// Orchard's chapter 12 as its spare, and Vesper Row's as the member of its edition
-/// `vesper`; and no entry holds a chapter 12.
+/// Orchard's chapter 12 as its spare, and Vesper Row's as the member of its
+/// edition `vesper`; and no entry holds a chapter 12.
 fn placed_in_volume_2(paths: &BTreeMap<String, String>) -> [Held; 3] {
     [
         in_volume(2.0, "en", "member", &paths[VOLUME_V02]),
@@ -657,8 +675,8 @@ type MarksAndPairs = (
 );
 
 /// Once the pass's derive has placed both chapter 12s in volume 2, the pass
-/// lists once more and ends. Vesper Row's chapter 12, the member of volume 2's
-/// edition `vesper`, is still listed as a chapter, so its mark, which its
+/// lists once more and ends. Vesper Row's chapter 12, the member of volume
+/// 2's edition `vesper`, is still listed as a chapter, so its mark, which its
 /// placement rests on, stands; and it is no volume, so it is not looked up as
 /// one: nothing is due, and no volume pair is written.
 #[test]
@@ -683,7 +701,11 @@ fn a_chapter_the_pass_places_keeps_its_mark_and_the_pass_ends() {
     // Bounded, so a pass that keeps listing fails here rather than hanging.
     kicked(&state);
 
-    let (orchard, vesper, volume) = (&paths[ORCHARD_C012], &paths[VESPER_C012], &paths[VOLUME_V02]);
+    let (orchard, vesper, volume) = (
+        &paths[ORCHARD_C012],
+        &paths[VESPER_C012],
+        &paths[VOLUME_V02],
+    );
     assert_eq!(
         held(&library),
         placed_in_volume_2(&paths),
@@ -773,9 +795,10 @@ fn scanned_again(library: &Library) {
 }
 
 /// Once the pass has placed both chapter 12s in volume 2, a scan walks each
-/// directory again and derives: Vesper Row's chapter 12, still marked, still holds
-/// the pairs its placement reads, so it stays volume 2's edition `vesper`. The
-/// pass kicked after the scan looks nothing up and writes nothing.
+/// directory again and derives: Vesper Row's chapter 12, still marked, still
+/// holds the pairs its placement reads, so it stays volume 2's edition
+/// `vesper`. The pass kicked after the scan looks nothing up and writes
+/// nothing.
 #[test]
 fn a_scan_after_the_pass_keeps_the_placement() {
     let fixture = Fixture::new("match-pass-chapter-placed-scan");
@@ -785,7 +808,11 @@ fn a_scan_after_the_pass_keeps_the_placement() {
     kicked(&state);
     assert_eq!(
         taken(&seen),
-        sorted([&paths[ORCHARD_C012], &paths[VESPER_C012], &paths[VOLUME_V02]]),
+        sorted([
+            &paths[ORCHARD_C012],
+            &paths[VESPER_C012],
+            &paths[VOLUME_V02]
+        ]),
         "the fixture: each file is looked up"
     );
     assert_eq!(
@@ -851,12 +878,7 @@ fn a_volume_pair_between_the_bars_starts_no_derive() {
         &fixture,
         &[
             ("Volumes", ("en", "official"), VOLUME_V02, pages(&v02)),
-            (
-                "Orchard",
-                ("en", "official"),
-                ORCHARD_C012,
-                pages(&chapter),
-            ),
+            ("Orchard", ("en", "official"), ORCHARD_C012, pages(&chapter)),
         ],
     );
     let events: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -896,12 +918,7 @@ fn a_chapter_with_pages_added_at_its_ends_is_placed_in_its_volume() {
         &fixture,
         &[
             ("Volumes", ("en", "official"), VOLUME_V02, pages(&v02)),
-            (
-                "Orchard",
-                ("en", "official"),
-                ORCHARD_C012,
-                pages(&chapter),
-            ),
+            ("Orchard", ("en", "official"), ORCHARD_C012, pages(&chapter)),
         ],
     );
     let state = test_support::with_a_match_pass(Arc::clone(&library), &fixture, polling());
@@ -1045,11 +1062,11 @@ fn a_waiting_chapter_is_looked_up_again_once_a_volume_arrives() {
     );
 }
 
-/// Orchard's and Vesper Row's chapter 12 hold the same first 12 of their 20 pages,
-/// which no volume holds: their pair of one number is stored at C 0.6, between
-/// `COPY_BAR` and `IN_VOLUME_BAR`, and links the two as copies, so the pass
-/// derives once the chapters are looked up, lists again after it, and says the
-/// pair as one that links copies, not one that places a chapter.
+/// Orchard's and Vesper Row's chapter 12 hold the same first 12 of their 20
+/// pages, which no volume holds: their pair of one number is stored at C 0.6,
+/// between `COPY_BAR` and `IN_VOLUME_BAR`, and links the two as copies, so the
+/// pass derives once the chapters are looked up, lists again after it, and
+/// says the pair as one that links copies, not one that places a chapter.
 #[test]
 fn a_copy_pair_between_the_bars_starts_one() {
     let fixture = Fixture::new("match-pass-chapter-copy-pair");
@@ -1065,13 +1082,13 @@ fn a_copy_pair_between_the_bars_starts_one() {
                 VOLUME_V01,
                 pages(&pool(156_000)),
             ),
+            ("Orchard", ("en", "official"), ORCHARD_C012, pages(&orchard)),
             (
-                "Orchard",
-                ("en", "official"),
-                ORCHARD_C012,
-                pages(&orchard),
+                "Vesper Row",
+                ("vesper", "official"),
+                VESPER_C012,
+                pages(&vesper),
             ),
-            ("Vesper Row", ("vesper", "official"), VESPER_C012, pages(&vesper)),
         ],
     );
     let events: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -1109,9 +1126,9 @@ fn a_copy_pair_between_the_bars_starts_one() {
     );
 }
 
-/// Orchard's and Vesper Row's chapter 12 are the same 7 pages, so their pair is
-/// stored at C 1.0 on 7 slots a side, under `MIN_SLOTS`: it links nothing, so
-/// the pass lists once and derives nothing.
+/// Orchard's and Vesper Row's chapter 12 are the same 7 pages, so their pair
+/// is stored at C 1.0 on 7 slots a side, under `MIN_SLOTS`: it links nothing,
+/// so the pass lists once and derives nothing.
 #[test]
 fn a_copy_pair_under_eight_slots_starts_no_derive() {
     let fixture = Fixture::new("match-pass-chapter-copy-pair-under-eight-slots");
@@ -1126,7 +1143,12 @@ fn a_copy_pair_under_eight_slots_starts_no_derive() {
                 pages(&pool(171_000)),
             ),
             ("Orchard", ("en", "official"), ORCHARD_C012, pages(&art)),
-            ("Vesper Row", ("vesper", "official"), VESPER_C012, pages(&art)),
+            (
+                "Vesper Row",
+                ("vesper", "official"),
+                VESPER_C012,
+                pages(&art),
+            ),
         ],
     );
     let events: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -2341,12 +2363,12 @@ fn a_kick_looks_nothing_up_and_writes_nothing(
     );
 }
 
-/// Chapter 12 sits in volume 2 and Vesper Row's chapter 12 is a copy of it. Vesper Row's
-/// taking no part alone, with every volume still taking part, its mark is
-/// forgotten and its pairs kept, and back, it alone is looked up. With
-/// matching switched off, each chapter's mark is forgotten and its pairs
-/// kept; switched on again, each is looked up. No pair stored is scored
-/// again.
+/// Chapter 12 sits in volume 2 and Vesper Row's chapter 12 is a copy of
+/// it. Vesper Row's taking no part alone, with every volume still taking
+/// part, its mark is forgotten and its pairs kept, and back, it alone is
+/// looked up. With matching switched off, each chapter's mark is forgotten
+/// and its pairs kept; switched on again, each is looked up. No pair
+/// stored is scored again.
 #[test]
 fn a_chapter_leaving_the_library_is_forgotten_and_its_pairs_kept() {
     let fixture = Fixture::new("match-pass-chapter-leaves");
@@ -2378,7 +2400,11 @@ fn a_chapter_leaving_the_library_is_forgotten_and_its_pairs_kept() {
 
     kicked(&state);
 
-    let (orchard, vesper, volume) = (&paths[ORCHARD_C012], &paths[VESPER_C012], &paths[VOLUME_V02]);
+    let (orchard, vesper, volume) = (
+        &paths[ORCHARD_C012],
+        &paths[VESPER_C012],
+        &paths[VOLUME_V02],
+    );
     let pairs = chapter_pairs(&library);
     assert_eq!(pairs.len(), 3, "the fixture: {:?}", pairs.keys());
     assert_eq!(
@@ -3294,7 +3320,12 @@ fn a_same_number_chapter_pair_does_not_bridge_short_runs() {
         &fixture,
         &[
             ("Orchard", ("en", "official"), ORCHARD_C012, pages(&ch_a)),
-            ("Vesper Row", ("vesper", "official"), VESPER_C012, pages(&ch_b)),
+            (
+                "Vesper Row",
+                ("vesper", "official"),
+                VESPER_C012,
+                pages(&ch_b),
+            ),
         ],
     );
     let state = test_support::with_a_match_pass(Arc::clone(&library), &fixture, polling());

@@ -240,9 +240,9 @@ fn the_decoy_hash_costs_what_a_real_one_costs() {
 /// OWASP's current recommendation. So the mutant is genuinely equivalent today
 /// and `docs/mutants-baseline.md` records it as one.
 ///
-/// It stops being equivalent the moment the storage server measurement (§14) raises these
-/// above OWASP's floor, which is the whole reason that measurement is pending —
-/// and on that day this test is what fails, rather than nothing.
+/// It stops being equivalent once the measurement on the storage server (§14)
+/// raises these above OWASP's floor, the whole reason that measurement is
+/// pending — and on that day this test is what fails, rather than nothing.
 #[test]
 fn the_stored_hash_carries_this_modules_parameters() {
     let phc = hash_password("measure me").expect("hashes");

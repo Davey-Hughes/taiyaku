@@ -371,11 +371,7 @@ fn a_second_derive_writes_nothing() {
     let tree = crate::tests::tempdir("chapters-quiet");
     archives(
         tree.path(),
-        &[
-            "S/S - c001.cbz",
-            "S/S - c002-003.cbz",
-            "S/C9_(1v0k).cbz",
-        ],
+        &["S/S - c001.cbz", "S/S - c002-003.cbz", "S/C9_(1v0k).cbz"],
         2,
     );
     write_pages(&tree.path().join("S").join("S - v01"), 3);

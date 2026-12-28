@@ -1,9 +1,9 @@
 //! Reaching a Stump instance, and the seam that lets tests not.
 //!
 //! Every call goes through `Transport`, so the whole of `stump` is testable
-//! against recorded responses and the suite does not depend on the storage server being
-//! up. The one test that talks to a real instance is the gated equivalence
-//! check.
+//! against recorded responses and the suite does not depend on the storage
+//! server being up. The one test that talks to a real instance is the gated
+//! equivalence check.
 
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};

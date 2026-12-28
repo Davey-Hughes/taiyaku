@@ -31,7 +31,8 @@ fn a_candidate_confirmed_by_a_page_hash_is_recorded() {
         .on_post("/api/graphql", &reply_with(size, 2))
         .on_get("/api/v2/media/book-1/page/1", "image/jpeg", b"a1.jpg");
 
-    let resolved = resolve_work(&fake, &work, "http://storage:10801", &mut |_, _, _| {}).resolutions;
+    let resolved =
+        resolve_work(&fake, &work, "http://storage:10801", &mut |_, _, _| {}).resolutions;
 
     let sidecar = work.sidecar();
     let first = sidecar.editions["raw"].members[0].sha256.clone();
@@ -69,7 +70,8 @@ fn a_candidate_whose_page_disagrees_is_refused() {
             b"a-different-page",
         );
 
-    let resolved = resolve_work(&fake, &work, "http://storage:10801", &mut |_, _, _| {}).resolutions;
+    let resolved =
+        resolve_work(&fake, &work, "http://storage:10801", &mut |_, _, _| {}).resolutions;
 
     let sidecar = work.sidecar();
     let first = sidecar.editions["raw"].members[0].sha256.clone();
@@ -133,7 +135,8 @@ fn a_second_resolution_asks_stump_nothing() {
     resolve_work(&fake, &work, "http://storage:10801", &mut |_, _, _| {});
 
     let second = FakeTransport::new();
-    let resolved = resolve_work(&second, &work, "http://storage:10801", &mut |_, _, _| {}).resolutions;
+    let resolved =
+        resolve_work(&second, &work, "http://storage:10801", &mut |_, _, _| {}).resolutions;
 
     let sidecar = work.sidecar();
     let first = sidecar.editions["raw"].members[0].sha256.clone();
@@ -165,7 +168,12 @@ fn a_transport_failure_is_not_cached_and_is_retried() {
     let first = work.sidecar().editions["raw"].members[0].sha256.clone();
 
     let unreachable = FakeTransport::new();
-    let first_pass = resolve_work(&unreachable, &work, "http://storage:10801", &mut |_, _, _| {});
+    let first_pass = resolve_work(
+        &unreachable,
+        &work,
+        "http://storage:10801",
+        &mut |_, _, _| {},
+    );
     assert!(
         first_pass.aborted_by_transport,
         "an unreachable instance must be reported as a transport-level abort"
@@ -242,7 +250,12 @@ fn a_resolution_failure_abandons_the_rest_of_the_run() {
     let work = crate::test_support::work(&tmp);
     let unreachable = FakeTransport::new();
 
-    let resolved = resolve_work(&unreachable, &work, "http://storage:10801", &mut |_, _, _| {});
+    let resolved = resolve_work(
+        &unreachable,
+        &work,
+        "http://storage:10801",
+        &mut |_, _, _| {},
+    );
 
     let requests = unreachable.requests();
     assert!(
@@ -379,7 +392,12 @@ fn a_resolution_failure_abandons_a_later_edition_too() {
     let work = two_edition_work(&tmp);
     let unreachable = FakeTransport::new();
 
-    let resolved = resolve_work(&unreachable, &work, "http://storage:10801", &mut |_, _, _| {});
+    let resolved = resolve_work(
+        &unreachable,
+        &work,
+        "http://storage:10801",
+        &mut |_, _, _| {},
+    );
 
     let requests = unreachable.requests();
     assert!(

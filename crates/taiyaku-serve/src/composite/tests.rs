@@ -115,8 +115,8 @@ fn with_no_stump_every_member_is_local() {
 }
 
 /// Stump being unreachable must not lose a page that is also on disk.
-/// The alternative is a reader that stops working when the storage server reboots,
-/// for members it never needed the storage server to read.
+/// The alternative is a reader that stops working when the storage
+/// server reboots, for members it never needed that machine to read.
 #[test]
 fn a_stump_failure_falls_back_to_disk_rather_than_failing() {
     let tmp = crate::test_support::Fixture::new("composite-fallback");

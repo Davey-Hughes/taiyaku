@@ -566,9 +566,8 @@ fn a_part_in_brackets_closes_its_own_pair() {
 }
 
 /// A title between the volume's number and a part's marker names an arc,
-/// not a part of the volume: the four names of two arcs and a
-/// romaji spelling read their volume and no part, and so does a count
-/// of parts after a title.
+/// not a part of the volume: the four names of two arcs and a romaji spelling
+/// read their volume and no part, and so does a count of parts after a title.
 #[test]
 fn a_title_between_the_volume_and_a_part_is_no_part() {
     for (name, volume) in [

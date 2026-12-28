@@ -473,9 +473,9 @@ export function MetadataEditor({
   }
 
   // Fetched on press, never on mount — computing a plan costs a disk seek
-  // per archive, unmeasured on the deployment target (a storage server over spinning
-  // disks), and mounting this section once per opened panel would spend that
-  // cost on every panel nobody stamps.
+  // per archive, unmeasured on the deployment target (a storage server with
+  // spinning disks), and mounting this section once per opened panel would
+  // spend that cost on every panel nobody stamps.
   const askPlan = () => {
     // **The ref, paired with the `disabled` the control carries.** The
     // attribute is what a person sees and what stops the second press of a

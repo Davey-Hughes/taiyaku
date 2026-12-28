@@ -2,9 +2,9 @@ use super::StumpConfig;
 
 /// `UreqTransport::new` trims a trailing slash for the transport; the
 /// resolution cache key has to agree, or `https://storage:10801/` and
-/// `https://storage:10801` are one instance to every request and two to the cache
-/// — silently discarding every prior resolution the first time someone happens
-/// to type the slash.
+/// `https://storage:10801` are one instance to every request and two to the
+/// cache — silently discarding every prior resolution the first time someone
+/// happens to type the slash.
 #[test]
 fn a_trailing_slash_is_trimmed_once_at_construction() {
     let with_slash = StumpConfig::new("https://storage:10801/", "key");

@@ -469,10 +469,10 @@ impl StumpConfig {
     /// than leaving each consumer to do it separately.
     ///
     /// Left to each consumer, the transport's `base` (`UreqTransport::new`)
-    /// and `resolve_work`'s cache key could disagree: `https://storage:10801/` and
-    /// `https://storage:10801` would be one instance to every request and two to
-    /// the resolution cache, so typing the slash once would discard every
-    /// prior resolution.
+    /// and `resolve_work`'s cache key could disagree: `https://storage:10801/`
+    /// and `https://storage:10801` would be one instance to every request and
+    /// two to the resolution cache, so typing the slash once would discard
+    /// every prior resolution.
     pub fn new(base: impl Into<String>, key: impl Into<String>) -> Self {
         Self {
             base: base.into().trim_end_matches('/').to_string(),

@@ -502,7 +502,12 @@ fn the_same_content_at_a_new_path_is_the_same_work() {
     let library = Library::open_in_memory().expect("library");
     let conn = library.conn();
     let first = sidecar(&conn, &doc("aa"), Path::new("/mnt/storage/taiyaku.json")).expect("first");
-    let moved = sidecar(&conn, &doc("aa"), Path::new("/Volumes/storage/taiyaku.json")).expect("moved");
+    let moved = sidecar(
+        &conn,
+        &doc("aa"),
+        Path::new("/Volumes/storage/taiyaku.json"),
+    )
+    .expect("moved");
     assert_eq!(first, moved, "a remount must not duplicate the work");
 
     let path: String = conn

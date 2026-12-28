@@ -176,11 +176,7 @@ const SERIES_PAGE: {
     ],
   },
   works: [1, 2, 3].map((i) =>
-    work(
-      i,
-      `Go-Toubun no Hanayome - v0${i} (2018) (Digital).cbz`,
-      EDITIONS,
-    ),
+    work(i, `Go-Toubun no Hanayome - v0${i} (2018) (Digital).cbz`, EDITIONS),
   ),
 }
 

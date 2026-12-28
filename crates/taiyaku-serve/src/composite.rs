@@ -200,7 +200,8 @@ impl CompositeSource {
                 }
             },
             // Disk is the fallback, not the failure. A member that is also
-            // on disk must not become unreadable because the storage server rebooted.
+            // on disk must not become unreadable because the storage
+            // server rebooted.
             Err(err) => {
                 eprintln!(
                     "taiyaku: stump book {id} page {within}: {} — falling back to disk",

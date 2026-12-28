@@ -2906,10 +2906,7 @@ async fn split_on_the_fan_of_a_triangle_leaves_the_raw_joined() {
     );
     let freed = holder(&t.state, &t.fan);
     assert_ne!(freed, host, "the fan left");
-    assert_eq!(
-        placed(&t.state, freed),
-        ("Our Star".to_owned(), Some(1.0))
-    );
+    assert_eq!(placed(&t.state, freed), ("Our Star".to_owned(), Some(1.0)));
     assert_eq!(holder(&t.state, &t.raw), host, "the raw stays");
     assert_eq!(
         joined_editions(&t.state, host),

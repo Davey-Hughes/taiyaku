@@ -124,10 +124,10 @@ fn two_temp_paths_for_one_destination_differ() {
 
 /// O104. A rename replaces the destination atomically only for bytes that
 /// have reached the disk. Without a sync first, the rename can be journalled
-/// before the data it points at is written — XFS, which the storage server's array disks
-/// run, has no equivalent of ext4's `auto_da_alloc` to force it — and a crash
-/// in that window leaves the destination naming data that never existed,
-/// with the old file already unlinked.
+/// before the data it points at is written — XFS, which the storage server's
+/// array disks run, has no equivalent of ext4's `auto_da_alloc` to force it —
+/// and a crash in that window leaves the destination naming data that never
+/// existed, with the old file already unlinked.
 ///
 /// So the temporary must be synced **before** the rename, and the directory
 /// **after** it, or the rename itself may not survive the crash either.

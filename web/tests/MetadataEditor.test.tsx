@@ -2154,8 +2154,8 @@ describe('MetadataEditor, the ComicInfo stamp', () => {
     expect(askingLine(host)).toBeNull()
     // The ref refuses the press, so the attribute says so: otherwise the
     // control would sit enabled and inert for the length of a rewrite over a
-    // storage server. Every other ref-guarded control in this tree pairs the ref with
-    // the attribute.
+    // storage server. Every other ref-guarded control in this tree pairs the
+    // ref with the attribute.
     expect(planButton(host)?.disabled).toBe(true)
 
     posted.settle(DONE)
