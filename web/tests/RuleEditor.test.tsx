@@ -10,7 +10,7 @@ import { deferred, flush } from './support/async'
 import { holdOf } from './support/held'
 import { tick } from './support/libraries'
 import { mount, rerender } from './support/mount'
-import { keptGrid } from './support/reads'
+import { keptAlignSuggestions, keptGrid } from './support/reads'
 import {
   holdTheClock,
   pass,
@@ -496,6 +496,17 @@ describe('RuleEditor', () => {
     expect(host.querySelector('.saved')?.textContent).toContain('71')
     expect(grid.stale()).toBe(true)
     expect(grid.sent()).toBe(1)
+  })
+
+  it('has the align suggestions read again once a save is answered', async () => {
+    // The rules decide which pairs an accept can join, so the Align tab,
+    // arrived at later, is not drawn from before them.
+    const list = await keptAlignSuggestions()
+    const host = await render()
+    expect(list.stale()).toBe(false)
+    await clickText(host, 'Save')
+    expect(rulesApi.saveRules).toHaveBeenCalledTimes(1)
+    expect(list.stale()).toBe(true)
   })
 
   it('states the proposals a save reopened, by id', async () => {
@@ -1828,6 +1839,7 @@ describe('RuleEditor', () => {
       complaints: [],
       reopened_proposals: [7, 12],
     })
+    const list = await keptAlignSuggestions()
     const host = await render()
     // Exercises the visible button's own handler, not only the hidden input
     // it triggers.
@@ -1842,6 +1854,7 @@ describe('RuleEditor', () => {
       await Promise.resolve()
       await Promise.resolve()
     })
+    expect(list.stale()).toBe(true)
     expect(host.querySelectorAll('.rule-row')).toHaveLength(1)
     expect(
       host.querySelector<HTMLElement>('.rule-row button.select')?.textContent,

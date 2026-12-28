@@ -1739,6 +1739,55 @@ fn an_in_memory_library_works_on_the_connection_it_already_has() {
         .expect("the working connection writes");
 }
 
+/// Asserts `conn` has what a statement's effect or answer depends on:
+/// `Library::configure_statements`' two pragmas and its function.
+#[track_caller]
+fn assert_statements_configured(conn: &rusqlite::Connection) {
+    for pragma in ["foreign_keys", "recursive_triggers"] {
+        let on: i64 = conn
+            .query_row(&format!("PRAGMA {pragma}"), [], |row| row.get(0))
+            .expect("the pragma answers");
+        assert_eq!(on, 1, "`{pragma}` on the connection");
+    }
+    let reaches = |patterns: Option<&str>| -> bool {
+        conn.query_row(
+            "SELECT walk_reaches('/d', ?1, '/d/v01.cbz')",
+            [patterns],
+            |row| row.get(0),
+        )
+        .expect("`walk_reaches` on the connection")
+    };
+    assert!(reaches(None), "a walk with no patterns reaches the file");
+    assert!(!reaches(Some("*.cbz")), "a walk excluding it does not");
+}
+
+/// A private copy holds what the store held when it was taken, answers as the
+/// store's own connection does, and shares nothing with it from then on. The
+/// connection of a write under way cannot be copied, and says so.
+#[test]
+fn a_private_copy_is_configured_and_apart_from_its_store() {
+    let library = Library::open_in_memory().expect("opens");
+    let conn = library.conn();
+    conn.execute_batch("CREATE TABLE probe (id INTEGER); INSERT INTO probe VALUES (1);")
+        .expect("writes to the store");
+    let count = |conn: &rusqlite::Connection| -> i64 {
+        conn.query_row("SELECT count(*) FROM probe", [], |row| row.get(0))
+            .expect("counts")
+    };
+
+    let copy = private_copy(&conn).expect("copies the store");
+    assert_statements_configured(&copy);
+    copy.execute_batch("INSERT INTO probe VALUES (2), (3);")
+        .expect("writes to the copy");
+    assert_eq!((count(&conn), count(&copy)), (1, 3), "each its own");
+
+    let writing = conn.unchecked_transaction().expect("begins to write");
+    assert_eq!(
+        private_copy(&writing).map(|_| ()),
+        Err("copying the store into memory: Busy".to_owned())
+    );
+}
+
 /// A save writes on a connection of its own, set up by `configure` (O272):
 /// foreign keys, recursive triggers, the grant's `walk_reaches`, and a
 /// transaction that takes the write lock at its `BEGIN`. None of the four is
@@ -1753,23 +1802,7 @@ fn a_save_writes_on_a_configured_connection_of_its_own() {
         matches!(saving, Working::Owned(_)),
         "a file-backed library's save shares no connection"
     );
-    for pragma in ["foreign_keys", "recursive_triggers"] {
-        let on: i64 = saving
-            .query_row(&format!("PRAGMA {pragma}"), [], |row| row.get(0))
-            .expect("the pragma answers");
-        assert_eq!(on, 1, "`{pragma}` on the save's connection");
-    }
-    let reaches = |patterns: Option<&str>| -> bool {
-        saving
-            .query_row(
-                "SELECT walk_reaches('/d', ?1, '/d/v01.cbz')",
-                [patterns],
-                |row| row.get(0),
-            )
-            .expect("`walk_reaches` on the save's connection")
-    };
-    assert!(reaches(None), "a walk with no patterns reaches the file");
-    assert!(!reaches(Some("*.cbz")), "a walk excluding it does not");
+    assert_statements_configured(&saving);
     let held = saving.unchecked_transaction().expect("begins");
     let other = rusqlite::Connection::open(library.path().expect("a file")).expect("opens");
     other

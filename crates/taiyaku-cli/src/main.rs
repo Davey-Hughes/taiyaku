@@ -265,6 +265,10 @@ fn print_usage() {
          [--accept ID] [--dismiss ID] [--unaccept ID] [--reopen ID] [--db PATH]"
     );
     println!(
+        "       taiyaku library proposals --align [--dismissed | --accepted] [--db PATH]  \
+         (lists align suggestions, whose ids start with m)"
+    );
+    println!(
         "       taiyaku dictionary import <lang> <kaikki.jsonl> --dir DIR  (a language's dictionary for the book reader's lookups)"
     );
     println!("       taiyaku duplicates <copy>... -- <copy>... [--against <member>...] [--ltr]");

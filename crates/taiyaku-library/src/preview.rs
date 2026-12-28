@@ -44,6 +44,24 @@ pub type Grouping = std::collections::BTreeMap<String, Placement>;
 ///
 /// If SQLite refuses the query.
 pub fn grouping(conn: &Connection) -> Result<Grouping, String> {
+    placements(conn, "member")
+}
+
+/// [`grouping`], with each spare where its edition is. A copy that is a member
+/// before a derivation can be another copy's spare after it, which
+/// [`grouping`] alone reads as gone.
+///
+/// # Errors
+///
+/// As [`grouping`]'s.
+pub(crate) fn grouping_with_spares(conn: &Connection) -> Result<Grouping, String> {
+    let mut out = placements(conn, "spare")?;
+    out.extend(grouping(conn)?);
+    Ok(out)
+}
+
+/// The placement of each file `table` holds, `member` or `spare`.
+fn placements(conn: &Connection, table: &str) -> Result<Grouping, String> {
     let mut stmt = conn
         .prepare(
             // **`LEFT JOIN`s, and the id as the fallback.** A work in no
@@ -52,14 +70,16 @@ pub fn grouping(conn: &Connection) -> Result<Grouping, String> {
             // guarantees a series has a primary title. An inner join on either
             // would silently drop the member, making a diff read as an
             // orphaning that never happened.
-            "SELECT m.path, s.id, st.title, w.slug, e.key
-               FROM member m
-               JOIN edition e ON e.id = m.edition_id
-               JOIN work    w ON w.id = e.work_id
-               LEFT JOIN series s ON s.id = w.series_id
-               LEFT JOIN series_title st
-                      ON st.series_id = s.id AND st.is_primary = 1
-              ORDER BY m.path",
+            &format!(
+                "SELECT m.path, s.id, st.title, w.slug, e.key
+                   FROM {table} m
+                   JOIN edition e ON e.id = m.edition_id
+                   JOIN work    w ON w.id = e.work_id
+                   LEFT JOIN series s ON s.id = w.series_id
+                   LEFT JOIN series_title st
+                          ON st.series_id = s.id AND st.is_primary = 1
+                  ORDER BY m.path"
+            ),
         )
         .map_err(|e| format!("preparing the grouping query: {e}"))?;
     let rows = stmt
@@ -287,7 +307,7 @@ fn decided(rule_id: i64, id_to_index: &std::collections::BTreeMap<i64, usize>) -
 /// about a `scan_entry`'s format or page count the way
 /// [`crate::derive::derive_with`] does — only about what the rules decide for
 /// its path, which the shape is part of.
-fn rel_paths(
+pub(crate) fn rel_paths(
     conn: &Connection,
     roots: &[crate::scan::Root],
     root: &crate::scan::Root,

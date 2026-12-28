@@ -185,7 +185,7 @@ fn paired(conn: &Connection, chapter: &str, volume: &str, c: f64) {
 /// The span of a volume over which a chapter paired whole scores `c`, so a
 /// fixture's counts rank it as its C does. Under 100 slots, Cs a hundredth
 /// apart can round to one span.
-fn span_at(chapter_slots: u32, c: f64) -> u32 {
+pub(crate) fn span_at(chapter_slots: u32, c: f64) -> u32 {
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let span = (f64::from(chapter_slots) / c).round() as u32;
     span
@@ -13400,6 +13400,7 @@ fn candidate_place_fallback_treats_integer_chapter_as_plain_not_extra() {
         spares: Vec::new(),
         frozen: false,
         held_by_rule: false,
+        series_rule: None,
         volume_hint: None,
         joined_by: None,
         beside: false,

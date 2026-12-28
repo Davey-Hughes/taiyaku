@@ -2,9 +2,12 @@ import { act } from 'react'
 import { MemoryRouter, useNavigate } from 'react-router'
 import { beforeEach, expect, it, vi } from 'vitest'
 import { GateContext } from '../src/gate'
+import { ProposalProcessing, ProposalStatus } from '../src/ProposalStatus'
+import { Proposals } from '../src/Proposals'
 import { AppRoutes } from '../src/Routes'
 import { LazyApp, LazyProposals } from '../src/routeChunks'
 import { askScanFeed, FEED_IDLE_MS } from '../src/scanFeed'
+import { type DecisionKind, useRecordAcceptance } from '../src/shell'
 import { ABOUT } from './support/about'
 import { deferred, land } from './support/async'
 import { mount, unmount } from './support/mount'
@@ -137,7 +140,7 @@ it('failed poll is not completion', async () => {
   )
   const host = await openInbox()
   const problem = () => host.querySelector('.proposal-update-problem')
-  expect(status(host)).toContain('1 proposal · Accepted — waiting to apply')
+  expect(status(host)).toContain('1 decision · Saved — waiting to apply')
   expect(problem()?.textContent).toContain(warning.messages[0])
   server.answer(503)
   await poll()
@@ -159,7 +162,7 @@ it('failed poll is not completion', async () => {
     }),
   )
   await poll()
-  expect(status(host)).toBe('Library updated after accepting 1 proposal')
+  expect(status(host)).toBe('Library updated after 1 decision')
 })
 
 it('completion between polls is shown once without replay on reload', async () => {
@@ -178,7 +181,7 @@ it('completion between polls is shown once without replay on reload', async () =
       })
     server.answer(done(2))
     await poll()
-    expect(status(host)).toBe('Library updated after accepting 1 proposal')
+    expect(status(host)).toBe('Library updated after 1 decision')
     server.answer(503)
     await poll()
     server.answer(done(2))
@@ -187,7 +190,7 @@ it('completion between polls is shown once without replay on reload', async () =
 
     server.answer(done(3))
     await poll()
-    expect(status(host)).toBe('Library updated after accepting 1 proposal')
+    expect(status(host)).toBe('Library updated after 1 decision')
     await act(async () => vi.advanceTimersByTimeAsync(2 * FEED_IDLE_MS))
     expect(status(host)).toBe('')
     await poll()
@@ -214,7 +217,7 @@ it('a local catalog catching up after startup does not replay historical complet
 it('counts only outstanding decisions while the startup catalog is stale', async () => {
   serveFeed(feed({ ...waiting, requested: 3, startup_completed: 2 }))
   const host = await openInbox()
-  expect(status(host)).toBe('1 proposal · Accepted — waiting to apply')
+  expect(status(host)).toBe('1 decision · Saved — waiting to apply')
 })
 
 it('a completion in the reader gets four seconds on returning to the library', async () => {
@@ -238,9 +241,9 @@ it('a completion in the reader gets four seconds on returning to the library', a
     await act(async () => vi.advanceTimersByTimeAsync(5000))
 
     await act(async () => navigate(-1))
-    expect(status(host)).toBe('Library updated after accepting 1 proposal')
+    expect(status(host)).toBe('Library updated after 1 decision')
     await act(async () => vi.advanceTimersByTimeAsync(3999))
-    expect(status(host)).toBe('Library updated after accepting 1 proposal')
+    expect(status(host)).toBe('Library updated after 1 decision')
     await act(async () => vi.advanceTimersByTimeAsync(1))
     expect(status(host)).toBe('')
   } finally {
@@ -282,7 +285,7 @@ it.each([
   [
     204,
     'derive_failed',
-    'The rule was saved, but the library may be partly updated.',
+    'The decision was saved, but the library may be partly updated.',
   ],
   [
     409,
@@ -333,7 +336,7 @@ it.each([
     expect(status(host)).toBe(
       response === 409
         ? 'Store updated · Catalog refresh failed'
-        : '1 proposal · Accepted — waiting to apply',
+        : '1 decision · Saved — waiting to apply',
     )
   },
 )
@@ -345,14 +348,14 @@ it('library progress is separate and job disappearance never completes a decisio
   expect(host.querySelector('.proposal-status')?.textContent).toBe('')
   server.answer({ ...feed(waiting), jobs: [job] })
   await poll()
-  expect(status(host)).toBe('1 proposal · Accepted — waiting to apply')
+  expect(status(host)).toBe('1 decision · Saved — waiting to apply')
   expect(
     host.querySelector('.proposal-status .proposal-library-progress')
       ?.textContent,
   ).toBe('Library · Matching editions · 30 of 363')
   server.answer(feed(waiting))
   await poll()
-  expect(status(host)).toBe('1 proposal · Accepted — waiting to apply')
+  expect(status(host)).toBe('1 decision · Saved — waiting to apply')
   expect(
     host.querySelector('.proposal-library-progress')?.textContent ?? '',
   ).toBe('')
@@ -374,8 +377,8 @@ it.each(['waiting', 'applying'] as const)(
     await poll()
     expect(status(host)).toBe(
       phase === 'applying'
-        ? '1 proposal · Applying edition changes…'
-        : '1 proposal · Accepted — waiting to apply',
+        ? '1 decision · Applying edition changes…'
+        : '1 decision · Saved — waiting to apply',
     )
   },
 )
@@ -402,7 +405,7 @@ it('counts decisions not rows after reload', async () => {
     }),
   )
   const host = await openInbox()
-  expect(status(host)).toBe('2 proposals · Applying edition changes…')
+  expect(status(host)).toBe('2 decisions · Applying edition changes…')
 })
 
 async function openAcceptance(reply: () => Response | Promise<Response>) {
@@ -532,9 +535,7 @@ it('updates the displayed title when the poll beats the accept response without 
   try {
     await poll()
     const announcement = host.querySelector('.proposal-status [role="status"]')
-    expect(announcement?.textContent).toBe(
-      'Library updated after accepting 1 proposal',
-    )
+    expect(announcement?.textContent).toBe('Library updated after 1 decision')
     await act(async () => vi.advanceTimersByTimeAsync(3000))
 
     const liveChanges: MutationRecord[] = []
@@ -572,4 +573,279 @@ it('updates the displayed title when the poll beats the accept response without 
   } finally {
     vi.useRealTimers()
   }
+})
+
+/** The status and the inbox in a tab that saved `kinds` as decisions 2, 3 and so on. */
+async function openDecided(kinds: readonly (DecisionKind | 'elsewhere')[]) {
+  const server = serveFeed(feed(complete))
+  let record!: ReturnType<typeof useRecordAcceptance>
+  function Recorder() {
+    record = useRecordAcceptance()
+    return null
+  }
+  const host = mount(
+    <MemoryRouter>
+      <GateContext.Provider value={{ who, signOut: () => {} }}>
+        <ProposalProcessing adminId={1} shellVisible>
+          <Recorder />
+          <ProposalStatus />
+          <Proposals />
+        </ProposalProcessing>
+      </GateContext.Provider>
+    </MemoryRouter>,
+  )
+  await land()
+  await act(async () => {
+    for (const [at, kind] of kinds.entries())
+      if (kind !== 'elsewhere') record(at + 2, 'Oshi no Ko', kind)
+  })
+  await land()
+  const requested = kinds.length + 1
+  return {
+    host,
+    batch: { ...clean, first: 2, through: requested },
+    async says(over: object) {
+      server.answer(feed({ ...complete, requested, ...over }))
+      await poll()
+      return status(host)
+    },
+    async saysUnread() {
+      server.answer(503)
+      await poll()
+      return status(host)
+    },
+  }
+}
+
+const DECIDED = [
+  {
+    kinds: ['proposal'],
+    subject: 'Oshi no Ko',
+    saved: 'Accepted',
+    updated: 'accepting Oshi no Ko',
+  },
+  {
+    kinds: ['proposal', 'proposal'],
+    subject: '2 proposals',
+    saved: 'Accepted',
+    updated: 'accepting 2 proposals',
+  },
+  {
+    kinds: ['suggestion'],
+    subject: 'Oshi no Ko',
+    saved: 'Accepted',
+    updated: 'accepting Oshi no Ko',
+  },
+  {
+    kinds: ['suggestion', 'suggestion'],
+    subject: '2 align suggestions',
+    saved: 'Accepted',
+    updated: 'accepting 2 align suggestions',
+  },
+  {
+    kinds: ['undo'],
+    subject: 'Oshi no Ko',
+    saved: 'Accept undone',
+    updated: 'undoing the accept of Oshi no Ko',
+  },
+  {
+    kinds: ['undo', 'undo'],
+    subject: '2 align suggestions',
+    saved: 'Accept undone',
+    updated: 'undoing the accept of 2 align suggestions',
+  },
+  {
+    kinds: ['proposal', 'suggestion'],
+    subject: '2 decisions',
+    saved: 'Saved',
+    updated: '2 decisions',
+  },
+  {
+    kinds: ['proposal', 'suggestion', 'undo'],
+    subject: '3 decisions',
+    saved: 'Saved',
+    updated: '3 decisions',
+  },
+  {
+    kinds: ['elsewhere', 'proposal'],
+    subject: '2 decisions',
+    saved: 'Saved',
+    updated: '2 decisions',
+  },
+] as const
+
+it.each(DECIDED)(
+  'says what $kinds did, from pending to updated',
+  async ({ kinds, subject, saved, updated }) => {
+    const { host, batch, says } = await openDecided(kinds)
+    const pending = `${subject} · ${saved} — waiting to apply`
+    expect(status(host)).toBe(pending)
+    expect(await says({ phase: 'waiting' })).toBe(pending)
+    expect(
+      await says({ phase: 'applying', applying_through: batch.through }),
+    ).toBe(`${subject} · Applying edition changes…`)
+    expect(await says({ completed: batch.through, latest: batch })).toBe(
+      `Library updated after ${updated}`,
+    )
+  },
+)
+
+it.each(DECIDED)(
+  'says what a failed update leaves of $kinds',
+  async ({ kinds, updated }) => {
+    const { batch, says, saysUnread } = await openDecided(kinds)
+    const proposals = kinds.every((kind) => kind === 'proposal')
+    const failedAs = (outcome: string) =>
+      says({ phase: 'failed', problem: { ...batch, outcome } })
+    expect(await failedAs('derive_failed')).toBe(
+      `${proposals ? 'Rule' : 'Decision'} saved · Library may be partly updated`,
+    )
+    expect(await failedAs('refresh_failed')).toBe(
+      'Store updated · Catalog refresh failed',
+    )
+    expect(await says({ phase: 'failed' })).toBe(
+      `${proposals ? 'Proposal' : 'Library'} update failed`,
+    )
+    expect(await saysUnread()).toBe(
+      kinds.some((kind) => kind === 'suggestion' || kind === 'undo')
+        ? 'Library update status unavailable'
+        : 'Proposal processing status unavailable',
+    )
+    expect(
+      await says({
+        completed: batch.through,
+        latest: { ...batch, messages: warning.messages },
+      }),
+    ).toBe(`Library updated with warnings after ${updated}`)
+  },
+)
+
+it.each(DECIDED)(
+  'the failure report says what was saved of $kinds, also after a clean retry',
+  async ({ kinds }) => {
+    const { host, batch, says } = await openDecided(kinds)
+    const report = () =>
+      host.querySelector('.proposal-update-problem p')?.textContent
+    const saved = kinds.every((kind) => kind === 'proposal')
+      ? 'The rule was saved'
+      : kinds.length === 1
+        ? 'The decision was saved'
+        : 'The decisions were saved'
+    const words = `${saved}, but the library may be partly updated.`
+    const problem = { ...batch, outcome: 'derive_failed' }
+    await says({ phase: 'failed', problem })
+    expect(report()).toContain(words)
+    await says({ completed: batch.through, latest: batch, problem })
+    expect(report()).toContain(words)
+  },
+)
+
+const raw = {
+  sha256: 'a'.repeat(64),
+  slug: 'kaguya-sama',
+  series: 'Kaguya-sama',
+  volume: 1,
+  volume_end: null,
+  key: 'ja',
+  kind: null,
+  path: 'Raw/Kaguya-sama 01.cbz',
+  pages: 210,
+  slots: 212,
+}
+const english = {
+  ...raw,
+  sha256: 'b'.repeat(64),
+  key: 'en',
+  path: 'Manga/Kaguya-sama 01.cbz',
+}
+
+/** The inbox on its Align tab, holding one suggestion in `state`. */
+async function openAlign(state: 'Open' | 'Accepted', b: typeof raw) {
+  const suggestion = {
+    id: 5,
+    v: 0.71,
+    long_paired: 150,
+    a: raw,
+    b,
+    decided_at: null,
+    in_effect: b.series === raw.series,
+  }
+  const before = globalThis.fetch
+  vi.stubGlobal(
+    'fetch',
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input)
+      if (path.startsWith('/api/library/proposals?'))
+        return json({ proposals: [], counts: { align: 1 } })
+      if (path.startsWith('/api/library/align-suggestions?'))
+        return json({ suggestions: [suggestion], counts: { volume: 1 } })
+      if (path === '/api/library/matches/5/suggestion') {
+        const at = { series: null, work: 'kaguya', edition: 'ja' }
+        return json({
+          suggestion,
+          pages: [],
+          preview: {
+            moves: [{ path: raw.path, before: at, after: at }],
+            reason: null,
+          },
+        })
+      }
+      if (path === '/api/library/matches/5/accept') return json({ sequence: 2 })
+      return before(input, init)
+    },
+  )
+  const server = serveFeed(feed(complete))
+  const host = await openInbox()
+  const press = async (words: string) => {
+    const buttons = [...host.querySelectorAll('button')]
+    const button =
+      buttons.find((one) => one.textContent === words) ??
+      buttons.find((one) => one.textContent?.startsWith(words))
+    if (button === undefined) throw new Error(`no ${words} button`)
+    await act(async () => button.click())
+    await land()
+  }
+  await press('Align')
+  await press(state)
+  return { server, host, press }
+}
+
+it.each([
+  ['in effect', english, 'Kaguya-sama v01'],
+  [
+    'not in effect',
+    { ...english, series: 'Love Is War' },
+    'Kaguya-sama v01 ⇄ Love Is War v01',
+  ],
+])('an undone accept that was %s is named as undone', async (_, b, title) => {
+  const { server, host, press } = await openAlign('Accepted', b)
+  await press('Undo accept')
+  expect(status(host)).toBe(`${title} · Accept undone — waiting to apply`)
+  server.answer(
+    feed({
+      ...complete,
+      requested: 2,
+      completed: 2,
+      latest: { ...clean, first: 2, through: 2 },
+    }),
+  )
+  await poll()
+  expect(status(host)).toBe(
+    `Library updated after undoing the accept of ${title}`,
+  )
+})
+
+it('an accepted suggestion whose update fails is not said to have saved a rule', async () => {
+  const { server, host, press } = await openAlign('Open', english)
+  await press('Kaguya-sama')
+  await press('Accept')
+  expect(status(host)).toBe('Kaguya-sama v01 · Accepted — waiting to apply')
+  server.answer(
+    feed({
+      ...failed,
+      problem: { ...failed.problem, outcome: 'derive_failed' as const },
+    }),
+  )
+  await poll()
+  expect(status(host)).toBe('Decision saved · Library may be partly updated')
 })

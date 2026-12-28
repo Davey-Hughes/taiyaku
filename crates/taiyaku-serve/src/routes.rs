@@ -3097,6 +3097,26 @@ pub(crate) fn guarded_routes() -> Vec<(&'static str, axum::routing::MethodRouter
             "/api/library/matches/{id}/split",
             axum::routing::post(crate::curation::split_match).delete(crate::curation::undo_split),
         ),
+        // The stored pairs under the bar, one of them with its preview, and the
+        // admin's decisions on each, under the same test.
+        (
+            "/api/library/align-suggestions",
+            get(crate::curation::suggestions::list),
+        ),
+        (
+            "/api/library/matches/{id}/suggestion",
+            get(crate::curation::suggestions::detail),
+        ),
+        (
+            "/api/library/matches/{id}/accept",
+            axum::routing::post(crate::curation::suggestions::accept)
+                .delete(crate::curation::suggestions::unaccept),
+        ),
+        (
+            "/api/library/matches/{id}/dismiss",
+            axum::routing::post(crate::curation::suggestions::dismiss)
+                .delete(crate::curation::suggestions::reopen),
+        ),
         (
             "/api/library/chapter-matches/{id}/split",
             axum::routing::post(crate::curation::split_chapter_match)
@@ -3121,6 +3141,10 @@ pub(crate) fn guarded_routes() -> Vec<(&'static str, axum::routing::MethodRouter
             "/api/library/copies/{sha256}/pages/{page}",
             get(get_copy_page),
         ),
+    ]);
+    // A call of its own, as one array of every route from the browse API down is
+    // larger than clippy lets a stack array be.
+    routes.extend([
         // **Spec C3 §5's metadata-editing routes, closing O44.** Merged onto
         // the same two paths `library_api::work`/`one_series` already
         // registered above (a `GET` and a `PATCH` on one path merge into one
@@ -3582,6 +3606,41 @@ pub(crate) fn grant_postures() -> Vec<(&'static str, GrantPosture)> {
                           for every account, so no grant could scope it. The \
                           DELETE half lets the pair join again, for the whole \
                           library the same way",
+            },
+        ),
+        (
+            "/api/library/align-suggestions",
+            GrantIndependent {
+                reason: "lists, to administrators only, pairs of files an accept \
+                          could join: which work a file joins is the library's \
+                          structure for every account, so no grant could scope it",
+            },
+        ),
+        (
+            "/api/library/matches/{id}/suggestion",
+            GrantIndependent {
+                reason: "shows an administrator one such pair and what joining it \
+                          would move: which work a file joins is the library's \
+                          structure for every account, so no grant could scope it",
+            },
+        ),
+        (
+            "/api/library/matches/{id}/accept",
+            GrantIndependent {
+                reason: "lets two files join and has the whole store derived: which \
+                          work a file joins is the library's structure for every \
+                          account, so no grant could scope it. The DELETE half \
+                          takes that back, for the whole library the same way",
+            },
+        ),
+        (
+            "/api/library/matches/{id}/dismiss",
+            GrantIndependent {
+                reason: "records, for the whole library, that two files are not to \
+                          be suggested: which work a file joins is the library's \
+                          structure for every account, so no grant could scope \
+                          the question. The DELETE half asks it again, for the \
+                          whole library the same way",
             },
         ),
         (
@@ -4085,6 +4144,10 @@ pub(crate) fn narrowing_postures() -> Vec<(&'static str, NarrowingPosture)> {
         ("/api/library/proposals/{id}/dismiss", ADMIN),
         ("/api/library/proposals/retry", ADMIN),
         ("/api/library/matches/{id}/split", ADMIN),
+        ("/api/library/align-suggestions", ADMIN),
+        ("/api/library/matches/{id}/suggestion", ADMIN),
+        ("/api/library/matches/{id}/accept", ADMIN),
+        ("/api/library/matches/{id}/dismiss", ADMIN),
         ("/api/library/chapter-matches/{id}/split", ADMIN),
         ("/api/library/chapters/{sha256}/placement", ADMIN),
         ("/api/library/copies/{sha256}/pick", ADMIN),

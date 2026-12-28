@@ -10,6 +10,7 @@ import {
   useScanFeedFailed,
 } from './scanFeed'
 import {
+  type DecisionKind,
   type ProposalNotice,
   ProposalProcessingContext,
   useDocumentPaint,
@@ -17,13 +18,59 @@ import {
 
 const COMPLETION_NOTICE_MS = 4000
 
-function subjectOf(
+interface Decision {
+  kind: DecisionKind
+  title: string
+}
+
+const DECISION_WORDS: Record<
+  DecisionKind,
+  { several: string; saved: string; updated: string }
+> = {
+  proposal: { several: 'proposals', saved: 'Accepted', updated: 'accepting ' },
+  suggestion: {
+    several: 'align suggestions',
+    saved: 'Accepted',
+    updated: 'accepting ',
+  },
+  undo: {
+    several: 'align suggestions',
+    saved: 'Accept undone',
+    updated: 'undoing the accept of ',
+  },
+}
+
+/**
+ * The words for the decisions `first` to `through`. The feed numbers them and
+ * does not say what each was, so unless this tab saved them all, and all of
+ * one kind, they are only "decisions".
+ */
+function wordsFor(
   first: number,
   through: number,
-  local: ReadonlyMap<number, string>,
+  local: ReadonlyMap<number, Decision>,
 ) {
-  if (first === through) return local.get(through) ?? '1 proposal'
-  return `${through - first + 1} proposals`
+  const several = through - first + 1
+  const [one, ...others] = [...local].flatMap(([sequence, decision]) =>
+    sequence >= first && sequence <= through ? [decision] : [],
+  )
+  if (
+    one === undefined ||
+    others.length + 1 < several ||
+    others.some(({ kind }) => kind !== one.kind)
+  )
+    return {
+      kind: undefined,
+      subject: several === 1 ? '1 decision' : `${several} decisions`,
+      saved: 'Saved',
+      updated: '',
+    }
+  const words = DECISION_WORDS[one.kind]
+  return {
+    ...words,
+    kind: one.kind,
+    subject: several === 1 ? one.title : `${several} ${words.several}`,
+  }
 }
 
 function failedBatch(update: ProposalUpdate | undefined): Batch | undefined {
@@ -56,18 +103,19 @@ export function ProposalProcessing({
   const failed = useScanFeedFailed(admin)
   const [acceptances, setAcceptances] = useState<{
     adminId: number | undefined
-    titles: ReadonlyMap<number, string>
-  }>(() => ({ adminId, titles: new Map() }))
+    decisions: ReadonlyMap<number, Decision>
+  }>(() => ({ adminId, decisions: new Map() }))
   const [seen, setSeen] = useState<ProposalUpdate>()
   const [completion, setCompletion] = useState<{
     before: string
+    updated: string
     subject: string
     sequence?: number
     shown: boolean
   }>()
   const [dismissedReport, dismissReport] = useState<string>()
 
-  const local = acceptances.titles
+  const local = acceptances.decisions
   const snapshot = feed?.proposal_update
   const localThrough = Math.max(0, ...local.keys())
   const behind = snapshot !== undefined && snapshot.requested < localThrough
@@ -79,7 +127,7 @@ export function ProposalProcessing({
   if (acceptances.adminId !== adminId) {
     // An account change drops the tab's titles and notices without remounting
     // the underlying page or reader.
-    setAcceptances({ adminId, titles: new Map() })
+    setAcceptances({ adminId, decisions: new Map() })
     setSeen(undefined)
     setCompletion(undefined)
     dismissReport(undefined)
@@ -103,25 +151,32 @@ export function ProposalProcessing({
       batch.through === update.completed &&
       observed
     ) {
+      const { updated, subject } = wordsFor(batch.first, batch.through, local)
       setCompletion({
         before:
           batch.messages.length === 0
-            ? 'Library updated after accepting '
-            : 'Library updated with warnings after accepting ',
-        subject: subjectOf(batch.first, batch.through, local),
+            ? 'Library updated after '
+            : 'Library updated with warnings after ',
+        updated,
+        subject,
         sequence: batch.first === batch.through ? batch.through : undefined,
         shown: shellVisible,
       })
     }
     setSeen(update)
-    const titles = [...local].filter(
+    const decisions = [...local].filter(
       ([sequence]) =>
-        sequence > update.completed || sequence === completion?.sequence,
+        sequence > update.completed ||
+        sequence === completion?.sequence ||
+        // The report outlives the retry that clears it, and is worded by these.
+        (update.problem !== null &&
+          sequence >= update.problem.first &&
+          sequence <= update.problem.through),
     )
-    if (titles.length !== local.size) {
+    if (decisions.length !== local.size) {
       setAcceptances({
         adminId,
-        titles: new Map(titles),
+        decisions: new Map(decisions),
       })
     }
   } else if (shellVisible && completion?.shown === false) {
@@ -144,10 +199,20 @@ export function ProposalProcessing({
     return () => clearTimeout(timeout)
   }, [shownCompletion])
 
-  const recordAcceptance = (sequence: number, title: string) => {
+  const recordAcceptance = (
+    sequence: number,
+    title: string,
+    kind: DecisionKind = 'proposal',
+  ) => {
     setAcceptances((current) =>
       current.adminId === adminId
-        ? { adminId, titles: new Map(current.titles).set(sequence, title) }
+        ? {
+            adminId,
+            decisions: new Map(current.decisions).set(sequence, {
+              kind,
+              title,
+            }),
+          }
         : current,
     )
     void askScanFeed(true)
@@ -156,49 +221,61 @@ export function ProposalProcessing({
   const activeFailure = failedBatch(update)
   let phaseNotice: ProposalNotice | undefined
   if (unavailable) {
-    phaseNotice = { before: 'Proposal processing status unavailable' }
+    phaseNotice = {
+      before: [...local.values()].every(({ kind }) => kind === 'proposal')
+        ? 'Proposal processing status unavailable'
+        : 'Library update status unavailable',
+    }
   } else if (behind || (snapshot === undefined && localThrough > 0)) {
+    const { subject, saved } = wordsFor(
+      (seen === undefined && snapshot === undefined
+        ? localThrough - local.size
+        : Math.max(completedBaseline(seen), completedBaseline(snapshot))) + 1,
+      localThrough,
+      local,
+    )
     phaseNotice = {
       before: '',
-      subject: subjectOf(
-        (seen === undefined && snapshot === undefined
-          ? localThrough - local.size
-          : Math.max(completedBaseline(seen), completedBaseline(snapshot))) + 1,
-        localThrough,
-        local,
-      ),
-      after: ' · Accepted — waiting to apply',
+      subject,
+      after: ` · ${saved} — waiting to apply`,
     }
   } else if (active) {
+    const { subject, saved } = wordsFor(
+      completedBaseline(update) + 1,
+      update.applying_through ?? update.requested,
+      local,
+    )
     phaseNotice = {
       before: '',
-      subject: subjectOf(
-        completedBaseline(update) + 1,
-        update.applying_through ?? update.requested,
-        local,
-      ),
+      subject,
       after:
         update.phase === 'applying'
           ? ' · Applying edition changes…'
-          : ' · Accepted — waiting to apply',
+          : ` · ${saved} — waiting to apply`,
     }
   } else if (update?.phase === 'failed') {
+    const proposals =
+      wordsFor(completedBaseline(update) + 1, update.requested, local).kind ===
+      'proposal'
     phaseNotice = {
       before:
         activeFailure?.outcome === 'refresh_failed'
           ? 'Store updated · Catalog refresh failed'
           : activeFailure?.outcome === 'derive_failed'
-            ? 'Rule saved · Library may be partly updated'
-            : 'Proposal update failed',
+            ? `${proposals ? 'Rule' : 'Decision'} saved · Library may be partly updated`
+            : `${proposals ? 'Proposal' : 'Library'} update failed`,
     }
   } else if (completion !== undefined) {
-    const { before, sequence, subject } = completion
-    const title =
-      (sequence === undefined ? undefined : local.get(sequence)) ?? subject
+    const { before, updated, sequence, subject } = completion
+    const now =
+      sequence !== undefined && local.has(sequence)
+        ? wordsFor(sequence, sequence, local)
+        : completion
     phaseNotice = {
-      before,
-      subject: title,
-      announcement: title === subject ? undefined : `${before}${subject}`,
+      before: `${before}${now.updated}`,
+      subject: now.subject,
+      announcement:
+        now.subject === subject ? undefined : `${before}${updated}${subject}`,
     }
   }
 
@@ -208,6 +285,8 @@ export function ProposalProcessing({
       )
     : []
 
+  const problem = missing ? null : (activeFailure ?? seen?.problem ?? null)
+
   return (
     <ProposalProcessingContext.Provider
       value={
@@ -216,9 +295,11 @@ export function ProposalProcessing({
               recordAcceptance,
               notice: phaseNotice,
               libraryActivity,
-              problem: missing
-                ? null
-                : (activeFailure ?? seen?.problem ?? null),
+              problem,
+              problemKind:
+                problem === null
+                  ? undefined
+                  : wordsFor(problem.first, problem.through, local).kind,
               retryThrough: update?.retryable_through ?? undefined,
               dismissedReport,
               dismissReport,

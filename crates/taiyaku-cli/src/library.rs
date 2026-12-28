@@ -49,11 +49,19 @@
 //! import runs through `taiyaku_library::import::sidecar` directly, bypassing
 //! this module's canonicalisation.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use rusqlite::OptionalExtension;
 use taiyaku_core::{Merged, Sidecar};
-use taiyaku_library::Library;
+use taiyaku_library::derive::Refusal;
+use taiyaku_library::import::volume_text;
+use taiyaku_library::preview::Placement;
+use taiyaku_library::proposals::Offer;
+use taiyaku_library::suggestions::{
+    self, Listing, Moved, Preview, Side, Stranded, VolumeSuggestion,
+};
+use taiyaku_library::{Library, lease};
 
 use crate::{flag_present, option_value, reject_positional_arguments, reject_unknown_flags};
 
@@ -476,13 +484,8 @@ fn derive(args: &[String]) -> Result<(), String> {
 }
 
 /// Derive the whole store under `documents` once no other derive holds its
-/// lease, reading the paused directories `fresh` names as their walk saved
-/// them.
-///
-/// Another derive of this store, the server's scan or another `library
-/// scan`, would interleave with this one work by work (O51), so this waits
-/// for it. No timeout: the other derive always ends, and the line says what
-/// is waited for.
+/// lease ([`waited_lease`]), reading the paused directories `fresh` names as
+/// their walk saved them.
 ///
 /// # Errors
 ///
@@ -492,24 +495,7 @@ fn derive_leased(
     documents: taiyaku_library::derive::Documents,
     fresh: &[i64],
 ) -> Result<taiyaku_library::derive::DeriveReport, String> {
-    let mut said = false;
-    let mut waiting = |_: std::time::Duration| {
-        if !said {
-            said = true;
-            eprintln!(
-                "taiyaku: waiting for another derive of this library (the server's scan, \
-                 or another `library scan` or `library derive`) to finish"
-            );
-        }
-    };
-    let lease = loop {
-        if let Some(lease) = library
-            .derive_lease(taiyaku_library::lease::Wait::Yes(&mut waiting))
-            .map_err(|e| format!("deriving: {e}"))?
-        {
-            break lease;
-        }
-    };
+    let lease = waited_lease(library).map_err(|e| format!("deriving: {e}"))?;
     let conn = library.conn();
     // One raiser, like one writer: `derive` already calls
     // `proposals::raise` once, at the end of its own pass, and returns
@@ -525,6 +511,34 @@ fn derive_leased(
             .and_then(taiyaku_library::derive::done)
         })
         .map_err(|e| format!("deriving: {e}"))
+}
+
+/// The store's derive lease, once no other derive holds it.
+///
+/// Another derive of this store, the server's scan or another `library
+/// scan`, would interleave with the caller's work by work (O51), so this
+/// waits for it. No timeout: the other derive always ends, and the line says
+/// what is waited for.
+///
+/// # Errors
+///
+/// Returns an error if the lease cannot be taken.
+fn waited_lease(library: &Library) -> Result<lease::DeriveLease<'_>, String> {
+    let mut said = false;
+    let mut waiting = |_: std::time::Duration| {
+        if !said {
+            said = true;
+            eprintln!(
+                "taiyaku: waiting for another derive of this library (the server's scan, \
+                 or another `library scan` or `library derive`) to finish"
+            );
+        }
+    };
+    loop {
+        if let Some(lease) = library.derive_lease(lease::Wait::Yes(&mut waiting))? {
+            return Ok(lease);
+        }
+    }
 }
 
 /// The exit status half of §8.1's refusal, matching [`export_targets`]'s own
@@ -1365,18 +1379,16 @@ fn rules(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// `taiyaku library proposals [--min-score N] [--dismissed | --accepted] [--accept ID]
-/// [--dismiss ID] [--unaccept ID] [--reopen ID] [--db PATH]`: the surface over
-/// `taiyaku_library::proposals` — [`taiyaku_library::proposals::open`], `list`,
-/// [`taiyaku_library::proposals::accept`], [`taiyaku_library::proposals::dismiss`],
-/// [`taiyaku_library::proposals::unaccept`] and
-/// [`taiyaku_library::proposals::reopen`].
+/// `taiyaku library proposals [--align] [--min-score N] [--dismissed | --accepted]
+/// [--accept ID] [--dismiss ID] [--unaccept ID] [--reopen ID] [--db PATH]`: the surface
+/// over `taiyaku_library::proposals`, and over [`suggestions`], the align suggestions,
+/// which `--align` lists and an id `m12` names.
 ///
 /// **Listing is the default**, with nothing after it: `library scan` already
 /// raises proposals as a side effect of deriving, so the ordinary use of this
 /// command is "what is in the inbox right now", not an action. `--dismissed` or
 /// `--accepted` lists that state instead, for `--reopen` or `--unaccept`; `--min-score`
-/// narrows any listing and nothing else — §6.1's threshold, not a suppression list.
+/// narrows any listing of proposals and nothing else — §6.1's threshold, not a suppression list.
 ///
 /// **At most one of `--accept`, `--dismiss`, `--unaccept` and `--reopen`.** Each names a
 /// proposal and performs the one action a person asked for; taking more than
@@ -1392,15 +1404,16 @@ fn rules(args: &[String]) -> Result<(), String> {
 ///
 /// Returns an error, before the library opens, for an unknown flag, a stray argument, a flag
 /// missing its value, more than one of `--accept`/`--dismiss`/`--unaccept`/`--reopen` or any with
-/// `--dismissed`, `--accepted` or `--min-score`, both listings at once, a `--min-score` that is
-/// not a finite number, or a proposal id that will not parse; then if the database path will not
+/// a listing flag or `--min-score`, both states at once, a `--min-score` that is not a finite
+/// number or is beside `--align`, or an id that will not parse; then if the database path will not
 /// resolve or the database will not open; and once open, for an error from
-/// `taiyaku_library::proposals`.
+/// `taiyaku_library::proposals`, [`suggestions`] or [`accept_suggestion`].
 fn proposals(args: &[String]) -> Result<(), String> {
     reject_unknown_flags(
         "library proposals",
         args,
         &[
+            "--align",
             "--min-score",
             "--dismissed",
             "--accepted",
@@ -1446,6 +1459,7 @@ fn proposals(args: &[String]) -> Result<(), String> {
     // Refused before the library opens: an action that ran and dropped the
     // flag would answer a listing request by changing a proposal, and taking
     // one of two listings asked for would leave out the other's rows unsaid.
+    let align = flag_present(args, "--align");
     let dismissed = flag_present(args, "--dismissed");
     let accepted = flag_present(args, "--accepted");
     if dismissed && accepted {
@@ -1454,7 +1468,11 @@ fn proposals(args: &[String]) -> Result<(), String> {
                 .to_string(),
         );
     }
-    for (listing, given) in [("--dismissed", dismissed), ("--accepted", accepted)] {
+    for (listing, given) in [
+        ("--dismissed", dismissed),
+        ("--accepted", accepted),
+        ("--align", align),
+    ] {
         if given && actions > 0 {
             return Err(format!(
                 "library proposals {listing} only lists, so it cannot be given with --accept, \
@@ -1469,6 +1487,15 @@ fn proposals(args: &[String]) -> Result<(), String> {
         return Err(
             "library proposals --min-score only narrows a listing, so it cannot be given with \
              --accept, --dismiss, --unaccept or --reopen"
+                .to_string(),
+        );
+    }
+    // A suggestion's V runs to 1 and a proposal's score to 3, so one threshold
+    // cannot narrow both.
+    if min_score.is_some() && align {
+        return Err(
+            "library proposals --min-score only narrows a listing of proposals, so it cannot be \
+             given with --align"
                 .to_string(),
         );
     }
@@ -1490,55 +1517,75 @@ fn proposals(args: &[String]) -> Result<(), String> {
     // Parsed before `resolve_db_path`, so a bad id leaves a fresh `--db` path
     // without its directory or a database, and after the refusals above, so
     // beside a bad id each of them still answers with its own sentence.
-    let accept_id = accept_id.map(parse_proposal_id).transpose()?;
-    let dismiss_id = dismiss_id.map(parse_proposal_id).transpose()?;
-    let unaccept_id = unaccept_id.map(parse_proposal_id).transpose()?;
-    let reopen_id = reopen_id.map(parse_proposal_id).transpose()?;
+    let accept_id = accept_id.map(parse_decided_id).transpose()?;
+    let dismiss_id = dismiss_id.map(parse_decided_id).transpose()?;
+    let unaccept_id = unaccept_id.map(parse_decided_id).transpose()?;
+    let reopen_id = reopen_id.map(parse_decided_id).transpose()?;
 
     let db = resolve_db_path(db_flag)?;
     let library = Library::open(&db).map_err(|e| format!("opening the library: {e}"))?;
-    let conn = library.conn();
 
-    if let Some(id) = accept_id {
+    if let Some(DecidedId::Suggestion(id)) = accept_id {
+        return accept_suggestion(&library, id);
+    }
+    let conn = library.conn();
+    if let Some(DecidedId::Proposal(id)) = accept_id {
         let rule_id = taiyaku_library::proposals::accept(&conn, id)?;
         println!("accepted proposal {id}: wrote rule {rule_id}");
         return Ok(());
     }
-    // **A refusal is this command's error, unreworded.** `dismiss` and
-    // `unaccept` answer one as `Offer::Refused` (O70), for `taiyaku-serve`,
-    // which gives a refusal and a store failure different statuses; this
-    // command prints either and exits 1, so it folds the two together here, as
-    // `proposals::accept` does for `--accept`.
-    if let Some(id) = dismiss_id {
-        if let taiyaku_library::proposals::Offer::Refused(why) =
-            taiyaku_library::proposals::dismiss(&conn, id)?
-        {
-            return Err(why);
+    match dismiss_id {
+        Some(DecidedId::Proposal(id)) => {
+            made(taiyaku_library::proposals::dismiss(&conn, id)?)?;
+            println!("dismissed proposal {id}");
+            return Ok(());
         }
-        println!("dismissed proposal {id}");
-        return Ok(());
+        Some(DecidedId::Suggestion(id)) => {
+            made(suggestions::dismiss(&conn, id, None)?)?;
+            println!("dismissed align suggestion m{id}");
+            return Ok(());
+        }
+        None => {}
     }
-    if let Some(id) = unaccept_id {
-        if let taiyaku_library::proposals::Offer::Refused(why) =
-            taiyaku_library::proposals::unaccept(&conn, id)?
-        {
-            return Err(why);
+    match unaccept_id {
+        Some(DecidedId::Proposal(id)) => {
+            made(taiyaku_library::proposals::unaccept(&conn, id)?)?;
+            println!(
+                "un-accepted proposal {id}, and removed the rule it had written\n{LISTED_AFTER_A_SCAN}"
+            );
+            return Ok(());
         }
-        println!(
-            "un-accepted proposal {id}, and removed the rule it had written\n{LISTED_AFTER_A_SCAN}"
-        );
-        return Ok(());
+        Some(DecidedId::Suggestion(id)) => {
+            made(suggestions::unaccept(&conn, id)?)?;
+            println!("un-accepted align suggestion m{id}; {APPLY_IT}");
+            return Ok(());
+        }
+        None => {}
     }
-    // The undo of `--dismiss` (O72), folded back into this command's error the
-    // same way when the library refuses it.
-    if let Some(id) = reopen_id {
-        if let taiyaku_library::proposals::Offer::Refused(why) =
-            taiyaku_library::proposals::reopen(&conn, id)?
-        {
-            return Err(why);
+    // The undo of `--dismiss` (O72).
+    match reopen_id {
+        Some(DecidedId::Proposal(id)) => {
+            made(taiyaku_library::proposals::reopen(&conn, id)?)?;
+            println!("reopened proposal {id}");
+            return Ok(());
         }
-        println!("reopened proposal {id}");
-        return Ok(());
+        Some(DecidedId::Suggestion(id)) => {
+            made(suggestions::reopen(&conn, id)?)?;
+            println!("reopened align suggestion m{id}");
+            return Ok(());
+        }
+        None => {}
+    }
+
+    if align {
+        let listing = if dismissed {
+            Listing::Dismissed
+        } else if accepted {
+            Listing::Accepted
+        } else {
+            Listing::Open
+        };
+        return list_suggestions(&conn, listing);
     }
 
     let (state, listed) = if dismissed || accepted {
@@ -1558,12 +1605,186 @@ fn proposals(args: &[String]) -> Result<(), String> {
     };
     if listed.is_empty() {
         println!("no {state} proposals at or above score {min_score}");
-        return Ok(());
     }
     for proposal in &listed {
         println!("{}", proposal_line(proposal));
     }
+    // Whatever `--min-score` left out, so the inbox hides no suggestion.
+    if !dismissed && !accepted {
+        let suggested = suggestions::count(&conn, Listing::Open)?;
+        if suggested > 0 {
+            println!("{suggested} open align suggestion(s); list them with --align");
+        }
+    }
     Ok(())
+}
+
+/// What a decision on an align suggestion leaves to do: it queues no update,
+/// as one would run only when a server next started or an accept in the web
+/// app woke it, at a time nobody chose (align suggestions spec
+/// `docs/superpowers/specs/2026-12-20-content-matching-align-suggestions-design.md`,
+/// §14).
+const APPLY_IT: &str = "run taiyaku library derive to apply it";
+
+/// What the library made of a decision. **A refusal is this command's error,
+/// unreworded**: the library answers one as [`Offer::Refused`] (O70), for
+/// `taiyaku-serve`, which gives a refusal and a store failure different
+/// statuses, and this command prints either and exits 1.
+///
+/// # Errors
+///
+/// The library's sentence, where it refused.
+fn made<T>(offer: Offer<T>) -> Result<T, String> {
+    match offer {
+        Offer::Made(made) => Ok(made),
+        Offer::Refused(why) => Err(why),
+    }
+}
+
+/// Print the align suggestions `listing` holds, or that it holds none. An open
+/// one that `--accept` would refuse says so, as its row in the web does.
+///
+/// # Errors
+///
+/// If the store refuses a read.
+fn list_suggestions(conn: &rusqlite::Connection, listing: Listing) -> Result<(), String> {
+    let _snapshot = taiyaku_library::one_snapshot(conn)
+        .map_err(|e| format!("listing align suggestions: {e}"))?;
+    let listed = suggestions::volumes(conn, listing)?;
+    let refused = match listing {
+        Listing::Open => suggestions::cannot_apply(conn, &listed)?,
+        Listing::Accepted | Listing::Dismissed => HashMap::new(),
+    };
+    if listed.is_empty() {
+        println!("no {} align suggestions", listing.as_str());
+    }
+    for suggestion in &listed {
+        let refused = refused.get(&suggestion.id).map(|mark| mark.why);
+        println!("{}", suggestion_line(suggestion, listing, refused));
+    }
+    Ok(())
+}
+
+/// `--accept m{id}`: accept the pair if that would move a file, having printed
+/// what it moves and the volumes it empties.
+///
+/// The preview derives, so this holds the derive lease as `library derive`
+/// does.
+///
+/// # Errors
+///
+/// The library's own sentence where it refuses the accept or fails, and
+/// [`withheld_accept`]'s where its preview moves nothing.
+fn accept_suggestion(library: &Library, id: i64) -> Result<(), String> {
+    let lease = waited_lease(library)?;
+    let conn = library.conn();
+    lease.holding(|| {
+        // Only an open pair is previewed. One already accepted previews no
+        // move either, since the preview compares the library with this
+        // decision and without it, and "would change nothing" would be untrue
+        // of it; `accept` says why it refuses any pair that is not open.
+        if suggestions::open_volume(&conn, id)?.is_some() {
+            let preview = suggestions::preview(&conn, id)?;
+            if preview.moves.is_empty() {
+                return Err(withheld_accept(id, &preview));
+            }
+            println!("accepting align suggestion m{id} moves:");
+            for moved in &preview.moves {
+                println!("{}", move_line(moved));
+            }
+            for volume in &preview.stranded {
+                println!("{}", stranded_line(volume, id));
+            }
+        }
+        made(suggestions::accept(&conn, id, None)?)
+    })?;
+    println!("accepted align suggestion m{id}; {APPLY_IT}");
+    Ok(())
+}
+
+/// Why `--accept m{id}` is refused where its preview moves nothing: it would
+/// change nothing, or its files would not stay where it puts them.
+fn withheld_accept(id: i64, preview: &Preview) -> String {
+    let said = if preview.moves_again {
+        "is not accepted"
+    } else {
+        "would change nothing in the library as it is"
+    };
+    let reason = preview.reason.as_ref();
+    let reason = reason.map_or_else(String::new, |why| format!(": {why}"));
+    format!("align suggestion m{id} {said}{reason}")
+}
+
+/// One file an accept moves, with where it is and where it goes.
+fn move_line(moved: &Moved) -> String {
+    let place = |at: &Placement| {
+        let series = at
+            .series
+            .as_ref()
+            .map_or_else(String::new, |series| format!("{series} / "));
+        format!("{series}{} / {}", at.work, at.edition)
+    };
+    format!(
+        "  {}: {} -> {}",
+        moved.path,
+        place(&moved.before),
+        place(&moved.after)
+    )
+}
+
+/// What an accept of `m{id}` leaves behind on a volume it empties.
+fn stranded_line(s: &Stranded, id: i64) -> String {
+    let volume = titled(&s.series, s.volume, s.volume_end);
+    format!(
+        "  places or notes saved in {volume} then open nothing; --unaccept m{id}, once applied, \
+         usually brings them back"
+    )
+}
+
+/// A volume as a line names it: `Oshinoko v03`.
+fn titled(series: &str, volume: Option<f64>, volume_end: Option<f64>) -> String {
+    let volume = volume.map_or_else(String::new, |volume| {
+        let end = volume_end.map_or_else(String::new, |end| format!("-{}", volume_text(end)));
+        format!(" v{}{end}", volume_text(volume))
+    });
+    format!("{series}{volume}")
+}
+
+/// One line of any `taiyaku library proposals --align` listing: the id a
+/// decision takes, the score, and both files, side a first. An accepted line
+/// says whether the pair is in effect, since an accept waits for a derive and
+/// can stop applying after one. An open line says what `refused` keeps its
+/// accept from applying.
+fn suggestion_line(s: &VolumeSuggestion, listing: Listing, refused: Option<Refusal>) -> String {
+    let side = |side: &Side| {
+        let volume = titled(&side.series, side.volume, side.volume_end);
+        format!("{volume} ({})", side.key)
+    };
+    let effect = match (listing, s.in_effect) {
+        (Listing::Accepted, true) => " · in effect",
+        (Listing::Accepted, false) => " · not in effect",
+        (Listing::Open | Listing::Dismissed, _) => "",
+    };
+    let mark = refused.map_or("", cannot_apply);
+    format!(
+        "m{} [align volume] V={:.2}: {} ⇄ {}{effect}{mark}",
+        s.id,
+        s.v,
+        side(&s.a),
+        side(&s.b)
+    )
+}
+
+/// What an open line ends with where `--accept` would be refused, in the words
+/// the web's collapsed row uses. `--accept` gives the reason in full.
+fn cannot_apply(why: Refusal) -> &'static str {
+    match why {
+        Refusal::KeyTaken => " · cannot apply: edition key taken",
+        Refusal::HeldByRule => " · cannot apply: held by a rule",
+        Refusal::HeldByHand => " · cannot apply: held by hand",
+        Refusal::Split => " · cannot apply: kept apart by a Split",
+        Refusal::PartOfACopy => " · cannot apply: part of a copy in several files",
+    }
 }
 
 /// One line of any `taiyaku library proposals` listing: the id and kind
@@ -1583,15 +1804,36 @@ fn proposal_line(proposal: &taiyaku_library::proposals::Proposal) -> String {
     )
 }
 
-/// A `--accept`/`--dismiss`/`--unaccept`/`--reopen` argument, parsed as the `proposal.id`
-/// it names.
+/// The row an `--accept`/`--dismiss`/`--unaccept`/`--reopen` argument names.
+#[derive(Debug, Clone, Copy)]
+enum DecidedId {
+    /// A bare number: `proposal.id`.
+    Proposal(i64),
+    /// `m` and a number: `content_match.id`, an align suggestion.
+    Suggestion(i64),
+}
+
+/// An `--accept`/`--dismiss`/`--unaccept`/`--reopen` argument, parsed as the row it
+/// names.
 ///
 /// # Errors
 ///
-/// Returns an error naming `raw` if it will not parse as an integer.
-fn parse_proposal_id(raw: &str) -> Result<i64, String> {
-    raw.parse::<i64>()
-        .map_err(|_| format!("`{raw}` is not a proposal id (a whole number)"))
+/// Returns an error naming `raw` if it is neither: as a suggestion's where it starts
+/// with `m`, and as a proposal's where it does not.
+fn parse_decided_id(raw: &str) -> Result<DecidedId, String> {
+    let Some(digits) = raw.strip_prefix('m') else {
+        return raw
+            .parse()
+            .map(DecidedId::Proposal)
+            .map_err(|_| format!("`{raw}` is not a proposal id (a whole number)"));
+    };
+    // `i64` parses a sign, which no id a listing prints has.
+    digits
+        .parse()
+        .ok()
+        .filter(|_| digits.bytes().all(|byte| byte.is_ascii_digit()))
+        .map(DecidedId::Suggestion)
+        .ok_or_else(|| format!("`{raw}` is not a suggestion id (m and a whole number)"))
 }
 
 /// Export every named work, and report what happened to each.

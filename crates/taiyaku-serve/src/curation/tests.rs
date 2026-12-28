@@ -450,6 +450,12 @@ async fn every_curation_route_refuses_a_reader() {
         (Method::GET, "/api/library/works/w/curation"),
         (Method::POST, "/api/library/matches/1/split"),
         (Method::DELETE, "/api/library/matches/1/split"),
+        (Method::GET, "/api/library/align-suggestions"),
+        (Method::GET, "/api/library/matches/1/suggestion"),
+        (Method::POST, "/api/library/matches/1/accept"),
+        (Method::DELETE, "/api/library/matches/1/accept"),
+        (Method::POST, "/api/library/matches/1/dismiss"),
+        (Method::DELETE, "/api/library/matches/1/dismiss"),
         (Method::POST, "/api/library/chapter-matches/1/split"),
         (Method::DELETE, "/api/library/chapter-matches/1/split"),
         (Method::PUT, "/api/library/chapters/1/placement"),
@@ -476,6 +482,23 @@ async fn every_curation_route_refuses_a_reader() {
     assert_eq!(retry.status(), StatusCode::FORBIDDEN);
     let feed = get_json(&router, "/api/library/scans").await;
     assert!(feed.get("proposal_update").is_none(), "{feed}");
+}
+
+/// The feed's update once the worker has completed the decisions up to
+/// `through`, or failed.
+async fn updated(router: &axum::Router, through: i64) -> serde_json::Value {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let feed = get_json(router, "/api/library/scans").await;
+            let update = &feed["proposal_update"];
+            if update["completed"] == through || update["phase"] == "failed" {
+                break update.clone();
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("proposal worker finishes without a scan")
 }
 
 #[tokio::test]
@@ -511,20 +534,8 @@ async fn accept_applies_with_scans_off() {
     let accepted: serde_json::Value = serde_json::from_str(&body).expect("accept body");
     assert_eq!(accepted["sequence"], 1, "{body}");
 
-    let update = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let feed = get_json(&router, "/api/library/scans").await;
-            let update = &feed["proposal_update"];
-            if update["completed"] == 1 || update["phase"] == "failed" {
-                break update.clone();
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("proposal worker finishes without a scan");
     assert_eq!(
-        update,
+        updated(&router, 1).await,
         serde_json::json!({
             "requested": 1, "completed": 1, "applying_through": null, "phase": "idle",
             "startup_completed": 0, "retryable_through": null,
@@ -1796,13 +1807,13 @@ fn expanded_with_a_write_beside(
 /// of its own. `then` is text of a read it changes, which the route must make
 /// after it: a write that lands after the last such read leaves the test
 /// passing whether or not the route holds a snapshot.
-fn read_with_a_write_beside(
+fn read_with_a_write_beside<T>(
     library: &taiyaku_library::Library,
     at: &'static str,
     then: &'static str,
     write: impl FnOnce() + 'static,
-    read: impl FnOnce(&rusqlite::Connection) -> Result<serde_json::Value, super::NoAnswer>,
-) -> Result<serde_json::Value, super::NoAnswer> {
+    read: impl FnOnce(&rusqlite::Connection) -> T,
+) -> T {
     WRITE_BESIDE.with(|cell| {
         *cell.borrow_mut() = Some(WriteBeside {
             at,
@@ -1969,6 +1980,60 @@ fn the_dry_run_reads_a_proposal_it_found_from_the_snapshot_it_found_it_in() {
     assert!(
         matches!(after, Err(super::NoAnswer::Missing(gone)) if gone == id),
         "and the proposal is gone after it: {after:?}"
+    );
+}
+
+/// The inbox is one committed state of the store, its list and the counts
+/// beside it. Another administrator's dismissals of the one open proposal and
+/// the one open suggestion commit on a second connection at the list's first
+/// row, and the answer is the one before them. Read a statement at a time, the
+/// list would hold a proposal its own counts leave out.
+#[test]
+fn the_inbox_reads_its_list_and_its_counts_from_one_snapshot() {
+    use taiyaku_library::{proposals, suggestions};
+
+    let s = Suggested::new("inbox-one-snapshot", 1);
+    let library = &s.state.library;
+    let suggestion = s.volumes[0].id;
+    let proposal = {
+        let conn = library.conn();
+        conn.execute(
+            "INSERT INTO proposal (kind, subject_id, target_id, score, reason, state)
+             SELECT 'same-series', min(id), max(id), 1.0, 'a fixture row', 'open' FROM series",
+            [],
+        )
+        .expect("writes the proposal");
+        conn.last_insert_rowid()
+    };
+    let inbox = |conn: &rusqlite::Connection| {
+        super::list_body(conn, Some("open"), None, 0.0).expect("the inbox answers")
+    };
+    let before = inbox(&library.conn());
+    assert_eq!(before["proposals"][0]["id"], proposal, "{before}");
+    assert_eq!(
+        before["counts"],
+        serde_json::json!({ "align": 1, "same-series": 1 }),
+        "the fixture: one of each"
+    );
+    let other = test_support::the_store_elsewhere(&s.state);
+
+    let during = read_with_a_write_beside(
+        library,
+        "FROM proposal p",
+        "FROM content_match",
+        move || {
+            let conn = other.conn();
+            made(proposals::dismiss(&conn, proposal));
+            made(suggestions::dismiss(&conn, suggestion, ADMIN));
+        },
+        inbox,
+    );
+
+    assert_eq!(during, before, "the state before the dismissals");
+    assert_eq!(
+        inbox(&library.conn()),
+        serde_json::json!({ "proposals": [], "counts": {} }),
+        "and the dismissals are there to read after it"
     );
 }
 
@@ -2170,6 +2235,78 @@ async fn no_curation_route_stalls_the_runtime() {
         "DELETE /api/library/matches/{{id}}/split ran on the async worker"
     );
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+    // The routes on one align suggestion name a missing pair too, and the list
+    // answers the rows of a store with none.
+    type Call = std::pin::Pin<Box<dyn Future<Output = axum::response::Response> + Send>>;
+    use crate::curation::suggestions;
+    let calls: [(&str, StatusCode, Call); 6] = [
+        (
+            "GET /api/library/align-suggestions",
+            StatusCode::OK,
+            Box::pin(suggestions::list(
+                State(Arc::clone(&state)),
+                Extension(an_administrator()),
+                crate::test_support::from_a_browser(),
+                Query(suggestions::ListQuery { state: None }),
+            )),
+        ),
+        (
+            "GET /api/library/matches/{id}/suggestion",
+            StatusCode::NOT_FOUND,
+            Box::pin(suggestions::detail(
+                State(Arc::clone(&state)),
+                Extension(an_administrator()),
+                crate::test_support::from_a_browser(),
+                AxPath(9999),
+            )),
+        ),
+        (
+            "POST /api/library/matches/{id}/accept",
+            StatusCode::NOT_FOUND,
+            Box::pin(suggestions::accept(
+                State(Arc::clone(&state)),
+                Extension(an_administrator()),
+                crate::test_support::from_a_browser(),
+                AxPath(9999),
+            )),
+        ),
+        (
+            "DELETE /api/library/matches/{id}/accept",
+            StatusCode::NOT_FOUND,
+            Box::pin(suggestions::unaccept(
+                State(Arc::clone(&state)),
+                Extension(an_administrator()),
+                crate::test_support::from_a_browser(),
+                AxPath(9999),
+            )),
+        ),
+        (
+            "POST /api/library/matches/{id}/dismiss",
+            StatusCode::NOT_FOUND,
+            Box::pin(suggestions::dismiss(
+                State(Arc::clone(&state)),
+                Extension(an_administrator()),
+                crate::test_support::from_a_browser(),
+                AxPath(9999),
+            )),
+        ),
+        (
+            "DELETE /api/library/matches/{id}/dismiss",
+            StatusCode::NOT_FOUND,
+            Box::pin(suggestions::reopen(
+                State(Arc::clone(&state)),
+                Extension(an_administrator()),
+                crate::test_support::from_a_browser(),
+                AxPath(9999),
+            )),
+        ),
+    ];
+    for (route, status, call) in calls {
+        let (stalled, response) = test_support::the_runtime_stalls_on(&library, call).await;
+        assert!(!stalled, "{route} ran on the async worker");
+        assert_eq!(response.status(), status, "{route}");
+    }
 
     // A pick and its undoing name a copy this store does not hold, as Split
     // and Undo name a pair.
@@ -2707,7 +2844,7 @@ async fn split_on_a_triangle_splits_every_pair_tying_the_file_to_its_work() {
             ("en".to_owned(), serde_json::Value::Null),
             (
                 "fan".to_owned(),
-                serde_json::json!({ "id": official_fan, "score": 0.89 })
+                serde_json::json!({ "id": official_fan, "score": 0.89, "accepted": false })
             ),
         ],
         "the host's panel marks no raw: {host_panel}"
@@ -2949,11 +3086,11 @@ async fn undoing_official_and_raw_after_a_triangle_split_restores_the_whole_spli
                 ("en".to_owned(), serde_json::Value::Null),
                 (
                     "fan".to_owned(),
-                    serde_json::json!({ "id": fan_raw, "score": 0.91 })
+                    serde_json::json!({ "id": fan_raw, "score": 0.91, "accepted": false })
                 ),
                 (
                     "ja".to_owned(),
-                    serde_json::json!({ "id": official_raw, "score": 0.93 })
+                    serde_json::json!({ "id": official_raw, "score": 0.93, "accepted": false })
                 ),
             ],
             &serde_json::json!([])
@@ -6267,4 +6404,903 @@ async fn put_chapter_placement_accepts_between_volume_spare_with_cleared_copy_ch
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+// --- Align suggestions ------------------------------------------------------
+
+/// One volume of [`Suggested`]: its English digest, its raw's, and their pair.
+struct Suggestion {
+    en: String,
+    ja: String,
+    id: i64,
+}
+
+/// English Oshi volumes and their Oshinoko originals, each two paired at 0.70 and
+/// so left where their names put them, served from a store in a file, where a
+/// listing reads on the pool and a preview on a connection of its own. Each
+/// figure of a pair differs from the others, so a row that swaps two shows.
+struct Suggested {
+    router: axum::Router,
+    state: std::sync::Arc<crate::ServeState>,
+    _fixture: test_support::Fixture,
+    volumes: Vec<Suggestion>,
+}
+
+/// A decision the library took: neither refused nor failed.
+fn made(answered: Result<taiyaku_library::proposals::Offer<()>, String>) {
+    assert_eq!(answered, Ok(taiyaku_library::proposals::Offer::Made(())));
+}
+
+impl Suggested {
+    fn new(label: &str, volumes: u32) -> Self {
+        let files = |series: &str| -> Vec<String> {
+            (1..=volumes)
+                .map(|n| format!("{series}/v{n:02}/{series} v{n:02}.cbz"))
+                .collect()
+        };
+        Self::over(label, &files("Oshi"), &files("Oshinoko"), &[])
+    }
+
+    /// [`Suggested::new`] over files of the caller's naming: each `english` is
+    /// paired with the original in its place, and `beside` are originals in no
+    /// pair.
+    fn over(label: &str, english: &[String], originals: &[String], beside: &[&str]) -> Self {
+        use taiyaku_core::PageRange;
+        use taiyaku_library::matches::{self, NewPair};
+
+        fn names(files: &[String]) -> Vec<&str> {
+            files.iter().map(String::as_str).collect()
+        }
+        let under_raw = [names(originals), beside.to_vec()].concat();
+        let (_, shelf, fixture, digests) = shelved(
+            label,
+            &[
+                ("Volumes", VOLUMES, &names(english)),
+                ("Raw", RAW, &under_raw),
+            ],
+        );
+        let volumes = english
+            .iter()
+            .zip(originals)
+            .map(|(en, ja)| {
+                let (en, ja) = (&digests[&at("Volumes", en)], &digests[&at("Raw", ja)]);
+                let conn = shelf.library.conn();
+                let scored = NewPair {
+                    sha_a: en.clone(),
+                    sha_b: ja.clone(),
+                    v: 0.70,
+                    long_paired: 2,
+                    a_slots: 5,
+                    b_slots: 6,
+                    a_pages: 3,
+                    b_pages: 4,
+                    floor: None,
+                    runs: vec![(PageRange::new(0, 1), PageRange::new(1, 2))],
+                };
+                matches::store(
+                    &conn,
+                    &[scored],
+                    en,
+                    crate::fingerprint::VERSION,
+                    crate::volume_match::SCORER_VERSION,
+                )
+                .expect("stores the pair");
+                let id = conn
+                    .query_row(
+                        "SELECT id FROM content_match WHERE ?1 IN (sha_a, sha_b)",
+                        [en],
+                        |r| r.get(0),
+                    )
+                    .expect("the pair's id");
+                Suggestion {
+                    en: en.clone(),
+                    ja: ja.clone(),
+                    id,
+                }
+            })
+            .collect();
+        derived(&shelf);
+
+        let db = fixture.join("library.db");
+        shelf
+            .library
+            .conn()
+            .execute("VACUUM INTO ?1", [db.to_string_lossy()])
+            .expect("writes the store to a file");
+        let library = taiyaku_library::Library::open(&db).expect("opens the store in the file");
+        let works = crate::Works::library(&library).expect("projects the works");
+        let (router, state) =
+            test_support::router_over(std::sync::Arc::new(library), works, &fixture);
+        Self {
+            router,
+            state,
+            _fixture: fixture,
+            volumes,
+        }
+    }
+
+    /// The align list of `state`.
+    async fn listed(&self, state: &str) -> serde_json::Value {
+        let path = format!("/api/library/align-suggestions?state={state}");
+        get_json(&self.router, &path).await
+    }
+
+    /// `method` on `/api/library/matches/{id}/{act}`: its status and body.
+    async fn asked(&self, method: Method, id: i64, act: &str) -> (StatusCode, String) {
+        let path = format!("/api/library/matches/{id}/{act}");
+        let response = send_json(&self.router, method, &path, &serde_json::Value::Null).await;
+        let status = response.status();
+        (status, test_support::body_string(response).await)
+    }
+
+    /// The path the store holds `digest`'s file under.
+    fn path(&self, digest: &str) -> String {
+        let conn = self.state.library.conn();
+        conn.query_row("SELECT path FROM member WHERE sha256 = ?1", [digest], |r| {
+            r.get(0)
+        })
+        .expect("the file's path")
+    }
+
+    /// Volume 1's row while its files are apart and nobody has decided it.
+    fn open_row(&self) -> serde_json::Value {
+        let Suggestion { en, ja, id } = &self.volumes[0];
+        let side = |digest: &str, series: &str, key: &str, kind: &str, pages, slots| {
+            let figures: (i32, i32) = (pages, slots);
+            serde_json::json!({
+                "sha256": digest,
+                "slug": slug(&self.state, holder(&self.state, digest)),
+                "series": series,
+                "volume": 1.0,
+                "volume_end": null,
+                "key": key,
+                "kind": kind,
+                "path": self.path(digest),
+                "pages": figures.0,
+                "slots": figures.1,
+            })
+        };
+        let mut sides = [
+            side(en, "Oshi", "en", "official", 3, 5),
+            side(ja, "Oshinoko", "ja", "raw", 4, 6),
+        ];
+        sides.sort_by_key(|side| side["sha256"].to_string());
+        let [a, b] = sides;
+        serde_json::json!({
+            "id": id,
+            "v": 0.70,
+            "long_paired": 2,
+            "a": a,
+            "b": b,
+            "decided_at": null,
+            "in_effect": false,
+        })
+    }
+
+    /// Pair `id`'s decision, who made it and when.
+    fn decision(&self, id: i64) -> (Option<String>, Option<i64>, Option<String>) {
+        let conn = self.state.library.conn();
+        conn.query_row(
+            "SELECT decision, decided_by, decided_at FROM content_match WHERE id = ?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .expect("the pair's decision")
+    }
+
+    /// How many library updates have been asked for.
+    fn requested(&self) -> i64 {
+        taiyaku_library::proposal_processing::read(&self.state.library.conn())
+            .expect("reads the queue")
+            .requested
+    }
+
+    /// Whether volume `volume`'s two files sit in one work.
+    fn together(&self, volume: &Suggestion) -> bool {
+        holder(&self.state, &volume.en) == holder(&self.state, &volume.ja)
+    }
+}
+
+/// Each state's list: the row with both sides' own fields, under its count;
+/// an accepted row says when it was decided and whether it is in effect. No
+/// state is Open, and a state no list has is a 400.
+#[tokio::test]
+async fn the_align_list_answers_each_state() {
+    let s = Suggested::new("align-list", 1);
+    let id = s.volumes[0].id;
+    let none = serde_json::json!({ "suggestions": [], "counts": { "volume": 0 } });
+    let one = |row: &serde_json::Value| serde_json::json!({ "suggestions": [row], "counts": { "volume": 1 } });
+    let open = s.open_row();
+
+    assert_eq!(s.listed("open").await, one(&open));
+    assert_eq!(
+        get_json(&s.router, "/api/library/align-suggestions").await,
+        one(&open),
+        "no state is Open"
+    );
+    assert_eq!(s.listed("accepted").await, none);
+    assert_eq!(s.listed("dismissed").await, none);
+
+    made(taiyaku_library::suggestions::dismiss(
+        &s.state.library.conn(),
+        id,
+        ADMIN,
+    ));
+    let mut dismissed = open.clone();
+    dismissed["decided_at"] = s.decision(id).2.expect("a time").into();
+    assert_eq!(s.listed("dismissed").await, one(&dismissed));
+    assert_eq!(s.listed("open").await, none);
+
+    {
+        let conn = s.state.library.conn();
+        made(taiyaku_library::suggestions::reopen(&conn, id));
+        made(taiyaku_library::suggestions::accept(&conn, id, ADMIN));
+    }
+    let mut accepted = open;
+    accepted["decided_at"] = s.decision(id).2.expect("a time").into();
+    assert_eq!(
+        s.listed("accepted").await,
+        one(&accepted),
+        "no derive has applied it"
+    );
+    derived(&s.state);
+    let applied = &s.listed("accepted").await["suggestions"][0];
+    assert_eq!(applied["in_effect"], true, "{applied}");
+    assert_eq!(applied["a"]["slug"], applied["b"]["slug"], "{applied}");
+
+    for state in ["split", ""] {
+        let path = format!("/api/library/align-suggestions?state={state}");
+        let response = get(&s.router, &path).await;
+        let status = response.status();
+        let body = test_support::body_string(response).await;
+        assert_eq!(
+            (status, body.as_str()),
+            (
+                StatusCode::BAD_REQUEST,
+                "state is one of open, accepted or dismissed"
+            ),
+            "{state:?}"
+        );
+    }
+}
+
+/// The Open list names each pair an accept cannot apply, by a word the web
+/// words itself, and says nothing of a pair that applies. It only reads, so it
+/// answers while another derive holds the lease, as a preview does not.
+#[tokio::test]
+async fn the_open_list_marks_what_an_accept_cannot_apply() {
+    let s = Suggested::new("align-mark", 2);
+    s.state
+        .library
+        .conn()
+        .execute(
+            "UPDATE work SET series_id_hand = series_id
+              WHERE id = (SELECT e.work_id FROM member m JOIN edition e ON e.id = m.edition_id
+                           WHERE m.sha256 = ?1)",
+            [&s.volumes[0].ja],
+        )
+        .expect("an admin holds volume 1's raw in its series");
+    let held = test_support::holding_the_lease(&s.state.library);
+
+    let open = s.listed("open").await;
+    let marks: Vec<&serde_json::Value> = open["suggestions"]
+        .as_array()
+        .expect("the rows")
+        .iter()
+        .map(|row| &row["cannot_apply"])
+        .collect();
+    assert_eq!(
+        marks,
+        [&serde_json::json!("held-by-hand"), &serde_json::Value::Null],
+        "{open}"
+    );
+    drop(held);
+}
+
+/// The inbox's `align` count is the rows the align list holds in the state
+/// asked, at each step of a pass through them, and is left out at none. A
+/// suggestion has no score of a proposal's 0 to 3, so no `min_score` narrows
+/// the count, and neither does the kind a tab filters by.
+#[tokio::test]
+async fn the_align_count_is_the_rows_listed_in_each_state() {
+    use taiyaku_library::suggestions;
+
+    let s = Suggested::new("align-count", 3);
+    let counted = async |expected: [usize; 3]| {
+        for (state, n) in ["open", "accepted", "dismissed"].into_iter().zip(expected) {
+            let list = s.listed(state).await;
+            assert_eq!(
+                list["suggestions"].as_array().map(Vec::len),
+                Some(n),
+                "{state}: {list}"
+            );
+            assert_eq!(list["counts"], serde_json::json!({ "volume": n }));
+            for narrowed in ["", "&min_score=1", "&min_score=3", "&kind=edition-of"] {
+                let path = format!("/api/library/proposals?state={state}{narrowed}");
+                let inbox = get_json(&s.router, &path).await;
+                assert_eq!(
+                    inbox["counts"].get("align"),
+                    (n > 0).then(|| n.into()).as_ref(),
+                    "{path}: {inbox}"
+                );
+            }
+        }
+        let inbox = get_json(&s.router, "/api/library/proposals").await;
+        assert_eq!(
+            inbox["counts"].get("align"),
+            (expected[0] > 0).then(|| expected[0].into()).as_ref(),
+            "no state counts the open ones: {inbox}"
+        );
+    };
+
+    counted([3, 0, 0]).await;
+    made(suggestions::accept(
+        &s.state.library.conn(),
+        s.volumes[0].id,
+        ADMIN,
+    ));
+    counted([2, 1, 0]).await;
+    made(suggestions::dismiss(
+        &s.state.library.conn(),
+        s.volumes[1].id,
+        ADMIN,
+    ));
+    made(suggestions::dismiss(
+        &s.state.library.conn(),
+        s.volumes[2].id,
+        ADMIN,
+    ));
+    counted([0, 1, 2]).await;
+}
+
+/// An open suggestion's detail: the listing's own row, the pages its runs
+/// pair, each from the row's `a` to its `b`, and what an accept would move
+/// or why it would move nothing. A decided one has no preview, and reading
+/// any of them moves no file.
+#[tokio::test]
+async fn the_suggestion_detail_names_its_pages_and_its_preview() {
+    let s = Suggested::new("align-detail", 1);
+    let volume = &s.volumes[0];
+    let path = format!("/api/library/matches/{}/suggestion", volume.id);
+    let slug_of = |digest: &str| slug(&s.state, holder(&s.state, digest));
+    let pages = if volume.en < volume.ja {
+        serde_json::json!([[0, 1], [1, 2]])
+    } else {
+        serde_json::json!([[1, 0], [2, 1]])
+    };
+
+    assert_eq!(
+        get_json(&s.router, &path).await,
+        serde_json::json!({
+            "suggestion": s.open_row(),
+            "pages": pages,
+            "preview": {
+                "moves": [{
+                    "path": s.path(&volume.ja),
+                    "before": {
+                        "series": "Oshinoko", "work": slug_of(&volume.ja), "edition": "ja",
+                    },
+                    "after": {
+                        "series": "Oshi", "work": slug_of(&volume.en), "edition": "ja",
+                        "volume": 1.0, "volume_end": null,
+                    },
+                }],
+                "reason": null,
+            },
+        })
+    );
+    assert_eq!(s.listed("open").await["suggestions"][0], s.open_row());
+
+    let raw = holder(&s.state, &volume.ja);
+    s.state
+        .library
+        .conn()
+        .execute(
+            "UPDATE work SET series_id_hand = series_id WHERE id = ?1",
+            [raw],
+        )
+        .expect("an admin holds the raw where it is");
+    let preview = get_json(&s.router, &path).await["preview"].clone();
+    assert_eq!(
+        (&preview["moves"], &preview["reason"]),
+        (
+            &serde_json::json!([]),
+            &serde_json::json!("a file is held where it is by an admin's hand value")
+        )
+    );
+    let blocked = &preview["blocked_by"];
+    assert_eq!(
+        (
+            &blocked["kind"],
+            &blocked["file"]["sha256"],
+            &blocked["file"]["path"],
+            &blocked["file"]["slug"],
+            &blocked["hand"],
+        ),
+        (
+            &serde_json::json!("held-by-hand"),
+            &serde_json::json!(volume.ja),
+            &serde_json::json!(s.path(&volume.ja)),
+            &serde_json::json!(slug_of(&volume.ja)),
+            &serde_json::json!({ "series": "Oshinoko", "title": null, "volume": null }),
+        ),
+        "the preview names the file the hand value holds, and the value"
+    );
+    assert_eq!(
+        s.listed("open").await["counts"]["volume"],
+        1,
+        "listed all the same, by the file's own name"
+    );
+
+    for decide in ["dismissed", "accepted"] {
+        {
+            let conn = s.state.library.conn();
+            if decide == "dismissed" {
+                made(taiyaku_library::suggestions::dismiss(
+                    &conn, volume.id, ADMIN,
+                ));
+            } else {
+                made(taiyaku_library::suggestions::reopen(&conn, volume.id));
+                made(taiyaku_library::suggestions::accept(
+                    &conn, volume.id, ADMIN,
+                ));
+            }
+        }
+        assert_eq!(
+            get_json(&s.router, &path).await,
+            serde_json::json!({
+                "suggestion": s.listed(decide).await["suggestions"][0],
+                "pages": pages,
+                "preview": null,
+            }),
+            "{decide}"
+        );
+    }
+    assert!(!s.together(volume), "no detail moved a file");
+}
+
+/// A taken key's refusal answers what the web fills its two rules in with: the
+/// files both match, the key the first gives, and the series the second sets,
+/// or the word for why it sets none, and the title whose runs the first would
+/// make one series again.
+#[tokio::test]
+async fn a_taken_keys_refusal_answers_what_its_two_rules_are_made_of() {
+    for (original, pattern, suggested_key, set_series, no_series, ends_split) in [
+        (
+            "Oshinoko/Oshinoko v01.cbz",
+            "Oshinoko/",
+            "ja-oshinoko",
+            Some("Oshi"),
+            None,
+            None,
+        ),
+        (
+            "Oshi/Oshinoko v02.cbz",
+            "Oshi/Oshinoko v02.cbz",
+            "ja-oshinoko",
+            None,
+            Some("volume"),
+            None,
+        ),
+        (
+            "New/X-Force v01 (2014).cbz",
+            "New/",
+            "ja-new",
+            None,
+            Some("unmatched"),
+            Some("X-Force"),
+        ),
+    ] {
+        let s = Suggested::over(
+            "align-key-taken",
+            &["Oshi/Oshi v01.cbz".to_owned()],
+            &[original.to_owned()],
+            &["Oshi/Oshi v01.cbz", "Old/X-Force v01 (2002).cbz"],
+        );
+        let volume = &s.volumes[0];
+        let path = format!("/api/library/matches/{}/suggestion", volume.id);
+        let preview = get_json(&s.router, &path).await["preview"].clone();
+        let blocked = &preview["blocked_by"];
+        assert_eq!(blocked["moving"]["path"], s.path(&volume.ja), "{preview}");
+        let holder = blocked["holder"]["path"].as_str().expect("the holder");
+        assert!(
+            holder.ends_with(&at("Raw", "Oshi/Oshi v01.cbz")),
+            "{preview}"
+        );
+        let mut rest = blocked.clone();
+        for side in ["holder", "moving"] {
+            rest.as_object_mut().expect("the blocker").remove(side);
+        }
+        assert_eq!(
+            rest,
+            serde_json::json!({
+                "kind": "key-taken",
+                "key": "ja",
+                "pattern": pattern,
+                "suggested_key": suggested_key,
+                "ends_split": ends_split,
+                "set_series": set_series,
+                "no_series": no_series,
+            }),
+            "{original}"
+        );
+    }
+}
+
+/// A library of `files` under `fixture`, each scanned, derived and read for matching
+/// as it arrives, with their digests. "- Korean", "- French" and "- Raw" in a name
+/// give the file an edition key.
+fn library_keyed_by_name<const N: usize>(
+    fixture: &test_support::Fixture,
+    files: [&str; N],
+) -> (taiyaku_library::Library, [String; N]) {
+    use taiyaku_library::{derive, scan};
+
+    let library =
+        taiyaku_library::Library::open(&fixture.join("library.db")).expect("opens the store");
+    let conn = library.conn();
+    conn.execute_batch(
+        "INSERT INTO rule (ordinal, kind, pattern, match_on, set_edition_key) VALUES
+         (100, 'regex', '- Korean', 'name', 'ko'), (100, 'regex', '- French', 'name', 'fr'),
+         (100, 'regex', '- Raw', 'name', 'ja')",
+    )
+    .expect("keys the files by name");
+    let dir = fixture.join("Comics");
+    std::fs::create_dir_all(&dir).expect("makes the directory");
+    let root = scan::add_root_in(&conn, &dir, scan::InLibrary::Named("Comics")).expect("adds it");
+    let digests = files.map(|name| {
+        let title = dir.join(name.split(" v").next().expect("a title"));
+        std::fs::create_dir_all(&title).expect("makes the title's directory");
+        let seed = conn
+            .query_row("SELECT 10 * count(*) FROM scan_entry", [], |r| r.get(0))
+            .expect("counts the files");
+        let _ = taiyaku_read::test_support::cbz_pages(&title, name, 3, seed);
+        scan::scan_root(&conn, &root).expect("scans it");
+        derive::derive(&conn).expect("derives");
+        let digest = taiyaku_read::member_digest(&title.join(name)).expect("hashes it");
+        conn.execute(
+            "INSERT INTO fingerprint (sha256, version, outcome, pages, prints)
+             VALUES (?1, ?2, 'whole', 3, x'00')",
+            rusqlite::params![digest, crate::fingerprint::VERSION],
+        )
+        .expect("reads it whole");
+        digest
+    });
+    drop(conn);
+    (library, digests)
+}
+
+/// Stores `one` and `two` as a pair at `v`. Answers its id.
+fn paired_at(conn: &rusqlite::Connection, one: &str, two: &str, v: f64) -> i64 {
+    conn.execute(
+        "INSERT INTO content_match (sha_a, sha_b, v, long_paired, a_slots, b_slots,
+                                    a_pages, b_pages, runs)
+         VALUES (min(?1, ?2), max(?1, ?2), ?3, 3, 3, 3, 3, 3, '[]')",
+        rusqlite::params![one, two, v],
+    )
+    .expect("stores the pair");
+    conn.last_insert_rowid()
+}
+
+/// The Korean edition of a volume joins another volume, and the English one, whose
+/// key is taken there, gets a work of its own (O1044). The detail names the volume
+/// they left where a reader has a place in it, and is silent else.
+#[tokio::test]
+async fn the_suggestion_detail_names_a_volume_left_with_places_and_no_edition() {
+    let fixture = test_support::Fixture::new("align-stranded");
+    let files = [
+        "Foo v03 - Korean.cbz",
+        "Foobar v02 - Korean.cbz",
+        "Foobar v02.cbz",
+        "Foobar v01 - French.cbz",
+        "Foo v01.cbz",
+    ];
+    let (library, [_, korean, _, french, foo]) = library_keyed_by_name(&fixture, files);
+    let id = {
+        let conn = library.conn();
+        paired_at(&conn, &french, &foo, 0.89);
+        taiyaku_library::derive::derive(&conn).expect("joins the pair at the bar");
+        paired_at(&conn, &korean, &foo, 0.70)
+    };
+    let works = crate::Works::library(&library).expect("projects the works");
+    let (router, state) = test_support::router_over(std::sync::Arc::new(library), works, &fixture);
+    let path = format!("/api/library/matches/{id}/suggestion");
+    let preview = get_json(&router, &path).await["preview"].clone();
+    assert_ne!(preview["moves"], serde_json::json!([]), "{preview}");
+    assert_eq!(preview.get("stranded"), None, "nobody reads it: {preview}");
+
+    let saved = state
+        .library
+        .conn()
+        .execute(
+            "INSERT INTO progress (user_id, work_id, edition, slot, at_sha256, at_nth, at_page)
+             SELECT 1, e.work_id, e.key, 1, m.sha256, 0, 1
+               FROM edition e JOIN member m ON m.edition_id = e.id
+              WHERE m.path LIKE '%/Foobar v02%'",
+            [],
+        )
+        .expect("a place in each edition of the volume");
+    assert_eq!(saved, 2, "the fixture");
+
+    let preview = get_json(&router, &path).await["preview"].clone();
+    assert_eq!(
+        preview["stranded"],
+        serde_json::json!([{ "series": "Foo", "volume": 2.0, "volume_end": null }]),
+        "{preview}"
+    );
+}
+
+/// Accepted beside the pair at the bar, this one would have every later derive undo
+/// the last (O1040): the detail names no move and says so, and an accept that comes
+/// to rest carries no such word.
+#[tokio::test]
+async fn the_suggestion_detail_withholds_an_accept_whose_files_would_not_stay() {
+    let fixture = test_support::Fixture::new("align-turns");
+    let files = [
+        "Foobaz v03.cbz",
+        "Foobar v03 - French.cbz",
+        "Foobar v03 - Raw.cbz",
+        "Foobar v02 - Raw.cbz",
+        "Quux v05 - Korean.cbz",
+        "Corge v05.cbz",
+    ];
+    let (library, [baz, french, _, second, quux, corge]) = library_keyed_by_name(&fixture, files);
+    let [turns, rests] = {
+        let conn = library.conn();
+        paired_at(&conn, &baz, &french, 0.91);
+        taiyaku_library::derive::derive(&conn).expect("joins the pair at the bar");
+        [
+            paired_at(&conn, &french, &second, 0.70),
+            paired_at(&conn, &quux, &corge, 0.70),
+        ]
+    };
+    let works = crate::Works::library(&library).expect("projects the works");
+    let (router, _) = test_support::router_over(std::sync::Arc::new(library), works, &fixture);
+
+    let path = format!("/api/library/matches/{turns}/suggestion");
+    assert_eq!(
+        get_json(&router, &path).await["preview"],
+        serde_json::json!({
+            "moves": [],
+            "reason": "it would make library updates keep moving these files",
+            "moves_again": true,
+        })
+    );
+    let path = format!("/api/library/matches/{rests}/suggestion");
+    let preview = get_json(&router, &path).await["preview"].clone();
+    assert_eq!(preview["moves"].as_array().map(Vec::len), Some(1));
+    assert_eq!(preview.get("moves_again"), None, "{preview}");
+}
+
+/// A preview derives the whole store, so it refuses while another derive
+/// runs, and answers once it ends. A decided suggestion has no preview to
+/// wait for.
+#[tokio::test]
+async fn a_suggestions_preview_refuses_while_another_derive_holds_the_lease() {
+    let s = Suggested::new("align-detail-lease", 2);
+    let [open, dismissed] = [0, 1].map(|n: usize| s.volumes[n].id);
+    made(taiyaku_library::suggestions::dismiss(
+        &s.state.library.conn(),
+        dismissed,
+        ADMIN,
+    ));
+    let elsewhere = test_support::the_store_elsewhere(&s.state);
+    let held = test_support::holding_the_lease(&elsewhere);
+
+    assert_eq!(
+        s.asked(Method::GET, open, "suggestion").await,
+        (
+            StatusCode::CONFLICT,
+            "a scan or another library job is running; preview again once it has finished"
+                .to_owned()
+        )
+    );
+    let (status, body) = s.asked(Method::GET, dismissed, "suggestion").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    drop(held);
+    let (status, body) = s.asked(Method::GET, open, "suggestion").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// The web's accept applies by itself, as a proposal's does: with scans off,
+/// the worker puts the raw on the English work, served under a mark that says
+/// an admin accepted it.
+#[tokio::test]
+async fn accepting_a_suggestion_applies_with_scans_off() {
+    let s = Suggested::new("align-accept-scans-off", 1);
+    let volume = &s.volumes[0];
+    s.state
+        .library
+        .conn()
+        .execute("UPDATE root SET scan_interval_secs = 0", [])
+        .expect("turns off scans");
+    assert_eq!(s.state.works.len(), 2, "the fixture: a work each");
+
+    let (status, body) = s.asked(Method::POST, volume.id, "accept").await;
+
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(json_of(&body), serde_json::json!({ "sequence": 1 }));
+    let (decision, by, _) = s.decision(volume.id);
+    assert_eq!((decision.as_deref(), by), (Some("accepted"), ADMIN));
+    assert_eq!(
+        updated(&s.router, 1).await["latest"],
+        serde_json::json!({ "first": 1, "through": 1, "outcome": "updated", "messages": [] })
+    );
+    assert!(s.together(volume), "the raw is on the English work");
+    let works = get_json(&s.router, "/api/works").await;
+    assert_eq!(works.as_array().map(Vec::len), Some(1), "{works}");
+    let host = slug(&s.state, holder(&s.state, &volume.en));
+    let panel = get_json(&s.router, &format!("/api/library/works/{host}/curation")).await;
+    assert_eq!(
+        marked(&panel),
+        [
+            ("en".to_owned(), serde_json::Value::Null),
+            (
+                "ja".to_owned(),
+                serde_json::json!({ "id": volume.id, "score": 0.70, "accepted": true })
+            ),
+        ],
+        "{panel}"
+    );
+}
+
+/// The worker applies the decisions as they stand at its cutoff, not as they
+/// were asked for: an accept taken back while it waits is one update with the
+/// taking back, and the raw never leaves its own work.
+#[tokio::test]
+async fn an_accept_undone_before_the_update_runs_leaves_the_pair_apart() {
+    let s = Suggested::new("align-accept-undone", 1);
+    let volume = &s.volumes[0];
+    {
+        let _job = s.state.library_job.lock().unwrap();
+        for (method, sequence) in [(Method::POST, 1), (Method::DELETE, 2)] {
+            let (status, body) = s.asked(method, volume.id, "accept").await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(json_of(&body), serde_json::json!({ "sequence": sequence }));
+            let feed = get_json(&s.router, "/api/library/scans").await;
+            let update = &feed["proposal_update"];
+            assert_eq!(update["requested"], sequence, "{update}");
+            assert_eq!(update["phase"], "waiting", "{update}");
+        }
+    }
+
+    assert_eq!(
+        updated(&s.router, 2).await["latest"],
+        serde_json::json!({ "first": 1, "through": 2, "outcome": "updated", "messages": [] }),
+        "one update covers both"
+    );
+    assert!(!s.together(volume), "the raw is on its own work");
+    assert_eq!(s.listed("open").await["suggestions"][0], s.open_row());
+}
+
+/// Dismiss records the admin and Reopen clears them, each a 204; neither
+/// changes the library, so neither asks for an update. Each refuses what it
+/// cannot change.
+#[tokio::test]
+async fn dismiss_and_reopen_answer_204_and_queue_nothing() {
+    let s = Suggested::new("align-dismiss", 1);
+    let id = s.volumes[0].id;
+    let done = (StatusCode::NO_CONTENT, String::new());
+    let refused = |why: &str| (StatusCode::CONFLICT, format!("pair {id} {why}"));
+
+    assert_eq!(
+        s.asked(Method::DELETE, id, "dismiss").await,
+        refused("is not dismissed")
+    );
+    assert_eq!(s.asked(Method::POST, id, "dismiss").await, done);
+    let (decision, by, _) = s.decision(id);
+    assert_eq!((decision.as_deref(), by), (Some("dismissed"), ADMIN));
+    assert_eq!(
+        s.asked(Method::POST, id, "dismiss").await,
+        refused("is already dismissed")
+    );
+    assert_eq!(s.asked(Method::DELETE, id, "dismiss").await, done);
+    assert_eq!(s.decision(id), (None, None, None));
+
+    assert_eq!(s.requested(), 0, "no update was asked for");
+    let feed = get_json(&s.router, "/api/library/scans").await;
+    assert_eq!(feed["proposal_update"]["requested"], 0, "{feed}");
+}
+
+/// A Split outranks every decision here: each is a 409 naming the Split, and
+/// none writes or asks for an update.
+#[tokio::test]
+async fn accepting_a_split_pair_is_a_conflict() {
+    use taiyaku_library::matches::{self, State};
+
+    let s = Suggested::new("align-split", 1);
+    let id = s.volumes[0].id;
+    matches::set_state(&s.state.library.conn(), &[id], State::Split, ADMIN).expect("splits it");
+
+    for (method, act) in [
+        (Method::POST, "accept"),
+        (Method::DELETE, "accept"),
+        (Method::POST, "dismiss"),
+        (Method::DELETE, "dismiss"),
+    ] {
+        assert_eq!(
+            s.asked(method.clone(), id, act).await,
+            (
+                StatusCode::CONFLICT,
+                format!("pair {id} is kept apart by a Split; undo the Split first")
+            ),
+            "{method} {act}"
+        );
+    }
+    assert_eq!(s.decision(id), (None, None, None));
+    assert_eq!(s.requested(), 0, "no update was asked for");
+}
+
+/// An id no pair holds is a 404 on each route that takes one, and so is the
+/// detail of a pair on no align list.
+#[tokio::test]
+async fn a_missing_pair_is_404_on_every_suggestion_route() {
+    use taiyaku_library::matches::{self, State};
+
+    let s = Suggested::new("align-missing", 1);
+    let id = s.volumes[0].id;
+    for (method, act) in [
+        (Method::GET, "suggestion"),
+        (Method::POST, "accept"),
+        (Method::DELETE, "accept"),
+        (Method::POST, "dismiss"),
+        (Method::DELETE, "dismiss"),
+    ] {
+        assert_eq!(
+            s.asked(method.clone(), 9999, act).await,
+            (StatusCode::NOT_FOUND, "there is no match 9999".to_owned()),
+            "{method} {act}"
+        );
+    }
+    assert_eq!(s.requested(), 0, "no update was asked for");
+
+    matches::set_state(&s.state.library.conn(), &[id], State::Split, ADMIN).expect("splits it");
+    assert_eq!(
+        s.asked(Method::GET, id, "suggestion").await,
+        (
+            StatusCode::NOT_FOUND,
+            format!("match {id} is on no align list")
+        )
+    );
+}
+
+/// A store that fails under a decision is a 500 for a pair that is there:
+/// only one that is not is a 404.
+#[tokio::test]
+async fn a_decision_the_store_cannot_write_is_a_500() {
+    use taiyaku_library::suggestions;
+
+    let s = Suggested::new("align-store-fails", 3);
+    let [open, accepted, dismissed] = [0, 1, 2].map(|n: usize| s.volumes[n].id);
+    {
+        let conn = s.state.library.conn();
+        made(suggestions::accept(&conn, accepted, ADMIN));
+        made(suggestions::dismiss(&conn, dismissed, ADMIN));
+        conn.execute_batch(
+            "CREATE TRIGGER refuse_a_decision BEFORE UPDATE ON content_match
+             BEGIN SELECT RAISE(ABORT, 'simulated store failure'); END;",
+        )
+        .expect("makes the store refuse");
+    }
+
+    for (method, id, act) in [
+        (Method::POST, open, "accept"),
+        (Method::DELETE, accepted, "accept"),
+        (Method::POST, open, "dismiss"),
+        (Method::DELETE, dismissed, "dismiss"),
+        (Method::GET, open, "suggestion"),
+    ] {
+        let (status, body) = s.asked(method.clone(), id, act).await;
+        assert_eq!(
+            status,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{method} {act}: {body}"
+        );
+        assert!(
+            body.starts_with(crate::routes::COULD_NOT_ANSWER),
+            "{method} {act}: {body}"
+        );
+    }
+    assert_eq!(s.requested(), 0, "no update was asked for");
 }

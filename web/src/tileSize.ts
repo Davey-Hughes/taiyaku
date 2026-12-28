@@ -65,6 +65,13 @@ export const STRIP_TILE_PX = { wide: 160, narrow: 96 } as const
 export const TILE_HEIGHT_PX = 108
 
 /**
+ * The height of the same tile when the Proposals page draws larger pages
+ * (`proposalPageSize.ts`): `.proposals[data-page-size='large']`'s `width:
+ * 9rem`, so a 144×216 content box. Pinned the same way as `TILE_HEIGHT_PX`.
+ */
+export const TILE_HEIGHT_LARGE_PX = 216
+
+/**
  * The rung to ask for, for a tile drawn `tileHeightCss` CSS pixels tall on a
  * display of `dpr`.
  *

@@ -7,10 +7,23 @@ import { getJson } from './api'
 /** The step of the pick that put a shown copy ahead of the next. */
 export type ShownBy = 'pick' | 'height' | 'pages' | 'name'
 
-/** A pair of files matched by content: its id, which Split names, and its V. */
+/**
+ * A pair of files matched by content: its id, which Split names, its V, and
+ * whether an admin accepted it.
+ */
 export interface ContentMatch {
   id: number
   score: number
+  accepted: boolean
+}
+
+/**
+ * Provenance line for a file a content match brought: an admin's accept reads
+ * apart from the scorer's (align suggestions spec §3, call 9).
+ */
+export function matchedLabel(pair: ContentMatch): string {
+  const label = `Matched by content · ${pair.score.toFixed(2)}`
+  return pair.accepted ? `${label} · accepted` : label
 }
 
 /** A chapter pair whose pages place a chapter in a volume: its id and its C. */
@@ -312,9 +325,7 @@ export function volumeCopyHow(
       ? 'Found by its name'
       : `Placed by its pages · ${c.placed.c.toFixed(2)}`
   }
-  return c.pair === null
-    ? 'Came in with its set'
-    : `Matched by content · ${c.pair.score.toFixed(2)}`
+  return c.pair === null ? 'Came in with its set' : matchedLabel(c.pair)
 }
 
 /** Provenance line for a chapter spare. */
@@ -327,18 +338,14 @@ export function spareHow(
       ? 'Found by its name'
       : `Placed by its pages · ${s.placed.c.toFixed(2)}`
   }
-  return s.pair === null
-    ? 'Came in with its set'
-    : `Matched by content · ${s.pair.score.toFixed(2)}`
+  return s.pair === null ? 'Came in with its set' : matchedLabel(s.pair)
 }
 
 /** Provenance line for an edition in a copy set. */
 export function setHow(s: Pick<CopySet, 'how' | 'pair'>): string {
   if (s.how === 'name') return 'Found by its name'
   if (s.how === 'bytes') return 'Same bytes as the shown copy'
-  return s.pair === null
-    ? 'Came in with its set'
-    : `Matched by content · ${s.pair.score.toFixed(2)}`
+  return s.pair === null ? 'Came in with its set' : matchedLabel(s.pair)
 }
 
 /**

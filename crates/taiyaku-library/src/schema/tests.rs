@@ -1900,8 +1900,8 @@ fn migration_20_adds_missing_since_leaving_existing_works_present() {
 /// The version and the migration count are one fact, and this is the refusal
 /// that depends on it staying true.
 #[test]
-fn the_schema_version_is_fifty_seven() {
-    assert_eq!(SCHEMA_VERSION, 57);
+fn the_schema_version_is_fifty_eight() {
+    assert_eq!(SCHEMA_VERSION, 58);
     assert_eq!(
         MIGRATIONS.len(),
         SCHEMA_VERSION as usize,
@@ -6870,4 +6870,150 @@ fn the_works_holding_a_copy_sets_files_are_found_by_index() {
     let plan = plan_of(&conn, crate::derive::WORKS_HOLDING_FILES);
     assert!(seeks(&plan, "m", "member_by_path", "path=?"), "{plan:#?}");
     assert!(seeks(&plan, "m", "member_by_sha", "sha256=?"), "{plan:#?}");
+}
+
+/// Inserts one `content_match` row (id 1) and one `chapter_match` row
+/// (id 1) with every column the schema needs, for the decision tests.
+fn seed_one_pair_of_each(conn: &Connection) {
+    conn.execute_batch(
+        "INSERT INTO content_match
+           (id, sha_a, sha_b, v, long_paired, a_slots, b_slots, a_pages, b_pages, runs)
+         VALUES (1, 'a-1', 'b-1', 0.42, 6, 20, 20, 24, 24, '[[0, 9, 0, 9]]');
+         INSERT INTO chapter_match
+           (id, kind, chapter, other, c, long_paired, span, chapter_slots, other_slots,
+            chapter_pages, other_pages, runs, volume_first, volume_last,
+            fingerprint_version, scorer_version)
+         VALUES
+           (1, 'volume', 'c-1', 'v-1', 0.41, 8, 20, 20, 120, 20, 118, '[]', 10, 29, 3, 3);",
+    )
+    .expect("seeds one pair of each kind");
+}
+
+/// Spec §13: every pair stored before 058 starts with no decision, so every
+/// stored pair below the bar is open, and no row is rewritten. Each column is
+/// seeded off its default so a migration that rebuilt a table and lost one
+/// would show here.
+#[test]
+fn migration_058_leaves_every_stored_pair_undecided() {
+    let conn = Connection::open_in_memory().expect("in-memory connection");
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("foreign keys on, as `Library::open` sets them");
+    migrate_with(&conn, &MIGRATIONS[..57]).expect("migrates to 57");
+    conn.execute_batch(
+        "INSERT INTO user (id, name, password_hash, role) VALUES (4, 'curator', '!', 'admin');
+         INSERT INTO content_match
+           (id, sha_a, sha_b, v, long_paired, a_slots, b_slots, a_pages, b_pages, floor, runs,
+            state, split_by, split_at, split_group, scored_at,
+            fingerprint_version, scorer_version)
+         VALUES
+           (3, 'a-3', 'b-3', 0.42, 6, 20, 21, 24, 25, 0.5, '[[0, 9, 0, 9]]',
+            'split', 4, '2026-12-01 00:00:00', 3, '2026-11-30 00:00:00', 2, 3);
+         INSERT INTO chapter_match
+           (id, kind, chapter, other, c, long_paired, span, chapter_slots, other_slots,
+            chapter_pages, other_pages, floor, runs, volume_first, volume_last,
+            fingerprint_version, scorer_version, scored_at,
+            state, split_by, split_at, split_group)
+         VALUES
+           (9, 'volume', 'c-9', 'v-9', 0.41, 8, 20, 20, 120, 20, 118, 0.6, '[[0, 19, 10, 29]]',
+            10, 29, 4, 5, '2026-11-29 00:00:00', 'split', 4, '2026-12-02 00:00:00', 9);",
+    )
+    .expect("seeds a schema-57 pair of each kind");
+    let before = ["content_match", "chapter_match"].map(|table| {
+        let columns = columns_of(&conn, table);
+        let rows = rows_of(&conn, &format!("SELECT * FROM {table}"));
+        (table, columns, rows)
+    });
+
+    migrate(&conn).expect("migrates on");
+
+    for (table, columns, rows) in before {
+        assert_eq!(
+            rows_of(
+                &conn,
+                &format!("SELECT decision, decided_by, decided_at FROM {table}")
+            ),
+            [["Null", "Null", "Null"]],
+            "{table}'s stored pair is open"
+        );
+        assert_eq!(
+            rows_of(
+                &conn,
+                &format!("SELECT {} FROM {table}", columns.join(", "))
+            ),
+            rows,
+            "{table}'s stored pair is not rewritten"
+        );
+    }
+}
+
+#[test]
+fn a_decision_outside_accepted_and_dismissed_is_refused() {
+    let conn = Connection::open_in_memory().expect("in-memory connection");
+    migrate(&conn).expect("migrates");
+    seed_one_pair_of_each(&conn);
+
+    for table in ["content_match", "chapter_match"] {
+        for taken in ["accepted", "dismissed"] {
+            conn.execute(
+                &format!("UPDATE {table} SET decision = ?1 WHERE id = 1"),
+                [taken],
+            )
+            .unwrap_or_else(|e| panic!("{table} takes {taken}: {e}"));
+        }
+        let refused = conn
+            .execute(
+                &format!("UPDATE {table} SET decision = 'split' WHERE id = 1"),
+                [],
+            )
+            .expect_err("a decision of 'split' is refused");
+        assert!(
+            refused.to_string().contains("CHECK constraint failed"),
+            "{table} refuses 'split' by its CHECK: {refused}"
+        );
+        assert_eq!(
+            rows_of(&conn, &format!("SELECT decision FROM {table}")),
+            [[r#"Text("dismissed")"#]],
+            "{table} keeps the decision it had"
+        );
+    }
+}
+
+/// A decision outlives its admin as `split_by` does (030_content_matches.sql):
+/// deleting the account clears who decided and keeps what was decided.
+#[test]
+fn a_decision_outlives_the_admin_who_made_it() {
+    let conn = Connection::open_in_memory().expect("in-memory connection");
+    conn.pragma_update(None, "foreign_keys", "ON")
+        .expect("foreign keys on, as `Library::open` sets them");
+    migrate(&conn).expect("migrates");
+    seed_one_pair_of_each(&conn);
+    conn.execute_batch(
+        "INSERT INTO user (id, name, password_hash, role) VALUES
+           (4, 'volumes', '!', 'admin'),
+           (5, 'chapters', '!', 'admin');
+         UPDATE content_match
+            SET decision = 'dismissed', decided_by = 4, decided_at = '2026-12-20 00:00:00'
+          WHERE id = 1;
+         UPDATE chapter_match
+            SET decision = 'dismissed', decided_by = 5, decided_at = '2026-12-20 00:00:00'
+          WHERE id = 1;",
+    )
+    .expect("records a dismissal on each table");
+
+    for (table, user) in [("content_match", 4), ("chapter_match", 5)] {
+        conn.execute("DELETE FROM user WHERE id = ?1", [user])
+            .unwrap_or_else(|e| panic!("deletes the admin who decided on {table}: {e}"));
+        assert_eq!(
+            rows_of(
+                &conn,
+                &format!("SELECT decision, decided_by, decided_at FROM {table}")
+            ),
+            [[
+                r#"Text("dismissed")"#,
+                "Null",
+                r#"Text("2026-12-20 00:00:00")"#
+            ]],
+            "{table}'s dismissal stands with no one named"
+        );
+    }
 }

@@ -819,6 +819,172 @@ fn a_stale_pair_goes_once_both_its_files_are_marked_and_not_before() {
     );
 }
 
+/// Pair `id` decided by admin 4, as an Accept or a Dismiss writes it.
+fn decide(conn: &Connection, id: i64, decision: Decision) {
+    conn.execute(
+        "INSERT OR IGNORE INTO user (id, name, password_hash) VALUES (4, 'admin', 'x')",
+        [],
+    )
+    .expect("an admin");
+    assert_eq!(
+        conn.execute(
+            "UPDATE content_match
+                SET decision = ?1, decided_by = 4, decided_at = '2026-12-20 09:00:00'
+              WHERE id = ?2",
+            rusqlite::params![decision.as_str(), id],
+        ),
+        Ok(1),
+        "decides pair {id}"
+    );
+}
+
+/// `(decision, decided_by, decided_at)` of pair `id` as stored.
+fn decided(conn: &Connection, id: i64) -> (Option<String>, Option<i64>, Option<String>) {
+    conn.query_row(
+        "SELECT decision, decided_by, decided_at FROM content_match WHERE id = ?1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )
+    .expect("reads the decision")
+}
+
+/// Each stored value reads as its own decision, and no decision as none, so
+/// a read that took one value for another, or a decision for none, fails one
+/// of the three.
+#[test]
+fn pairs_reads_each_decision() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let open = stored_under(&conn, "d-a", "d-b", 0.7, (VERSION, 1));
+    let accepted = stored_under(&conn, "d-a", "d-c", 0.7, (VERSION, 1));
+    let dismissed = stored_under(&conn, "d-a", "d-d", 0.7, (VERSION, 1));
+    decide(&conn, accepted, Decision::Accepted);
+    decide(&conn, dismissed, Decision::Dismissed);
+
+    let read: Vec<(i64, Option<Decision>)> = pairs(&conn)
+        .expect("reads the pairs")
+        .into_iter()
+        .map(|pair| (pair.id, pair.decision))
+        .collect();
+
+    assert_eq!(
+        read,
+        [
+            (open, None),
+            (accepted, Some(Decision::Accepted)),
+            (dismissed, Some(Decision::Dismissed)),
+        ],
+        "each pair reads the decision stored on it"
+    );
+}
+
+/// Spec §2: a pair counts at the bar from V `BAR` itself, or below it when
+/// an admin accepted it; a dismissal lifts nothing.
+#[test]
+fn at_bar_is_the_bar_or_an_accept() {
+    let pair = |v: f64, decision: Option<Decision>| Pair {
+        id: 1,
+        new: a_pair("d-a", "d-b", v),
+        state: State::Scored,
+        decision,
+    };
+
+    assert_eq!(
+        [
+            pair(0.87, None).at_bar(),
+            pair(0.869, None).at_bar(),
+            pair(0.70, Some(Decision::Accepted)).at_bar(),
+            pair(0.70, Some(Decision::Dismissed)).at_bar(),
+        ],
+        [true, false, true, false],
+        "at the bar undecided, under it undecided, accepted under it, dismissed under it"
+    );
+}
+
+/// A decision, like a Split, is an admin's and outlives a print: rows of
+/// another version that no lookup stored again go once both their files are
+/// marked only while undecided. Each row's other file is marked first, so
+/// marking `d-x` is what deletes, and all three rows meet that test alike.
+#[test]
+fn a_decided_row_survives_the_delete_of_other_versions() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    stored_under(&conn, "d-a", "d-x", 0.7, (VERSION, 1));
+    let accepted = stored_under(&conn, "d-b", "d-x", 0.7, (VERSION, 1));
+    let dismissed = stored_under(&conn, "d-c", "d-x", 0.7, (VERSION, 1));
+    decide(&conn, accepted, Decision::Accepted);
+    decide(&conn, dismissed, Decision::Dismissed);
+    store_marking(
+        &conn,
+        &[],
+        &[("d-a", None), ("d-b", None), ("d-c", None)],
+        VERSION,
+        2,
+    )
+    .expect("marks each partner under version 2");
+    let rows = || {
+        (
+            row(&conn, "d-a", "d-x"),
+            row(&conn, "d-b", "d-x"),
+            row(&conn, "d-c", "d-x"),
+        )
+    };
+    let before = rows();
+    assert!(
+        before.0.is_some(),
+        "the fixture: marking the partners alone deletes nothing"
+    );
+
+    store_marking(&conn, &[], &[("d-x", None)], VERSION, 2).expect("marks d-x under version 2");
+
+    assert_eq!(
+        rows(),
+        (None, before.1, before.2),
+        "the undecided row goes; the accepted and the dismissed rows stay as stored"
+    );
+    assert_eq!(
+        (decided(&conn, accepted).0, decided(&conn, dismissed).0),
+        (Some("accepted".to_owned()), Some("dismissed".to_owned())),
+        "each keeps its decision"
+    );
+}
+
+/// The re-score of a decided row takes the new figures in place and keeps
+/// the row, so the decision, who made it and when all stand on the new V.
+#[test]
+fn a_rescore_in_place_keeps_the_decision() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let id = stored_under(&conn, "d-a", "d-b", 0.70, (VERSION, 1));
+    decide(&conn, id, Decision::Accepted);
+    let before = decided(&conn, id);
+
+    store_marking(
+        &conn,
+        &[scored_again("d-a", "d-b", 0.72)],
+        &[("d-a", None)],
+        VERSION,
+        2,
+    )
+    .expect("stores under version 2");
+
+    let stored = pairs(&conn).expect("reads the pairs");
+    assert_eq!(
+        stored
+            .iter()
+            .map(|pair| (pair.id, pair.new.v, pair.decision))
+            .collect::<Vec<_>>(),
+        [(id, 0.72, Some(Decision::Accepted))],
+        "the same row, at the new V, still accepted"
+    );
+    assert_eq!(
+        decided(&conn, id),
+        before,
+        "who accepted it and when are kept"
+    );
+    assert_eq!(before.1, Some(4), "the fixture: accepted by admin 4");
+}
+
 /// A stored range that ends before it starts is refused when read, on either
 /// side alone, so a check that let one good side vouch for the other fails
 /// one of the two.
@@ -1593,6 +1759,40 @@ fn stored_pair(conn: &Connection, a: &str, b: &str, v: f64) -> i64 {
     .expect("the pair")
 }
 
+/// Spec §2: a Split sets apart the accepted pairs that would join the file
+/// again, as it sets apart those at the bar. One work holds r and its mates:
+/// a Split of r on (f, r) names (a, r) at the bar and (b, r) at 0.70
+/// accepted, not (c, r) at 0.70 open nor (d, r) at 0.70 dismissed.
+#[test]
+fn a_split_sets_apart_the_accepted_pairs_that_would_rejoin() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    plant_root(&conn, 1, "/srv/volumes");
+    plant_work(
+        &conn,
+        "triangle",
+        Some(1.0),
+        "rtl",
+        None,
+        1,
+        &["d-a", "d-b", "d-c", "d-d", "d-f", "d-r"],
+    );
+    let f_r = stored_pair(&conn, "d-f", "d-r", 0.95);
+    let a_r = stored_pair(&conn, "d-a", "d-r", BAR);
+    let b_r = stored_pair(&conn, "d-b", "d-r", 0.70);
+    let c_r = stored_pair(&conn, "d-c", "d-r", 0.70);
+    let d_r = stored_pair(&conn, "d-d", "d-r", 0.70);
+    decide(&conn, b_r, Decision::Accepted);
+    decide(&conn, d_r, Decision::Dismissed);
+
+    assert_eq!(
+        splits_for(&conn, f_r, "d-r"),
+        Ok(Some(vec![f_r, a_r, b_r])),
+        "r on (f, r): (a, r) at the bar and (b, r) accepted, not (c, r) {c_r} open nor (d, r) \
+         {d_r} dismissed"
+    );
+}
+
 /// A content copy is a spare of the set it joined: a Split of it, or of the
 /// set's member, sets apart each pair at the bar tying that file to the
 /// work's other files, spares among them, as a triangle through a spare
@@ -1658,7 +1858,7 @@ fn marks_in(
     work: i64,
     id: i64,
     state: State,
-) -> (BTreeMap<String, (i64, f64)>, Vec<i64>) {
+) -> (BTreeMap<String, Matched>, Vec<i64>) {
     set_state(conn, &[id], state, None).expect("sets the pair's state");
     let marks = super::marks(conn, work).expect("reads the marks");
     let kept = marks.kept_apart.iter().map(|kept| kept.id).collect();
@@ -1684,7 +1884,10 @@ fn a_split_pair_marks_the_edition_of_its_member_kept_apart_not_matched() {
 
     assert_eq!(
         marks_in(&conn, host, id, State::Scored),
-        (BTreeMap::from([("en".to_owned(), (id, 0.95))]), vec![]),
+        (
+            BTreeMap::from([("en".to_owned(), automatic(id, 0.95))]),
+            vec![]
+        ),
         "scored: matched by the pair its member is in"
     );
     assert_eq!(
@@ -1713,13 +1916,90 @@ fn a_split_pair_marks_the_edition_of_its_spare_kept_apart_not_matched() {
 
     assert_eq!(
         marks_in(&conn, host, id, State::Scored),
-        (BTreeMap::from([("en".to_owned(), (id, 0.95))]), vec![]),
+        (
+            BTreeMap::from([("en".to_owned(), automatic(id, 0.95))]),
+            vec![]
+        ),
         "scored: matched by the pair its spare is in"
     );
     assert_eq!(
         marks_in(&conn, host, id, State::Split),
         (BTreeMap::new(), vec![id]),
         "split: kept apart alone"
+    );
+}
+
+/// The mark of pair `id` at `v`, which no admin accepted.
+fn automatic(id: i64, v: f64) -> Matched {
+    Matched {
+        id,
+        v,
+        accepted: false,
+    }
+}
+
+/// Call 9: a join an admin's accept made reads apart from the scorer's.
+/// Three originals, each on a work of its own joined by its own pair: one at 0.70
+/// accepted, one at the bar undecided, and one at the bar dismissed, which is
+/// no accept.
+#[test]
+fn marks_say_which_join_an_admin_accepted() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    plant_root(&conn, 1, "/srv/volumes");
+    let marked = |name: &str, v: f64, decision: Option<Decision>| {
+        let (en, ja) = (format!("d-{name}-en"), format!("d-{name}-ja"));
+        plant_work(
+            &conn,
+            &format!("{name}-english"),
+            Some(1.0),
+            "rtl",
+            None,
+            1,
+            &[&en],
+        );
+        let host = plant_work(
+            &conn,
+            &format!("{name}-host"),
+            Some(1.0),
+            "rtl",
+            None,
+            1,
+            &[&ja],
+        );
+        let id = stored_pair(&conn, &en, &ja, v);
+        if let Some(decision) = decision {
+            decide(&conn, id, decision);
+        }
+        conn.execute(
+            "UPDATE edition SET joined_by = ?1 WHERE work_id = ?2",
+            [id, host],
+        )
+        .expect("joins the edition by the pair");
+        (
+            id,
+            super::marks(&conn, host).expect("reads the marks").matched,
+        )
+    };
+    let accepted = marked("accepted", 0.70, Some(Decision::Accepted));
+    let open = marked("open", 0.95, None);
+    let dismissed = marked("dismissed", 0.95, Some(Decision::Dismissed));
+
+    assert_eq!(
+        [accepted.1, open.1, dismissed.1],
+        [
+            BTreeMap::from([(
+                "en".to_owned(),
+                Matched {
+                    id: accepted.0,
+                    v: 0.70,
+                    accepted: true
+                }
+            )]),
+            BTreeMap::from([("en".to_owned(), automatic(open.0, 0.95))]),
+            BTreeMap::from([("en".to_owned(), automatic(dismissed.0, 0.95))]),
+        ],
+        "the accepted join's mark says so; the undecided and the dismissed ones do not"
     );
 }
 

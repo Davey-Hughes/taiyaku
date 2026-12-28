@@ -317,6 +317,50 @@ describe('the collapsed inbox row, in a browser', () => {
     ).toBeLessThanOrEqual(host.querySelector('main')?.clientWidth ?? 0)
   })
 
+  it('stands the strength pill level with Dismiss at 1100px', async () => {
+    const host = await inboxAt(1100)
+    const middle = (el: Element) => {
+      const { top, bottom } = el.getBoundingClientRect()
+      return (top + bottom) / 2
+    }
+    for (const row of rows(host)) {
+      expect(
+        Math.abs(
+          middle(element(row, '.score')) - middle(element(row, '.dismiss')),
+        ),
+      ).toBeLessThanOrEqual(1)
+    }
+  })
+
+  it.each(['fine', 'coarse'])(
+    'centres each checkbox on its words and shows a hand over both (%s pointer)',
+    async (pointer) => {
+      const restorePointer = pointer === 'coarse' ? coarseRulesOn() : undefined
+      try {
+        const host = await inboxAt(1100)
+        const labels = [...host.querySelectorAll('.checks label')]
+        expect(labels.map((label) => label.textContent)).toEqual([
+          'Show weak proposals',
+          'Show larger pages',
+        ])
+        for (const label of labels) {
+          const box = element(label, 'input')
+          const words = document.createRange()
+          words.selectNodeContents(label.lastChild ?? label)
+          const line = words.getBoundingClientRect()
+          const { top, bottom } = box.getBoundingClientRect()
+          // The capitals' middle is a pixel and a half under their line's.
+          const below = (top + bottom) / 2 - (line.top + line.bottom) / 2
+          expect(Math.abs(below - 1.5)).toBeLessThanOrEqual(0.5)
+          expect(getComputedStyle(label).cursor).toBe('pointer')
+          expect(getComputedStyle(box).cursor).toBe('pointer')
+        }
+      } finally {
+        restorePointer?.()
+      }
+    },
+  )
+
   it('reflows at 460px rather than cutting the title to ten characters', async () => {
     const host = await inboxAt(460)
     const first = rows(host)[0]

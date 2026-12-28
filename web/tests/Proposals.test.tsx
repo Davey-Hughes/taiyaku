@@ -1,12 +1,13 @@
 import { act } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import * as align from '../src/alignSuggestions'
 import * as curation from '../src/curation'
 import { WAIT_DRAWN_AFTER_MS } from '../src/hooks'
 import { OPEN_PROPOSALS } from '../src/pageReads'
 import { Proposals } from '../src/Proposals'
 import { askScanFeed, useScanFeed } from '../src/scanFeed'
 import { usePage } from '../src/usePage'
-import { deferred, flush } from './support/async'
+import { deferred, flush, land } from './support/async'
 import { typeInto } from './support/input'
 import { mount } from './support/mount'
 import { serveFeed } from './support/scanFeed'
@@ -35,6 +36,14 @@ vi.mock('../src/curation', async (importOriginal) => ({
   reopenProposal: vi.fn(),
   resolution: vi.fn(),
   acceptProposal: vi.fn(),
+}))
+
+vi.mock('../src/alignSuggestions', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/alignSuggestions')>()),
+  listAlignSuggestions: vi.fn(),
+  dismissAlignSuggestion: vi.fn(),
+  reopenAlignSuggestion: vi.fn(),
+  alignSuggestionDetail: vi.fn(),
 }))
 
 const proposal = (
@@ -938,6 +947,11 @@ describe('Proposals', () => {
 
     expect(host.querySelector('h1')?.textContent).toBe('Proposals, 0 open')
     expect(host.querySelectorAll('li')).toHaveLength(0)
+    // Not "Nothing to answer": the line above it can say align suggestions
+    // are open, which the threshold does not hide.
+    expect(empty()?.querySelector('h2')?.textContent).toBe(
+      'No proposals to show',
+    )
     expect(empty()?.textContent).toContain('above the score threshold')
     expect(empty()?.textContent).toContain('Show weak proposals')
     expect(empty()?.textContent).not.toContain('taiyaku library scan')
@@ -1023,7 +1037,7 @@ describe('Proposals', () => {
       'No Same Series proposal is waiting on a decision.',
     )
     expect(host.querySelector('section.empty')?.textContent).toContain(
-      'All shows the ones that are.',
+      'The other tabs hold what is.',
     )
 
     // The recovery it names works, and takes the zero tab with it.
@@ -1118,7 +1132,7 @@ describe('Proposals', () => {
     expect(host.querySelector('h1')?.textContent).toBe('Proposals, 0 accepted')
     const empty = host.querySelector('section.empty')
     expect(empty?.textContent).toContain(
-      'Nothing accepted is above the score threshold.',
+      'No accepted proposal is above the score threshold.',
     )
     expect(empty?.textContent).not.toContain('Nothing to answer')
 
@@ -1259,14 +1273,14 @@ describe('Proposals', () => {
 
     await flush(() => held[0]?.({ proposals: [], counts: {} }))
     expect(header()).toBe('Proposals, 0 dismissed')
-    expect(empty()).toContain('Nothing dismissed')
+    expect(empty()).toContain('No dismissed proposals')
 
     await click(stateButton(host, 'Accepted'))
     expect(pressed()).toEqual(['Accepted'])
     expect(lastCall().state).toBe('accepted')
     expect(header()).toBe('Proposals, 0 dismissed')
-    expect(empty()).toContain('Nothing dismissed')
-    expect(empty()).not.toContain('Nothing accepted')
+    expect(empty()).toContain('No dismissed proposals')
+    expect(empty()).not.toContain('No accepted proposals')
     expect(empty()).not.toContain('Nothing to answer')
 
     await flush(() => held[1]?.({ proposals: [], counts: {} }))
@@ -1323,12 +1337,16 @@ describe('Proposals', () => {
 
     const host = await settle()
     const emptyText = () => host.querySelector('section.empty')?.textContent
-    expect(emptyText()).toContain('Nothing is open above the score threshold.')
+    expect(emptyText()).toContain(
+      'No proposal is open above the score threshold.',
+    )
 
     // Checking "Show weak proposals" while empty keeps inbox-weak-hidden until min_score=0 settles.
     await click(weakBox(host))
     expect(weakBox(host).checked).toBe(true)
-    expect(emptyText()).toContain('Nothing is open above the score threshold.')
+    expect(emptyText()).toContain(
+      'No proposal is open above the score threshold.',
+    )
     expect(emptyText()).not.toContain('No proposal is waiting on a decision.')
 
     await flush(() =>
@@ -1414,5 +1432,183 @@ describe('Proposals', () => {
     document.title = 'stale'
     await settle()
     expect(document.title).toBe('Proposals — taiyaku')
+  })
+})
+
+describe('Proposals: the Align tab', () => {
+  const side = (series: string, volume: number): align.AlignSide => ({
+    sha256: `${series}${volume}`.toLowerCase().padEnd(64, '0'),
+    slug: `${series.toLowerCase()}-v${volume}`,
+    series,
+    volume,
+    volume_end: null,
+    key: 'en',
+    kind: null,
+    path: `/srv/manga/${series}/v${volume}.cbz`,
+    pages: 200,
+    slots: 204,
+  })
+  const suggestion = (id: number): align.AlignSuggestion => ({
+    id,
+    v: 0.7,
+    long_paired: 140,
+    a: side('Kaguya', id),
+    b: side('Love', id),
+    decided_at: null,
+    in_effect: false,
+  })
+
+  /** The ids the server holds in each state, moved as the writes move them. */
+  let held: Record<curation.ProposalState, number[]>
+
+  beforeEach(() => {
+    held = { open: [1, 2, 3], accepted: [], dismissed: [] }
+    vi.mocked(curation.listProposals)
+      .mockReset()
+      .mockImplementation(async (filter) => ({
+        proposals: [],
+        counts: {
+          'edition-of': 5,
+          align:
+            held[(filter?.state ?? 'open') as curation.ProposalState].length,
+        },
+      }))
+    vi.mocked(align.listAlignSuggestions)
+      .mockReset()
+      .mockImplementation(async (state) => ({
+        suggestions: held[state].map(suggestion),
+        counts: { volume: held[state].length },
+      }))
+    const move =
+      (from: curation.ProposalState, to: curation.ProposalState) =>
+      async (id: number) => {
+        held[from] = held[from].filter((one) => one !== id)
+        held[to] = [...held[to], id]
+      }
+    vi.mocked(align.dismissAlignSuggestion)
+      .mockReset()
+      .mockImplementation(move('open', 'dismissed'))
+    vi.mocked(align.reopenAlignSuggestion)
+      .mockReset()
+      .mockImplementation(move('dismissed', 'open'))
+  })
+
+  const tabs = (host: HTMLElement) => [
+    ...host.querySelectorAll<HTMLElement>('.proposal-tabs button'),
+  ]
+  const alignTab = (host: HTMLElement) => {
+    const tab = tabs(host).find((b) => b.textContent?.startsWith('Align'))
+    if (tab === undefined) throw new Error('no Align tab')
+    return tab
+  }
+  const volumes = (host: HTMLElement) =>
+    [...host.querySelectorAll('.align-line')].map(
+      (line) => line.querySelector('.align-tag')?.textContent,
+    )
+  const press = async (el: HTMLElement | null | undefined) => {
+    if (el == null) throw new Error('nothing to press')
+    await flush(() => el.click())
+    await land()
+  }
+
+  it('counts what the server counts, in All and in the shell’s badge too', async () => {
+    let host: HTMLElement | undefined
+    await flush(() => {
+      host = mount(
+        <>
+          {openCountBadge()}
+          <Proposals />
+        </>,
+      )
+    })
+    await land()
+    if (host === undefined) throw new Error('nothing mounted')
+    expect(tabs(host).map((b) => b.textContent)).toEqual([
+      'All 8',
+      'Edition Of 5',
+      'Align 3',
+    ])
+    expect(host.querySelector('[data-testid="badge"]')?.textContent).toBe('8')
+    expect(host.textContent).toContain('8 open')
+  })
+
+  it('takes a dismissed pair out of Open, and Reopen brings it back', async () => {
+    const host = await settle()
+    await press(alignTab(host))
+    expect(volumes(host)).toEqual(['v01 · en', 'v02 · en', 'v03 · en'])
+
+    const second = host.querySelectorAll<HTMLElement>('.proposal-list .dismiss')
+    await press(second[1])
+    expect(align.dismissAlignSuggestion).toHaveBeenCalledWith(2)
+    expect(volumes(host)).toEqual(['v01 · en', 'v03 · en'])
+    expect(alignTab(host).textContent).toBe('Align 2')
+
+    await press(stateButton(host, 'Dismissed'))
+    expect(volumes(host)).toEqual(['v02 · en'])
+    const reopen = host.querySelector<HTMLElement>('.proposal-list .reopen')
+    expect(reopen?.textContent).toBe('Reopen')
+    await press(reopen)
+    expect(align.reopenAlignSuggestion).toHaveBeenCalledWith(2)
+    expect(volumes(host)).toEqual([])
+
+    await press(stateButton(host, 'Open'))
+    expect(volumes(host)).toEqual(['v01 · en', 'v03 · en', 'v02 · en'])
+  })
+
+  it('says which end of each list comes first', async () => {
+    held.dismissed = [4]
+    const host = await settle()
+    await press(alignTab(host))
+    const order = () => host.querySelector('.align-order')?.textContent
+    expect(order()).toMatch(/^Best match first\./)
+    await press(stateButton(host, 'Dismissed'))
+    expect(order()).toMatch(/^Latest decision first\./)
+  })
+
+  it('says why its list could not be read, and reads it on Retry', async () => {
+    vi.mocked(align.listAlignSuggestions).mockRejectedValue(
+      new Error('/api/library/matches/suggestions: 500 the store is locked'),
+    )
+    const host = await settle()
+    expect(host.querySelector('.failure')).toBeNull()
+    await press(alignTab(host))
+    expect(
+      host.querySelector('.failure [role="alert"]')?.textContent,
+    ).toContain('the store is locked')
+
+    vi.mocked(align.listAlignSuggestions).mockImplementation(async (state) => ({
+      suggestions: held[state].map(suggestion),
+      counts: { volume: held[state].length },
+    }))
+    await press(host.querySelector<HTMLElement>('.failure .retry'))
+    expect(host.querySelector('.failure')).toBeNull()
+    expect(volumes(host)).toHaveLength(3)
+  })
+
+  it('asks for an open row’s evidence again once a library update ends', async () => {
+    const feed = serveFeed({ ended: 0, libraries: [], jobs: [] })
+    function InboxWithFeed() {
+      useScanFeed()
+      return <Proposals />
+    }
+    vi.mocked(align.alignSuggestionDetail)
+      .mockReset()
+      .mockImplementation(async (id) => ({
+        suggestion: suggestion(id),
+        pages: [[0, 0]],
+        preview: { moves: [], reason: null },
+      }))
+    const host = mount(<InboxWithFeed />)
+    await land()
+    await press(alignTab(host))
+    await press(host.querySelector<HTMLElement>('.align-line'))
+    expect(align.alignSuggestionDetail).toHaveBeenCalledTimes(1)
+
+    feed.answer({ ended: 1, libraries: [], jobs: [] })
+    await act(async () => {
+      await askScanFeed()
+    })
+    await land()
+    expect(align.alignSuggestionDetail).toHaveBeenCalledTimes(2)
   })
 })

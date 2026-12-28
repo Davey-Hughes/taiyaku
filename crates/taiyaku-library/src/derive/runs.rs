@@ -958,9 +958,52 @@ fn respelled(conn: &Connection, roots: &[Root], runs: &Runs) -> Result<Respelled
 /// If the store refuses a read or a write.
 pub(super) fn carry(conn: &Connection, roots: &[Root], runs: &mut Runs) -> Result<(), String> {
     runs.respelled = respelled(conn, roots, runs)?;
-    let runs = &*runs;
     let rows = Rows::read(conn)?;
-    let mut spelled = respelled_rows(conn, roots, runs, &rows)?;
+    let (renames, placed) = to_carry(conn, roots, runs, &rows)?;
+    if renames.is_empty() && placed.is_empty() {
+        return Ok(());
+    }
+
+    let failed = |e: rusqlite::Error| format!("renaming the series whose books moved: {e}");
+    let tx = crate::Nested::open(conn, "carry_series").map_err(failed)?;
+    for Rename { id, from, to } in renames {
+        rename(&tx, id, from, to).map_err(failed)?;
+    }
+    for (sha256, series) in placed {
+        crate::chapter_placements::move_to(&tx, &sha256, &series)?;
+    }
+    tx.commit().map_err(failed)
+}
+
+/// Whether [`carry`] would write, for a reader that may not. Until the derive
+/// that does, a series' row can stand under a name no file reads.
+///
+/// # Errors
+///
+/// If the store refuses a read.
+pub(super) fn waits_to_carry(
+    conn: &Connection,
+    roots: &[Root],
+    runs: &mut Runs,
+) -> Result<bool, String> {
+    runs.respelled = respelled(conn, roots, runs)?;
+    let rows = Rows::read(conn)?;
+    let (renames, placed) = to_carry(conn, roots, runs, &rows)?;
+    Ok(!(renames.is_empty() && placed.is_empty()))
+}
+
+/// The rows to rename, and each hand placement to move with the series it is to
+/// name.
+type ToCarry<'r> = (Vec<Rename<'r>>, Vec<(String, String)>);
+
+/// What [`carry`] writes.
+fn to_carry<'r>(
+    conn: &Connection,
+    roots: &[Root],
+    runs: &'r Runs,
+    rows: &'r Rows,
+) -> Result<ToCarry<'r>, String> {
+    let mut spelled = respelled_rows(conn, roots, runs, rows)?;
     // The rows named as runs that no file reads, by title.
     let mut unread: BTreeMap<&str, Vec<(&str, i64)>> = BTreeMap::new();
     for (name, &id) in &rows.by_name {
@@ -975,7 +1018,7 @@ pub(super) fn carry(conn: &Connection, roots: &[Root], runs: &mut Runs) -> Resul
         let mut offered = unread.get(title.as_str()).cloned().unwrap_or_default();
         let of_title = spelled.remove(title.as_str()).unwrap_or_default();
         offered.extend(of_title.iter().map(|row| (row.name, row.id)));
-        renames.extend(to_runs(conn, roots, runs, &rows, title, names, &offered)?);
+        renames.extend(to_runs(conn, roots, runs, rows, title, names, &offered)?);
     }
     for (&title, unread) in &unread {
         // A title that splits can still be read, by a directory with no year.
@@ -983,7 +1026,7 @@ pub(super) fn carry(conn: &Connection, roots: &[Root], runs: &mut Runs) -> Resul
             && !runs.split().contains_key(title)
             && !rows.by_name.contains_key(title)
         {
-            renames.extend(to_the_title(conn, roots, runs, &rows, title, unread)?);
+            renames.extend(to_the_title(conn, roots, runs, rows, title, unread)?);
         }
     }
     for (title, of_title) in spelled {
@@ -1002,20 +1045,8 @@ pub(super) fn carry(conn: &Connection, roots: &[Root], runs: &mut Runs) -> Resul
             });
         }
     }
-    let placed = placed_after(conn, roots, runs, &rows, &renames)?;
-    if renames.is_empty() && placed.is_empty() {
-        return Ok(());
-    }
-
-    let failed = |e: rusqlite::Error| format!("renaming the series whose books moved: {e}");
-    let tx = crate::Nested::open(conn, "carry_series").map_err(failed)?;
-    for Rename { id, from, to } in renames {
-        rename(&tx, id, from, to).map_err(failed)?;
-    }
-    for (sha256, series) in placed {
-        crate::chapter_placements::move_to(&tx, &sha256, &series)?;
-    }
-    tx.commit().map_err(failed)
+    let placed = placed_after(conn, roots, runs, rows, &renames)?;
+    Ok((renames, placed))
 }
 
 /// A series row every book of which reads the other spelling of its name now.

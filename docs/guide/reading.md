@@ -127,8 +127,9 @@ are hidden this way is remembered on this device, for each account. The name
 of one that holds the library on the page is drawn in the accent color. A group
 holding no library you can see is left out of the sidebar.
 
-For administrators, **More** counts open proposals and always excludes weak
-ones, regardless of the inbox filters. After an
+For administrators, **More** counts open proposals and
+[align suggestions](libraries.md#align-suggestions), and always excludes weak
+proposals, regardless of the inbox filters. After an
 [acceptance](libraries.md#proposals), the web app shows the update status
 in Proposals and while browsing the library. The reader itself stays
 clear of these notices.

@@ -62,9 +62,9 @@ const LAZY_FIGURES = 'tests/bookLazyFigures.browser.test.tsx'
 // multicolumn box past a length a long book reaches, and each engine lays a
 // flow's columns, and the end margin `sizeFlows` gives it, out by its own
 // code, so only a run in each sees whether the next flow starts on a page of
-// its own. The labeller's page field is here because each engine names a
-// spinner's step in its own way. Only Chromium has CDP, so these files never
-// import `tests/support/touch.ts`.
+// its own. Each also names a spinner's step (the labeller's page field) and
+// moves focus off a disabled button (the Align tab's open row) in its own way.
+// Only Chromium has CDP, so none of these imports `tests/support/touch.ts`.
 const IN_EVERY_ENGINE = 'tests/**/*.engines.browser.test.tsx'
 
 // The reader is served from Vite in development and talks to `taiyaku serve`

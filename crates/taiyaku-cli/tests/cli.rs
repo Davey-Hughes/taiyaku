@@ -2750,6 +2750,640 @@ fn library_proposals_judges_a_proposal_id_before_the_library_opens() {
     );
 }
 
+/// Two directories of one library, scanned and derived through the binary:
+/// `Volumes` under the edition key `en` holds Oshi no Ko volumes 1 and 2, and
+/// `Raw` under `ja` the same two spelled Oshinoko, each on a work of its own.
+/// The two files of each volume are an open align suggestion. Its pair and its
+/// fingerprints are written by SQL, as only a server's match pass writes them.
+struct AlignLibrary {
+    tree: TempDir,
+    _db_dir: TempDir,
+    db: String,
+    /// Volume 1's suggestion, at V 0.74, and volume 2's, at 0.65.
+    volumes: [AlignVolume; 2],
+}
+
+/// One volume's suggestion in an [`AlignLibrary`].
+struct AlignVolume {
+    /// The id a decision names it by, `m` and its row's.
+    id: String,
+    pair: i64,
+    /// Its line while its files are apart.
+    line: String,
+    /// Its line once the raw has joined the English volume's work.
+    joined: String,
+    /// The line an accept prints for the raw, the one file it moves.
+    moves: String,
+}
+
+impl AlignLibrary {
+    fn new(name: &str) -> Self {
+        let tree = TempDir::new(name);
+        let db_dir = TempDir::new(&format!("{name}-db"));
+        let db = db_path(&db_dir);
+        for (dir, series, key, kind, seed) in [
+            ("Volumes", "Oshi no Ko", "en", "official", 10),
+            ("Raw", "Oshinoko", "ja", "raw", 50),
+        ] {
+            for n in 1..=2 {
+                let volume = tree.join(dir).join(series).join(format!("v{n:02}"));
+                std::fs::create_dir_all(&volume).expect("mkdir volume");
+                let _ = cbz_pages(&volume, &format!("{series} v{n:02}.cbz"), 3, seed + n * 10);
+            }
+            let dir = tree.join(dir);
+            taiyaku_stdout(&[
+                "library",
+                "scan",
+                "--add",
+                dir.to_str().expect("a utf-8 temp path"),
+                "--library",
+                "Manga",
+                "--no-derive",
+                "--db",
+                &db,
+            ]);
+            let keyed = rusqlite::Connection::open(&db)
+                .expect("open the same database taiyaku wrote")
+                .execute(
+                    "UPDATE root SET edition_key = ?2, default_kind = ?3, default_language = ?2
+                      WHERE path = ?1",
+                    rusqlite::params![dir.canonicalize().expect("canonical").to_str(), key, kind],
+                )
+                .expect("keys the directory");
+            assert_eq!(keyed, 1, "one directory keyed {key}");
+        }
+        taiyaku_stdout(&["library", "derive", "--db", &db]);
+        let volumes = [(1, 0.74), (2, 0.65)].map(|(n, v)| AlignVolume::new(&db, n, v));
+        let library = Self {
+            tree,
+            _db_dir: db_dir,
+            db,
+            volumes,
+        };
+        assert_eq!(
+            library.proposals(&["--align"]),
+            format!("{}\n{}\n", library.volumes[0].line, library.volumes[1].line),
+            "the fixture: both open, the higher V first"
+        );
+        library
+    }
+
+    fn conn(&self) -> rusqlite::Connection {
+        rusqlite::Connection::open(&self.db).expect("open the same database taiyaku wrote")
+    }
+
+    /// `taiyaku library proposals` with `extra`, which must succeed; its stdout.
+    fn proposals(&self, extra: &[&str]) -> String {
+        let mut args = vec!["library", "proposals"];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&["--db", self.db.as_str()]);
+        taiyaku_stdout(&args)
+    }
+
+    /// `taiyaku library proposals` with `flags` exits 1 with nothing on stdout and
+    /// `why` as all it says after naming the database, and changes no decision.
+    fn refused(&self, flags: &[&str], why: &str) {
+        let before = self.decisions();
+        let run = taiyaku()
+            .args(["library", "proposals"])
+            .args(flags)
+            .args(["--db", self.db.as_str()])
+            .output()
+            .expect("the binary runs");
+        assert_eq!(
+            (
+                run.status.code(),
+                String::from_utf8_lossy(&run.stdout).as_ref(),
+                String::from_utf8_lossy(&run.stderr).as_ref(),
+            ),
+            (
+                Some(1),
+                "",
+                format!("taiyaku: library database at {}\ntaiyaku: {why}\n", self.db).as_str()
+            ),
+            "{flags:?}"
+        );
+        assert_eq!(self.decisions(), before, "{flags:?} decided nothing");
+    }
+
+    fn derive(&self) {
+        taiyaku_stdout(&["library", "derive", "--db", &self.db]);
+    }
+
+    /// Each pair's decision, volume 1's first.
+    fn decisions(&self) -> [Option<String>; 2] {
+        let conn = self.conn();
+        [0, 1].map(|n| {
+            conn.query_row(
+                "SELECT decision FROM content_match WHERE id = ?1",
+                [self.volumes[n].pair],
+                |r| r.get(0),
+            )
+            .expect("reads the decision")
+        })
+    }
+
+    /// How many works the library holds: four while the two volumes are
+    /// apart from their originals, one fewer for each raw that joined.
+    fn works(&self) -> i64 {
+        self.conn()
+            .query_row("SELECT count(*) FROM work", [], |r| r.get(0))
+            .expect("counts the works")
+    }
+
+    /// The library updates asked for, which a server would run.
+    fn updates_asked(&self) -> i64 {
+        self.conn()
+            .query_row("SELECT requested FROM proposal_processing", [], |r| {
+                r.get(0)
+            })
+            .expect("reads the updates asked for")
+    }
+}
+
+impl AlignVolume {
+    /// The suggestion for volume `n`, its pair stored at `v`.
+    fn new(db: &str, n: u32, v: f64) -> Self {
+        let conn = rusqlite::Connection::open(db).expect("open the same database taiyaku wrote");
+        let file = |series: &str| -> (String, String) {
+            conn.query_row(
+                "SELECT m.sha256, m.path FROM member m WHERE m.path LIKE ?1",
+                [format!("%/{series} v{n:02}.cbz")],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or_else(|e| panic!("{series} volume {n}: {e}"))
+        };
+        let (english, _) = file("Oshi no Ko");
+        let (raw, raw_path) = file("Oshinoko");
+        for sha256 in [&english, &raw] {
+            conn.execute(
+                "INSERT INTO fingerprint (sha256, version, outcome, pages, prints)
+                 VALUES (?1, 1, 'whole', 3, x'00')",
+                [sha256],
+            )
+            .expect("stores the fingerprint");
+        }
+        conn.execute(
+            "INSERT INTO content_match (sha_a, sha_b, v, long_paired, a_slots, b_slots,
+                                        a_pages, b_pages, runs)
+             VALUES (min(?1, ?2), max(?1, ?2), ?3, 3, 3, 3, 3, 3, '[]')",
+            rusqlite::params![english, raw, v],
+        )
+        .expect("stores the pair");
+        let pair = conn.last_insert_rowid();
+        // The smaller digest is side a, which a line names first.
+        let line = |raw_series: &str| {
+            let english_side = format!("Oshi no Ko v{n:02} (en)");
+            let raw_side = format!("{raw_series} v{n:02} (ja)");
+            let (a, b) = if english < raw {
+                (english_side, raw_side)
+            } else {
+                (raw_side, english_side)
+            };
+            format!("m{pair} [align volume] V={v:.2}: {a} ⇄ {b}")
+        };
+        Self {
+            id: format!("m{pair}"),
+            pair,
+            line: line("Oshinoko"),
+            joined: line("Oshi no Ko"),
+            moves: format!(
+                "  {raw_path}: Oshinoko / oshinoko-v{n:02} / ja -> \
+                 Oshi no Ko / oshi-no-ko-v{n:02} / ja"
+            ),
+        }
+    }
+}
+
+/// Accepting an align suggestion prints what it moves, asks no
+/// server for an update and moves nothing itself; `library derive` joins the
+/// files. Volume 2's is accepted before any derive has applied volume 1's, and
+/// names its own move alone.
+#[test]
+fn library_proposals_align_accepts_and_derive_joins() {
+    let f = AlignLibrary::new("cli-align-accept");
+    let [one, two] = &f.volumes;
+    let asked = f.updates_asked();
+
+    for volume in [one, two] {
+        assert_eq!(
+            f.proposals(&["--accept", &volume.id]),
+            format!(
+                "accepting align suggestion {} moves:\n{}\n\
+                 accepted align suggestion {}; run taiyaku library derive to apply it\n",
+                volume.id, volume.moves, volume.id
+            )
+        );
+        if volume.pair == one.pair {
+            assert_eq!(f.proposals(&["--align"]), format!("{}\n", two.line));
+            assert_eq!(
+                f.proposals(&["--align", "--accepted"]),
+                format!("{} · not in effect\n", one.line)
+            );
+        }
+    }
+    assert_eq!(f.works(), 4, "an accept moves nothing by itself");
+    assert_eq!(f.updates_asked(), asked, "an accept asks for no update");
+
+    f.derive();
+
+    assert_eq!(f.works(), 2, "each raw joined its English volume");
+    assert_eq!(f.proposals(&["--align"]), "no open align suggestions\n");
+    // Sorted, as the two can be accepted in one second or in two.
+    let accepted = f.proposals(&["--align", "--accepted"]);
+    let mut listed: Vec<&str> = accepted.lines().collect();
+    listed.sort_unstable();
+    assert_eq!(
+        listed,
+        [one, two].map(|volume| format!("{} · in effect", volume.joined))
+    );
+}
+
+/// A library at `db` of the directory `tree`, holding `files`, each scanned as it
+/// arrives and read for matching. "- Korean", "- French" and "- Raw" in a name give
+/// the file an edition key.
+fn library_keyed_by_name(tree: &TempDir, db: &str, files: &[&str]) -> rusqlite::Connection {
+    let dir = tree.to_str().expect("a utf-8 temp path");
+    taiyaku_stdout(&[
+        "library",
+        "scan",
+        "--add",
+        dir,
+        "--library",
+        "Comics",
+        "--db",
+        db,
+    ]);
+    let conn = rusqlite::Connection::open(db).expect("open the same database taiyaku wrote");
+    conn.execute_batch(
+        "INSERT INTO rule (ordinal, kind, pattern, match_on, set_edition_key) VALUES
+         (100, 'regex', '- Korean', 'name', 'ko'), (100, 'regex', '- French', 'name', 'fr'),
+         (100, 'regex', '- Raw', 'name', 'ja')",
+    )
+    .expect("keys the files by name");
+    for (seed, name) in (1u32..).map(|n| n * 10).zip(files) {
+        let title = tree.join(name.split(" v").next().expect("a title"));
+        std::fs::create_dir_all(&title).expect("mkdir title");
+        let _ = cbz_pages(&title, name, 3, seed);
+        taiyaku_stdout(&["library", "scan", "--db", db]);
+    }
+    conn.execute(
+        "INSERT INTO fingerprint (sha256, version, outcome, pages, prints)
+         SELECT sha256, 1, 'whole', 3, x'00' FROM member",
+        [],
+    )
+    .expect("stores the fingerprints");
+    conn
+}
+
+/// Stores the files `names` name as a pair at `v`. Answers the id a decision names
+/// it by.
+fn paired_by_name(conn: &rusqlite::Connection, names: [&str; 2], v: f64) -> String {
+    let [one, two] = names.map(|name| -> String {
+        conn.query_row(
+            "SELECT sha256 FROM member WHERE path LIKE ?1",
+            [format!("%/{name}.cbz")],
+            |r| r.get(0),
+        )
+        .expect(name)
+    });
+    conn.execute(
+        "INSERT INTO content_match (sha_a, sha_b, v, long_paired, a_slots, b_slots,
+                                    a_pages, b_pages, runs)
+         VALUES (min(?1, ?2), max(?1, ?2), ?3, 3, 3, 3, 3, 3, '[]')",
+        rusqlite::params![one, two, v],
+    )
+    .expect("stores the pair");
+    format!("m{}", conn.last_insert_rowid())
+}
+
+/// The Korean edition of a volume joins another volume, and the English one, whose
+/// key is taken there, gets a work of its own (O1044): the accept names the volume
+/// they left where a reader has a place in it, and is silent else.
+#[test]
+fn library_proposals_align_accept_names_a_volume_left_with_places() {
+    let tree = TempDir::new("cli-align-stranded");
+    let db_dir = TempDir::new("cli-align-stranded-db");
+    let db = db_path(&db_dir);
+    let files = [
+        "Foo v03 - Korean.cbz",
+        "Foobar v02 - Korean.cbz",
+        "Foobar v02.cbz",
+        "Foobar v01 - French.cbz",
+        "Foo v01.cbz",
+    ];
+    let conn = library_keyed_by_name(&tree, &db, &files);
+    conn.execute_batch("INSERT INTO user (name, password_hash, role) VALUES ('bob', '!', 'user')")
+        .expect("adds bob");
+    paired_by_name(&conn, ["Foobar v01 - French", "Foo v01"], 0.89);
+    taiyaku_stdout(&["library", "derive", "--db", &db]);
+    let id = paired_by_name(&conn, ["Foobar v02 - Korean", "Foo v01"], 0.70);
+    let line = format!(
+        "\n  places or notes saved in Foo v02 then open nothing; --unaccept {id}, once applied, \
+             usually brings them back\naccepted align suggestion {id}; "
+    );
+
+    let said = taiyaku_stdout(&["library", "proposals", "--accept", &id, "--db", &db]);
+    assert!(!said.contains("open nothing"), "nobody reads it: {said}");
+    taiyaku_stdout(&["library", "proposals", "--unaccept", &id, "--db", &db]);
+    let saved = conn
+        .execute(
+            "INSERT INTO progress (user_id, work_id, edition, slot, at_sha256, at_nth, at_page)
+             SELECT (SELECT id FROM user WHERE name = 'bob'), e.work_id, e.key, 1, m.sha256, 0, 1
+               FROM edition e JOIN member m ON m.edition_id = e.id
+              WHERE m.path LIKE '%/Foobar v02%'",
+            [],
+        )
+        .expect("a place in each edition of the volume");
+    assert_eq!(saved, 2, "the fixture");
+
+    let said = taiyaku_stdout(&["library", "proposals", "--accept", &id, "--db", &db]);
+    assert!(said.contains(&line), "{said}");
+}
+
+/// Accepted beside the pair at the bar, this one would have every later derive undo
+/// the last (O1040), so the accept is refused and the pair stays open.
+#[test]
+fn library_proposals_align_refuses_an_accept_whose_files_would_not_stay() {
+    let tree = TempDir::new("cli-align-turns");
+    let db_dir = TempDir::new("cli-align-turns-db");
+    let db = db_path(&db_dir);
+    let files = [
+        "Foobaz v03.cbz",
+        "Foobar v03 - French.cbz",
+        "Foobar v03 - Raw.cbz",
+        "Foobar v02 - Raw.cbz",
+    ];
+    let conn = library_keyed_by_name(&tree, &db, &files);
+    paired_by_name(&conn, ["Foobaz v03", "Foobar v03 - French"], 0.91);
+    taiyaku_stdout(&["library", "derive", "--db", &db]);
+    let id = paired_by_name(&conn, ["Foobar v03 - French", "Foobar v02 - Raw"], 0.70);
+
+    let run = taiyaku()
+        .args(["library", "proposals", "--accept", &id, "--db", &db])
+        .output()
+        .expect("the binary runs");
+
+    assert_eq!(run.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "");
+    let said = String::from_utf8_lossy(&run.stderr);
+    let why = format!(
+        "taiyaku: align suggestion {id} is not accepted: \
+         it would make library updates keep moving these files\n"
+    );
+    assert!(said.ends_with(&why), "{said}");
+    let decided: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM content_match WHERE decision IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .expect("counts the decisions");
+    assert_eq!(decided, 0);
+}
+
+/// Un-accepting an align suggestion leaves the library as it is and asks no
+/// server for an update; `library derive` puts the raw back where its name puts
+/// it, and the suggestion is open again as it was first listed.
+#[test]
+fn library_proposals_align_unaccept_then_derive_puts_it_back() {
+    let f = AlignLibrary::new("cli-align-unaccept");
+    let [one, two] = &f.volumes;
+    f.proposals(&["--accept", &one.id]);
+    f.derive();
+    assert_eq!(f.works(), 3, "the fixture: volume 1's raw joined");
+    let asked = f.updates_asked();
+
+    assert_eq!(
+        f.proposals(&["--unaccept", &one.id]),
+        format!(
+            "un-accepted align suggestion {}; run taiyaku library derive to apply it\n",
+            one.id
+        )
+    );
+    assert_eq!(f.works(), 3, "an un-accept moves nothing by itself");
+    assert_eq!(f.updates_asked(), asked, "an un-accept asks for no update");
+
+    f.derive();
+
+    assert_eq!(f.works(), 4, "the raw is on a work of its own again");
+    assert_eq!(
+        f.proposals(&["--align"]),
+        format!("{}\n{}\n", one.line, two.line)
+    );
+    assert_eq!(
+        f.proposals(&["--align", "--accepted"]),
+        "no accepted align suggestions\n"
+    );
+}
+
+/// The open proposals end with a count of the open align suggestions, under an
+/// empty inbox, under a proposal and whatever `--min-score` leaves out, so the
+/// command's inbox hides nothing. The other listings and an inbox with no open
+/// suggestion say nothing of them.
+#[test]
+fn library_proposals_ends_with_the_open_suggestion_count() {
+    let f = AlignLibrary::new("cli-align-count");
+    let [one, two] = &f.volumes;
+    let empty = "no open proposals at or above score 0\n";
+    assert_eq!(
+        f.proposals(&[]),
+        format!("{empty}2 open align suggestion(s); list them with --align\n")
+    );
+
+    for edition in ["Spy x Family", "Spy x Family - Full Color Edition"] {
+        let name = format!("{edition} - v01");
+        let volume = f.tree.join("Volumes").join(edition).join(&name);
+        std::fs::create_dir_all(&volume).expect("mkdir volume");
+        std::fs::write(volume.join("000.jpg"), name).expect("write page");
+    }
+    taiyaku_stdout(&["library", "scan", "--db", &f.db]);
+    f.proposals(&["--dismiss", &two.id]);
+    let inbox = f.proposals(&[]);
+    let lines: Vec<&str> = inbox.lines().collect();
+    assert_eq!(lines.len(), 2, "one proposal, then the count: {inbox}");
+    assert!(lines[0].contains("Spy x Family"), "{inbox}");
+    assert_eq!(
+        lines[1],
+        "1 open align suggestion(s); list them with --align"
+    );
+    assert_eq!(
+        f.proposals(&["--min-score", "1000"]),
+        "no open proposals at or above score 1000\n\
+         1 open align suggestion(s); list them with --align\n"
+    );
+    for listing in ["--accepted", "--dismissed"] {
+        assert_eq!(
+            f.proposals(&[listing]),
+            format!("no {} proposals at or above score 0\n", &listing[2..])
+        );
+    }
+
+    f.proposals(&["--dismiss", &one.id]);
+    assert_eq!(
+        f.proposals(&[]),
+        format!("{}\n", lines[0]),
+        "no suggestion is open"
+    );
+}
+
+/// An accept that would move nothing is refused with the preview's reason, as
+/// a terminal has no disabled button to show, and the suggestion stays open,
+/// its line saying the accept cannot apply: here a rule's literal `set_series`
+/// holds the originals where they are. The dismissed listing says nothing of it.
+#[test]
+fn library_proposals_refuses_an_accept_that_changes_nothing() {
+    let f = AlignLibrary::new("cli-align-inert");
+    let [one, two] = &f.volumes;
+    f.conn()
+        .execute(
+            "INSERT INTO rule (ordinal, kind, pattern, match_on, set_series)
+             VALUES (99, 'prefix', 'Oshinoko/', 'path', 'Oshinoko')",
+            [],
+        )
+        .expect("adds the rule");
+
+    f.refused(
+        &["--accept", &one.id],
+        &format!(
+            "align suggestion {} would change nothing in the library as it is: \
+             a file is held where it is by a rule's literal set_series",
+            one.id
+        ),
+    );
+
+    let held = " · cannot apply: held by a rule";
+    assert_eq!(
+        f.proposals(&["--align"]),
+        format!("{}{held}\n{}{held}\n", one.line, two.line)
+    );
+    f.proposals(&["--dismiss", &one.id]);
+    assert_eq!(
+        f.proposals(&["--align", "--dismissed"]),
+        format!("{}\n", one.line)
+    );
+}
+
+/// Dismissing an align suggestion takes it off the open listing and puts it on
+/// the dismissed one, whose id `--reopen` takes back. Neither moves a file or
+/// asks for an update.
+#[test]
+fn library_proposals_align_dismissed_lists_what_reopen_takes() {
+    let f = AlignLibrary::new("cli-align-dismiss");
+    let [one, two] = &f.volumes;
+    let asked = f.updates_asked();
+    let nothing_dismissed = "no dismissed align suggestions\n";
+    assert_eq!(f.proposals(&["--align", "--dismissed"]), nothing_dismissed);
+
+    assert_eq!(
+        f.proposals(&["--dismiss", &one.id]),
+        format!("dismissed align suggestion {}\n", one.id)
+    );
+    assert_eq!(f.proposals(&["--align"]), format!("{}\n", two.line));
+    assert_eq!(
+        f.proposals(&["--align", "--dismissed"]),
+        format!("{}\n", one.line)
+    );
+
+    assert_eq!(
+        f.proposals(&["--reopen", &one.id]),
+        format!("reopened align suggestion {}\n", one.id)
+    );
+    assert_eq!(
+        f.proposals(&["--align"]),
+        format!("{}\n{}\n", one.line, two.line)
+    );
+    assert_eq!(f.proposals(&["--align", "--dismissed"]), nothing_dismissed);
+    assert_eq!((f.works(), f.updates_asked()), (4, asked));
+    assert!(
+        taiyaku_stdout(&["--help"])
+            .contains("taiyaku library proposals --align [--dismissed | --accepted]"),
+        "the usage advertises the listing"
+    );
+}
+
+/// A decision the library refuses exits 1 with the library's own sentence.
+/// For an accept that is the sentence whatever a preview would find: a pair
+/// already accepted, dismissed, split or off the open list moves nothing
+/// either, and "would change nothing" would be untrue of the first.
+#[test]
+fn library_proposals_align_refusals_are_the_librarys_own_sentences() {
+    let f = AlignLibrary::new("cli-align-refusals");
+    let [one, two] = &f.volumes;
+    let refused = |action: &str, why: &str| {
+        f.refused(&[action, &one.id], &format!("pair {} {why}", one.pair));
+    };
+
+    refused("--unaccept", "is not accepted");
+    refused("--reopen", "is not dismissed");
+
+    f.proposals(&["--accept", &one.id]);
+    refused("--accept", "is already accepted");
+    refused("--dismiss", "is already accepted");
+    f.derive();
+    refused("--accept", "is already accepted");
+    f.proposals(&["--unaccept", &one.id]);
+    refused("--accept", "is not an open align suggestion now");
+    f.derive();
+
+    f.proposals(&["--dismiss", &one.id]);
+    refused("--accept", "is already dismissed");
+    f.proposals(&["--reopen", &one.id]);
+
+    f.conn()
+        .execute(
+            "UPDATE content_match SET state = 'split' WHERE id = ?1",
+            [one.pair],
+        )
+        .expect("splits the pair");
+    for action in ["--accept", "--unaccept", "--dismiss", "--reopen"] {
+        refused(action, "is kept apart by a Split; undo the Split first");
+        let none = two.pair + 1;
+        f.refused(
+            &[action, &format!("m{none}")],
+            &format!("there is no pair {none}"),
+        );
+    }
+}
+
+/// O51: an accept's preview derives the whole library and rolls it back, so it
+/// waits for another derive as `library derive` does, in the same words.
+#[test]
+fn library_proposals_accept_waits_for_another_derive_and_says_so() {
+    let f = AlignLibrary::new("cli-align-waits");
+    let elsewhere =
+        taiyaku_library::Library::open(Path::new(&f.db)).expect("another process's connection");
+    let held = elsewhere
+        .derive_lease(taiyaku_library::lease::Wait::No)
+        .expect("takes the lease")
+        .expect("the lease is free");
+
+    let (mut accept, said) = spawned_until_waiting(&[
+        "library",
+        "proposals",
+        "--accept",
+        &f.volumes[0].id,
+        "--db",
+        &f.db,
+    ]);
+    let said_it = said
+        .last()
+        .is_some_and(|line| line == WAITING_FOR_THE_LEASE);
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    let still_running = accept.try_wait().expect("asks after the accept").is_none();
+    let undecided = f.decisions()[0].is_none();
+
+    drop(held);
+    let ended = accept.wait().expect("the accept ends");
+    assert_eq!(
+        (said_it, still_running, undecided, ended.success()),
+        (true, true, true, true),
+        "says it waits, still waits 500 ms on with nothing decided, succeeds once the lease is \
+         free: {said:?}"
+    );
+    assert_eq!(f.decisions()[0].as_deref(), Some("accepted"));
+}
+
 /// A refused `--unaccept` or `--dismiss` **exits 1 with the library's own
 /// sentence** on stderr, and prints no success line.
 ///

@@ -69,6 +69,15 @@
  * is what each row is handed as `onChanged`, and the failure banner's Retry is
  * its other caller.
  *
+ * **The Align tab lists pairs of volumes, not proposals** (align suggestions
+ * spec §9). `counts` carries them under `align`, so the header, All and the
+ * sidebar's badge count them, while their rows are a read of their own that
+ * `AlignSuggestions` draws. All's list therefore cannot hold every row it
+ * counts, so a line there says how many the Align tab holds: the badge must
+ * never lead to a list with nothing in it and nothing saying where it went. The
+ * score threshold is on a proposal's scale, which V is not, so "Show weak
+ * proposals" is not offered on that tab.
+ *
  * **The list, the counts and the state they were asked for arrive together.**
  * Until the first answer settles, only the page heading and gated loading
  * indicator render, and a first-load failure renders no empty tabs or zero
@@ -89,10 +98,13 @@
  * cleared that kind out. Keeping the selection means the tab has to stay
  * drawn, or a filter would be in force with nothing on screen holding
  * `aria-pressed` — so `tabs` appends the selected kind when `counts` no
- * longer carries it. `EmptyState` then names the kind and points at `All`,
- * which is the control that undoes it and is already on screen.
+ * longer carries it. `EmptyState` then names the kind and points at the other
+ * tabs, which hold whatever is left and are already on screen.
  */
 import { type Ref, useContext, useEffect, useRef, useState } from 'react'
+import { AlignSuggestions } from './AlignSuggestions.tsx'
+import type { AlignList } from './alignSuggestions'
+import { count } from './count'
 import {
   INBOX_MIN_SCORE,
   type Inbox,
@@ -104,15 +116,34 @@ import {
 } from './curation'
 import { EmptyState } from './EmptyState'
 import { useGate } from './gate'
-import { PROPOSALS_PREFIX, proposalFilterOf, proposalsRead } from './pageReads'
+import {
+  alignSuggestionsRead,
+  INBOX_PREFIXES,
+  proposalFilterOf,
+  proposalsRead,
+} from './pageReads'
+import {
+  loadPageImageSize,
+  type PageImageSize,
+  PageImageSizeContext,
+  savePageImageSize,
+} from './proposalPageSize'
 import { ProposalRow } from './ProposalRow'
 import { invalidate, readsUnder } from './reads'
 import { askScanFeed, type Batch, onScanEnd } from './scanFeed'
 import { PageLoading } from './settingsLayout'
-import { ProposalProcessingContext, proposalReportKey } from './shell'
+import {
+  type DecisionKind,
+  ProposalProcessingContext,
+  proposalReportKey,
+  useDocumentPaint,
+} from './shell'
 import { messageOf } from './message'
 import { useDocumentTitle } from './title'
 import { usePage } from './usePage'
+
+/** The kind `counts` carries the align suggestions under. */
+const ALIGN = 'align'
 
 export function Proposals() {
   useDocumentTitle('Proposals')
@@ -134,6 +165,11 @@ function ProposalInbox() {
   const [showWeak, setShowWeak] = useState(false)
   const [expanded, setExpanded] = useState<number | null>(null)
   const [libraryRevision, setLibraryRevision] = useState(0)
+  const [chosenPageSize, setPageSize] =
+    useState<PageImageSize>(loadPageImageSize)
+  // The server draws the default, as the choice is kept in this browser. React
+  // keeps an attribute the server drew, so the hydrating render draws it too.
+  const pageSize = useDocumentPaint() ? 'small' : chosenPageSize
 
   const currentRead = proposalsRead({
     state,
@@ -142,17 +178,21 @@ function ProposalInbox() {
   })
   const {
     ready,
-    answers: [inbox],
-    failures: [readFailure],
+    answers: [inbox, align],
+    failures: [inboxFailure, alignFailure],
     addresses,
     loadingDrawn,
-  } = usePage<[Inbox]>([currentRead], { keepPrevious: true })
+  } = usePage<[Inbox, AlignList?]>(
+    kind === ALIGN ? [currentRead, alignSuggestionsRead(state)] : [currentRead],
+    { keepPrevious: true },
+  )
+  const readFailure = inboxFailure ?? alignFailure
 
   useEffect(() => onScanEnd(() => setLibraryRevision((r) => r + 1)), [])
 
   /** Ask the server the same question again — see this file's doc comment. */
   const reload = () => {
-    void invalidate(currentRead, ...readsUnder(PROPOSALS_PREFIX))
+    void invalidate(currentRead, ...readsUnder(...INBOX_PREFIXES))
   }
 
   if (
@@ -199,6 +239,7 @@ function ProposalInbox() {
   const proposals = inbox.proposals
   const counts = inbox.counts
   const total = inboxTotal(counts)
+  const alignCount = counts[ALIGN] ?? 0
 
   // The selected kind keeps its tab even once its last proposal is answered
   // and the server stops reporting it — see this file's doc comment.
@@ -215,7 +256,7 @@ function ProposalInbox() {
     (retry || reportKey !== processing?.dismissedReport)
 
   return (
-    <div className="proposals">
+    <div className="proposals" data-page-size={pageSize}>
       {/* O163: the visible heading is a count; its name also says which
           screen it heads. */}
       <h1>
@@ -276,16 +317,23 @@ function ProposalInbox() {
           exactly when a flipping label would read "Show". An unconditional
           label stays true however those branches move later. */}
       <div className="checks weak-check">
-        <label>
-          <input
-            type="checkbox"
-            checked={showWeak}
-            onChange={(e) => {
-              setShowWeak(e.target.checked)
-            }}
-          />
-          Show weak proposals
-        </label>
+        {shownKind === ALIGN ? (
+          <p className="align-order">
+            {alignCount > 0 &&
+              `${shown === 'open' ? 'Best match first.' : 'Latest decision first.'} V is the share of pages that pair.`}
+          </p>
+        ) : (
+          <label>
+            <input
+              type="checkbox"
+              checked={showWeak}
+              onChange={(e) => {
+                setShowWeak(e.target.checked)
+              }}
+            />
+            Show weak proposals
+          </label>
+        )}
         <button
           type="button"
           className="proposal-report-jump"
@@ -294,44 +342,82 @@ function ProposalInbox() {
         >
           View update report
         </button>
+        {/* Every page image on this screen, both tabs' kinds alike, so one
+            control for the page. Last in the row on every tab, so a narrow
+            screen wraps it to a line of its own rather than the report
+            button's kept slot; its label does not flip, for the reason
+            above. */}
+        <label>
+          <input
+            type="checkbox"
+            checked={pageSize === 'large'}
+            onChange={(e) => {
+              const next = e.target.checked ? 'large' : 'small'
+              setPageSize(next)
+              savePageImageSize(next)
+            }}
+          />
+          Show larger pages
+        </label>
       </div>
-      {proposals.length === 0 ? (
-        <EmptyState
-          kind={
-            shown === 'open'
-              ? shownKind !== undefined && total > 0
-                ? 'kind-answered'
-                : shownWeak
-                  ? 'inbox-clear'
-                  : 'inbox-weak-hidden'
-              : shownKind !== undefined && total > 0
-                ? 'decided-kind-none'
-                : shownWeak
-                  ? 'decided-none'
-                  : 'decided-weak-hidden'
-          }
-          label={shownKind === undefined ? undefined : kindLabel(shownKind)}
-          decided={shown === 'open' ? undefined : shown}
-        />
-      ) : (
-        <ul className="proposal-list">
-          {proposals.map((p) => (
-            <ProposalRow
-              key={p.id}
-              proposal={p}
-              expanded={expanded === p.id}
-              libraryRevision={libraryRevision}
-              onToggle={() => setExpanded((e) => (e === p.id ? null : p.id))}
-              onChanged={reload}
-            />
-          ))}
-        </ul>
+      {shownKind === undefined && alignCount > 0 && (
+        <div className="align-pointer">
+          <p>
+            {count(alignCount, 'align suggestion', 'align suggestions')}{' '}
+            {alignCount === 1 ? 'is' : 'are'} {shown}.
+          </p>
+        </div>
       )}
+      <PageImageSizeContext value={pageSize}>
+        {shownKind === ALIGN ? (
+          <AlignSuggestions
+            suggestions={align?.suggestions ?? []}
+            state={shown}
+            libraryRevision={libraryRevision}
+            onChanged={reload}
+          />
+        ) : proposals.length === 0 &&
+          shownKind === undefined &&
+          shownWeak &&
+          alignCount > 0 ? null : proposals.length === 0 ? (
+          <EmptyState
+            kind={
+              shown === 'open'
+                ? shownKind !== undefined && total > 0
+                  ? 'kind-answered'
+                  : shownWeak
+                    ? 'inbox-clear'
+                    : 'inbox-weak-hidden'
+                : shownKind !== undefined && total > 0
+                  ? 'decided-kind-none'
+                  : shownWeak
+                    ? 'decided-none'
+                    : 'decided-weak-hidden'
+            }
+            label={shownKind === undefined ? undefined : kindLabel(shownKind)}
+            decided={shown === 'open' ? undefined : shown}
+          />
+        ) : (
+          <ul className="proposal-list">
+            {proposals.map((p) => (
+              <ProposalRow
+                key={p.id}
+                proposal={p}
+                expanded={expanded === p.id}
+                libraryRevision={libraryRevision}
+                onToggle={() => setExpanded((e) => (e === p.id ? null : p.id))}
+                onChanged={reload}
+              />
+            ))}
+          </ul>
+        )}
+      </PageImageSizeContext>
       {problem != null && reportKey !== undefined && reportVisible && (
         <ProposalProblem
           key={reportKey}
           ref={reportRef}
           batch={problem}
+          kind={processing?.problemKind}
           retry={retry}
           dismiss={() => processing?.dismissReport(reportKey)}
         />
@@ -347,13 +433,25 @@ const REPORT_WORDS: Record<Batch['outcome'], string> = {
     'The store was updated, but the catalog could not be refreshed.',
 }
 
+/** Only a proposal's accept saves a rule, so other decisions are named as such. */
+function reportWords(
+  { first, through, outcome }: Batch,
+  kind: DecisionKind | undefined,
+): string {
+  if (outcome !== 'derive_failed' || kind === 'proposal')
+    return REPORT_WORDS[outcome]
+  return `${first === through ? 'The decision was' : 'The decisions were'} saved, but the library may be partly updated.`
+}
+
 function ProposalProblem({
   batch,
+  kind,
   retry,
   dismiss,
   ref,
 }: {
   batch: Batch
+  kind: DecisionKind | undefined
   retry: boolean
   dismiss: () => void
   ref: Ref<HTMLElement>
@@ -386,7 +484,7 @@ function ProposalProblem({
             : `Decisions ${batch.first}–${batch.through}`}
         </strong>
         {' · '}
-        {REPORT_WORDS[batch.outcome]}
+        {reportWords(batch, kind)}
       </p>
       {batch.messages.map((message) => (
         <p key={message}>{message}</p>

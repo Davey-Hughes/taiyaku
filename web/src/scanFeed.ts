@@ -50,7 +50,7 @@ import {
   invalidateLibraryViews,
   LIBRARIES,
   LIBRARY_STATUS,
-  PROPOSALS_PREFIX,
+  INBOX_PREFIXES,
   ROOTS,
 } from './pageReads'
 import { invalidatePrefix, readsUnder } from './reads'
@@ -130,7 +130,8 @@ export interface ScanFeed {
   /**
    * Moves each time a scan job ends, and each time the match pass derives,
    * which joins volumes; its value means nothing else. A pass's end leaves
-   * it, since ending changes nothing the pages read.
+   * it: only a match pass's changes what a page reads, the align suggestions,
+   * and `matchPassEnded` reads that end off `jobs`.
    */
   ended: number
   /**
@@ -260,6 +261,8 @@ function ask(): void {
       } else {
         if (latest !== undefined && worksArrived(latest, answer))
           void invalidateLibraryViews()
+        if (latest !== undefined && matchPassEnded(latest, answer))
+          void invalidatePrefix(...INBOX_PREFIXES)
         publish(answer)
       }
     },
@@ -279,7 +282,8 @@ function ask(): void {
  * Whether a scan ended between `before` and `now`. A library is compared as
  * well as a job, since a reader is sent no jobs, and either can leave an
  * answer whose `ended` was read before the job ended. A pass's end is no
- * scan's: it changes none of the reads `readScanAgain` sends.
+ * scan's: of the reads `readScanAgain` sends it can change the inbox's alone,
+ * which `matchPassEnded` has read again.
  */
 function scanEnded(before: ScanFeed, now: ScanFeed): boolean {
   if (now.ended !== before.ended) return true
@@ -346,7 +350,7 @@ function publishOnceRead(id: number, answer: ScanFeed): void {
  */
 function readScanAgain(): Promise<void> {
   for (const listener of scanEndListeners) listener()
-  void invalidatePrefix(PROPOSALS_PREFIX)
+  void invalidatePrefix(...INBOX_PREFIXES)
   return invalidateLibraryViews(
     ...readsUnder(LIBRARY_STATUS.address, LIBRARIES.address, ROOTS.address),
   )
@@ -456,6 +460,18 @@ export function onScanEnd(listener: () => void): () => void {
   return () => {
     scanEndListeners.delete(listener)
   }
+}
+
+/**
+ * Whether a match pass left the feed between `before` and `now`. One that
+ * stored only pairs under the bar joins nothing and so moves no `ended`, yet
+ * leaves align suggestions for the inbox to count and list. A pass that starts
+ * and ends between two polls is not seen; the next scan's end or visit reads
+ * them.
+ */
+function matchPassEnded(before: ScanFeed, now: ScanFeed): boolean {
+  const ran = matchJob(before)
+  return ran !== undefined && matchJob(now)?.id !== ran.id
 }
 
 /**

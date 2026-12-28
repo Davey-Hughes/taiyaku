@@ -13,6 +13,12 @@
  */
 import { about } from './about'
 import {
+  ALIGN_SUGGESTIONS_PREFIX,
+  type AlignList,
+  alignSuggestionsAddress,
+  listAlignSuggestions,
+} from './alignSuggestions'
+import {
   listKeys,
   listSessions,
   OPENING_SAVE_WAIT_MS,
@@ -248,6 +254,19 @@ export const PROPOSALS_PREFIX = '/api/library/proposals'
 export function proposalsRead(filter: ProposalsFilter): Read<Inbox> {
   return read(proposalsAddress(filter), () => listProposals(filter))
 }
+
+/** The pairs of volumes in `state`: what the Align tab lists. */
+export const alignSuggestionsRead = (state: ProposalState): Read<AlignList> =>
+  read(alignSuggestionsAddress(state), () => listAlignSuggestions(state))
+
+/**
+ * Everything the inbox draws from, for `readsUnder`: the proposals' counts
+ * include the align suggestions, so a change to either reads both again.
+ */
+export const INBOX_PREFIXES: readonly string[] = [
+  PROPOSALS_PREFIX,
+  ALIGN_SUGGESTIONS_PREFIX,
+]
 
 /**
  * The open proposals at the inbox's default score threshold: what Shell's

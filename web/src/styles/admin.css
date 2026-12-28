@@ -224,6 +224,13 @@
   line-height: 1.5;
 }
 
+/* The middle of its grid row, not its first line: where the sides take two
+ * lines, that is level with the Dismiss or Reopen beside the line, save on a
+ * wide row with a "cannot apply" line of its own under the V. */
+.proposals .disclosure > :is(.score, .align-facts) {
+  align-self: center;
+}
+
 /* **Outlined, not filled — a verdict is not a control.** `.proposal-states`'s
  * pressed pill is `--accent` border, `--accent` fill, `--on-accent` text at
  * 999px; filled the same way, a thing you read would be drawn as the same
@@ -256,11 +263,230 @@
     grid-column: 1 / -1;
     grid-row: 2;
   }
+
+  /* On the kind's line here, so it keeps that line's baseline. */
+  .proposals .disclosure > .score {
+    align-self: baseline;
+  }
+}
+
+/* An align suggestion's line: two volumes and their V. Equal tracks for the
+ * two sides keep the ⇄ in one column down the list. */
+.proposals .row .disclosure.align-line {
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr) auto;
+}
+
+.proposals .align-side {
+  display: flex;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+/* The title gives way before the volume and edition beside it: two rows of one
+ * series differ only in those. A long key gives way too, at its end, past the
+ * share that leaves the title some room; the open row names it whole. */
+.proposals .align-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.proposals .align-tag {
+  flex: none;
+  box-sizing: border-box;
+  max-inline-size: 55%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* One width for every V, or the ⇄ would shift with the digits beside it. */
+.proposals .align-facts {
+  display: flex;
+  align-items: baseline;
+  justify-content: end;
+  gap: var(--space-2);
+  min-inline-size: 3.5rem;
+  white-space: nowrap;
+}
+
+.proposals .effect {
+  font-size: var(--text-meta);
+}
+
+/* What an accept cannot apply, under the V it follows: a line of its own, so
+ * a marked row's columns, and so its ⇄, stay in line with the rest. */
+.proposals .align-line .cannot-apply {
+  grid-column: 1 / -1;
+  justify-self: end;
+  font-size: var(--text-meta);
+}
+
+/* Narrow: a side to a line, the ⇄ leading the second, and the V beneath. */
+@container inbox (max-width: 44rem) {
+  .proposals .row .disclosure.align-line {
+    grid-template-columns: auto minmax(0, 1fr);
+    column-gap: var(--space-2);
+  }
+
+  .proposals .align-line .align-side:first-child {
+    grid-column: 1 / -1;
+  }
+
+  .proposals .align-line .align-facts {
+    grid-column: 1 / -1;
+    justify-content: start;
+  }
+
+  .proposals .align-line .cannot-apply {
+    justify-self: start;
+  }
+}
+
+/* All's line for the rows it counts and does not list. */
+.align-pointer {
+  margin-bottom: var(--space-4);
+}
+
+.align-pointer p,
+.align-order {
+  margin: 0;
+}
+
+/* It shares its line with the report button, whose slot is kept while hidden.
+ * The basis keeps it from being squeezed to a word a line beside them. */
+.align-order {
+  flex: 1 1 11rem;
+  font-size: var(--text-ui);
 }
 
 .proposal-detail {
   padding: var(--space-2);
   border-top: 1px solid var(--line-strong);
+}
+
+/* The pages an align suggestion paired, two to a cell with nothing between
+ * them, so the eye compares across one edge. Fitted rather than cropped: a
+ * spread in one print is two pages in another, and the crop would hide it. */
+.proposal-detail .page-pairs {
+  list-style: none;
+  margin: 0 0 var(--space-3);
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 11rem), 1fr));
+  gap: var(--space-3);
+}
+
+/* Narrow: two pairs to a row, so Accept is not five pages' height away. */
+@container inbox (max-width: 32rem) {
+  .proposal-detail .page-pairs {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* Larger pages (`proposalPageSize.ts`): a pair's column twice as wide, and
+ * one pair to a row where the small size draws two. */
+.proposals[data-page-size="large"] .proposal-detail .page-pairs {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 22rem), 1fr));
+}
+
+@container inbox (max-width: 32rem) {
+  .proposals[data-page-size="large"] .proposal-detail .page-pairs {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.proposal-detail .page-pairs li {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  border: 0;
+}
+
+.proposal-detail .page-pairs img {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  aspect-ratio: 2 / 3;
+  object-fit: contain;
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+}
+
+.proposal-detail .page-pair-numbers {
+  grid-column: 1 / -1;
+  padding-top: var(--space-1);
+  font-size: var(--text-meta);
+  text-align: center;
+}
+
+.proposal-detail .paired-share {
+  margin-bottom: var(--space-3);
+  font-size: var(--text-ui);
+}
+
+.proposal-detail .align-accept {
+  display: grid;
+  gap: var(--space-2);
+  border-top: 1px solid var(--line-strong);
+  padding-top: var(--space-2);
+}
+
+.proposal-detail .align-following {
+  margin: 0;
+  padding-left: var(--space-4);
+  font-size: var(--text-meta);
+  overflow-wrap: anywhere;
+}
+
+.proposal-detail .align-following li {
+  border: 0;
+}
+
+/* What blocks an accept, and a taken key's ways out, numbered: each way a
+ * line, its rule's button after its words, wrapping where the line is short. */
+.proposal-detail .blocked-by {
+  display: grid;
+  gap: var(--space-2);
+  font-size: var(--text-ui);
+  overflow-wrap: anywhere;
+}
+
+.proposal-detail .ways-out {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+  padding-left: var(--space-4);
+  list-style: decimal;
+}
+
+.proposal-detail .ways-out li {
+  border: 0;
+}
+
+.proposal-detail .make-rule {
+  display: inline-block;
+  margin-left: var(--space-2);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control);
+  padding: var(--space-1) var(--space-3);
+  background: var(--surface);
+  color: var(--text);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.proposal-detail .file-alone,
+.proposal-detail .same-directory {
+  font-size: var(--text-meta);
+}
+
+.proposal-detail .align-unread {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
 }
 
 .proposal-detail p {
@@ -348,6 +574,14 @@
   background: var(--surface);
   border: 1px solid var(--line-strong);
   border-radius: var(--radius-control);
+}
+
+/* Larger pages: the same box at twice the width, so the three tiles of a
+ * side still read across; a side too narrow for three wraps them.
+ * `TILE_HEIGHT_LARGE_PX` restates it. */
+.proposals[data-page-size="large"] .proposal-detail .pages img,
+.proposals[data-page-size="large"] .proposal-detail .page-placeholder {
+  width: 9rem;
 }
 
 /* C3 §2's "the full path on disk, verbatim" — so it breaks rather than
@@ -829,6 +1063,7 @@
  * dashed — an outline where the live control is a filled one, in both
  * schemes and without a colour anybody has to resolve. `index.css.test.ts`
  * holds the contrast this must keep. */
+.proposal-detail .accept[aria-disabled="true"],
 .proposal-detail .accept:disabled {
   background: var(--bg);
   border-style: dashed;
@@ -854,8 +1089,8 @@
   cursor: pointer;
 }
 
-.proposals .row .dismiss:disabled,
-.proposals .row .reopen:disabled {
+.proposals .row .dismiss:is(:disabled, [aria-disabled="true"]),
+.proposals .row .reopen:is(:disabled, [aria-disabled="true"]) {
   color: var(--muted);
   cursor: default;
 }
@@ -1601,9 +1836,19 @@
 
 .proposals .checks label {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: var(--space-2);
   font-size: var(--text-ui);
+}
+
+/* The face's capitals stand below the middle of their line, so a box centred
+ * on the line looks high beside them. */
+.proposals .checks input {
+  inset-block-start: 1px;
+}
+
+.proposals .checks :is(label, input) {
+  cursor: pointer;
 }
 
 .proposals .weak-check {
@@ -1611,6 +1856,13 @@
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
+}
+
+/* What the tab puts first takes the row's slack, so the report button and the
+ * page size keep one place on every tab, and the page size, last, is what a
+ * narrow screen moves to a line of its own. */
+.proposals .weak-check > :first-child {
+  margin-inline-end: auto;
 }
 
 /* Keep the slot so a newly available report cannot shift the comparison. */
@@ -3407,13 +3659,8 @@
    checkbox here: `.checks label` and `.rule-row` are flex containers too,
    and both only happen to have slack today.
 
-   `align-items: center` goes with every 44 here. `.checks label` is
-   `align-items: baseline` above, and baseline puts a checkbox's *bottom
-   edge* on the sentence's baseline — right at the 13 px box the browser
-   draws, wrong at 24. The `.checks` rule is written over the same selector
-   as the rule it corrects, at the same (0, 2, 1), because a
-   `:where()`-scoped copy would be (0, 1, 1) and lose the `align-items` tie
-   it exists to win.
+   `align-items: center` goes with every 44 here, or the box and its words
+   would stand at the top of it.
 
    **`.rule-list`'s enable box gets the 24, and its label gets the 44 —
    O157.** `RuleList` draws the box with an `aria-label` and no visible

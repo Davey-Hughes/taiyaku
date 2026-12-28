@@ -16,6 +16,7 @@ use crate::Nested;
 use crate::chapter_entry::{self, Place};
 use crate::chapter_matches::{self, ChapterPair};
 use crate::chapter_placements::{self, HandPlacement};
+use crate::matches::Matched;
 
 /// How far below the tallest copy's page height, as a fraction of it, a copy
 /// still ties on height: two scans of one source differ by a few pixels, and
@@ -258,13 +259,13 @@ pub struct CopyCard {
     /// stored pair joined its edition to the work, and [`How::Name`] where
     /// its name filed it there.
     pub how: How,
-    /// The stored pair that scored this file, and its score: only a pair
-    /// naming the file's digest. Every file a moving edition brings, and the
-    /// edition showing one of them, carry the pair that linked the set, which
-    /// may name another file; shown on this one, it would read as the score
-    /// of pages it never compared, and a Split from its row would split a
-    /// pair that never scored it.
-    pub pair: Option<(i64, f64)>,
+    /// The stored pair that scored this file, with its score and whether an
+    /// admin accepted it: only a pair naming the file's digest. Every file a
+    /// moving edition brings, and the edition showing one of them, carry the
+    /// pair that linked the set, which may name another file; shown on this
+    /// one, it would read as the score of pages it never compared, and a
+    /// Split from its row would split a pair that never scored it.
+    pub pair: Option<Matched>,
     /// The readable pair placing a chapter by its pages, and its C: a volume
     /// pair on a chapter found by name, or a copy pair when the chapter is
     /// not a shown member of a chapter entry ([`placed_by_pages`]).
@@ -308,7 +309,8 @@ fn copies_of_with(
             "SELECT e.key, 0 AS spare, m.ordinal, m.path, m.sha256, m.pages,
                     CASE WHEN e.joined_by IS NULL THEN 'name' ELSE 'content' END,
                     e.shown_by, cm.id, cm.v, ph.height,
-                    EXISTS (SELECT 1 FROM copy_pick p WHERE p.sha256 = m.sha256)
+                    EXISTS (SELECT 1 FROM copy_pick p WHERE p.sha256 = m.sha256),
+                    cm.decision IS 'accepted'
                FROM edition e
                JOIN member m ON m.edition_id = e.id
                LEFT JOIN content_match cm
@@ -324,7 +326,8 @@ fn copies_of_with(
              UNION ALL
              SELECT e.key, 1, s.ordinal, s.path, s.sha256, s.pages, s.how,
                     NULL, cm.id, cm.v, ph.height,
-                    EXISTS (SELECT 1 FROM copy_pick p WHERE p.sha256 = s.sha256)
+                    EXISTS (SELECT 1 FROM copy_pick p WHERE p.sha256 = s.sha256),
+                    cm.decision IS 'accepted'
                FROM spare s
                JOIN edition e ON e.id = s.edition_id
                LEFT JOIN content_match cm
@@ -356,7 +359,11 @@ fn copies_of_with(
             how: How::parse(&how)
                 .ok_or_else(|| format!("the copy {path} has an unknown how {how}"))?,
             pair: match pair {
-                Some(id) => Some((id, row.get(9).map_err(failed)?)),
+                Some(id) => Some(Matched {
+                    id,
+                    v: row.get(9).map_err(failed)?,
+                    accepted: row.get(12).map_err(failed)?,
+                }),
                 None => None,
             },
             placed: None,
@@ -727,9 +734,9 @@ pub struct SetCard {
     /// [`How::Content`] where a stored pair joined the edition to the work,
     /// and [`How::Name`] where its name filed it there, as a shown file's.
     pub how: How,
-    /// The pair that joined it, and its score, where that pair names one of
-    /// its members, as on a copy's row.
-    pub pair: Option<(i64, f64)>,
+    /// The pair that joined it, with its score and whether an admin accepted
+    /// it, where that pair names one of its members, as on a copy's row.
+    pub pair: Option<Matched>,
 }
 
 /// Work `work_id`'s editions that are a set's copies each shown apart, and
@@ -764,7 +771,8 @@ fn sets_of_with(
                     CASE WHEN e.joined_by IS NULL THEN 'name' ELSE 'content' END,
                     cm.id, cm.v,
                     EXISTS (SELECT 1 FROM member p JOIN copy_pick c ON c.sha256 = p.sha256
-                             WHERE p.edition_id = e.id)
+                             WHERE p.edition_id = e.id),
+                    cm.decision IS 'accepted'
                FROM edition e
                JOIN member m
                  ON m.id = (SELECT f.id FROM member f WHERE f.edition_id = e.id
@@ -796,7 +804,11 @@ fn sets_of_with(
             how: How::parse(&how)
                 .ok_or_else(|| format!("the copy edition {path} has an unknown how {how}"))?,
             pair: match pair {
-                Some(id) => Some((id, row.get(8).map_err(failed)?)),
+                Some(id) => Some(Matched {
+                    id,
+                    v: row.get(8).map_err(failed)?,
+                    accepted: row.get(10).map_err(failed)?,
+                }),
                 None => None,
             },
             path,
@@ -881,7 +893,7 @@ pub struct ChapterSpareCard {
     pub pages: u32,
     pub height: Option<u32>,
     pub how: How,
-    pub pair: Option<(i64, f64)>,
+    pub pair: Option<Matched>,
     pub placed: Option<(i64, f64)>,
     pub picked: bool,
     pub can_pick: bool,
@@ -978,7 +990,7 @@ struct EditionSpareRow {
     pages: u32,
     height: Option<u32>,
     how: How,
-    pair: Option<(i64, f64)>,
+    pair: Option<Matched>,
     pages_before: u32,
     copy_chapter: Option<bool>,
     picked: bool,
@@ -1423,7 +1435,8 @@ impl WorkSnapshot {
                 .prepare(
                     "SELECT e.key, s.sha256, s.path, s.pages, ph.height, s.how,
                             cm.id, cm.v, s.pages_before, s.copy_chapter,
-                            EXISTS (SELECT 1 FROM copy_pick p WHERE p.sha256 = s.sha256)
+                            EXISTS (SELECT 1 FROM copy_pick p WHERE p.sha256 = s.sha256),
+                            cm.decision IS 'accepted'
                        FROM edition e
                        JOIN spare s ON s.edition_id = e.id
                        LEFT JOIN content_match cm
@@ -1439,7 +1452,11 @@ impl WorkSnapshot {
                 let how: String = row.get(5).map_err(failed)?;
                 let pair_id: Option<i64> = row.get(6).map_err(failed)?;
                 let pair = match pair_id {
-                    Some(id) => Some((id, row.get(7).map_err(failed)?)),
+                    Some(id) => Some(Matched {
+                        id,
+                        v: row.get(7).map_err(failed)?,
+                        accepted: row.get(11).map_err(failed)?,
+                    }),
                     None => None,
                 };
                 spares_by_edition

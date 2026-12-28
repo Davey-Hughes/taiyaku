@@ -619,9 +619,7 @@ fn work_curation_json(
                 "key": e.key,
                 "label": e.label,
                 "is_chapter_edition": is_chapter_edition,
-                "matched": marks.matched.get(&e.key).map(|&(id, score)| {
-                    serde_json::json!({"id": id, "score": score})
-                }),
+                "matched": marks.matched.get(&e.key).map(matched_json),
                 "set": sets.get(&e.key).map(set_json),
                 "automatic": automatic.get(&e.key),
             });
@@ -704,6 +702,12 @@ fn work_curation_json(
     })
 }
 
+/// A content-match pair as every row of the curation view names one: Split
+/// names its id, and the panel draws its V and whether an admin accepted it.
+fn matched_json(pair: &matches::Matched) -> serde_json::Value {
+    serde_json::json!({"id": pair.id, "score": pair.v, "accepted": pair.accepted})
+}
+
 fn set_json(set: &copies::SetCard) -> serde_json::Value {
     serde_json::json!({
         "key": set.key,
@@ -714,7 +718,7 @@ fn set_json(set: &copies::SetCard) -> serde_json::Value {
         "pages": set.pages,
         "height": set.height,
         "how": set.how.as_str(),
-        "pair": set.pair.map(|(id, score)| serde_json::json!({"id": id, "score": score})),
+        "pair": set.pair.as_ref().map(matched_json),
     })
 }
 
@@ -748,7 +752,7 @@ fn chapter_spare_json(spare: &copies::ChapterSpareCard) -> serde_json::Value {
         "pages": spare.pages,
         "height": spare.height,
         "how": spare.how.as_str(),
-        "pair": spare.pair.map(|(id, score)| serde_json::json!({"id": id, "score": score})),
+        "pair": spare.pair.as_ref().map(matched_json),
         "placed": spare.placed.map(|(id, c)| serde_json::json!({"id": id, "c": c})),
         "picked": spare.picked,
         "can_pick": spare.can_pick,
@@ -785,7 +789,7 @@ fn volume_copy_json(entry: &copies::VolumeCopyCard) -> serde_json::Value {
         "shown": copy.shown,
         "chapter": copy.chapter,
         "how": copy.how.as_str(),
-        "pair": copy.pair.map(|(id, score)| serde_json::json!({"id": id, "score": score})),
+        "pair": copy.pair.as_ref().map(matched_json),
         "placed": copy.placed.map(|(id, c)| serde_json::json!({"id": id, "c": c})),
         "picked": copy.picked,
         "can_pick": entry.can_pick,

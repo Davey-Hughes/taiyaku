@@ -214,7 +214,7 @@ describe('WorkCuration volume content matches, chapters, and Split/Undo with a r
             key: 'en',
             label: 'English',
             is_chapter_edition: false,
-            matched: { id: 5, score: 0.93 },
+            matched: { id: 5, score: 0.93, accepted: false },
             set: null,
             automatic: SHA_B,
             copies: [
@@ -228,7 +228,7 @@ describe('WorkCuration volume content matches, chapters, and Split/Undo with a r
                   key: 'en-fan',
                   label: 'English (fan)',
                   is_chapter_edition: false,
-                  matched: { id: 7, score: 0.88 },
+                  matched: { id: 7, score: 0.88, accepted: false },
                   set: null,
                   automatic: SHA_C,
                   copies: [
@@ -246,7 +246,11 @@ describe('WorkCuration volume content matches, chapters, and Split/Undo with a r
                   key: 'fr',
                   label: 'French',
                   is_chapter_edition: false,
-                  matched: { id: together ? 10 : 9, score: 0.91 },
+                  matched: {
+                    id: together ? 10 : 9,
+                    score: 0.91,
+                    accepted: false,
+                  },
                   set: null,
                   automatic: SHA_D,
                   copies: [
@@ -1533,7 +1537,7 @@ describe('WorkCuration browser layout geometry, Page Inspector, and phone viewpo
                   key: 'en',
                   label: 'English',
                   is_chapter_edition: false,
-                  matched: { id: 5, score: 0.94 },
+                  matched: { id: 5, score: 0.94, accepted: false },
                   set: null,
                   automatic: SHA_A,
                   copies: [

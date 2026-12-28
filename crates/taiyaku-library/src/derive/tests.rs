@@ -1454,7 +1454,7 @@ fn wal_commits_during<T>(
 /// The write transactions `conn` commits while `pass` runs, counted by the
 /// commit hook, so one whose statements changed nothing counts too: it still
 /// held the write lock a save waits for (O272).
-pub(super) fn commits_during<T>(
+pub(crate) fn commits_during<T>(
     conn: &mut Connection,
     pass: impl FnOnce(&Connection) -> T,
 ) -> (usize, T) {
@@ -10769,6 +10769,7 @@ fn write_roots_survives_a_root_deleted_after_its_own_group_was_built() {
             spares: Vec::new(),
             frozen: false,
             held_by_rule: false,
+            series_rule: None,
             volume_hint: None,
             joined_by: None,
             beside: false,
@@ -10888,6 +10889,7 @@ fn write_roots_propagates_a_non_foreign_key_error_rather_than_treating_it_as_a_v
             spares: Vec::new(),
             frozen: false,
             held_by_rule: false,
+            series_rule: None,
             volume_hint: None,
             joined_by: None,
             beside: false,
@@ -13865,6 +13867,7 @@ fn copied_group(conn: &Connection, primary: (i64, &str), copy: (i64, &str)) -> s
             spares: Vec::new(),
             frozen: false,
             held_by_rule: false,
+            series_rule: None,
             volume_hint: None,
             joined_by: None,
             beside: false,
@@ -13960,6 +13963,7 @@ fn staged_at(root_id: i64, path: &str, sha256: &str) -> super::Staged {
             spares: Vec::new(),
             frozen: false,
             held_by_rule: false,
+            series_rule: None,
             volume_hint: None,
             joined_by: None,
             beside: false,

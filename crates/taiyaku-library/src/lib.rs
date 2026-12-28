@@ -67,6 +67,7 @@ pub mod schema;
 pub mod stamp;
 pub mod state;
 pub mod structure;
+pub mod suggestions;
 pub mod watch;
 
 use std::io::Write as _;
@@ -637,13 +638,7 @@ impl Library {
     /// running `schema::migrate` again on a live database is not a risk
     /// worth taking just to keep one function's shape simpler.
     fn configure(conn: &mut Connection) -> Result<(), String> {
-        // Per connection, not per database, and off by default. See the test
-        // in this module's `tests.rs`.
-        conn.pragma_update(None, "foreign_keys", "ON")
-            .map_err(|e| format!("enabling foreign keys: {e}"))?;
-        // Every grant names it (`browse::member_under`).
-        browse::register_walk_reaches(conn)
-            .map_err(|e| format!("adding the grant's pattern test: {e}"))?;
+        Self::configure_statements(conn)?;
         // **Before the pragma most likely to meet another process**, which is
         // the next one. See `set_wal` for why the timeout does not on its own
         // save that one, and `BUSY_TIMEOUT` for the five seconds.
@@ -654,24 +649,7 @@ impl Library {
         )
         .map_err(|e| format!("setting the busy timeout: {e}"))?;
         set_wal(conn)?;
-        // Also per connection, and also off by default. Without it, the
-        // implicit DELETE that `INSERT OR REPLACE` performs to resolve a
-        // conflict does not fire DELETE triggers — so a REPLACE on
-        // `series_title`, whose primary key is the composite
-        // `(series_id, title)` rather than a rowid alias, leaves a phantom row
-        // in `series_fts` pointing at the discarded rowid. The search index
-        // then returns two hits for a title that exists once. `work` is immune
-        // because its `id` IS a rowid alias and REPLACE overwrites in place,
-        // which is exactly the kind of asymmetry that goes unnoticed.
-        //
-        // Turned on rather than documented as a rule for callers: a schema that
-        // is only correct while every future writer avoids one SQL statement is
-        // not correct, it is lucky. Recursion depth here is one — the FTS
-        // triggers write through FTS5's command-row idiom, which fires no
-        // further user triggers.
-        conn.pragma_update(None, "recursive_triggers", "ON")
-            .map_err(|e| format!("enabling recursive triggers: {e}"))?;
-        // Also per connection, and off in the SQLite this crate compiles. With
+        // Per connection, and off in the SQLite this crate compiles. With
         // it off a deleted row's bytes stay in the file's free space, so a
         // deleted account's password hash could still be read from the store
         // and from any copy of its file.
@@ -724,6 +702,37 @@ impl Library {
         // genuinely run one at a time rather than merely being assumed to.
         conn.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
         require_fts5(conn)
+    }
+
+    /// The part of [`Self::configure`] a statement's effect or answer depends
+    /// on, for [`private_copy`] too: what a derive writes on a copy is what it
+    /// would write on the store. The rest of `configure` is about sharing a
+    /// file with other connections and about the bytes left in it.
+    fn configure_statements(conn: &Connection) -> Result<(), String> {
+        // Per connection, not per database, and off by default. See the test
+        // in this module's `tests.rs`.
+        conn.pragma_update(None, "foreign_keys", "ON")
+            .map_err(|e| format!("enabling foreign keys: {e}"))?;
+        // Every grant names it (`browse::member_under`).
+        browse::register_walk_reaches(conn)
+            .map_err(|e| format!("adding the grant's pattern test: {e}"))?;
+        // Also per connection, and also off by default. Without it, the
+        // implicit DELETE that `INSERT OR REPLACE` performs to resolve a
+        // conflict does not fire DELETE triggers — so a REPLACE on
+        // `series_title`, whose primary key is the composite
+        // `(series_id, title)` rather than a rowid alias, leaves a phantom row
+        // in `series_fts` pointing at the discarded rowid. The search index
+        // then returns two hits for a title that exists once. `work` is immune
+        // because its `id` IS a rowid alias and REPLACE overwrites in place,
+        // which is exactly the kind of asymmetry that goes unnoticed.
+        //
+        // Turned on rather than documented as a rule for callers: a schema that
+        // is only correct while every future writer avoids one SQL statement is
+        // not correct, it is lucky. Recursion depth here is one — the FTS
+        // triggers write through FTS5's command-row idiom, which fires no
+        // further user triggers.
+        conn.pragma_update(None, "recursive_triggers", "ON")
+            .map_err(|e| format!("enabling recursive triggers: {e}"))
     }
 
     /// What a read connection needs: the grant's SQL function, the busy
@@ -1249,6 +1258,31 @@ pub fn one_snapshot(conn: &Connection) -> rusqlite::Result<Option<rusqlite::Tran
         return Ok(None);
     }
     rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Deferred).map(Some)
+}
+
+/// The whole store `conn` reads, copied into memory: for a job that writes to
+/// find an answer and keeps none of it, which then takes no write lock, waits
+/// for no writer and holds none up. Copied in one step, so it is one committed
+/// state, or the one a read transaction open on `conn` already sees. It costs
+/// memory until it is dropped: the store's size, and beside that what the
+/// caller writes, which in one transaction is each page before and after. So its
+/// caller bounds how many stand at once (O1023).
+///
+/// # Errors
+///
+/// If SQLite refuses the copy, as it does where `conn` itself is inside a
+/// write transaction.
+pub(crate) fn private_copy(conn: &Connection) -> Result<Connection, String> {
+    let failed = |e: rusqlite::Error| format!("copying the store into memory: {e}");
+    let mut copy = Connection::open_in_memory().map_err(failed)?;
+    let copied = rusqlite::backup::Backup::new(conn, &mut copy)
+        .and_then(|backup| backup.step(-1))
+        .map_err(failed)?;
+    if copied != rusqlite::backup::StepResult::Done {
+        return Err(format!("copying the store into memory: {copied:?}"));
+    }
+    Library::configure_statements(&copy)?;
+    Ok(copy)
 }
 
 /// [`rusqlite::Transaction`]'s own shape — `Deref` to [`Connection`],

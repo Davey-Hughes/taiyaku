@@ -2,7 +2,9 @@
 //! `/api/library/proposals/*` handlers over [`taiyaku_library::proposals`];
 //! content matching's Split and Undo on `/api/library/matches/{id}/split`
 //! (spec 2026-11-19-content-matching-volume-joins §5) and
-//! `/api/library/chapter-matches/{id}/split`, hand placements on
+//! `/api/library/chapter-matches/{id}/split`, the align suggestions on
+//! `/api/library/align-suggestions` and `/api/library/matches/{id}/suggestion`,
+//! `/accept` and `/dismiss` ([`suggestions`]), hand placements on
 //! `/api/library/chapters/{sha256}/placement`, and the admin's pick of the
 //! copy an edition shows on `/api/library/copies/{sha256}/pick` (spec
 //! 2026-11-22-content-matching-copies §7). Private, because every handler in
@@ -86,9 +88,12 @@ use axum::{
 use rusqlite::OptionalExtension;
 use taiyaku_library::derive::{self, DeriveReport};
 use taiyaku_library::proposals::{self, Filter, Offer, ProposedRule};
+use taiyaku_library::suggestions::Listing;
 use taiyaku_library::{chapter_matches, chapter_placements, copies, lease, matches};
 
 use crate::{ServeState, auth::Principal, proposal_apply};
+
+pub(crate) mod suggestions;
 
 /// The state the inbox counts its kind tabs within when the query names none.
 ///
@@ -132,22 +137,22 @@ enum NoAnswer {
     /// the offset.
     Failed(String),
     /// The caller's own text: a body this module could not read as a rule, a
-    /// Split or a pick, a rule the engine could not evaluate, or an inbox
-    /// `min_score` that is not finite.
+    /// Split or a pick, a rule the engine could not evaluate, an inbox
+    /// `min_score` that is not finite, or a state no align list has.
     ///
     /// **All are decided before any store call**, which is what makes that
     /// sentence true. [`taiyaku_library::proposals::resolves`] folds a rule it
     /// cannot evaluate and a failed read into one `Err`, so mapping that here
     /// would answer 400 for a broken database (this module's doc comment). Only
-    /// [`rule_from_json`], [`edition_from_json`], [`list`]'s finite check and
+    /// [`rule_from_json`], [`edition_from_json`], each list's query check and
     /// [`taiyaku_library::proposals::evaluable`], which reads nothing, reach it.
     Unusable(String),
     /// A pair, the work and edition a Split or a pick names, the copy a pick
     /// names or the pick an undoing names, that the store does not hold as the
     /// request names it — 404. The sentence says which.
     Absent(String),
-    /// The job lock or the derive lease is held, so a Split, a pick or the
-    /// undoing of either would derive beside another job — 409, in
+    /// The job lock or the derive lease is held, so a Split, a pick, the
+    /// undoing of either or a preview would derive beside another job — 409, in
     /// [`crate::library_job::waits_for_the_job`]'s words.
     Busy(String),
 }
@@ -372,6 +377,11 @@ pub(crate) fn list_body(
         kind: kind.map(str::to_owned),
         min_score,
     };
+    // One snapshot for the list and its counts, as [`expanded`] takes one: a
+    // decision committing between two of these reads would leave the list
+    // holding a proposal its own counts leave out.
+    let _snapshot = taiyaku_library::one_snapshot(conn)
+        .map_err(|e| format!("starting a read of the proposals: {e}"))?;
     let listed = proposals::list(conn, &filter)?;
     // **Counted within the state being viewed and above the same
     // `min_score`, not within `open` at no threshold always.** The tabs
@@ -384,7 +394,16 @@ pub(crate) fn list_body(
     // count itself out of existence, which is the ordinary faceted shape:
     // each facet counted with its own filter removed.
     let counted_state = state.unwrap_or(DEFAULT_COUNTED_STATE);
-    let counts = proposals::counts_by_kind(conn, counted_state, min_score)?;
+    let mut counts = proposals::counts_by_kind(conn, counted_state, min_score)?;
+    // The align suggestions of that state, which are pairs of files and no
+    // rows of `proposal`. Whatever `min_score` says: it is on a proposal's
+    // scale of 0 to 3, and a suggestion is scored by V, which is not.
+    if let Some(listing) = Listing::parse(counted_state) {
+        let align = taiyaku_library::suggestions::count(conn, listing)?;
+        if align > 0 {
+            counts.insert("align".to_owned(), align);
+        }
+    }
     Ok(serde_json::json!({
         "proposals": listed.iter().map(listed_proposal_json).collect::<Vec<_>>(),
         "counts": counts,
@@ -407,12 +426,13 @@ pub(crate) async fn list(
         return NoAnswer::Unusable("min_score needs a finite number".to_string()).into_response();
     }
 
-    // Two queries against `state.library`, whose `conn()` is a `MutexGuard` —
-    // `routes.rs`'s reasoning about the async worker applies unchanged, and
-    // `auth::guard` records the same one for the middleware every request
-    // already passes through.
+    // Queries against `state.library` — `routes.rs`'s reasoning about the async
+    // worker applies unchanged, and `auth::guard` records the same one for the
+    // middleware every request already passes through. On the pool, for the
+    // align count: it can run every scanned file's name through the rules, and
+    // the shared connection would keep every other request waiting on it.
     let built = tokio::task::spawn_blocking(move || {
-        let conn = state.library.conn();
+        let conn = state.library.read();
         list_body(
             &conn,
             query.state.as_deref(),

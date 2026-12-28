@@ -567,6 +567,52 @@ fn a_chapter_placed_by_hand_follows_its_books_number() {
     }
 }
 
+/// Whether the marks of the Align list wait for a derive.
+fn marks_wait(conn: &Connection) -> bool {
+    derive::refused_if_accepted(conn, &[])
+        .expect("reads what a derive would refuse")
+        .is_none()
+}
+
+/// Its company goes, which leaves no file to hash, so the derive has only to
+/// give the row the number back.
+#[test]
+fn a_series_waiting_for_its_number_marks_nothing() {
+    let shelf = Shelf::of(&[FIRST, BESIDE]);
+    let mut conn = shelf.library.conn();
+    let row = row_of(&conn, "Seeds");
+    assert!(!marks_wait(&conn), "the fixture");
+    taken(&conn, &shelf.root, &[BESIDE]);
+
+    assert!(marks_wait(&conn));
+
+    settled(&mut conn);
+    assert_eq!(row_of(&conn, "7 Seeds"), row, "the derive renames it");
+    assert!(!marks_wait(&conn));
+}
+
+/// [`PLAIN`] keeps the row its name, so only the chapter an admin placed has
+/// another series to go to.
+#[test]
+fn a_chapter_waiting_to_follow_its_book_marks_nothing() {
+    let chapter = "Mixed/Another c013.cbz";
+    let shelf = Shelf::of(&[FIRST, BESIDE, chapter, PLAIN]);
+    let mut conn = shelf.library.conn();
+    let sha256 = digest_of(&conn, &file_name(chapter));
+    crate::chapter_placements::put(&conn, &sha256, "Seeds", 1.0, None).expect("places it");
+    derived(&conn);
+    let row = row_of(&conn, "Seeds");
+    assert!(!marks_wait(&conn), "the fixture");
+    taken(&conn, &shelf.root, &[BESIDE]);
+
+    assert!(marks_wait(&conn));
+
+    settled(&mut conn);
+    assert_eq!(row_of(&conn, "Seeds"), row, "the row keeps its name");
+    assert_eq!(placements(&conn), [("7 Seeds".to_owned(), 1.0)]);
+    assert!(!marks_wait(&conn));
+}
+
 /// Two directories' chapters stand in one entry until one gets its number back.
 #[test]
 fn a_chapter_rewritten_as_its_number_comes_back_keeps_its_reader() {

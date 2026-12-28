@@ -162,13 +162,15 @@ import { HeldButton } from './HeldButton'
 import { useDrawnWait } from './hooks'
 import {
   ACCEPTED_PROPOSALS,
+  INBOX_PREFIXES,
   invalidateLibraryViews,
   LIBRARIES,
   ROOTS,
   RULES,
 } from './pageReads'
 import { PreviewTabs } from './PreviewTabs'
-import { invalidate } from './reads'
+import { invalidate, readsUnder } from './reads'
+import { clearRuleAsk, peekRuleAsk } from './ruleAsk'
 import { RuleForm } from './RuleForm'
 import { RuleList } from './RuleList'
 import { DeriveSection } from './ScanReport'
@@ -339,6 +341,16 @@ export function RuleEditor() {
    */
   const [refused, setRefused] = useState<string | undefined>()
   const [saved, setSaved] = useState<Saved | undefined>()
+  /**
+   * What another screen asked this one to open with (`ruleAsk.ts`): a rule
+   * filled in and left unsaved, or a stored rule to open. Taken with the first
+   * stored list, and forgotten once drawn, so a later visit opens as it stands.
+   */
+  const [asked] = useState(peekRuleAsk)
+  useEffect(() => clearRuleAsk(asked), [asked])
+  /** The rule asked for is on no stored list, until one is opened. */
+  const [askedGone, setAskedGone] = useState(false)
+  if (askedGone && selected !== undefined) setAskedGone(false)
   /** The preview whose impact `saved` is compared against. */
   const predicted = useRef<Preview | undefined>(undefined)
   /** The newest preview sent — see this file's own doc comment. */
@@ -364,7 +376,25 @@ export function RuleEditor() {
   // answer marked it seen (the spec's §9, known limit 5).
   if (listed !== undefined && listed !== seen && !edited && !frozen) {
     setSeen(listed)
-    if (base === undefined || !sameRules(listed, rules)) {
+    if (base === undefined && asked !== undefined) {
+      const next =
+        'draft' in asked
+          ? renumber([
+              ...listed,
+              { ...blankRule(listed.length + 1), ...asked.draft },
+            ])
+          : listed
+      const at =
+        'draft' in asked
+          ? next.length - 1
+          : listed.findIndex((rule) => rule.id === asked.open)
+      const open = at < 0 ? undefined : at
+      setRules(next)
+      setBase(listed)
+      setSelected(open)
+      setAskedGone(open === undefined)
+      setTaken({ rules: next, open })
+    } else if (base === undefined || !sameRules(listed, rules)) {
       const open =
         selected !== undefined && selected < listed.length
           ? selected
@@ -625,7 +655,13 @@ export function RuleEditor() {
         runPreview(next, selected)
         // The list just changed under every accepted proposal's
         // `created_rule_id`, so the badges are re-read rather than assumed.
-        void invalidate(RULES, ACCEPTED_PROPOSALS)
+        // The rules also decide which align suggestions stand and which an
+        // accept can join, so a kept list of those is not drawn again.
+        void invalidate(
+          RULES,
+          ACCEPTED_PROPOSALS,
+          ...readsUnder(...INBOX_PREFIXES),
+        )
         // The save derived the library again, which can fold works or make
         // them, so the works Libraries counts for each library are re-read,
         // and the Library views, which draw those works, are marked.
@@ -768,8 +804,13 @@ export function RuleEditor() {
         setBase(answer.rules)
         setSeen(listedNow.current)
         // The import replaced every rule and reopened the accepted proposals
-        // whose rules it replaced.
-        void invalidate(RULES, ACCEPTED_PROPOSALS)
+        // whose rules it replaced, and the rules decide what an align
+        // suggestion's accept can join.
+        void invalidate(
+          RULES,
+          ACCEPTED_PROPOSALS,
+          ...readsUnder(...INBOX_PREFIXES),
+        )
         // `POST .../rules/import` writes the rule table and derives nothing —
         // the CLI's own `library rules --import` prints exactly this warning
         // for the identical route (`library.rs`). Saying nothing would leave
@@ -843,6 +884,12 @@ export function RuleEditor() {
       {refused !== undefined && (
         <p role="alert" className="refused">
           {refused}
+        </p>
+      )}
+      {askedGone && (
+        <p role="alert">
+          The rule you came to open is not here now: it has been deleted, or
+          replaced by an import.
         </p>
       )}
       {listed === undefined && <PageLoading drawn={loadingDrawn} />}

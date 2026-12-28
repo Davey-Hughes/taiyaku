@@ -9,12 +9,16 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rusqlite::Connection;
 
-use super::{Candidate, DeriveReport, Group, GroupKey, Mode, joins, page_order};
+use super::{
+    Blocker, Candidate, DeriveReport, Group, GroupKey, Mode, Refusal, RefusedJoin, joins,
+    page_order,
+};
 use crate::copies::{How, ShownBy, tall_enough};
-use crate::matches::{BAR, State};
-use crate::progress::Watch;
+use crate::matches::{Decision, Pair, State};
+use crate::progress::{Unwatched, Watch};
 
 /// A file whose pages its edition shows through another file.
+#[derive(Clone)]
 pub(super) struct Spare {
     pub candidate: Candidate,
     pub how: How,
@@ -115,9 +119,53 @@ pub(super) fn pick(
     mode: Mode,
     report: &mut DeriveReport,
 ) -> Result<Picked, String> {
+    let linked = by_content(conn, &mut groups, None, &mut joins::Standings::default())?;
+    pick_linked(conn, groups, linked, (frozen, watch, mode), report)
+}
+
+/// [`pick`] in [`Mode::Early`], with pair `accepting` read as accepted
+/// ([`crate::matches::pairs_accepting`]): a pair under one key links its copies
+/// here, before any join, so an accept is read here first. Answers each pair it
+/// would not link too. `standings` is of `groups`, for a caller that picks
+/// from one grouping again and again.
+///
+/// # Errors
+///
+/// As [`pick`]'s.
+pub(super) fn pick_accepting(
+    conn: &Connection,
+    mut groups: BTreeMap<GroupKey, Group>,
+    frozen: &HashSet<i64>,
+    accepting: Option<i64>,
+    standings: &mut joins::Standings<'_>,
+) -> Result<(Picked, Vec<RefusedJoin>), String> {
+    #[cfg(test)]
+    PICKS_ACCEPTING.with(|picks| picks.set(picks.get() + 1));
+    let mut report = DeriveReport::default();
+    let linked = by_content(conn, &mut groups, accepting, standings)?;
+    let how = (frozen, &Unwatched as &dyn Watch, Mode::Early);
+    let picked = pick_linked(conn, groups, linked, how, &mut report)?;
+    Ok((picked, report.refused_joins))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times [`pick_accepting`] has run on the calling thread.
+    pub(crate) static PICKS_ACCEPTING: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// The rest of [`pick`], over the groups [`by_content`] linked.
+fn pick_linked(
+    conn: &Connection,
+    mut groups: BTreeMap<GroupKey, Group>,
+    mut linked: Linked,
+    (frozen, watch, mode): (&HashSet<i64>, &dyn Watch, Mode),
+    report: &mut DeriveReport,
+) -> Result<Picked, String> {
     let mut known = Known::read(conn)?;
     let reach = Reach::read(conn)?;
-    let linked = by_content(conn, &mut groups)?;
+    report.refused_joins.append(&mut linked.refused);
     if mode == Mode::Full && !linked.grown.is_empty() {
         // A set a pair grew held one copy, or fewer, when grouping measured,
         // so its copies may have no height yet; measured now, as any set's,
@@ -367,12 +415,14 @@ fn waits_on_height(
 }
 
 /// What [`by_content`] did: each joining pair's score, by its id; each
-/// host's set it grew, as group and key; and each copy it moved.
+/// host's set it grew, as group and key; each copy it moved; and each pair it
+/// would not link, for a hold on the side that would move or for a Split.
 #[derive(Default)]
 struct Linked {
     scores: HashMap<i64, f64>,
     grown: Vec<(GroupKey, String)>,
     moved: Vec<Moved>,
+    refused: Vec<RefusedJoin>,
 }
 
 /// A set the pairs link so far: its editions, as group and key, its host
@@ -397,7 +447,7 @@ struct Seat {
 /// fold derive reads two spellings of a series by, so a copy linked across
 /// them and a chapter series read as its volumes' ([`super::series_fold`])
 /// agree on which names are one.
-pub(super) fn folded(series: &str) -> String {
+pub(crate) fn folded(series: &str) -> String {
     series
         .chars()
         .filter(|c| c.is_alphanumeric())
@@ -405,38 +455,12 @@ pub(super) fn folded(series: &str) -> String {
         .collect()
 }
 
-/// Join into one set two copies a stored pair finds to be one volume under
-/// two spellings (§4): each a copy of one file, whichever its set shows, as
-/// a link belongs to the set; in groups of one volume, under one key, apart,
-/// their series folding equal, reached by one library with matching on, the
-/// pair at the bar and not split. The host is the joins' host order's; a held
-/// group never moves, though it may host; no set holds both files of a split
-/// pair. Pairs go best first, then by their files, so the order they were
-/// stored in decides nothing; each mover's edition joins its host's set.
-#[expect(
-    clippy::similar_names,
-    reason = "seats and sets are two of this module's domain words"
-)]
-fn by_content(conn: &Connection, groups: &mut BTreeMap<GroupKey, Group>) -> Result<Linked, String> {
-    let failed = |e: rusqlite::Error| format!("reading which copies pairs find: {e}");
-    let _snapshot = crate::one_snapshot(conn).map_err(failed)?;
-    // Each file of a split pair, with the files it is split from: a Split
-    // keeps two files apart, and a third copy paired with both would
-    // otherwise put them in one set again.
-    let mut apart: HashMap<String, BTreeSet<String>> = HashMap::new();
-    let mut pairs: Vec<crate::matches::Pair> = Vec::new();
-    for pair in crate::matches::pairs(conn)? {
-        if pair.state == State::Split {
-            let (a, b) = (pair.new.sha_a, pair.new.sha_b);
-            apart.entry(a.clone()).or_default().insert(b.clone());
-            apart.entry(b).or_default().insert(a);
-        } else if pair.new.v >= BAR {
-            pairs.push(pair);
-        }
-    }
-    if pairs.is_empty() {
-        return Ok(Linked::default());
-    }
+/// Each copy a pair may link, by digest, among the editions `pairs` name.
+fn seats(
+    conn: &Connection,
+    groups: &BTreeMap<GroupKey, Group>,
+    pairs: &[Pair],
+) -> Result<HashMap<String, Seat>, String> {
     let named: HashSet<&str> = pairs
         .iter()
         .flat_map(|pair| [pair.new.sha_a.as_str(), pair.new.sha_b.as_str()])
@@ -444,7 +468,7 @@ fn by_content(conn: &Connection, groups: &mut BTreeMap<GroupKey, Group>) -> Resu
     let whole: HashSet<String> = conn
         .prepare("SELECT sha256 FROM fingerprint WHERE outcome = 'whole'")
         .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
-        .map_err(failed)?;
+        .map_err(|e| format!("reading which copies pairs find: {e}"))?;
     let reach = crate::matches::reach(conn)?;
     // Bytes held in two places take no part: a pair names a file by its
     // digest, so it cannot say which of the two would move.
@@ -456,7 +480,7 @@ fn by_content(conn: &Connection, groups: &mut BTreeMap<GroupKey, Group>) -> Resu
         *held_at.entry(candidate.sha256.clone()).or_default() += 1;
     }
     let mut seats: HashMap<String, Seat> = HashMap::new();
-    for (group_key, group) in groups.iter() {
+    for (group_key, group) in groups {
         // A group in no series keys by its path and not its volume, so it has
         // no volume to meet another's at: it takes no part.
         if group.volume.is_none() || group.series.is_none() {
@@ -496,39 +520,106 @@ fn by_content(conn: &Connection, groups: &mut BTreeMap<GroupKey, Group>) -> Resu
             }
         }
     }
+    Ok(seats)
+}
+
+/// The two copies `pair` links, where it links any. One volume and range end,
+/// as a pair across volumes is a file whose number is wrong or a match by
+/// chance, and neither may hide a volume.
+fn links(seats: &HashMap<String, Seat>, pair: &Pair) -> Option<joins::Edge> {
+    let (a, b) = (seats.get(&pair.new.sha_a)?, seats.get(&pair.new.sha_b)?);
+    if a.key != b.key
+        || a.group == b.group
+        || (a.group.1, a.group.2) != (b.group.1, b.group.2)
+        || a.group.0.as_deref().map(folded) != b.group.0.as_deref().map(folded)
+        || a.libraries.is_disjoint(&b.libraries)
+    {
+        return None;
+    }
+    Some(joins::Edge {
+        pair: pair.id,
+        v: pair.new.v,
+        accepted: pair.decision == Some(Decision::Accepted),
+        at: [a, b].map(|seat| (seat.group.clone(), seat.key.clone())),
+    })
+}
+
+/// Those of `asked`, given as accepted, that [`by_content`] would link or
+/// refuse: an accept of any other leaves the pick as it is, as a pair that
+/// links no two copies is read for nothing else there.
+///
+/// # Errors
+///
+/// If the store refuses a read.
+pub(super) fn linking(
+    conn: &Connection,
+    groups: &BTreeMap<GroupKey, Group>,
+    asked: &[Pair],
+) -> Result<HashSet<i64>, String> {
+    let seats = seats(conn, groups, asked)?;
+    Ok(asked
+        .iter()
+        .filter(|pair| links(&seats, pair).is_some())
+        .map(|pair| pair.id)
+        .collect())
+}
+
+/// Join into one set two copies a stored pair finds to be one volume under
+/// two spellings (§4): each a copy of one file, whichever its set shows, as
+/// a link belongs to the set; in groups of one volume, under one key, apart,
+/// their series folding equal, reached by one library with matching on, the
+/// pair at the bar and not split. The host is the joins' host order's; a held
+/// group never moves, though it may host; no set holds both files of a split
+/// pair. Pairs go accepted first, then best, then by their files, so storage
+/// order decides nothing; each mover's edition joins its host's set.
+#[expect(
+    clippy::similar_names,
+    reason = "seats and sets are two of this module's domain words"
+)]
+fn by_content(
+    conn: &Connection,
+    groups: &mut BTreeMap<GroupKey, Group>,
+    accepting: Option<i64>,
+    standings: &mut joins::Standings<'_>,
+) -> Result<Linked, String> {
+    let failed = |e: rusqlite::Error| format!("reading which copies pairs find: {e}");
+    let _snapshot = crate::one_snapshot(conn).map_err(failed)?;
+    // Each file of a split pair, with the files it is split from: a Split
+    // keeps two files apart, and a third copy paired with both would
+    // otherwise put them in one set again.
+    let mut apart: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let mut pairs: Vec<Pair> = Vec::new();
+    for pair in crate::matches::pairs_accepting(conn, accepting)? {
+        if pair.state == State::Split {
+            let (a, b) = (pair.new.sha_a, pair.new.sha_b);
+            apart.entry(a.clone()).or_default().insert(b.clone());
+            apart.entry(b).or_default().insert(a);
+        } else if pair.at_bar() {
+            pairs.push(pair);
+        }
+    }
+    if pairs.is_empty() {
+        return Ok(Linked::default());
+    }
+    let seats = seats(conn, groups, &pairs)?;
     let mut edges: Vec<(joins::Edge, [String; 2])> = Vec::new();
     for pair in pairs {
-        let (Some(a), Some(b)) = (seats.get(&pair.new.sha_a), seats.get(&pair.new.sha_b)) else {
-            continue;
-        };
-        // One volume and range end, as a pair across volumes is a file whose
-        // number is wrong or a match by chance, and neither may hide a volume.
-        if a.key != b.key
-            || a.group == b.group
-            || (a.group.1, a.group.2) != (b.group.1, b.group.2)
-            || a.group.0.as_deref().map(folded) != b.group.0.as_deref().map(folded)
-            || a.libraries.is_disjoint(&b.libraries)
-        {
-            continue;
+        if let Some(edge) = links(&seats, &pair) {
+            edges.push((edge, [pair.new.sha_a, pair.new.sha_b]));
         }
-        let edge = joins::Edge {
-            pair: pair.id,
-            v: pair.new.v,
-            at: [
-                (a.group.clone(), a.key.clone()),
-                (b.group.clone(), b.key.clone()),
-            ],
-        };
-        edges.push((edge, [pair.new.sha_a, pair.new.sha_b]));
     }
     if edges.is_empty() {
         return Ok(Linked::default());
     }
-    edges.sort_by(|(one, a), (two, b)| two.v.total_cmp(&one.v).then_with(|| a.cmp(b)));
-    let (held, _) = joins::held(conn, groups)?;
+    edges.sort_by(|(one, a), (two, b)| {
+        two.accepted
+            .cmp(&one.accepted)
+            .then_with(|| two.v.total_cmp(&one.v))
+            .then_with(|| a.cmp(b))
+    });
+    let (held, _, by_hand) = joins::held(conn, groups)?;
     let plain: Vec<joins::Edge> = edges.iter().map(|(edge, _)| edge.clone()).collect();
-    let ages = joins::ages(conn, groups, plain.iter())?;
-    let standing = joins::standings(conn, groups, &plain, &ages)?;
+    standings.read(conn, groups, &plain, &[])?;
     let rank = |(group, key): &(GroupKey, String)| -> joins::Rank {
         let kind = groups[group]
             .editions
@@ -541,7 +632,7 @@ fn by_content(conn: &Connection, groups: &mut BTreeMap<GroupKey, Group>) -> Resu
                 })
             })
             .and_then(|file| super::resolved_metadata(std::slice::from_ref(file)).kind);
-        let (age, work) = standing[group].clone();
+        let (age, work) = standings.of(group);
         (joins::kind_rank(kind.as_deref()), age, work, group.clone())
     };
     let files = |(group, key): &(GroupKey, String)| -> Vec<&str> {
@@ -553,13 +644,18 @@ fn by_content(conn: &Connection, groups: &mut BTreeMap<GroupKey, Group>) -> Resu
             .map(|candidate| candidate.sha256.as_str())
             .collect()
     };
-    let parted = |one: &[(GroupKey, String)], two: &[(GroupKey, String)]| -> bool {
-        one.iter()
-            .flat_map(files)
-            .filter_map(|file| apart.get(file))
-            .any(|from| two.iter().flat_map(files).any(|file| from.contains(file)))
+    // The first file of `one` split from a file of `two`, and that file.
+    let parted = |one: &[(GroupKey, String)], two: &[(GroupKey, String)]| -> Option<[String; 2]> {
+        one.iter().flat_map(files).find_map(|own| {
+            let from = apart.get(own)?;
+            two.iter()
+                .flat_map(files)
+                .find(|file| from.contains(*file))
+                .map(|file| [own.to_owned(), file.to_owned()])
+        })
     };
 
+    let mut refused: Vec<RefusedJoin> = Vec::new();
     let mut sets: Vec<Linking> = Vec::new();
     let mut of: BTreeMap<(GroupKey, String), usize> = BTreeMap::new();
     for (at, (edge, _)) in edges.iter().enumerate() {
@@ -580,12 +676,17 @@ fn by_content(conn: &Connection, groups: &mut BTreeMap<GroupKey, Group>) -> Resu
         } else {
             (two, one)
         };
-        if sets[lose]
-            .sides
-            .iter()
-            .any(|(group, _)| held.contains(group))
-            || parted(&sets[one].sides, &sets[two].sides)
-        {
+        let moving = sets[lose].sides.iter().map(|(group, _)| group);
+        let why = joins::hold(groups, &held, &by_hand, moving).or_else(|| {
+            parted(&sets[one].sides, &sets[two].sides)
+                .map(|files| (Refusal::Split, Blocker::Split { files }))
+        });
+        if let Some((why, blocked_by)) = why {
+            refused.push(RefusedJoin {
+                pair: edge.pair,
+                why,
+                blocked_by,
+            });
             continue;
         }
         let losing = std::mem::take(&mut sets[lose]);
@@ -597,7 +698,10 @@ fn by_content(conn: &Connection, groups: &mut BTreeMap<GroupKey, Group>) -> Resu
         sets[win].applied.push(at);
     }
 
-    let mut linked = Linked::default();
+    let mut linked = Linked {
+        refused,
+        ..Linked::default()
+    };
     for Linking { sides, mut applied } in sets {
         let Some((host, movers)) = sides.split_first() else {
             continue;

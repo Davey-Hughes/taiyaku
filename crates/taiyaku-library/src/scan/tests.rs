@@ -14090,6 +14090,7 @@ fn numbered_report(from: usize) -> crate::derive::DeriveReport {
         last.get()
     };
     let named = || vec![n().to_string()];
+    let named_two = || [n().to_string(), n().to_string()];
     let document = || PathBuf::from(n().to_string());
     crate::derive::DeriveReport {
         series: n(),
@@ -14162,6 +14163,11 @@ fn numbered_report(from: usize) -> crate::derive::DeriveReport {
             name: String::new(),
             enabled: true,
         }),
+        refused_joins: vec![crate::derive::RefusedJoin {
+            pair: 1,
+            why: crate::derive::Refusal::Split,
+            blocked_by: crate::derive::Blocker::Split { files: named_two() },
+        }],
     }
 }
 

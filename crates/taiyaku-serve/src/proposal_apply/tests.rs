@@ -428,6 +428,14 @@ async fn retries_a_failed_lease_after_repair() {
         (failure.through, failure.outcome),
         (1, Outcome::DeriveFailed)
     );
+    // An align suggestion's accept queues the same update and writes no rule.
+    assert!(
+        failure.messages[0].starts_with(
+            "The decision is saved, but the library update could not take the derive lease: "
+        ),
+        "{:?}",
+        failure.messages
+    );
     assert!(failure.messages.join(" ").contains("derive lock file"));
     assert_eq!(state.works.len(), 2);
     let stored = processing::read(&state.library.conn()).unwrap();
@@ -834,6 +842,12 @@ async fn partial_failure_and_retry() {
     assert_eq!(
         (failure.first, failure.through, failure.outcome),
         (1, 1, Outcome::DeriveFailed)
+    );
+    assert!(
+        failure.messages[0]
+            .starts_with("The decision is saved and the library may be partly updated: "),
+        "{:?}",
+        failure.messages
     );
     assert!(
         failure

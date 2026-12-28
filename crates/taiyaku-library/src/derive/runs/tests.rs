@@ -24,8 +24,11 @@ use crate::progress::{Step, Watch};
 use crate::scan::tests::{write_archive_labelled, write_pages};
 use crate::{Library, derive, preview, rules, scan};
 
+mod aligned;
 mod numbers;
+mod places;
 mod spares;
+mod turns;
 
 /// What a [`File`] borrows.
 #[derive(Clone)]

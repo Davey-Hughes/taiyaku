@@ -496,7 +496,7 @@ describe('WorkCuration screen', () => {
             pages: 7,
             height: 1500,
             how: 'content',
-            pair: { id: 9, score: 0.96 },
+            pair: { id: 9, score: 0.96, accepted: false },
           },
           automatic: null,
         },
@@ -982,7 +982,7 @@ describe('WorkCuration screen', () => {
           key: 'en',
           label: 'English',
           is_chapter_edition: false,
-          matched: { id: 42, score: 0.96 },
+          matched: { id: 42, score: 0.96, accepted: false },
           set: {
             key: 'en',
             sha256: SHA_A,
@@ -992,7 +992,7 @@ describe('WorkCuration screen', () => {
             pages: 120,
             height: 1500,
             how: 'content',
-            pair: { id: 42, score: 0.96 },
+            pair: { id: 42, score: 0.96, accepted: false },
           },
           automatic: SHA_A,
         },
@@ -1732,7 +1732,7 @@ describe('WorkCuration navigation, route guards, and empty states', () => {
           key: 'en',
           label: 'English',
           is_chapter_edition: false,
-          matched: { id: 41, score: 0.95 },
+          matched: { id: 41, score: 0.95, accepted: false },
           set: null,
           automatic: SHA_A,
           copies: [
@@ -1835,7 +1835,7 @@ describe('WorkCuration navigation, route guards, and empty states', () => {
           key: 'en',
           label: 'English',
           is_chapter_edition: false,
-          matched: { id: 41, score: 0.95 },
+          matched: { id: 41, score: 0.95, accepted: false },
           set: null,
           automatic: SHA_A,
           copies: [
@@ -2024,6 +2024,55 @@ describe('WorkCuration navigation, route guards, and empty states', () => {
 })
 
 describe('WorkCuration volume matches, Split…, and Kept apart', () => {
+  it('marks an edition an admin accepted, by its own pair or a copy pair, and no automatic one', () => {
+    const data = baseCuration({
+      editions: [
+        {
+          key: 'en',
+          label: 'English',
+          is_chapter_edition: false,
+          matched: { id: 5, score: 0.738, accepted: true },
+          set: null,
+          automatic: null,
+        },
+        {
+          key: 'fr',
+          label: 'French',
+          is_chapter_edition: false,
+          matched: { id: 8, score: 0.934, accepted: false },
+          set: null,
+          automatic: null,
+        },
+        {
+          key: 'raw',
+          label: 'Raw',
+          is_chapter_edition: false,
+          matched: null,
+          set: null,
+          automatic: SHA_C,
+          copies: [
+            makeCopy({
+              sha256: SHA_C,
+              path: '/srv/raw.cbz',
+              shown: true,
+              how: 'content',
+              pair: { id: 9, score: 0.716, accepted: true },
+            }),
+          ],
+        },
+      ],
+    })
+    const host = mountWork('/works/frieren-v01', seedFor(data))
+    const marks = [...host.querySelectorAll('.mark-list li > .mark > p')].map(
+      (p) => p.textContent,
+    )
+    expect(marks).toEqual([
+      'en matched by content · 0.74 · accepted',
+      'fr matched by content · 0.93',
+      'raw matched by content · 0.72 · accepted',
+    ])
+  })
+
   it('shows one mark per content-matched edition (direct or spare-derived) above Kept apart', () => {
     const data = baseCuration({
       editions: [
@@ -2042,7 +2091,7 @@ describe('WorkCuration volume matches, Split…, and Kept apart', () => {
           key: 'en',
           label: 'English',
           is_chapter_edition: false,
-          matched: { id: 5, score: 0.934 },
+          matched: { id: 5, score: 0.934, accepted: false },
           set: null,
           automatic: SHA_B,
           copies: [
@@ -2051,7 +2100,7 @@ describe('WorkCuration volume matches, Split…, and Kept apart', () => {
               path: '/srv/en.cbz',
               shown: true,
               how: 'content',
-              pair: { id: 5, score: 0.934 },
+              pair: { id: 5, score: 0.934, accepted: false },
             }),
           ],
         },
@@ -2068,7 +2117,7 @@ describe('WorkCuration volume matches, Split…, and Kept apart', () => {
               path: '/srv/fr.cbz',
               shown: true,
               how: 'content',
-              pair: { id: 8, score: 0.916 },
+              pair: { id: 8, score: 0.916, accepted: false },
             }),
           ],
         },
@@ -2116,7 +2165,7 @@ describe('WorkCuration volume matches, Split…, and Kept apart', () => {
           key: 'en',
           label: 'en',
           is_chapter_edition: false,
-          matched: { id: 1, score: 0.95 },
+          matched: { id: 1, score: 0.95, accepted: false },
           set: null,
           automatic: SHA_A,
           copies: [
@@ -2147,7 +2196,7 @@ describe('WorkCuration volume matches, Split…, and Kept apart', () => {
           key: 'en',
           label: 'en',
           is_chapter_edition: false,
-          matched: { id: 2, score: 0.95 },
+          matched: { id: 2, score: 0.95, accepted: false },
           set: null,
           automatic: SHA_A,
           copies: [
@@ -2193,7 +2242,7 @@ describe('WorkCuration volume matches, Split…, and Kept apart', () => {
           key: 'ja-2',
           label: 'ja-2',
           is_chapter_edition: false,
-          matched: { id: 3, score: 0.94 },
+          matched: { id: 3, score: 0.94, accepted: false },
           set: {
             key: 'ja',
             sha256: SHA_B,
@@ -2203,7 +2252,7 @@ describe('WorkCuration volume matches, Split…, and Kept apart', () => {
             pages: 100,
             height: 1500,
             how: 'content',
-            pair: { id: 3, score: 0.94 },
+            pair: { id: 3, score: 0.94, accepted: false },
           },
           automatic: null,
         },
@@ -2262,7 +2311,7 @@ describe('WorkCuration volume matches, Split…, and Kept apart', () => {
           key: edKey,
           label: edKey,
           is_chapter_edition: false,
-          matched: { id: 12, score: 0.94 },
+          matched: { id: 12, score: 0.94, accepted: false },
           set: null,
           automatic: SHA_A,
           copies: [
@@ -2427,7 +2476,7 @@ describe('WorkCuration volume matches, Split…, and Kept apart', () => {
           key: 'en',
           label: 'English',
           is_chapter_edition: false,
-          matched: { id: 22, score: 0.94 },
+          matched: { id: 22, score: 0.94, accepted: false },
           set: null,
           automatic: SHA_A,
           copies: [
@@ -2555,7 +2604,7 @@ describe('WorkCuration volume matches, Split…, and Kept apart', () => {
           key: 'fr',
           label: 'French',
           is_chapter_edition: false,
-          matched: { id: 11, score: 0.91 },
+          matched: { id: 11, score: 0.91, accepted: false },
           set: null,
           automatic: SHA_C,
           copies: [
@@ -2697,7 +2746,7 @@ describe('WorkCuration volume copies, copy sets, and pick queue', () => {
                 pages: 180,
                 shown: picked === SHA_B,
                 how: 'content',
-                pair: { id: 9, score: 0.96 },
+                pair: { id: 9, score: 0.96, accepted: false },
                 picked: picked === SHA_B,
                 can_pick: true,
               }),
@@ -2894,7 +2943,9 @@ describe('WorkCuration volume copies, copy sets, and pick queue', () => {
             key: 'en',
             label: 'English',
             is_chapter_edition: false,
-            matched: splitDone ? null : { id: 19, score: 0.94 },
+            matched: splitDone
+              ? null
+              : { id: 19, score: 0.94, accepted: false },
             set: null,
             automatic: SHA_A,
             copies: [

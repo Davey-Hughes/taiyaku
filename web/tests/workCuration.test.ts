@@ -7,6 +7,7 @@ import {
   fetchWorkCuration,
   filterTargetVolumes,
   type KeptApartItem,
+  matchedLabel,
   placementText,
   readerCurationUrl,
   setHow,
@@ -119,7 +120,7 @@ describe('workCuration client and helpers', () => {
     expect(
       volumeCopyHow({
         how: 'content',
-        pair: { id: 9, score: 0.961 },
+        pair: { id: 9, score: 0.961, accepted: false },
         placed: null,
         placement: null,
       }),
@@ -156,9 +157,36 @@ describe('workCuration client and helpers', () => {
       'Same bytes as the shown copy',
     )
     expect(setHow({ how: 'content', pair: null })).toBe('Came in with its set')
-    expect(setHow({ how: 'content', pair: { id: 5, score: 0.934 } })).toBe(
-      'Matched by content · 0.93',
+    expect(
+      setHow({
+        how: 'content',
+        pair: { id: 5, score: 0.934, accepted: false },
+      }),
+    ).toBe('Matched by content · 0.93')
+  })
+
+  it('labels a content match, saying where an admin accepted it, on every copy row', () => {
+    expect(matchedLabel({ id: 5, score: 0.738, accepted: false })).toBe(
+      'Matched by content · 0.74',
     )
+    expect(matchedLabel({ id: 5, score: 0.738, accepted: true })).toBe(
+      'Matched by content · 0.74 · accepted',
+    )
+    const accepted = { id: 5, score: 0.738, accepted: true }
+    expect([
+      setHow({ how: 'content', pair: accepted }),
+      spareHow({ how: 'content', pair: accepted, placed: null }),
+      volumeCopyHow({
+        how: 'content',
+        pair: accepted,
+        placed: null,
+        placement: null,
+      }),
+    ]).toEqual([
+      'Matched by content · 0.74 · accepted',
+      'Matched by content · 0.74 · accepted',
+      'Matched by content · 0.74 · accepted',
+    ])
   })
 
   it('resolves the picked digest for a chapter copy group', () => {
@@ -311,7 +339,11 @@ describe('workCuration client and helpers', () => {
       'Came in with its set',
     )
     expect(
-      spareHow({ how: 'content', pair: { id: 7, score: 0.946 }, placed: null }),
+      spareHow({
+        how: 'content',
+        pair: { id: 7, score: 0.946, accepted: false },
+        placed: null,
+      }),
     ).toBe('Matched by content · 0.95')
 
     const baseEd = (over: Partial<EditionCuration>): EditionCuration => ({

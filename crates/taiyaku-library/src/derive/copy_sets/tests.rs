@@ -5,6 +5,8 @@ use rusqlite::Connection;
 use super::super::{Candidate, DeriveReport, Group, GroupKey};
 use super::ShownBy;
 use crate::copies::How;
+use crate::derive::joins::tests::decide;
+use crate::matches::Decision;
 use crate::progress::{Outcome, Unwatched};
 use crate::scan::tests::{write_archive, write_archive_labelled};
 use crate::{Library, derive, scan};
@@ -2206,6 +2208,7 @@ fn a_file(digest: &str, path: &str) -> Candidate {
         spares: Vec::new(),
         frozen: false,
         held_by_rule: false,
+        series_rule: None,
         volume_hint: None,
         joined_by: None,
         beside: false,
@@ -2795,6 +2798,38 @@ fn a_pair_under_the_bar_or_split_stays_apart() {
         laid(&at.library.conn(), at.tree.path()),
         at.together(),
         "at the bar"
+    );
+}
+
+/// Call 1 for copies: [`a_copy_in_another_spelling_joins_its_copy`]'s
+/// fixture with its pair at 0.70 accepted gives the set its pair at the bar
+/// gives.
+#[test]
+fn an_accepted_pair_links_copies_under_two_spellings() {
+    let at_bar = spellings(
+        "content-accept-bar",
+        [&["Manga"], &["Manga"]],
+        crate::matches::BAR,
+    );
+    derive::derive(&at_bar.library.conn()).expect("derives");
+    let expected = laid(&at_bar.library.conn(), at_bar.tree.path());
+    assert_eq!(
+        expected,
+        at_bar.together(),
+        "the fixture: one set at the bar"
+    );
+
+    let accepted = spellings("content-accept-under", [&["Manga"], &["Manga"]], 0.70);
+    decide(&accepted.library.conn(), accepted.pair, Decision::Accepted);
+    derive::derive(&accepted.library.conn()).expect("derives");
+
+    assert_eq!(
+        (
+            accepted.pair,
+            laid(&accepted.library.conn(), accepted.tree.path())
+        ),
+        (at_bar.pair, expected),
+        "accepted at 0.70, the same set as at the bar"
     );
 }
 
@@ -4111,6 +4146,71 @@ fn a_split_pair_stays_apart_through_a_third_copy() {
     );
 }
 
+/// Call 4 for copies: v05 spelled three ways, `a` and `b` split apart so no
+/// set holds both, and `x` paired with `a` at 0.95 and with `b` at 0.70.
+/// That pair accepted goes first, so `x` lands in `b`'s set; undecided, in
+/// `a`'s. [`three_series`] makes the series rows, so `x`'s series hosts `b`.
+#[test]
+fn an_accepted_copy_link_goes_before_a_higher_automatic_one() {
+    for accepted in [true, false] {
+        let tree = crate::tests::tempdir(&format!("content-accept-first-{accepted}"));
+        let first = spelled(tree.path(), "a", SPACED, 5, 3);
+        let mover = spelled(tree.path(), "x", HYPHENED, 5, 3);
+        let second = spelled(tree.path(), "b", UNDERSCORED, 5, 3);
+        let library = Library::open_in_memory().expect("open");
+        let conn = library.conn();
+        three_series(&conn);
+        let a = shelved(&conn, tree.path(), "a", &["Manga"], None);
+        let x = shelved(&conn, tree.path(), "x", &["Manga"], None);
+        let b = shelved(&conn, tree.path(), "b", &["Manga"], None);
+        derive::derive(&conn).expect("hashes them");
+        let [one, moving, two] = [
+            whole(&conn, &a, &first),
+            whole(&conn, &x, &mover),
+            whole(&conn, &b, &second),
+        ];
+        split_apart(&conn, paired(&conn, &one, &two, 0.99));
+        let automatic = paired(&conn, &one, &moving, 0.95);
+        let decided = paired(&conn, &moving, &two, 0.70);
+        if accepted {
+            decide(&conn, decided, Decision::Accepted);
+        }
+
+        derive::derive(&conn).expect("derives");
+
+        let expected = if accepted {
+            [
+                edition_of(SPACED, 5.0, "raw", &[&first], None, &[]),
+                edition_of(
+                    HYPHENED,
+                    5.0,
+                    "raw",
+                    &[&mover],
+                    None,
+                    &[(&second, "content", Some(decided))],
+                ),
+            ]
+        } else {
+            [
+                edition_of(
+                    SPACED,
+                    5.0,
+                    "raw",
+                    &[&first],
+                    None,
+                    &[(&mover, "content", Some(automatic))],
+                ),
+                edition_of(UNDERSCORED, 5.0, "raw", &[&second], None, &[]),
+            ]
+        };
+        assert_eq!(
+            laid(&conn, tree.path()),
+            expected,
+            "accepted {accepted}: x in b's set by pair {decided}, else in a's by {automatic}"
+        );
+    }
+}
+
 /// The moved copy shown, as in [`the_movers_old_work_keeps_its_rows`], where
 /// the mover's work keeps its hub on an `en` edition beside it, so the moved
 /// copy's bytes key no work and the set lands on the host's work by its
@@ -4680,7 +4780,14 @@ fn a_content_spare_keeps_its_pair_when_another_joins_its_set_through_it() {
         crate::matches::marks(&conn, work)
             .expect("reads the marks")
             .matched,
-        BTreeMap::from([("raw".to_owned(), (joined, 0.95))]),
+        BTreeMap::from([(
+            "raw".to_owned(),
+            crate::matches::Matched {
+                id: joined,
+                v: 0.95,
+                accepted: false
+            }
+        )]),
         "the edition marked by the English pair, which its Split names"
     );
 }

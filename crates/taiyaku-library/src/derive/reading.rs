@@ -8,7 +8,8 @@
 //! changed too, by where that file is now, and to the key it is under now.
 //!
 //! Chapter material only (O801): a volume whose file joins another work keeps
-//! its readers' rows, as the copies design keeps a mover's. But for a split or a
+//! its readers' rows, as the copies design keeps a mover's, unless its key there
+//! has another file now ([`super::joins::follow_files`]). But for a split or a
 //! number, which can part a book from its work with no file moved: in such a title
 //! [`follow_runs`] keeps a volume's reader on the book that shows their file.
 

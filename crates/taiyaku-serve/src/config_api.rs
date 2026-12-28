@@ -1549,7 +1549,8 @@ fn unreadable_json(unreadable: &derive::Unreadable) -> serde_json::Value {
 /// field is here, including the Vecs, which can be empty.
 ///
 /// **Destructured with no `..`** — [`scan_report_json`]'s own doc comment
-/// states the whole argument.
+/// states the whole argument. `refused_joins` alone is named and left out: it
+/// answers one align suggestion's preview, whose route sends its reason.
 pub(crate) fn derive_report_json(report: &derive::DeriveReport) -> serde_json::Value {
     let derive::DeriveReport {
         series,
@@ -1607,6 +1608,7 @@ pub(crate) fn derive_report_json(report: &derive::DeriveReport) -> serde_json::V
         dropped_page_flags,
         dropped_alignments,
         kept_seed_rule,
+        refused_joins: _,
     } = report;
     let mut json = serde_json::json!({
         "series": series,

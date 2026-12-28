@@ -5,11 +5,13 @@ import { leaveBookPreload, preloadBook } from '../src/bookPreload'
 import { SCAN_POLL_MS } from '../src/config'
 import type { LibraryStatus } from '../src/library'
 import {
+  alignSuggestionsRead,
   gridRead,
   invalidateLibraryViews,
   LIBRARIES,
   LIBRARY_STATUS,
   libraryScan,
+  OPEN_PROPOSALS,
   ROOTS,
   RULES,
   SPLIT_EDITIONS,
@@ -962,6 +964,48 @@ describe('the scan feed', () => {
       stale: [entryOf(status.read)?.stale, entryOf(view.read)?.stale],
       viewRequests: view.fetch.mock.calls.length,
     }).toEqual({ stale: [true, true], viewRequests: 2 })
+  })
+
+  it('reads the inbox again when a match pass ends without a join, and nothing else', async () => {
+    const kept = [
+      LIBRARY_STATUS,
+      gridRead({ library: 7 }),
+      OPEN_PROPOSALS,
+      alignSuggestionsRead('open'),
+    ].map((one) => address<object>(one.address))
+    const reading = readSet(kept.map((one) => one.read))
+    for (const one of kept) one.requests[0].resolve({})
+    await reading
+    const stale = () => kept.map((one) => entryOf(one.read)?.stale)
+    const during = (over: Partial<FeedJob> = {}): ScanFeed => ({
+      ...idle(1),
+      jobs: [matchPass(over)],
+    })
+    const feed = serveFeed(during())
+    mount(<Ended />)
+    await wait(0)
+    feed.answer(during({ done: 4 }))
+    await wait(SCAN_POLL_MS)
+    const whileItRuns = stale()
+    feed.answer(idle(1))
+    await wait(SCAN_POLL_MS)
+    expect({ whileItRuns, once: stale() }).toEqual({
+      whileItRuns: [false, false, false, false],
+      once: [false, false, true, true],
+    })
+  })
+
+  it('reads the inbox again when the next match pass has already begun', async () => {
+    const open = address<object>(OPEN_PROPOSALS.address)
+    const reading = readSet([open.read])
+    open.requests[0].resolve({})
+    await reading
+    const feed = serveFeed({ ...idle(1), jobs: [matchPass({ id: 12 })] })
+    mount(<Ended />)
+    await wait(0)
+    feed.answer({ ...idle(1), jobs: [matchPass({ id: 13 })] })
+    await wait(SCAN_POLL_MS)
+    expect(entryOf(open.read)?.stale).toBe(true)
   })
 
   it('a first answer reads nothing again for its marker', async () => {

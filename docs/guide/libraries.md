@@ -327,6 +327,11 @@ no schedule, and walks an Off directory as it walks any other it reaches. A
 directory another library already holds keeps the schedule it shares, ticked
 or not.
 
+Changing a directory's exclude patterns can change which pages a book that is a
+directory of images holds; where it does, a pair you accepted or dismissed for
+that book, or a Split you made on it, stops counting at the next scan, and its
+new pages are matched afresh.
+
 Giving a directory another edition key after its first scan, or adding a rule
 that sets one, moves its files to that key at the next scan or, for a rule, when
 the rule editor saves it. The edition they leave goes once all its files have
@@ -432,7 +437,14 @@ number, with every page read; a pair joins only where its two edition keys
 differ and one library with matching on reaches both files. A file is not
 moved where a rule's literal `set_series` set its series, or an administrator
 set its title, volume or series by hand. Unticking the box undoes that
-library's joins at the next derive and keeps the scores.
+library's joins at the next derive and keeps the scores, and any decision made
+on them.
+
+A pair shown as 0.65 or more, but under 0.87, joins nothing by itself. Where the
+two files are not in one volume yet and an accept could join them, it waits
+under [Align suggestions](#align-suggestions) for an administrator. Once
+accepted, it joins as a pair at 0.87 does, by the same rules. Two files with one
+edition key, series name and volume number become copies of one edition instead.
 
 After accepting a proposal, you may also see **Library · Matching editions**
 in the web app. Its counts describe the library-wide comparison pass, not
@@ -450,14 +462,22 @@ opens the work's curation page (`/works/<slug>`). Readers see neither that link
 nor the curation page.
 
 On `/works/<slug>`, each volume edition joined by content shows its key and
-"matched by content · 0.93" with **Split…**. Confirming it splits every pair at
-the bar between that file and the work's other files, derives at once, and puts
-the file back where its own name puts it, unless another of its pairs at the bar
-joins it to a volume on another work. Both works' curation pages then show "kept
-apart from …" with **Undo**, which takes back the whole Split, every pair it set
-apart, and derives once; where one Split kept a volume apart from several, one
-line names them all, with one Undo. Two editions that names already put in one
-work join nothing, so they carry no mark and no Split.
+"matched by content · 0.93" with **Split…**. One that an accepted suggestion
+joined says so: "matched by content · 0.74 · accepted". Confirming a Split
+splits every pair, at the bar or accepted, between that file and the work's
+other files, derives at once, and puts the file back where its own name puts it,
+unless another such pair joins it to a volume on another work. Both works'
+curation pages then show "kept apart from …" with **Undo**, which takes back the
+whole Split, every pair it set apart, and derives once; where one Split kept a
+volume apart from several, one line names them all, with one Undo. Two editions
+that names already put in one work join nothing, so they carry no mark and no
+Split.
+
+An accepted join can be taken back in two ways. **Split…** keeps the two files
+apart through later scans, and its **Undo** joins them again, still accepted.
+**Undo accept**, in the **Align** tab under **Accepted**, withdraws the decision:
+the next library update puts the files back, and the pair is open again. A pair
+that is split is in no list of the Align tab, so undo the Split first.
 
 Where a volume or chapter edition has spares, `/works/<slug>` lists them under
 the edition or chapter with **Automatic** and per-copy radio buttons (a
@@ -507,18 +527,18 @@ chapter into a volume by hand.** On `/works/<slug>`:
 
 A volume with two or more editions shows "No alignment recorded." in its panel
 until an alignment is recorded between them. A scan aligns two editions of a
-volume itself when the match pass scored their files at or above the bar
-(0.87), whether the editions joined by content or by name. Each file must be
-the only file of its edition and read whole, the two editions' keys must
-differ, a library with matching on must reach both, and an administrator must
-not have split them. A scan also aligns a volume edition with an edition of
-chapters placed in that volume by their pages under a key of their own, from
-each anchored chapter's paired runs offset into both editions, whenever the
-volume edition shows the volume file an anchor paired with (including a
-multi-file volume edition). A scan writes no alignment where a person has
-corrected the pair by hand, and replaces one `taiyaku align --write` stored
-for the same pair. Where an edition's page count is no longer the one the pass
-compared — or, for a placed chapter, where its pair's page counts disagree
+volume itself when the match pass scored their files at or above the bar (0.87),
+or an administrator accepted the pair, whether the editions joined by content or
+by name. Each file must be the only file of its edition and read whole, the two
+editions' keys must differ, a library with matching on must reach both, and an
+administrator must not have split them. A scan also aligns a volume edition with
+an edition of chapters placed in that volume by their pages under a key of their
+own, from each anchored chapter's paired runs offset into both editions,
+whenever the volume edition shows the volume file an anchor paired with
+(including a multi-file volume edition). A scan writes no alignment where a
+person has corrected the pair by hand, and replaces one `taiyaku align --write`
+stored for the same pair. Where an edition's page count is no longer the one the
+pass compared — or, for a placed chapter, where its pair's page counts disagree
 with either file's, its runs fall out of bounds or overlap an earlier chapter's
 runs on either side, or no edition shows its volume file — the scan writes no
 alignment (or skips that chapter's runs) and counts it under "Alignments not
@@ -532,11 +552,11 @@ the anchored copy only through another). The same checks hold, and the copy
 pairs must count each copy's pages alike. A follower shown in one edition
 with an anchored copy of its chapter adds nothing there, and of two followers of
 one chapter shown together without such a copy, only the first is aligned. Any
-other pair — such as two volume editions scored below the bar, chapter files
-joined to a volume by name rather than placed by their pages, chapters placed by
-hand without a volume pair at the bar, two volume editions where either holds
-several files, or a pair in a library where matching is off — is aligned with
-`taiyaku align`.
+other pair — such as two volume editions scored below the bar and not accepted,
+chapter files joined to a volume by name rather than placed by their pages,
+chapters placed by hand without a volume pair at the bar, two volume editions
+where either holds several files, or a pair in a library where matching is off —
+is aligned with `taiyaku align`.
 A scan's alignment is in whole pages: where one edition holds a spread as one
 image and the other as two pages, that stretch is left unpaired, so a Japanese
 edition made of spreads is aligned only in fragments. A scan detects joined
@@ -565,10 +585,10 @@ by the migrations and scoped to every root, not seeded per root by a scan.
 The web app's **More → Proposals** inbox shows an administrator suggestions
 from the library, such as a colour edition that may belong with another
 series. The badge counts open proposals at or above the usual score
-threshold, regardless of the filters in the inbox. The badge and any open
-inbox refresh after a scan (including a CLI scan) or a library update. An open
-proposal is left out while a series it names has no book in the library, and
-is back once the series has one.
+threshold, and open [align suggestions](#align-suggestions), regardless of the
+filters in the inbox. The badge and any open inbox refresh after a scan
+(including a CLI scan) or a library update. An open proposal is left out while a
+series it names has no book in the library, and is back once the series has one.
 
 1. Expand a proposal in **Open** to compare the two sides. Review or edit
    the suggested rule and wait for the preview to finish. It estimates what
@@ -590,6 +610,156 @@ catalog could not be refreshed or library metadata could not be written.
 Use **Retry** there if offered; it reruns the update with the current rules
 and does not accept the proposal again.
 
+### Align suggestions
+
+The **Align** tab lists each pair of volume files scored from V 0.65 up to the
+bar (0.87) that is not in one volume yet and that an accept could join. The
+badge counts them with the proposals; **All** lists the proposals alone and says
+how many align suggestions there are.
+
+A pair in that range is left out of **Open** where:
+
+- the two files are in one volume already;
+- both have the same edition key, but their names and your rules give them
+  different series or volumes;
+- no one library with matching on reaches both files;
+- either file has no series or no volume number, or has one only because it was
+  set by hand;
+- either file is one of several that make up its edition, is filed as a chapter,
+  is in two editions, or has a page that could not be read;
+- either file holds a range of volumes and the other does not hold the same
+  range;
+- a Split has set that pair apart, or you have accepted or dismissed it.
+
+A pair with something else in its way, such as a taken edition key, is listed
+and marked, as below.
+
+Expand a row to see some of the pages that pair, side by side, and what
+accepting would change. Select a page to open it whole.
+
+- **Accept** puts the two files in one volume. It can be pressed once the row
+  has worked out that a file would move. Other files can move with them, and the
+  row lists each. The server records the decision and queues a library update,
+  as it does for a proposal. The row names where the files end up; now and then
+  they are all there only after a second update, such as the next scan's. Beside
+  another joined pair, an accept can also make every later update move files
+  again. The row then says "Accepting would make library updates keep moving these
+  files." and Accept cannot be pressed.
+- **Dismiss** takes the pair off **Open** and changes nothing in the library.
+  A later scan that scores the pair at the bar still joins it.
+- **Undo accept**, on a row under **Accepted**, takes the decision back, and a
+  library update puts the files back where their names and the library's other
+  matches put them. Each accepted row says whether it is in effect.
+- **Reopen**, on a row under **Dismissed**, puts the pair back in **Open**.
+
+To keep two joined volumes apart through later scans, use **Split…** on the
+volume's page instead ([Taking a join apart](#taking-a-join-apart)).
+
+A reader's place and notes go with the file they were made on, both ways. There
+are exceptions, where they stay with the volume and open the file that is there
+now. If a reader has a place in both files, one of the two can be lost.
+
+- The file is missing from the disk, or its contents have changed, when an update
+  gives its place in a volume to another file.
+- The place was saved without its page, as some old ones were.
+- A rule gives the file another edition key in the same update that joins another
+  file under its old key.
+- The update was cancelled, or the server stopped, before it had put every file in
+  its volume.
+- Two volumes show the same file, byte for byte, or already hold the same note.
+
+A place can also stay behind because another place of the same reader could not
+follow its file.
+
+An accept can also leave a volume with no file, and places and notes saved in it
+then open nothing. Undo accept usually brings them back. The opened row names
+such a volume before you accept, and so does `--accept` in a terminal. A later
+update, or the undo itself, can leave a volume like that without a notice.
+
+The row does not say what an accept does to ⇄. It can pair fewer pages than
+before, or none, where another file now stands for an edition, or where one
+edition holds each spread as one image. After the update, swap on a few pages of
+each volume that changed. The same goes for the second rule below.
+
+A row an accept cannot apply says so under its V, for example "cannot apply:
+edition key taken". While a new or changed file has still to be read, a series
+has still to be renamed for its run, or copies of a volume the row leads to have
+still to be compared, the row may not say so yet; opening it does. Open such a row to see what blocks it. Where an edition
+key is taken, it names the volume that already has an edition under that key and
+the file showing it, and the volume that would be a second, each linked to its
+page. Three ways out follow:
+
+1. **A different edition.** **Make a rule…** opens **Configuration → Rules**
+   with a rule filled in that gives the moving file an edition key of its own,
+   one no volume the rule touches has yet. Check the preview there and press
+   **Save**. The file moves to that key, and the row can then be accepted,
+   unless something else keeps the files apart. Where the
+   old edition stays because something was set by hand on it, the file is in two
+   editions and its row is on no list until that is cleared and the library has
+   updated. With the old key free, a file the rule matches can also move by
+   itself to a volume it matches better than the one it was joined to, and its
+   old edition then stays behind on the volume it left. A pair you accepted
+   gives way only to another you accepted. Where the title is split into runs
+   ([How a scan finds a series](#how-a-scan-finds-a-series)), the new key can end
+   the split, and the row says so: "This rule makes the runs of X-Force one series
+   again." Two books of one number then show as two editions of one volume. That
+   is right only where the split was wrong, as for a translation from another year.
+   Deleting the rule splits the title again, but the file can then stay in both
+   runs.
+2. **Another copy of the same edition.** **Make a rule…** fills in a rule
+   giving the moving file the other volume's series instead, so it becomes a
+   copy of that edition. The rule sets the series as file names give it; the
+   row shows the title you see elsewhere, which may have been corrected.
+3. **Neither.** Press **Dismiss** on the row.
+
+Both rules match the same files, and the row names what they match. That is
+the moving file's directory where every file in it, and in the directories
+below it, is of that series and edition. Where the directory also holds the
+other volume, another series or another edition, or one file of an edition
+that has more files elsewhere, it is the file's own path: such a rule covers
+that one file.
+
+A rule names its directory or its file by path, so it stops applying once that
+is renamed. After the first way the volume can then show the file twice, under
+the key the rule gave it and under its old one, and the pair is on no list.
+Change the rule's pattern whenever you change the name.
+
+A way whose rule would not do what it says is not offered, and the row says
+why:
+
+- No rule is offered where nothing matches that edition's files and no others,
+  for example an edition with files in two directories.
+- The second is not offered where the two files' names give different volumes,
+  where the file holding the key has a name that gives another series or volume
+  than the one it is in, or where a value set by hand holds the moving file.
+- Nor is the second offered where its rule would take a volume apart: where a
+  join put the moving file in its volume, or the volume holds a file the rule
+  does not match. The same goes for every other file in a directory the rule
+  matches.
+- Nor is it offered where its rule would move a file it does not match out of
+  the volume it is in, for example one that a join, or the directory it is in,
+  put there. While a new or changed file has still to be read this is not known,
+  so the second waits: open the row again once the library has updated.
+
+Where only another file in the directory is in the way, you can write a rule for
+the one file by hand: use its path as the pattern, and check the preview.
+
+The row also says how many other open rows are refused for a file in the same
+directory. That is a count of the list, not a promise that one rule clears
+them all: check them after the rule is saved and the library has updated.
+
+A row held by a rule, by a value an administrator set by hand, by a Split or
+because its file is one part of a copy in several files names what holds it
+and links to it: the rule, the volume, or the volumes split apart.
+
+If someone else decides a pair while your list is open, a press on **Accept**
+or **Dismiss** is refused with the reason and the list is read again. A row
+opened after that, under **Open**, **Accepted** or **Dismissed**, says so and
+offers **Reload the list**.
+
+**Show larger pages**, beside the filters, draws larger page images in every
+proposal and align suggestion. The choice is kept in this browser.
+
 ### From the command line
 
 ```sh
@@ -600,6 +770,13 @@ taiyaku library proposals --dismissed
 taiyaku library proposals --reopen 4
 taiyaku library proposals --accepted
 taiyaku library proposals --unaccept 3
+taiyaku library proposals --align
+taiyaku library proposals --accept m12
+taiyaku library proposals --align --accepted
+taiyaku library proposals --unaccept m12
+taiyaku library proposals --dismiss m13
+taiyaku library proposals --align --dismissed
+taiyaku library proposals --reopen m13
 ```
 
 `library proposals` lists what a scan and derive proposed but did not decide —
@@ -617,6 +794,31 @@ files the material as it was before the accept; a volume's edition whose file
 has since gone to a work of its own stays on the work it left. Where the accept
 had already moved books, a proposal opened again this way, or by deleting its
 rule or importing rules, is listed again after the next scan.
+
+`--align` lists [align suggestions](#align-suggestions) instead. Each line
+gives the suggestion's id, its score and both files:
+
+```text
+m12 [align volume] V=0.74: Oshinoko v03 (ja) ⇄ Oshi no Ko v03 (en)
+```
+
+A line whose accept would be refused ends with why, for example `· cannot
+apply: edition key taken`; the row in **More → Proposals** names what is in
+the way.
+
+While any is open, the list of open proposals ends with a count of them. An
+id that starts with `m` names a suggestion, and the same four actions decide
+it. `--accept m12` first works out what joining the two files would change. It
+refuses, with the reason, if nothing would, or if the accept would make every
+later library update move files again; otherwise it prints each file that will
+move and records the decision.
+`--unaccept m12` is **Undo accept**. As for proposals, neither queues the web
+app's background update: run `taiyaku library derive` to apply it, or let a
+later scan apply it. `--align --accepted` lists what was accepted and whether
+each is in effect. `--dismiss m13` and `--reopen m13` do what **Dismiss** and
+**Reopen** do, and `--align --dismissed` lists the dismissed ones. A Split has
+no command: make and undo it on the volume's page. `--min-score` narrows
+proposals only, so it is refused beside `--align`.
 
 ## Rules and roots over HTTP
 

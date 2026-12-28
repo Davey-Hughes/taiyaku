@@ -3805,6 +3805,242 @@ fn proposals_refuses_an_id_that_will_not_parse() {
     }
 }
 
+/// One side of a suggestion as its line reads it: what the line leaves out is
+/// filled with what no assertion could take for what it shows.
+fn suggested_side(
+    series: &str,
+    volume: Option<f64>,
+    volume_end: Option<f64>,
+    key: &str,
+) -> suggestions::Side {
+    suggestions::Side {
+        sha256: "left-out-digest".to_string(),
+        work_id: 901,
+        slug: "left-out-slug".to_string(),
+        series: series.to_string(),
+        volume,
+        volume_end,
+        key: key.to_string(),
+        kind: Some("left-out-kind".to_string()),
+        path: "/left/out.cbz".to_string(),
+        pages: 902,
+        slots: 903,
+    }
+}
+
+fn suggested(v: f64, a: suggestions::Side, b: suggestions::Side) -> suggestions::VolumeSuggestion {
+    suggestions::VolumeSuggestion {
+        id: 12,
+        v,
+        long_paired: 904,
+        a,
+        b,
+        decided_at: None,
+        in_effect: false,
+    }
+}
+
+#[test]
+fn suggestion_line_names_both_sides_and_the_score() {
+    let line = |a, b| suggestion_line(&suggested(0.742, a, b), suggestions::Listing::Open, None);
+    assert_eq!(
+        line(
+            suggested_side("Oshinoko", Some(3.0), None, "ja"),
+            suggested_side("Oshi no Ko", Some(3.0), None, "en"),
+        ),
+        "m12 [align volume] V=0.74: Oshinoko v03 (ja) ⇄ Oshi no Ko v03 (en)"
+    );
+    // A range book, a volume between two, and a file whose work lost its
+    // volume after it was decided.
+    assert_eq!(
+        line(
+            suggested_side("Oshinoko", Some(1.0), Some(3.0), "ja"),
+            suggested_side("Oshi no Ko", Some(10.5), None, "en"),
+        ),
+        "m12 [align volume] V=0.74: Oshinoko v01-03 (ja) ⇄ Oshi no Ko v10.5 (en)"
+    );
+    assert_eq!(
+        line(
+            suggested_side("Oshinoko", None, None, "ja"),
+            suggested_side("Oshi no Ko", Some(3.0), None, "en"),
+        ),
+        "m12 [align volume] V=0.74: Oshinoko (ja) ⇄ Oshi no Ko v03 (en)"
+    );
+}
+
+/// Only Accepted says it: an open pair and a dismissed one are apart by what
+/// lists them.
+#[test]
+fn suggestion_line_says_whether_an_accept_is_in_effect() {
+    let said = |listing, in_effect| {
+        let suggestion = suggestions::VolumeSuggestion {
+            in_effect,
+            ..suggested(
+                0.7,
+                suggested_side("Oshinoko", Some(3.0), None, "ja"),
+                suggested_side("Oshi no Ko", Some(3.0), None, "en"),
+            )
+        };
+        suggestion_line(&suggestion, listing, None)
+            .strip_prefix("m12 [align volume] V=0.70: Oshinoko v03 (ja) ⇄ Oshi no Ko v03 (en)")
+            .expect("the line of any listing first")
+            .to_string()
+    };
+    assert_eq!(said(suggestions::Listing::Accepted, true), " · in effect");
+    assert_eq!(
+        said(suggestions::Listing::Accepted, false),
+        " · not in effect"
+    );
+    for listing in [suggestions::Listing::Open, suggestions::Listing::Dismissed] {
+        assert_eq!(said(listing, false), "", "{listing:?}");
+    }
+}
+
+/// The words the web's collapsed row says it in (`cannotApply` in
+/// `web/src/alignSuggestions.ts`), so a suggestion reads alike in both.
+#[test]
+fn suggestion_line_says_what_an_accept_cannot_apply() {
+    let line = |refused| {
+        suggestion_line(
+            &suggested(
+                0.7,
+                suggested_side("Oshinoko", Some(3.0), None, "ja"),
+                suggested_side("Oshi no Ko", Some(3.0), None, "en"),
+            ),
+            suggestions::Listing::Open,
+            refused,
+        )
+    };
+    for (why, words) in [
+        (Refusal::KeyTaken, "edition key taken"),
+        (Refusal::HeldByRule, "held by a rule"),
+        (Refusal::HeldByHand, "held by hand"),
+        (Refusal::Split, "kept apart by a Split"),
+        (Refusal::PartOfACopy, "part of a copy in several files"),
+    ] {
+        assert_eq!(
+            line(Some(why)),
+            format!("{} · cannot apply: {words}", line(None)),
+            "{why:?}"
+        );
+    }
+}
+
+#[test]
+fn move_line_names_the_file_and_both_its_places() {
+    let place = |series: Option<&str>, work: &str, edition: &str| Placement {
+        series_id: None,
+        series: series.map(str::to_string),
+        work: work.to_string(),
+        edition: edition.to_string(),
+    };
+    assert_eq!(
+        move_line(&suggestions::Moved {
+            path: "/raw/Oshinoko v03.cbz".to_string(),
+            before: place(None, "oshinoko-v03", "ja"),
+            after: place(Some("Oshi no Ko"), "oshi-no-ko-v03", "ja-2"),
+            volume: Some(3.0),
+            volume_end: None,
+        }),
+        "  /raw/Oshinoko v03.cbz: oshinoko-v03 / ja -> Oshi no Ko / oshi-no-ko-v03 / ja-2"
+    );
+}
+
+#[test]
+fn withheld_accept_gives_the_reason_where_there_is_one() {
+    let withheld = |reason: Option<&str>, moves_again: bool| {
+        let preview = suggestions::Preview {
+            moves: Vec::new(),
+            reason: reason.map(str::to_owned),
+            stranded: Vec::new(),
+            moves_again,
+        };
+        withheld_accept(12, &preview)
+    };
+    assert_eq!(
+        withheld(Some("a Split keeps these files apart"), false),
+        "align suggestion m12 would change nothing in the library as it is: \
+         a Split keeps these files apart"
+    );
+    assert_eq!(
+        withheld(None, false),
+        "align suggestion m12 would change nothing in the library as it is"
+    );
+    assert_eq!(
+        withheld(Some("it would keep moving files"), true),
+        "align suggestion m12 is not accepted: it would keep moving files"
+    );
+}
+
+/// `proposals` with `flags` is refused with `why`, before a database is made at
+/// the path it is given or the directory that would hold one.
+fn refused_before_the_library_opens(dir: &Path, flags: &[&str], why: &str) {
+    let db = dir.join("absent").join("library.db");
+    let mut args: Vec<String> = flags.iter().map(ToString::to_string).collect();
+    args.extend(["--db".to_string(), db.to_str().unwrap().to_string()]);
+    assert_eq!(proposals(&args).unwrap_err(), why, "{flags:?}");
+    assert!(
+        !db.parent().unwrap().exists(),
+        "{flags:?}: the refusal must come before a database is opened, or its directory made"
+    );
+}
+
+/// A suggestion's V runs to 1 and a proposal's score to 3, so one threshold
+/// cannot narrow both. Refused for a score that would not parse too, which
+/// shows the flag is judged before its value.
+#[test]
+fn proposals_refuses_min_score_beside_align() {
+    let dir = scratch("proposals-align-min-score");
+    for score in ["0.7", "abc"] {
+        for listing in [&["--align"][..], &["--align", "--accepted"]] {
+            let mut flags = listing.to_vec();
+            flags.extend(["--min-score", score]);
+            refused_before_the_library_opens(
+                &dir,
+                &flags,
+                "library proposals --min-score only narrows a listing of proposals, so it cannot \
+                 be given with --align",
+            );
+        }
+    }
+}
+
+#[test]
+fn proposals_refuses_align_beside_an_action() {
+    let dir = scratch("proposals-align-action");
+    for action in ["--accept", "--dismiss", "--unaccept", "--reopen"] {
+        for id in ["12", "m12"] {
+            refused_before_the_library_opens(
+                &dir,
+                &["--align", action, id],
+                "library proposals --align only lists, so it cannot be given with --accept, \
+                 --dismiss, --unaccept or --reopen",
+            );
+        }
+    }
+}
+
+/// An id that starts with `m` was meant for a suggestion, so its refusal says
+/// what one looks like; O784's sentence stays every other argument's.
+#[test]
+fn proposals_refuses_a_suggestion_id_that_will_not_parse() {
+    let dir = scratch("proposals-bad-suggestion-id");
+    for action in ["--accept", "--dismiss", "--unaccept", "--reopen"] {
+        for id in ["m1.5", "mx", "m", "m-1", "m+1", "m99999999999999999999"] {
+            refused_before_the_library_opens(
+                &dir,
+                &[action, id],
+                &format!("`{id}` is not a suggestion id (m and a whole number)"),
+            );
+        }
+        refused_before_the_library_opens(
+            &dir,
+            &[action, "12m"],
+            "`12m` is not a proposal id (a whole number)",
+        );
+    }
+}
+
 #[test]
 fn proposals_lists_the_one_open_proposal_the_scan_raised() {
     let (_root, db) = db_with_one_open_proposal("proposals-list");

@@ -55,6 +55,33 @@ impl State {
     }
 }
 
+/// An admin's `content_match.decision` on a pair (align suggestions spec §2
+/// and §5); a pair with none is open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    /// Counts a pair that is not split as one at the bar.
+    Accepted,
+    /// Off the open list; derive never reads it, so it keeps nothing apart.
+    Dismissed,
+}
+
+impl Decision {
+    /// The `content_match.decision` value.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Accepted => "accepted",
+            Self::Dismissed => "dismissed",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        [Self::Accepted, Self::Dismissed]
+            .into_iter()
+            .find(|decision| decision.as_str() == value)
+    }
+}
+
 /// A scored pair as the match pass hands it to [`store`]: either digest may
 /// come first, and every figure named for a side is that side's.
 #[derive(Debug, Clone, PartialEq)]
@@ -98,6 +125,16 @@ pub struct Pair {
     pub id: i64,
     pub new: NewPair,
     pub state: State,
+    pub decision: Option<Decision>,
+}
+
+impl Pair {
+    /// V at or above BAR, or accepted by an admin: the pairs derive applies
+    /// when they are not split (spec §2).
+    #[must_use]
+    pub fn at_bar(&self) -> bool {
+        self.new.v >= BAR || self.decision == Some(Decision::Accepted)
+    }
 }
 
 /// A file that takes part in matching (spec §1).
@@ -406,7 +443,7 @@ pub fn store(
 /// A row stored under other versions takes the new score in place, keeping
 /// its Split, unless it is joined and the new V is under [`BAR`]. A row of
 /// other versions no lookup stored again goes once both its files are marked
-/// under these versions, unless it is split or joined.
+/// under these versions, unless it is split, decided or joined.
 ///
 /// # Errors
 ///
@@ -502,16 +539,18 @@ pub fn store_marking(
     // A row of other versions goes when its second file is marked, not its
     // first: the second may not be printed again yet, so the first file's
     // lookup cannot score their pair, and the alignment derive writes from the
-    // row would go until the second file's lookup. A split row stays so that
-    // its Split does, and a joined row by the ruling above. The other side's
-    // mark is read first, by its key, so only a row that would go pays for
-    // the edition scan, which no index serves.
+    // row would go until the second file's lookup. A split or decided row
+    // stays, since a Split or a decision is an admin's and outlives a print,
+    // and a joined row by the ruling above. The other side's mark is read
+    // first, by its key, so only a row that would go pays for the edition
+    // scan, which no index serves.
     for &(digest, _) in looked_up {
         tx.execute(
             "DELETE FROM content_match
               WHERE (sha_a = ?1 OR sha_b = ?1)
                 AND NOT (fingerprint_version = ?2 AND scorer_version = ?3)
                 AND state = ?4
+                AND decision IS NULL
                 AND EXISTS (SELECT 1 FROM match_lookup
                              WHERE sha256 = CASE WHEN content_match.sha_a = ?1
                                                  THEN content_match.sha_b
@@ -534,14 +573,14 @@ pub fn store_marking(
 ///
 /// # Errors
 ///
-/// If the store refuses the read, or a row holds a state or runs this build
-/// does not read.
+/// If the store refuses the read, or a row holds a state, a decision or runs
+/// this build does not read.
 pub fn pairs(conn: &Connection) -> Result<Vec<Pair>, String> {
     let failed = |e: rusqlite::Error| format!("reading the pairs scored: {e}");
     let mut stmt = conn
         .prepare(
             "SELECT id, sha_a, sha_b, v, long_paired, a_slots, b_slots, a_pages, b_pages, floor,
-                    runs, state
+                    runs, state, decision
                FROM content_match ORDER BY id",
         )
         .map_err(failed)?;
@@ -551,6 +590,7 @@ pub fn pairs(conn: &Connection) -> Result<Vec<Pair>, String> {
         let id: i64 = row.get(0).map_err(failed)?;
         let runs: String = row.get(10).map_err(failed)?;
         let state: String = row.get(11).map_err(failed)?;
+        let decision: Option<String> = row.get(12).map_err(failed)?;
         pairs.push(Pair {
             id,
             new: NewPair {
@@ -567,9 +607,35 @@ pub fn pairs(conn: &Connection) -> Result<Vec<Pair>, String> {
             },
             state: State::parse(&state)
                 .ok_or_else(|| format!("pair {id} has an unknown state {state}"))?,
+            decision: decision
+                .map(|decision| {
+                    Decision::parse(&decision)
+                        .ok_or_else(|| format!("pair {id} has an unknown decision {decision}"))
+                })
+                .transpose()?,
         });
     }
     Ok(pairs)
+}
+
+/// [`pairs`], with pair `accepting` read as accepted: what a derive would
+/// read once an admin accepted it, for a listing that asks without writing the
+/// decision ([`crate::derive::refused_if_accepted`]).
+///
+/// # Errors
+///
+/// As [`pairs`]'s.
+pub(crate) fn pairs_accepting(
+    conn: &Connection,
+    accepting: Option<i64>,
+) -> Result<Vec<Pair>, String> {
+    let mut read = pairs(conn)?;
+    for pair in &mut read {
+        if Some(pair.id) == accepting {
+            pair.decision = Some(Decision::Accepted);
+        }
+    }
+    Ok(read)
 }
 
 /// A stored pair's runs, `content_match.runs` or `chapter_match.runs`,
@@ -634,13 +700,13 @@ pub fn set_state(
 }
 
 /// What a Split of file `sha256` on pair `id` sets apart: `id`, then by id
-/// every other pair from [`BAR`] up, not split, between `sha256` and a file
-/// of a work holding it, any of which would join it to that work again at the
-/// next derive (spec §5's triangle). A spare is one of its work's files, as a
-/// copy a pair found is its set's spare and a pair to it joins that set.
-/// `None` where no pair is `id` or `sha256` is neither of its files. The
-/// file is named because the pair cannot say which leaves: two files of one
-/// work can both carry `id` as `joined_by`.
+/// every other pair from [`BAR`] up or accepted, not split, between `sha256`
+/// and a file of a work holding it, any of which would join it to that work
+/// again at the next derive (spec §5's triangle). A spare is one of its work's
+/// files, as a copy a pair found is its set's spare and a pair to it joins
+/// that set. `None` where no pair is `id` or `sha256` is neither of its files.
+/// The file is named because the pair cannot say which leaves: two files of
+/// one work can both carry `id` as `joined_by`.
 ///
 /// # Errors
 ///
@@ -670,13 +736,19 @@ pub fn splits_for(conn: &Connection, id: i64, sha256: &str) -> Result<Option<Vec
                              WHERE sha256 <> ?2
                                AND work_id IN (SELECT work_id FROM files WHERE sha256 = ?2))
              SELECT id FROM content_match
-              WHERE id <> ?1 AND state <> ?3 AND v >= ?4
+              WHERE id <> ?1 AND state <> ?3 AND (v >= ?4 OR decision = ?5)
                 AND ((sha_a = ?2 AND sha_b IN mates) OR (sha_b = ?2 AND sha_a IN mates))
               ORDER BY id",
         )
         .and_then(|mut stmt| {
             stmt.query_map(
-                rusqlite::params![id, sha256, State::Split.as_str(), BAR],
+                rusqlite::params![
+                    id,
+                    sha256,
+                    State::Split.as_str(),
+                    BAR,
+                    Decision::Accepted.as_str()
+                ],
                 |r| r.get(0),
             )?
             .collect()
@@ -714,15 +786,25 @@ pub fn split_together(conn: &Connection, id: i64) -> Result<Vec<i64>, String> {
     })
 }
 
+/// A stored pair as a row of the panel shows it: the pair, which Split
+/// names, its V, and whether an admin accepted it, so a person's yes reads
+/// apart from the scorer's (align suggestions spec §3, call 9).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Matched {
+    pub id: i64,
+    pub v: f64,
+    pub accepted: bool,
+}
+
 /// What an admin is shown of one work's content matches (spec §6).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Marks {
     /// Each edition a join brought in by its own file, shown or spare, by
-    /// key, with the pair that brought it and the pair's V. An edition that
-    /// moved only because its group did carries a pair naming another file:
-    /// Split on it would split a pair it is not in, so it has no mark. A
-    /// split pair has nothing left to split, so it is never here.
-    pub matched: BTreeMap<String, (i64, f64)>,
+    /// key, with the pair that brought it. An edition that moved only
+    /// because its group did carries a pair naming another file: Split on it
+    /// would split a pair it is not in, so it has no mark. A split pair has
+    /// nothing left to split, so it is never here.
+    pub matched: BTreeMap<String, Matched>,
     /// Each split pair one of the work's files is in, by pair id.
     pub kept_apart: Vec<KeptApart>,
 }
@@ -757,7 +839,7 @@ pub fn marks(conn: &Connection, work_id: i64) -> Result<Marks, String> {
     let _snapshot = crate::one_snapshot(conn).map_err(failed)?;
     let matched = conn
         .prepare(
-            "SELECT e.key, cm.id, cm.v
+            "SELECT e.key, cm.id, cm.v, cm.decision IS 'accepted'
                FROM edition e
                JOIN content_match cm ON cm.id = e.joined_by AND cm.state <> 'split'
               WHERE e.work_id = ?1
@@ -767,8 +849,17 @@ pub fn marks(conn: &Connection, work_id: i64) -> Result<Marks, String> {
                                  WHERE s.edition_id = e.id AND s.sha256 IN (cm.sha_a, cm.sha_b)))",
         )
         .and_then(|mut stmt| {
-            stmt.query_map([work_id], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?
-                .collect()
+            stmt.query_map([work_id], |r| {
+                Ok((
+                    r.get(0)?,
+                    Matched {
+                        id: r.get(1)?,
+                        v: r.get(2)?,
+                        accepted: r.get(3)?,
+                    },
+                ))
+            })?
+            .collect()
         })
         .map_err(failed)?;
     // The other file's work is its first member's, as [`participants`] picks

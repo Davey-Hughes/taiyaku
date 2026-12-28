@@ -10,7 +10,7 @@ import {
   subject as lastCompound,
   withoutComments,
 } from '../support/css'
-import { TILE_HEIGHT_PX } from '../../src/tileSize'
+import { TILE_HEIGHT_LARGE_PX, TILE_HEIGHT_PX } from '../../src/tileSize'
 
 /**
  * The proposals inbox read from its stylesheet — spec 2026-09-17 §12.
@@ -193,6 +193,26 @@ describe('the inbox tile height follows the stylesheet', () => {
     const contentWidthPx = Number.parseFloat(width!) * 16
     const [w, h] = ratio!.split('/').map((n) => Number(n.trim()))
     expect(TILE_HEIGHT_PX).toBe((contentWidthPx * h) / w)
+  })
+
+  it('derives TILE_HEIGHT_LARGE_PX from the rule that draws larger pages', () => {
+    const large = '.proposals[data-page-size="large"] .proposal-detail'
+    const found = rules(adminSource).filter(({ prelude }) =>
+      selectors(prelude).includes(`${large} .pages img`),
+    )
+    expect(found).toHaveLength(1)
+    // The placeholder grows with the tile, or a loading row would jump.
+    expect(selectors(found[0].prelude)).toContain(`${large} .page-placeholder`)
+    const width = declared(found[0].body, 'width')
+    expect(width).toMatch(/^[\d.]+rem$/)
+
+    // The aspect ratio is the base rule's: 9rem × 16 = 144; 144 × 3 ÷ 2 = 216.
+    const [base] = bodiesFor('.proposal-detail .pages img')
+    const [w, h] = declared(base, 'aspect-ratio')!
+      .split('/')
+      .map((n) => Number(n.trim()))
+    expect(TILE_HEIGHT_LARGE_PX).toBe((Number.parseFloat(width!) * 16 * h) / w)
+    expect(TILE_HEIGHT_LARGE_PX).toBeGreaterThan(TILE_HEIGHT_PX)
   })
 
   it('reserves the same thumbnail box while the evidence is loading', () => {

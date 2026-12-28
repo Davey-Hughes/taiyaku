@@ -29,6 +29,7 @@ import {
   USERS,
   workCurationRead,
 } from '../src/pageReads'
+import { PAGE_IMAGE_SIZE_PREF_ID } from '../src/proposalPageSize'
 import { entryOf } from '../src/reads'
 import { renderDocument } from '../src/renderDocument'
 import { FEED_IDLE_MS, type ScanFeed } from '../src/scanFeed'
@@ -1387,6 +1388,43 @@ it('hydrates_proposals_without_repeating_initial_reads', async () => {
     expect(errors).not.toHaveBeenCalled()
     await expireSession(root)
     expect(entryOf(OPEN_PROPOSALS)).toBeUndefined()
+  } finally {
+    await act(() => client.unmount())
+  }
+})
+
+it('applies_a_kept_page_size_to_a_proposals_page_the_server_drew', async () => {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url: string) =>
+      url === SCANS
+        ? Response.json({ ended: 0, libraries: [] })
+        : new Response(null, { status: 401 }),
+    ),
+  )
+  const errors = vi.spyOn(console, 'error')
+  const kept = `taiyaku.prefs.${PAGE_IMAGE_SIZE_PREF_ID}`
+  onTestFinished(() => localStorage.removeItem(kept))
+  const root = await documentAt(proposalsSeed)
+  const drawn = root.querySelector('.proposals')
+  expect(drawn?.getAttribute('data-page-size')).toBe('small')
+  localStorage.setItem(kept, JSON.stringify({ size: 'large' }))
+  const taken = mountSeed(proposalsSeed)
+  const client = await act(() => hydrateDocument(root, taken))
+  try {
+    await land()
+    const box = [...root.querySelectorAll('.weak-check label')]
+      .find((label) => label.textContent === 'Show larger pages')
+      ?.querySelector('input')
+    expect(root.querySelector('.proposals')).toBe(drawn)
+    expect(drawn?.getAttribute('data-page-size')).toBe('large')
+    expect(box?.checked).toBe(true)
+    // React keeps an attribute the server drew and only says so here.
+    expect(errors).not.toHaveBeenCalled()
+
+    await act(async () => box?.click())
+    expect(drawn?.getAttribute('data-page-size')).toBe('small')
+    expect(box?.checked).toBe(false)
   } finally {
     await act(() => client.unmount())
   }

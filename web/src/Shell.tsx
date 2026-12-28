@@ -239,16 +239,15 @@ export function Shell({ children }: { children: React.ReactNode }) {
 
   // **The open count on More and its Proposals entry — C3 §6, and the build
   // design's file-structure table.** This component mounts around every
-  // screen, so a count is a request on every page load. That request is the
-  // cheap one: `GET /api/library/proposals` reads `proposal` — joined to
-  // `series` twice for the two titles a row draws, and grouped for the counts
-  // — and it neither compiles the rule set nor walks `scan_entry`, which is
-  // what the detail and dry-run routes both do. It is admin-only on top of
-  // that, so a reader pays nothing.
+  // screen, so a count is a request on every page load. Reading `proposal`
+  // for it is cheap. Counting the align suggestions is not always: where a
+  // pair under the bar shares an edition key, or a work's series or volume
+  // was set by hand, it compiles the rule set and walks `scan_entry`, as the
+  // detail and dry-run routes do. It is admin-only, so a reader pays nothing.
   //
   // **It uses `counts` and throws the rows away**: there is no counts-only
-  // route, and adding one for a badge would be a route to keep in step with
-  // the list's own filters for a request that is already cheap.
+  // route, and one for a badge would be a route to keep in step with the
+  // list's own filters to save only the rows, which are the cheap part.
   //
   // **A failure is swallowed on purpose, unlike the status read above.** A
   // count is an ornament on a link that works without it; the link is drawn

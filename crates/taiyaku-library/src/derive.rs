@@ -179,6 +179,53 @@ impl Unreadable {
 /// way.
 const UNKNOWN_FORMAT: &str = "unknown";
 
+/// Why derive would not join a pair [`DeriveReport::refused_joins`] records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// A rule's literal `set_series` holds a file of the side that would move.
+    HeldByRule,
+    /// An admin's hand value holds one, and no rule does.
+    HeldByHand,
+    /// A work would hold two files under one edition key.
+    KeyTaken,
+    /// A work would hold both files of a split pair, this one or another.
+    Split,
+    /// The pair names one file of a spare copy in several files, and a pair of
+    /// one file cannot say that the rest of the copy matches.
+    PartOfACopy,
+}
+
+/// A stored pair derive would not join, by its `content_match` id, and why:
+/// one at the bar, or a split one whatever its score.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusedJoin {
+    pub pair: i64,
+    pub why: Refusal,
+    /// What the step that refused it found in the way.
+    pub blocked_by: Blocker,
+}
+
+/// What keeps a refused pair apart, by digest, as the step that refused it
+/// found it, so what a person is shown is what derive read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Blocker {
+    /// `holder` already shows `key` where `moving` would join it.
+    KeyTaken {
+        key: String,
+        holder: String,
+        moving: String,
+    },
+    /// A rule's literal `set_series`, rule `rule`, holds `file` where its
+    /// name puts it.
+    HeldByRule { file: String, rule: Option<i64> },
+    /// An admin's hand value on the work holding `file` holds it there.
+    HeldByHand { file: String },
+    /// An admin split the two files apart.
+    Split { files: [String; 2] },
+    /// `part` is one file of a copy in several, whose files are `copy`.
+    PartOfACopy { part: String, copy: Vec<String> },
+}
+
 /// What one [`fn@derive`] call turned the facts into.
 ///
 /// `unreadable` is every entry derivation could make no structure out of for
@@ -714,6 +761,12 @@ pub struct DeriveReport {
     /// reading this field may assume one; a book only one gives a series to,
     /// such as one alone in its own directory, keeps it in either order.
     pub kept_seed_rule: Option<crate::rules::KeptSeedRule>,
+    /// Each pair at the bar that a derive would not join, and each split one
+    /// whatever its score, with why, which the preview of an align
+    /// suggestion's accept gives ([`crate::suggestions::preview`]). A pair that
+    /// takes no part is absent, as one whose file is not read whole or no
+    /// library matches.
+    pub refused_joins: Vec<RefusedJoin>,
 }
 
 impl DeriveReport {
@@ -1058,6 +1111,8 @@ fn derive_in(
     let mut works_written: u64 = 0;
     let mut work_ids: BTreeMap<GroupKey, i64> = BTreeMap::new();
     let mut hubs: BTreeMap<i64, String> = BTreeMap::new();
+    // Before the writes, which mark each edition by what it holds then.
+    let guests = joins::guests(conn)?;
     // Before the writes, so each chapter edition a reader's row stands on is
     // read as it stood, and [`retire`] can tell an edition from one the writes
     // add. A full pass only: an early one returns before the tail, where the
@@ -1126,8 +1181,11 @@ fn derive_in(
     if mode == Mode::Early {
         return Ok(Outcome::Done(report));
     }
-    // The tail reads and writes the whole store, so a cancelled derive leaves
-    // all of it to the next one, as a stop does.
+    // Ahead of the cancel below: the writes took the join marks that say which
+    // rows follow, so the next derive could not tell.
+    joins::follow_files(conn, &written_editions, &guests, &joined.moved, &mut report)?;
+    // The rest of the tail reads and writes the whole store, so a cancelled
+    // derive leaves all of it to the next one, as a stop does.
     if watch.cancelled() {
         return Ok(Outcome::Cancelled(Step::Writing));
     }
@@ -1445,16 +1503,8 @@ fn grouped(
         engine,
         roots,
         frozen,
-        matched,
-        reaching,
-        held: _,
+        ..
     } = setup;
-    let mut staged: Vec<Staged> = Vec::new();
-    let mut named_series: BTreeSet<String> = BTreeSet::new();
-    let mut waiting = Waiting::default();
-    let mut waiting_chapters: BTreeSet<(GroupKey, Vec<i64>)> = BTreeSet::new();
-    let declared = chapter_entry::declared_chapters(conn)?;
-
     // Hashing is shown from here, with no total yet: sizing the folders below
     // can take a while on a share, and the screen must not stay on the walk.
     watch.at(Step::Hashing, 0, None);
@@ -1468,6 +1518,29 @@ fn grouped(
     // Before anything looks a series up by its name, and before [`place`] reads
     // the hand placements this moves.
     runs::carry(conn, roots, &mut runs)?;
+    grouped_from(conn, setup, watch, mode, (to_classify, runs), report)
+}
+
+/// [`grouped`] from the input it read, every series named by its run.
+fn grouped_from(
+    conn: &Connection,
+    setup: &Setup,
+    watch: &dyn Watch,
+    mode: Mode,
+    (to_classify, runs): (Input<'_>, Runs),
+    report: &mut DeriveReport,
+) -> Result<Outcome<Grouped>, String> {
+    let Setup {
+        frozen,
+        matched,
+        reaching,
+        ..
+    } = setup;
+    let mut staged: Vec<Staged> = Vec::new();
+    let mut named_series: BTreeSet<String> = BTreeSet::new();
+    let mut waiting = Waiting::default();
+    let mut waiting_chapters: BTreeSet<(GroupKey, Vec<i64>)> = BTreeSet::new();
+    let declared = chapter_entry::declared_chapters(conn)?;
 
     // Every root is admitted and claimed before the first digest, so the
     // bytes to hash are known before the first is read. Nothing a root's classify
@@ -2221,6 +2294,7 @@ enum CandidateTitle {
 }
 
 /// A resolved entry that will become one member.
+#[derive(Clone)]
 struct Candidate {
     /// **Absolute.** A member path in a `taiyaku.json` is relative to that
     /// document, and a scanned work has no document — `import::scanned` leaves
@@ -2293,6 +2367,9 @@ struct Candidate {
     /// read from a name, by a seeded rule or one written by hand, is what
     /// content overrules (spec §4 of the volume-joins design).
     held_by_rule: bool,
+    /// The rule whose literal `set_series` named its series, where one held
+    /// it: what a refused join names.
+    series_rule: Option<i64>,
     /// The volume a loose chapter's name reads, `None` off a loose chapter.
     /// It never places the chapter, which its pages do, and breaks only a
     /// tie of them: two volumes its pages pair with equally well
@@ -2308,6 +2385,7 @@ struct Candidate {
 
 /// Where one more copy of a [`Candidate`]'s bytes sits. Named for its place
 /// rather than `Copy`, which would shadow the prelude's trait in this module.
+#[derive(Clone)]
 struct CopyAt {
     root_id: i64,
     path: String,
@@ -2348,6 +2426,7 @@ fn between_columns(
 /// library holds it, that resolved to the same [`GroupKey`], split by
 /// edition key. A copy is not one of them: [`place`] files it under its
 /// primary, wherever its own rules would have put it.
+#[derive(Clone)]
 struct Group {
     series: Option<String>,
     /// Written to `work.volume`, in no series too, though there it keys
@@ -3292,6 +3371,11 @@ fn classify(
             spares: Vec::new(),
             frozen: into.frozen.contains(&root.id),
             held_by_rule,
+            series_rule: resolved
+                .provenance
+                .get(&crate::rules::Field::Series)
+                .copied()
+                .filter(|&rule| held_by_rule && !crate::rules::is_root_fallback(rule)),
             volume_hint,
             joined_by: None,
             beside: false,
@@ -5915,6 +5999,8 @@ fn held_work(
     group: &Group,
     placed: &Placed,
 ) -> Result<Option<(i64, String, String)>, String> {
+    #[cfg(test)]
+    HELD_WORK_CALLS.with(|calls| calls.set(calls.get() + 1));
     let Some(row) = probed_work(conn, series_id, group, placed)? else {
         return Ok(None);
     };
@@ -8042,6 +8128,252 @@ pub fn claimed_units(conn: &Connection) -> Result<Vec<Claimed>, String> {
     Ok(units)
 }
 
+/// The series, the volume's bits and a range's last volume's bits a file's own
+/// name gives it: the part of its [`GroupKey`] that numbers it in a series.
+pub(crate) type NamedVolume = (Option<String>, Option<u64>, Option<u64>);
+
+/// Each hashed file's [`NamedVolume`], by digest, as [`grouped`] files it: by
+/// the rules alone, before a copy link, a join or a follow moves it, and
+/// whatever a person set on its work. It is what `copy_sets::by_content`
+/// compares of two copies, which the stored work cannot say once its file has
+/// moved. In [`Mode::Early`], so it hashes and writes nothing.
+///
+/// # Errors
+///
+/// As [`derive()`]'s: the rules, the roots or a `scan_entry` row cannot be
+/// read.
+pub(crate) fn named_volumes(conn: &Connection) -> Result<HashMap<String, NamedVolume>, String> {
+    let setup = setup(conn, &[])?;
+    let (grouped, _) = grouped_unwritten(conn, &setup)?;
+    let mut named = HashMap::new();
+    for ((series, volume, through, _), group) in grouped.groups {
+        for file in group.editions.into_values().flatten() {
+            named.insert(file.sha256, (series.clone(), volume, through));
+        }
+    }
+    Ok(named)
+}
+
+/// [`grouped`] in [`Mode::Early`] without its one write, for a reader: a
+/// listing's connection refuses one, and nothing but a derive may rename a
+/// series. Each group is named as the next derive names it. With them, whether
+/// that derive would first write such a name ([`runs::waits_to_carry`]): what
+/// looks a series up by its row answers for that derive only where it would not.
+fn grouped_unwritten(conn: &Connection, setup: &Setup) -> Result<(Grouped, bool), String> {
+    let Setup {
+        engine,
+        roots,
+        frozen,
+        ..
+    } = setup;
+    let mut report = DeriveReport::default();
+    let input = read_input(conn, engine, roots, frozen, &Unwatched, &mut report, false)?;
+    let (to_classify, mut runs) = finished(input)?;
+    let is_named_later = runs::waits_to_carry(conn, roots, &mut runs)?;
+    let input = (to_classify, runs);
+    let grouped = grouped_from(conn, setup, &Unwatched, Mode::Early, input, &mut report)?;
+    Ok((finished(grouped)?, is_named_later))
+}
+
+/// What an unwatched step of the grouping answers, which nothing cancels.
+fn finished<T>(outcome: Outcome<T>) -> Result<T, String> {
+    match outcome {
+        Outcome::Done(done) => Ok(done),
+        Outcome::Cancelled(step) => Err(format!("the grouping stopped while {}", step.as_str())),
+    }
+}
+
+/// The path of each file that `rule`, once saved, would take out of the volume
+/// it is in. Derive's own steps answer it, as things stand and then under the
+/// rule, so whatever moves a file there (a join undone, a copy set parted, a
+/// directory no longer followed) moves it here. The rule is rolled back. In
+/// [`Mode::Early`], so it opens no file: `None` where one waits to be hashed,
+/// as only the derive that reads it can say where it goes.
+///
+/// # Errors
+///
+/// As [`derive()`]'s, or if the store refuses the rule or its rollback.
+pub(crate) fn moved_by_rule(
+    conn: &Connection,
+    rule: &crate::rules::NewRule,
+) -> Result<Option<BTreeSet<String>>, String> {
+    let filed = before_and_under(conn, rule, volumes_filed)?;
+    Ok(filed.map(|(before, after)| {
+        before
+            .difference(&after)
+            .map(|(path, _)| path.clone())
+            .collect()
+    }))
+}
+
+/// The title that is split into runs as things stand and that `rule`, once
+/// saved, would make one series again. The rule is rolled back. Read from the
+/// names alone, so a file that waits to be hashed withholds nothing.
+///
+/// Not [`moved_by_rule`]: a rule that ends no split can move files too, as a
+/// key it frees lets one join another volume.
+///
+/// # Errors
+///
+/// As [`moved_by_rule`]'s.
+pub(crate) fn split_ended_by(
+    conn: &Connection,
+    rule: &crate::rules::NewRule,
+) -> Result<Option<String>, String> {
+    let titles = before_and_under(conn, rule, |conn| {
+        let setup = setup(conn, &[])?;
+        let runs = runs_of_store(conn, &setup.engine, &setup.roots, &setup.frozen)?;
+        let split: BTreeSet<String> = runs.split().keys().cloned().collect();
+        Ok(Some(split))
+    })?;
+    Ok(titles.and_then(|(before, after)| before.difference(&after).next().cloned()))
+}
+
+/// What `ask` answers as things stand and then under `rule`, which is rolled
+/// back with whatever `ask` wrote. `None` where either answer is.
+fn before_and_under<T>(
+    conn: &Connection,
+    rule: &crate::rules::NewRule,
+    ask: impl Fn(&Connection) -> Result<Option<T>, String>,
+) -> Result<Option<(T, T)>, String> {
+    let failed = |e: rusqlite::Error| format!("trying a rule on `{}`: {e}", rule.pattern);
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(failed)?;
+    let Some(before) = ask(&tx)? else {
+        return Ok(None);
+    };
+    crate::rules::create(&tx, rule)?;
+    let after = ask(&tx)?;
+    tx.rollback().map_err(failed)?;
+    Ok(after.map(|after| (before, after)))
+}
+
+/// The path of each file a derive would file in a volume, shown or a spare,
+/// and that volume. `None` where a file waits to be hashed, which is in no
+/// group. It names series' rows as a derive does ([`runs::carry`]), so its
+/// caller rolls back.
+fn volumes_filed(conn: &Connection) -> Result<Option<BTreeSet<(String, GroupKey)>>, String> {
+    let setup = setup(conn, &[])?;
+    let mut report = DeriveReport::default();
+    let grouped = grouped(conn, &setup, &Unwatched, Mode::Early, &mut report)?;
+    let Grouped {
+        groups,
+        waiting,
+        runs,
+        ..
+    } = finished(grouped)?;
+    if !waiting.entries.is_empty() || !waiting.keys.is_empty() {
+        return Ok(None);
+    }
+    let picked = copy_sets::pick(
+        conn,
+        groups,
+        &setup.frozen,
+        &Unwatched,
+        Mode::Early,
+        &mut report,
+    )?;
+    let lost = Some(runs::Lost {
+        runs: &runs,
+        roots: &setup.roots,
+    });
+    let (groups, _) = joins::apply(conn, picked.groups, &picked.moved, lost, &mut report)?;
+    let placed =
+        placement::place_chapters(conn, groups, &setup, &Unwatched, Mode::Early, &mut report)?;
+    let mut filed = BTreeSet::new();
+    for (key, group) in &placed.groups {
+        if group.volume.is_none() {
+            continue;
+        }
+        for shown in group.editions.values().flatten() {
+            let spares = shown.spares.iter().map(|spare| &spare.candidate);
+            for file in std::iter::once(shown).chain(spares) {
+                filed.insert((file.path.clone(), key.clone()));
+            }
+        }
+    }
+    Ok(Some(filed))
+}
+
+/// What derive would refuse of each of `pairs` were it accepted alone, from
+/// one reading of the library for all of them. Where nothing waits for a
+/// derive it is the refusal a preview names; a pair left out joins, or a set
+/// of copies to measure first could change its answer
+/// ([`joins::Heights::waits`]). In [`Mode::Early`], so it hashes, measures
+/// and writes nothing and needs no lease. `None` where a file waits to be
+/// hashed, which only a derive reads, or a series for the name of its run,
+/// which only a derive writes.
+///
+/// # Errors
+///
+/// As [`derive()`]'s.
+pub fn refused_if_accepted(
+    conn: &Connection,
+    pairs: &[i64],
+) -> Result<Option<HashMap<i64, RefusedJoin>>, String> {
+    let failed = |e: rusqlite::Error| format!("reading what derive would refuse: {e}");
+    let _snapshot = crate::one_snapshot(conn).map_err(failed)?;
+    let setup = setup(conn, &[])?;
+    let (grouped, is_named_later) = grouped_unwritten(conn, &setup)?;
+    let Grouped {
+        groups,
+        waiting,
+        runs,
+        ..
+    } = grouped;
+    if !waiting.entries.is_empty() || !waiting.keys.is_empty() || is_named_later {
+        return Ok(None);
+    }
+    let lost = runs::Lost {
+        runs: &runs,
+        roots: &setup.roots,
+    };
+    let stored = crate::matches::pairs(conn)?;
+    let asked: Vec<crate::matches::Pair> = stored
+        .iter()
+        .filter(|pair| pairs.contains(&pair.id))
+        .cloned()
+        .map(|mut pair| {
+            pair.decision = Some(crate::matches::Decision::Accepted);
+            pair
+        })
+        .collect();
+    // Every pick below starts from `groups`, so what one looks up of them
+    // serves the next.
+    let mut standings = joins::Standings::default();
+    let mut pick = |accepting| {
+        let groups = groups.clone();
+        copy_sets::pick_accepting(conn, groups, &setup.frozen, accepting, &mut standings)
+    };
+    let (picked, _) = pick(None)?;
+    let heights = joins::Heights::read(conn, &picked, &stored)?;
+    let mut asking = joins::Asked::read(conn, &picked.groups, &stored, lost)?;
+    let linking = copy_sets::linking(conn, &groups, &asked)?;
+    let mut refused = HashMap::new();
+    for pair in &asked {
+        // A lone file is never measured, so a set this pair alone would make
+        // stays unmeasured while the pair is open, and a file that does not
+        // read stays so for good: neither may hide the other pairs' answers.
+        // A pair that links two copies changes the pick, so it takes its own.
+        let why = if linking.contains(&pair.id) {
+            let (picked, unlinked) = pick(Some(pair.id))?;
+            if joins::Heights::read(conn, &picked, &stored)?.waits(pair) {
+                None
+            } else if let Some(why) = unlinked.into_iter().find(|one| one.pair == pair.id) {
+                Some(why)
+            } else {
+                joins::Asked::read(conn, &picked.groups, &stored, lost)?.refused(conn, pair)?
+            }
+        } else if heights.waits(pair) {
+            None
+        } else {
+            asking.refused(conn, pair)?
+        };
+        refused.extend(why.map(|why| (pair.id, why)));
+    }
+    Ok(Some(refused))
+}
+
 /// Every `(root id, rel_path)`, across every root, that the rules currently
 /// resolve to `series`, a run's name where its title splits: every
 /// `scan_entry` there [`admit`] would place in this series, with unreadable
@@ -8112,6 +8444,9 @@ thread_local! {
     /// The rel_path of each folder [`bytes_to_hash`] lists, on the calling thread.
     pub(crate) static FOLDER_SIZINGS: std::cell::RefCell<Vec<String>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// How many times [`held_work`] has run on the calling thread.
+    pub(crate) static HELD_WORK_CALLS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 /// What [`rel_paths_by_series`] answers: each title asked about, with the
@@ -8162,11 +8497,11 @@ pub(crate) fn rel_paths_by_series(
 
 pub use fill::{Cadence, derive_filling, derive_filling_at};
 
-mod copy_sets;
+pub(crate) mod copy_sets;
 #[cfg(test)]
 pub(crate) use copy_sets::WORKS_HOLDING_FILES;
 mod fill;
-mod joins;
+pub(crate) mod joins;
 mod placement;
 mod reading;
 mod runs;
@@ -8181,8 +8516,8 @@ mod chapter_tests;
 pub(crate) use chapter_tests::{matching_off, shelved_in};
 #[cfg(test)]
 pub(crate) use placement::tests::{
-    beside_its_volume, copies_in_entry, copy_anchored, copy_pair, partly_paired, two_copies_of_v01,
-    volume_pair,
+    beside_its_volume, copies_in_entry, copy_anchored, copy_pair, partly_paired, span_at,
+    two_copies_of_v01, volume_pair,
 };
 #[cfg(test)]
 mod rekey_tests;

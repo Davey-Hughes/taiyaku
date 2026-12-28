@@ -374,7 +374,7 @@ fn run_batch(state: &Arc<ServeState>) -> Result<bool, String> {
                 Blocker::Lease,
                 stored.requested,
                 Outcome::DeriveFailed,
-                format!("The rule is saved, but the library update could not take the derive lease: {why}"),
+                format!("The decision is saved, but the library update could not take the derive lease: {why}"),
             );
             return Ok(false);
         }
@@ -490,7 +490,7 @@ fn result(
         Err(why) => (
             Outcome::DeriveFailed,
             vec![format!(
-                "The rule is saved and the library may be partly updated: {why}"
+                "The decision is saved and the library may be partly updated: {why}"
             )],
         ),
     };

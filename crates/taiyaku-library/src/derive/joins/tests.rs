@@ -13,7 +13,7 @@ use super::{
 use crate::account::Access;
 use crate::derive::tests::commits_during;
 use crate::derive::{self, DeriveReport, Group, GroupKey};
-use crate::matches::{self, NewPair, State};
+use crate::matches::{self, Decision, NewPair, State};
 use crate::progress::{Outcome, Step, Unwatched};
 use crate::scan::tests::{
     DOUBLE, SINGLE, write_archive, write_archive_labelled, write_pages, write_sized,
@@ -23,34 +23,34 @@ use crate::test_support::{Recording, library_of_root};
 use crate::{Library, browse, libraries, preview, project, rules, state};
 
 /// The official English volumes: key, edition kind and language.
-pub(in crate::derive) const VOLUMES: (&str, &str, &str) = ("en", "official", "en");
+pub(crate) const VOLUMES: (&str, &str, &str) = ("en", "official", "en");
 /// The Japanese editions.
-pub(in crate::derive) const RAW: (&str, &str, &str) = ("ja", "raw", "ja");
+pub(crate) const RAW: (&str, &str, &str) = ("ja", "raw", "ja");
 /// An English alt translation.
 const FAN: (&str, &str, &str) = ("fan", "fan", "en");
 
 /// A tree of directories laid out as `derive/tests.rs`'s `archived_volumes` lays
 /// one out: volume archives at `Series/v01/Series v01.cbz`, three pages each,
 /// every page naming its file's path so no two files share bytes.
-pub(in crate::derive) struct Shelf {
+pub(crate) struct Shelf {
     tree: crate::tests::TempDir,
 }
 
 impl Shelf {
-    pub(in crate::derive) fn new(label: &str) -> Self {
+    pub(crate) fn new(label: &str) -> Self {
         Self {
             tree: crate::tests::tempdir(label),
         }
     }
 
     /// Where `file` sits under directory `name`.
-    pub(in crate::derive) fn path(&self, name: &str, file: &str) -> PathBuf {
+    pub(crate) fn path(&self, name: &str, file: &str) -> PathBuf {
         self.tree.path().join(name).join(file)
     }
 
     /// Directory `name` of `library`, with the edition key, kind and
     /// language its files fall back to, holding `files`, added and scanned.
-    fn directory(
+    pub(crate) fn directory(
         &self,
         conn: &Connection,
         name: &str,
@@ -98,11 +98,16 @@ pub(in crate::derive) fn groups(conn: &Connection) -> BTreeMap<GroupKey, Group> 
 }
 
 fn applying(conn: &Connection, groups: &BTreeMap<GroupKey, Group>) -> Applicable {
-    applicable(conn, groups).expect("reads which pairs apply")
+    applicable(
+        conn,
+        groups,
+        &matches::pairs(conn).expect("reads the pairs"),
+    )
+    .expect("reads which pairs apply")
 }
 
 /// The digest of `file` under `root`, which the first derive wrote back.
-pub(in crate::derive) fn digest(conn: &Connection, root: &Root, file: &str) -> String {
+pub(crate) fn digest(conn: &Connection, root: &Root, file: &str) -> String {
     conn.query_row(
         "SELECT sha256 FROM scan_entry WHERE root_id = ?1 AND rel_path = ?2",
         rusqlite::params![root.id, file],
@@ -112,7 +117,7 @@ pub(in crate::derive) fn digest(conn: &Connection, root: &Root, file: &str) -> S
 }
 
 /// A fingerprint row for `digest`, read with `outcome`.
-pub(in crate::derive) fn read(conn: &Connection, digest: &str, outcome: &str) {
+pub(crate) fn read(conn: &Connection, digest: &str, outcome: &str) {
     conn.execute(
         "INSERT INTO fingerprint (sha256, version, outcome, pages, prints)
          VALUES (?1, 1, ?2, 3, x'00')",
@@ -123,7 +128,7 @@ pub(in crate::derive) fn read(conn: &Connection, digest: &str, outcome: &str) {
 
 /// `one` and `two` stored as a pair at `v`, as the match pass stores one.
 /// Answers the pair's id.
-pub(in crate::derive) fn pair(conn: &Connection, one: &str, two: &str, v: f64) -> i64 {
+pub(crate) fn pair(conn: &Connection, one: &str, two: &str, v: f64) -> i64 {
     let scored = NewPair {
         sha_a: one.to_owned(),
         sha_b: two.to_owned(),
@@ -146,13 +151,36 @@ pub(in crate::derive) fn pair(conn: &Connection, one: &str, two: &str, v: f64) -
     .expect("the pair's id")
 }
 
+/// Pair `id` decided `decision`, as an admin's Accept or Dismiss stores it.
+pub(in crate::derive) fn decide(conn: &Connection, id: i64, decision: Decision) {
+    assert_eq!(
+        conn.execute(
+            "UPDATE content_match SET decision = ?2, decided_at = '2026-12-20 09:00:00'
+              WHERE id = ?1",
+            rusqlite::params![id, decision.as_str()],
+        ),
+        Ok(1),
+        "decides pair {id}"
+    );
+}
+
+/// The decision pair `id` carries, as derive reads it.
+fn decision_of(conn: &Connection, id: i64) -> Option<Decision> {
+    matches::pairs(conn)
+        .expect("reads the pairs")
+        .into_iter()
+        .find(|pair| pair.id == id)
+        .unwrap_or_else(|| panic!("pair {id} is stored"))
+        .decision
+}
+
 /// The group of volume `volume` of `series`.
 fn volume(series: &str, volume: f64) -> GroupKey {
     (Some(series.to_owned()), Some(volume.to_bits()), None, None)
 }
 
-/// An edge as [`applicable`] answers one: each side's `(group, key)`, the
-/// smaller digest's first. A side is `(digest, group, key)`.
+/// An edge as [`applicable`] answers one for a pair no admin accepted: each
+/// side's `(group, key)`, the smaller digest's first. A side is `(digest, group, key)`.
 fn edge(pair: i64, v: f64, one: (&str, GroupKey, &str), two: (&str, GroupKey, &str)) -> Edge {
     let [a, b] = if one.0 < two.0 {
         [one, two]
@@ -162,6 +190,7 @@ fn edge(pair: i64, v: f64, one: (&str, GroupKey, &str), two: (&str, GroupKey, &s
     Edge {
         pair,
         v,
+        accepted: false,
         at: [(a.1, a.2.to_owned()), (b.1, b.2.to_owned())],
     }
 }
@@ -995,7 +1024,7 @@ fn holders(conn: &Connection, digest: &str) -> Vec<i64> {
 }
 
 /// The one work holding `digest`.
-pub(in crate::derive) fn holder(conn: &Connection, digest: &str) -> i64 {
+pub(crate) fn holder(conn: &Connection, digest: &str) -> i64 {
     let works = holders(conn, digest);
     assert_eq!(works.len(), 1, "one work holds {digest}: {works:?}");
     works[0]
@@ -1104,6 +1133,15 @@ fn layout(conn: &Connection) -> Vec<Laid> {
 /// The English volume and its raw, derived, read whole and paired at 0.95:
 /// the two digests and the pair.
 fn english_and_raw(shelf: &Shelf, conn: &Connection) -> (String, String, i64) {
+    english_and_raw_at(shelf, conn, 0.95)
+}
+
+/// [`english_and_raw`], paired at `v`.
+pub(crate) fn english_and_raw_at(
+    shelf: &Shelf,
+    conn: &Connection,
+    v: f64,
+) -> (String, String, i64) {
     let volumes = shelf.directory(
         conn,
         "Volumes",
@@ -1123,7 +1161,7 @@ fn english_and_raw(shelf: &Shelf, conn: &Connection) -> (String, String, i64) {
     let ja = digest(conn, &raw, "Oshinoko/v01/Oshinoko v01.cbz");
     read(conn, &en, "whole");
     read(conn, &ja, "whole");
-    let id = pair(conn, &en, &ja, 0.95);
+    let id = pair(conn, &en, &ja, v);
     (en, ja, id)
 }
 
@@ -2382,6 +2420,275 @@ fn a_hand_value_holds_the_guest_and_never_stops_the_host() {
     );
 }
 
+/// Call 1: an accept stands in for the bar. One fixture in two stores, its
+/// pair at the bar undecided in one and at 0.70 accepted in the other: each
+/// derive lays out the same works, the raw's edition joined by the pair, with
+/// the same solver alignment, and a second derive writes nothing.
+#[test]
+fn an_accepted_pair_under_the_bar_derives_as_one_at_the_bar() {
+    let derived = |label: &str, v: f64, decision: Option<Decision>| {
+        let shelf = Shelf::new(label);
+        let library = Library::open_in_memory().expect("open");
+        let mut conn = library.conn();
+        let (en, ja) = english_and_raw_of(&shelf, &conn, ("en-1", 8), ("ja-1", 5));
+        let id = paged_pair_at(
+            &conn,
+            (&en, 8),
+            (&ja, 5),
+            &[[1, 3, 0, 2], [5, 6, 3, 4]],
+            Some(0.75),
+            v,
+        );
+        if let Some(decision) = decision {
+            decide(&conn, id, decision);
+        }
+        derive::derive(&conn).expect("derives");
+        let laid = (
+            layout(&conn),
+            editions(&conn, holder(&conn, &en)),
+            alignment_rows(&conn),
+        );
+        let (commits, again) = commits_during(&mut conn, derive::derive);
+        again.expect("derives again");
+        (id, laid, commits)
+    };
+    let (id, at_bar, quiet) = derived("joins-accept-bar", matches::BAR, None);
+    assert_eq!(
+        (
+            &at_bar.1,
+            at_bar.2.len(),
+            at_bar.2.first().map(|row| row.4.as_str())
+        ),
+        (
+            &vec![labelled(VOLUMES, None), labelled(RAW, Some(id))],
+            1,
+            Some("solver")
+        ),
+        "the fixture: at the bar the raw joins the English work, marked by the pair, with one \
+         solver alignment"
+    );
+
+    let (accepted_id, accepted, commits) =
+        derived("joins-accept-under", 0.70, Some(Decision::Accepted));
+
+    assert_eq!(
+        (accepted_id, accepted),
+        (id, at_bar),
+        "accepted at 0.70: the same layout, editions and alignment as at the bar"
+    );
+    assert_eq!((quiet, commits), (0, 0), "a second derive commits nothing");
+}
+
+/// Call 3: a dismissal hides a suggestion and never changes the library. The
+/// pair at 0.70, dismissed after a derive, joins nothing, and the derive after
+/// the dismissal writes nothing.
+#[test]
+fn a_dismissed_pair_under_the_bar_joins_nothing() {
+    let shelf = Shelf::new("joins-dismissed");
+    let library = Library::open_in_memory().expect("open");
+    let mut conn = library.conn();
+    let (en, ja, id) = english_and_raw_at(&shelf, &conn, 0.70);
+    derive::derive(&conn).expect("derives with the pair open");
+    let (english, originals) = (holder(&conn, &en), holder(&conn, &ja));
+    assert_ne!(
+        english, originals,
+        "the fixture: the raw stands on a work of its own"
+    );
+    let before = layout(&conn);
+
+    decide(&conn, id, Decision::Dismissed);
+    let (commits, report) = commits_during(&mut conn, derive::derive);
+    report.expect("derives");
+
+    assert_eq!(
+        (holder(&conn, &ja), editions(&conn, english)),
+        (originals, vec![labelled(VOLUMES, None)]),
+        "the raw stays on its own work"
+    );
+    assert_eq!(
+        (commits, layout(&conn)),
+        (0, before),
+        "the derive after the dismissal writes nothing"
+    );
+}
+
+/// Call 4: the raw v01 pairs at 0.95 with the black-and-white volume and at
+/// 0.70 with the colour one, both under `en`, so no work takes all three.
+/// The colour pair accepted, the raw joins colour; undecided, black and white.
+#[test]
+fn an_accepted_pair_takes_a_file_an_automatic_pair_would_take_elsewhere() {
+    for accepted in [true, false] {
+        let shelf = Shelf::new(&format!("joins-accept-wins-{accepted}"));
+        let library = Library::open_in_memory().expect("open");
+        let conn = library.conn();
+        let roots = [
+            ("Volumes", VOLUMES, "Oshi/v01/Oshi v01.cbz"),
+            ("Colour", VOLUMES, "Colour/v01/Colour v01.cbz"),
+            ("Raw", RAW, "Oshinoko/v01/Oshinoko v01.cbz"),
+        ]
+        .map(|(name, labels, file)| (shelf.directory(&conn, name, "Manga", labels, &[file]), file));
+        derive::derive(&conn).expect("derives");
+        let [black, colour, raw] = roots.map(|(root, file)| digest(&conn, &root, file));
+        for file in [&black, &colour, &raw] {
+            read(&conn, file, "whole");
+        }
+        let automatic = pair(&conn, &black, &raw, 0.95);
+        let decided = pair(&conn, &colour, &raw, 0.70);
+        if accepted {
+            decide(&conn, decided, Decision::Accepted);
+        }
+        let (black_work, colour_work) = (holder(&conn, &black), holder(&conn, &colour));
+
+        derive::derive(&conn).expect("derives the join");
+
+        let (host, other, by) = if accepted {
+            (colour_work, black_work, decided)
+        } else {
+            (black_work, colour_work, automatic)
+        };
+        assert_eq!(
+            (
+                holder(&conn, &raw),
+                editions(&conn, host),
+                editions(&conn, other)
+            ),
+            (
+                host,
+                vec![labelled(VOLUMES, None), labelled(RAW, Some(by))],
+                vec![labelled(VOLUMES, None)]
+            ),
+            "accepted {accepted}: the raw joins work {host} by pair {by}, not work {other}"
+        );
+    }
+}
+
+/// Call 9 through the mark: the raw pairs at 0.95 with the official English
+/// volume and at 0.70, accepted, with the alt translation of it, both
+/// editions of one work. Both pairs tie the raw to that work, and the
+/// accepted one marks it, so the Series panel reads the join as the admin's.
+#[test]
+fn an_accepted_pair_marks_an_edition_an_automatic_pair_also_reaches() {
+    let shelf = Shelf::new("joins-accept-marks");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let english_file = "Oshi/v01/Oshi v01.cbz";
+    let roots = [
+        ("Volumes", VOLUMES, english_file),
+        ("Fan", FAN, english_file),
+        ("Raw", RAW, "Oshinoko/v01/Oshinoko v01.cbz"),
+    ]
+    .map(|(name, labels, file)| (shelf.directory(&conn, name, "Manga", labels, &[file]), file));
+    derive::derive(&conn).expect("derives");
+    let [official, fan, raw] = roots.map(|(root, file)| digest(&conn, &root, file));
+    for file in [&official, &fan, &raw] {
+        read(&conn, file, "whole");
+    }
+    let english = holder(&conn, &official);
+    assert_eq!(
+        (holder(&conn, &fan), editions(&conn, english)),
+        (english, vec![labelled(VOLUMES, None), labelled(FAN, None)]),
+        "the fixture: the official volume and the alt translation are two editions of one work"
+    );
+    let automatic = pair(&conn, &official, &raw, 0.95);
+    let accepted = pair(&conn, &fan, &raw, 0.70);
+    decide(&conn, accepted, Decision::Accepted);
+
+    derive::derive(&conn).expect("derives the join");
+
+    assert_eq!(
+        (holder(&conn, &raw), editions(&conn, english)),
+        (
+            english,
+            vec![
+                labelled(VOLUMES, None),
+                labelled(FAN, None),
+                labelled(RAW, Some(accepted))
+            ]
+        ),
+        "the raw joins the English work marked by the accepted pair {accepted}, not the \
+         automatic {automatic}"
+    );
+}
+
+/// Spec §3: a Split of a join an accept made holds, the pair keeping its
+/// acceptance, and Undo, restoring `scored`, joins it again.
+#[test]
+fn a_split_of_an_accepted_join_holds_and_its_undo_joins_again() {
+    let shelf = Shelf::new("joins-accept-split");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let (en, ja, id) = english_and_raw_at(&shelf, &conn, 0.70);
+    decide(&conn, id, Decision::Accepted);
+    derive::derive(&conn).expect("derives the join");
+    let english = holder(&conn, &en);
+    let joined = vec![labelled(VOLUMES, None), labelled(RAW, Some(id))];
+    assert_eq!(
+        (holder(&conn, &ja), editions(&conn, english)),
+        (english, joined.clone()),
+        "the fixture: the accept joins the raw to the English work"
+    );
+
+    matches::set_state(&conn, &[id], State::Split, None).expect("splits the pair");
+    derive::derive(&conn).expect("derives the split");
+
+    assert_ne!(
+        holder(&conn, &ja),
+        english,
+        "the Split puts the raw back on a work of its own"
+    );
+    assert_eq!(
+        (editions(&conn, english), decision_of(&conn, id)),
+        (vec![labelled(VOLUMES, None)], Some(Decision::Accepted)),
+        "the English work holds no raw edition, and the pair is still accepted"
+    );
+
+    matches::set_state(&conn, &[id], State::Scored, None).expect("undoes the Split");
+    derive::derive(&conn).expect("derives the undo");
+
+    assert_eq!(
+        (
+            holder(&conn, &ja),
+            editions(&conn, english),
+            decision_of(&conn, id)
+        ),
+        (english, joined, Some(Decision::Accepted)),
+        "the Undo joins the raw again, the pair still accepted"
+    );
+}
+
+/// Spec §2: hand still wins. A hand series on the raw's work, set before the
+/// pair at 0.70 is accepted, holds the raw where it is.
+#[test]
+fn an_accepted_pair_never_moves_a_file_held_by_hand() {
+    let shelf = Shelf::new("joins-accept-hand");
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let (en, ja, id) = english_and_raw_at(&shelf, &conn, 0.70);
+    let (english, originals) = (holder(&conn, &en), holder(&conn, &ja));
+    assert_ne!(
+        english, originals,
+        "the fixture: the raw stands on a work of its own"
+    );
+    conn.execute(
+        "UPDATE work SET series_id_hand = series_id WHERE id = ?1",
+        [originals],
+    )
+    .expect("an admin sets the raw's series by hand");
+    decide(&conn, id, Decision::Accepted);
+
+    derive::derive(&conn).expect("derives");
+
+    assert_eq!(
+        (
+            holder(&conn, &ja),
+            holder(&conn, &en),
+            editions(&conn, english)
+        ),
+        (originals, english, vec![labelled(VOLUMES, None)]),
+        "the raw stays where its hand series holds it"
+    );
+}
+
 /// Volume `n` of the official English Oshi, in a directory of its own.
 pub(in crate::derive) fn oshi(n: u32) -> String {
     format!("Oshi/v{n:02}/Oshi v{n:02}.cbz")
@@ -3340,15 +3647,27 @@ impl Shelf {
 /// smaller digest. Answers the pair's id.
 fn paged_pair(
     conn: &Connection,
+    one: (&str, u32),
+    two: (&str, u32),
+    runs: &[[u32; 4]],
+    floor: Option<f32>,
+) -> i64 {
+    paged_pair_at(conn, one, two, runs, floor, 0.95)
+}
+
+/// [`paged_pair`], stored at `v`.
+fn paged_pair_at(
+    conn: &Connection,
     (one, one_pages): (&str, u32),
     (two, two_pages): (&str, u32),
     runs: &[[u32; 4]],
     floor: Option<f32>,
+    v: f64,
 ) -> i64 {
     let scored = NewPair {
         sha_a: one.to_owned(),
         sha_b: two.to_owned(),
-        v: 0.95,
+        v,
         long_paired: runs.iter().map(|[start, end, ..]| end - start + 1).sum(),
         a_slots: one_pages,
         b_slots: two_pages,
@@ -5416,11 +5735,11 @@ fn marked(conn: &Connection, id: i64) -> Vec<(String, i64, bool)> {
     marks
         .matched
         .into_iter()
-        .map(|(key, (pair, _))| {
-            let both = named(conn, pair)
+        .map(|(key, mark)| {
+            let both = named(conn, mark.id)
                 .iter()
                 .all(|file| holders(conn, file).contains(&id));
-            (key, pair, both)
+            (key, mark.id, both)
         })
         .collect()
 }
@@ -7344,6 +7663,7 @@ fn bytes_again(candidate: &derive::Candidate, rel_path: &str) -> derive::Candida
         spares: Vec::new(),
         frozen: false,
         held_by_rule: false,
+        series_rule: None,
         volume_hint: None,
         joined_by: None,
         beside: false,
@@ -8081,7 +8401,7 @@ fn two_pairs_of_one_set_mark_it_by_its_shown_copys_whatever_their_scores_and_ord
             .expect("reads the marks")
             .matched
             .into_iter()
-            .map(|(key, (id, _))| (key, named(&conn, id)))
+            .map(|(key, mark)| (key, named(&conn, mark.id)))
             .collect();
         let sets: Vec<_> = sets_on(&conn, english)
             .into_iter()

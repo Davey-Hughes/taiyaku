@@ -95,11 +95,25 @@ export interface ProposalNotice {
   announcement?: string
 }
 
+/** What an administrator saved that queued a library update. */
+export type DecisionKind = 'proposal' | 'suggestion' | 'undo'
+
 interface ProposalProcessingState {
-  recordAcceptance: (sequence: number, title: string) => void
+  /**
+   * Keeps what this tab saved, which the feed sends only the number of:
+   * `kind` is what was accepted, or `undo` for an align suggestion's accept
+   * taken back.
+   */
+  recordAcceptance: (
+    sequence: number,
+    title: string,
+    kind?: DecisionKind,
+  ) => void
   notice: ProposalNotice | undefined
   libraryActivity: string[]
   problem: Batch | null
+  /** What `problem`'s decisions were, if this tab saved them all and they are of one kind. */
+  problemKind?: DecisionKind
   retryThrough: number | undefined
   dismissedReport: string | undefined
   dismissReport: (report: string) => void

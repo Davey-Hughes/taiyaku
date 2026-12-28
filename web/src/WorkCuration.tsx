@@ -858,6 +858,7 @@ function WorkCurationBody({ slug }: { slug: string | undefined }) {
                     <p>
                       <span className="pair">{e.key}</span> matched by content ·{' '}
                       {mark.score.toFixed(2)}
+                      {mark.accepted && ' · accepted'}
                     </p>
                     <HeldButton
                       type="button"

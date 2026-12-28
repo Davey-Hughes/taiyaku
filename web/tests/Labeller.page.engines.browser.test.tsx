@@ -47,11 +47,14 @@ async function opened() {
     await expect
       .poll(() => host.querySelector('img')?.alt, OPENS_WITHIN)
       .toBe('work raw page 1')
-    // The field is as wide as its font makes it, and a spinner is pressed at a
-    // measured place: a font landing after the measure moves it from there.
-    await document.fonts.ready
   })
   const field = host.querySelector('input[type="number"]') as HTMLInputElement
+  // Firefox keeps the width the field had before its `max` came until
+  // something lays the field out anew, as it does itself later. Laid out anew
+  // here, so a place measured in it holds.
+  field.style.display = 'none'
+  field.getBoundingClientRect()
+  field.style.display = ''
   const area = host.querySelector('[data-testid="label-page"]') as HTMLElement
   return {
     field,

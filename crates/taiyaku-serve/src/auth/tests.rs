@@ -113,6 +113,11 @@ async fn every_route_refuses_an_anonymous_request() {
         "/api/library/proposals/retry",
         // Content matching's Split and its Undo, admin-gated the same way.
         "/api/library/matches/{id}/split",
+        // Its align suggestions, the detail and the decisions on each.
+        "/api/library/align-suggestions",
+        "/api/library/matches/{id}/suggestion",
+        "/api/library/matches/{id}/accept",
+        "/api/library/matches/{id}/dismiss",
         "/api/library/chapter-matches/{id}/split",
         "/api/library/chapters/{sha256}/placement",
         // An administrator's pick of the copy an edition shows, and its undoing,
@@ -1742,7 +1747,7 @@ async fn every_route_declares_its_grant_posture() {
     );
     assert_eq!(
         table.len() - driven,
-        56,
+        60,
         "the remaining guarded routes must be GrantIndependent — \
          see the `driven` assertion just above, which this one is the other \
          half of. A new admin-only route is GrantIndependent: it changes who \
@@ -3326,7 +3331,7 @@ async fn every_route_declares_what_it_does_with_a_narrowed_edition() {
     );
     assert_eq!(
         counted(|p| matches!(p, NarrowingPosture::NoPages { .. })),
-        64,
+        68,
         "the NoPages routes, declared and not driven: a route moved here from a driven posture \
          moves this count and one above, and a new route that reads no pages moves this alone"
     );
@@ -4111,6 +4116,10 @@ const REFUSE_A_DEVICE_CREDENTIAL: &[&str] = &[
     "/api/library/proposals/{id}/dismiss",
     "/api/library/proposals/retry",
     "/api/library/matches/{id}/split",
+    "/api/library/align-suggestions",
+    "/api/library/matches/{id}/suggestion",
+    "/api/library/matches/{id}/accept",
+    "/api/library/matches/{id}/dismiss",
     "/api/library/chapter-matches/{id}/split",
     "/api/library/chapters/{sha256}/placement",
     "/api/library/copies/{sha256}/pick",

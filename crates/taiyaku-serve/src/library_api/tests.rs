@@ -4563,7 +4563,9 @@ mod content_matches {
                     ("en".to_owned(), Some(serde_json::Value::Null)),
                     (
                         "ja".to_owned(),
-                        Some(serde_json::json!({"id": volume.pair, "score": volume.v}))
+                        Some(
+                            serde_json::json!({"id": volume.pair, "score": volume.v, "accepted": false})
+                        )
                     ),
                 ]),
                 "{slug}'s raw carries its own pair and V, the English null: {administered}"
@@ -4593,6 +4595,54 @@ mod content_matches {
             let refused = get(&router, &format!("/api/library/works/{slug}/curation")).await;
             assert_eq!(refused.status(), axum::http::StatusCode::FORBIDDEN);
         }
+    }
+
+    /// Call 9: the raw paired at 0.70 with its English volume and accepted
+    /// joins it, and the curation JSON marks it accepted, so the panel reads
+    /// a person's yes apart from the scorer's.
+    #[tokio::test]
+    async fn an_accepted_join_is_marked_accepted() {
+        let shelf = Shelf::new("marks-accepted");
+        let volumes = shelf.directory("Volumes", VOLUMES, &["Oshi/v01/Oshi v01.cbz"]);
+        let raw = shelf.directory("Raw", RAW, &["Oshinoko/v01/Oshinoko v01.cbz"]);
+        shelf.derive();
+        let en = shelf.digest(&volumes, "Oshi/v01/Oshi v01.cbz");
+        let ja = shelf.digest(&raw, "Oshinoko/v01/Oshinoko v01.cbz");
+        let id = shelf.pair(&en, &ja, 0.70);
+        assert_eq!(
+            shelf.library.conn().execute(
+                "UPDATE content_match SET decision = ?2, decided_at = '2026-12-20 09:00:00'
+                  WHERE id = ?1",
+                rusqlite::params![id, matches::Decision::Accepted.as_str()],
+            ),
+            Ok(1),
+            "an admin accepts the pair"
+        );
+        shelf.derive();
+        let slug = shelf.slug(&en);
+        assert_eq!(
+            shelf.slug(&ja),
+            slug,
+            "the fixture: the accept joined the raw to the English work"
+        );
+
+        let work = get_json(
+            &shelf.serve(),
+            &format!("/api/library/works/{slug}/curation"),
+        )
+        .await;
+
+        assert_eq!(
+            matched(&work),
+            BTreeMap::from([
+                ("en".to_owned(), Some(serde_json::Value::Null)),
+                (
+                    "ja".to_owned(),
+                    Some(serde_json::json!({"id": id, "score": 0.70, "accepted": true}))
+                ),
+            ]),
+            "the raw's mark names its pair, its V and the accept: {work}"
+        );
     }
 
     /// Volume 1 of Oshi and volume 2 of Oshinoko, paired and split, so every
@@ -4715,7 +4765,7 @@ mod content_matches {
                 ("en".to_owned(), Some(serde_json::Value::Null)),
                 (
                     "ja".to_owned(),
-                    Some(serde_json::json!({"id": id, "score": 0.95}))
+                    Some(serde_json::json!({"id": id, "score": 0.95, "accepted": false}))
                 ),
                 ("ko".to_owned(), Some(serde_json::Value::Null)),
             ]),
@@ -5401,7 +5451,7 @@ mod copies {
             (
                 serde_json::json!(v01c),
                 serde_json::json!("content"),
-                serde_json::json!({"id": 41, "score": 0.93})
+                serde_json::json!({"id": 41, "score": 0.93, "accepted": false})
             ),
             "{work}"
         );

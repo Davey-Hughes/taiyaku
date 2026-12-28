@@ -302,7 +302,11 @@ fn sets_read_back_each_copy_editions_path_height_how_and_pair() {
                         40,
                         Some(1500),
                         How::Content,
-                        Some((5, 0.93)),
+                        Some(Matched {
+                            id: 5,
+                            v: 0.93,
+                            accepted: false
+                        }),
                         false
                     )
                 }
@@ -384,7 +388,11 @@ fn copies_read_back_each_shown_file_then_each_spare() {
                 chapter: true,
                 shown_by: Some(ShownBy::Pages),
                 how: How::Content,
-                pair: Some((5, 0.97)),
+                pair: Some(Matched {
+                    id: 5,
+                    v: 0.97,
+                    accepted: false,
+                }),
                 placed: None,
                 picked: false,
             },
@@ -410,7 +418,11 @@ fn copies_read_back_each_shown_file_then_each_spare() {
                 chapter: false,
                 shown_by: None,
                 how: How::Content,
-                pair: Some((5, 0.97)),
+                pair: Some(Matched {
+                    id: 5,
+                    v: 0.97,
+                    accepted: false,
+                }),
                 placed: None,
                 picked: false,
             },
@@ -513,6 +525,106 @@ fn automatic_copies_read_back_by_edition() {
         automatic_of(&conn, 9),
         Ok(BTreeMap::new()),
         "no work 9, so no copies"
+    );
+}
+
+/// Call 9 on every row a copy pair scores: a copy, a spare, a copy edition
+/// and a chapter's spare each say whether an admin accepted its pair, pairs
+/// 5, 7 and 9 accepted and 6, 8 and 10 not. In work 7 each edition's shown
+/// file and spare carry one pair of each, so neither half of the copies read
+/// passes on one answer.
+#[test]
+fn copies_say_which_pair_an_admin_accepted() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    conn.execute_batch(
+        "INSERT INTO series (id, sort_title) VALUES (1, 'S');
+         INSERT INTO work (id, content_key, slug, series_id, title, reading, hub, chapter_entry)
+         VALUES (7, 'k7', 'foo-1', NULL, 'Foo 1', 'rtl', 'en', 0),
+                (8, 'k8', 'foo-2', NULL, 'Foo 2', 'rtl', 'ja', 0),
+                (9, 'k9', 's-chapters', 1, 'Chapters', 'rtl', 'fan', 1);
+         INSERT INTO content_match
+           (id, sha_a, sha_b, v, long_paired, a_slots, b_slots, a_pages, b_pages, runs, decision)
+         VALUES (5, 'd-a', 'd-t', 0.97, 1, 1, 1, 1, 1, '[]', 'accepted'),
+                (6, 'd-b', 'd-s', 0.96, 1, 1, 1, 1, 1, '[]', NULL),
+                (7, 'd-c', 'd-u', 0.95, 1, 1, 1, 1, 1, '[]', 'accepted'),
+                (8, 'd-d', 'd-v', 0.94, 1, 1, 1, 1, 1, '[]', NULL),
+                (9, 'c1-a', 'c1-b', 0.93, 1, 1, 1, 1, 1, '[]', 'accepted'),
+                (10, 'c2-a', 'c2-b', 0.92, 1, 1, 1, 1, 1, '[]', NULL);
+         INSERT INTO edition (id, work_id, key, label, copy_of, joined_by)
+         VALUES (70, 7, 'en', 'English', NULL, 5),
+                (71, 7, 'fr', 'French', NULL, 6),
+                (80, 8, 'ja', 'Raw', NULL, 7),
+                (81, 8, 'ja-2', 'Raw', 'ja', 8),
+                (90, 9, 'fan', 'Fan', NULL, NULL);
+         INSERT INTO member (edition_id, ordinal, path, sha256, pages, copy_chapter) VALUES
+           (70, 0, '/srv/en/Foo v01.cbz', 'd-a', 200, NULL),
+           (71, 0, '/srv/fr/Foo v01.cbz', 'd-b', 200, NULL),
+           (80, 0, '/srv/raw/Foo v02.cbz', 'd-c', 200, NULL),
+           (81, 0, '/srv/raw/Foo v02b.cbz', 'd-d', 200, NULL),
+           (90, 0, '/srv/fan/S - c001 [B].cbz', 'c1-b', 10, 1),
+           (90, 1, '/srv/fan/S - c002 [B].cbz', 'c2-b', 10, 1);
+         INSERT INTO spare
+           (edition_id, sha256, path, pages, how, pair_id, ordinal, pages_before, copy_chapter)
+         VALUES
+           (70, 'd-s', '/srv/scans/Foo v01.cbz', 190, 'content', 6, 0, 0, NULL),
+           (71, 'd-t', '/srv/scans/Foo v01b.cbz', 190, 'content', 5, 0, 0, NULL),
+           (90, 'c1-a', '/srv/fan/S - c001 [A].cbz', 10, 'content', 9, 0, 0, 1),
+           (90, 'c2-a', '/srv/fan/S - c002 [A].cbz', 10, 'content', 10, 1, 10, 1);",
+    )
+    .expect("seeds three works, their editions, spares and pairs");
+    let pair = |id: i64, v: f64, accepted: bool| Some(Matched { id, v, accepted });
+
+    let copies: Vec<(String, String, Option<Matched>)> = copies_of(&conn, 7)
+        .expect("reads work 7's copies")
+        .into_iter()
+        .flat_map(|(key, cards)| {
+            cards
+                .into_iter()
+                .map(move |card| (key.clone(), card.sha256, card.pair))
+        })
+        .collect();
+    let sets: Vec<(String, Option<Matched>)> = sets_of(&conn, 8)
+        .expect("reads work 8's sets")
+        .into_iter()
+        .map(|(key, set)| (key, set.pair))
+        .collect();
+    let curation = curation_of(&conn, 9).expect("reads work 9's curation");
+    let chapter_spares: Vec<(String, Option<Matched>)> = curation.editions["fan"]
+        .chapters
+        .as_ref()
+        .expect("chapter lines")
+        .iter()
+        .flat_map(|chapter| &chapter.spares)
+        .map(|spare| (spare.sha256.clone(), spare.pair))
+        .collect();
+
+    let keyed = |key: &str, sha: &str, pair| (key.to_owned(), sha.to_owned(), pair);
+    assert_eq!(
+        copies,
+        [
+            keyed("en", "d-a", pair(5, 0.97, true)),
+            keyed("en", "d-s", pair(6, 0.96, false)),
+            keyed("fr", "d-b", pair(6, 0.96, false)),
+            keyed("fr", "d-t", pair(5, 0.97, true)),
+        ],
+        "each shown file and spare of work 7 says whether its pair is accepted"
+    );
+    assert_eq!(
+        sets,
+        [
+            ("ja".to_owned(), pair(7, 0.95, true)),
+            ("ja-2".to_owned(), pair(8, 0.94, false)),
+        ],
+        "each copy edition of work 8 says whether its pair is accepted"
+    );
+    assert_eq!(
+        chapter_spares,
+        [
+            ("c1-a".to_owned(), pair(9, 0.93, true)),
+            ("c2-a".to_owned(), pair(10, 0.92, false)),
+        ],
+        "each chapter spare of work 9 says whether its pair is accepted"
     );
 }
 

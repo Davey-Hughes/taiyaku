@@ -98,7 +98,13 @@ import {
   strength,
 } from './curation'
 import { messageOf } from './message'
-import { requestedTileEdge, TILE_HEIGHT_PX } from './tileSize'
+import { requestedLongEdge } from './pageSize'
+import { usePageImageSize } from './proposalPageSize'
+import {
+  requestedTileEdge,
+  TILE_HEIGHT_LARGE_PX,
+  TILE_HEIGHT_PX,
+} from './tileSize'
 
 /** Which end of the proposal a panel is drawing, as a word and as a label. */
 const SIDES = {
@@ -124,23 +130,32 @@ function PageTile({
   index: number
   alt: string
 }) {
+  const { work_slug: work, edition_key: edition } = volume
+  // The larger box is the page fitted to a reading rung rather than a tile:
+  // the tile route stops at 480 px (`TILE_LADDER`), which a 216 px box at 3x
+  // would outgrow and draw soft.
+  const src =
+    usePageImageSize() === 'large'
+      ? pageUrl(
+          work,
+          edition,
+          index,
+          requestedLongEdge(TILE_HEIGHT_LARGE_PX, window.devicePixelRatio, 1),
+        )
+      : thumbUrl(
+          work,
+          edition,
+          index,
+          requestedTileEdge(TILE_HEIGHT_PX, window.devicePixelRatio),
+        )
   return (
     <a
       className="page"
-      href={pageUrl(volume.work_slug, volume.edition_key, index)}
+      href={pageUrl(work, edition, index)}
       target="_blank"
       rel="noreferrer"
     >
-      <img
-        src={thumbUrl(
-          volume.work_slug,
-          volume.edition_key,
-          index,
-          requestedTileEdge(TILE_HEIGHT_PX, window.devicePixelRatio),
-        )}
-        alt={alt}
-        loading="lazy"
-      />
+      <img src={src} alt={alt} loading="lazy" />
     </a>
   )
 }

@@ -2307,6 +2307,8 @@ fn with_changes_of(
         unwritten_alignments: _,
         unretired_editions: _,
         kept_seed_rule: _,
+        // Every derive tries each pair again, so `after` names those standing.
+        refused_joins: _,
         // Read again by `after`, which names a carried document where it is now.
         unreadable_hand: _,
         // Filled only under `Documents::Reconcile`, which `within` never is.

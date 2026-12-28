@@ -98,7 +98,7 @@ describe('the empty states', () => {
     expect(host.textContent).toContain(
       'No Same Series proposal is waiting on a decision.',
     )
-    expect(host.textContent).toContain('All shows the ones that are.')
+    expect(host.textContent).toContain('The other tabs hold what is.')
   })
 
   it('still says something useful for a kind-answered state with no label to name', () => {
@@ -153,13 +153,16 @@ describe('the empty states', () => {
         `No proposal in this library has been ${decided}.`,
       )
       expect(hidden.textContent).toContain(
-        `Nothing ${decided} is above the score threshold.`,
+        `No ${decided} proposal is above the score threshold.`,
+      )
+      expect(hidden.querySelector('h2')?.textContent).toBe(
+        `No ${decided} proposals to show`,
       )
       expect(hidden.textContent).toContain('Show weak proposals')
       expect(kind.textContent).toContain(
         `No Same Series proposal has been ${decided}.`,
       )
-      expect(kind.textContent).toContain('All shows every one that has.')
+      expect(kind.textContent).toContain('The other tabs hold what has.')
       for (const host of [none, hidden, kind]) {
         expect(host.textContent).not.toContain('Nothing to answer')
         expect(host.textContent).not.toContain('waiting on a decision')

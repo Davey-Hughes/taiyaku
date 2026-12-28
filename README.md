@@ -100,7 +100,7 @@ explains.
 | Guide | What it covers |
 | --- | --- |
 | [Running it on a server](docs/guide/server.md) | the container image and its compose file, the cache, reverse proxies, updates and roll-back |
-| [Libraries and scanning](docs/guide/libraries.md) | turning directories into libraries, the Libraries screen, scan schedules, matching editions by page content, rules and proposals |
+| [Libraries and scanning](docs/guide/libraries.md) | turning directories into libraries, the Libraries screen, scan schedules, matching editions by page content, rules, proposals and align suggestions |
 | [Serving and reading](docs/guide/reading.md) | `taiyaku serve`, importing and exporting sidecars, the web app |
 | [Aligning editions](docs/guide/aligning.md) | `align`, `verify`, `lookup` and the other commands that make and check an alignment |
 | [Dictionaries](docs/guide/dictionaries.md) | looking up words in books: where the entries come from, importing them, seeing it work |

@@ -45,7 +45,7 @@
  * looking for a dismissal that there was nothing left to decide.
  *
  * **None of them draws a control of its own.** Every recovery these six
- * name — `Show weak proposals`, the `All` tab — is already on screen above
+ * name — `Show weak proposals`, the other tabs — is already on screen above
  * the list, drawn by `Proposals.tsx`, so this names it in words rather than
  * offering a second button that does the same thing from a different place.
  * The library states that a scan fixes name the screen that does it,
@@ -68,6 +68,8 @@ export type EmptyKind =
   | 'decided-none'
   | 'decided-weak-hidden'
   | 'decided-kind-none'
+  | 'align-clear'
+  | 'align-decided-none'
 
 export interface EmptyStateProps {
   kind: EmptyKind
@@ -78,7 +80,10 @@ export interface EmptyStateProps {
    * `kind-answered` and `decided-kind-none`.
    */
   label?: string
-  /** Which decided state the inbox is showing, for the three `decided-*` kinds. */
+  /**
+   * Which decided state the inbox is showing, for the three `decided-*` kinds
+   * and `align-decided-none`.
+   */
   decided?: 'accepted' | 'dismissed'
   /** The scan's step, for `scanning`: with its count for an administrator. */
   step?: string
@@ -190,13 +195,15 @@ export function EmptyState({
       </section>
     )
   }
+  // Align suggestions can be waiting beside this: All counts them without
+  // listing them, and no threshold hides one, so the words are of proposals.
   if (kind === 'inbox-weak-hidden') {
     return (
       <section className="empty">
-        <h2>Nothing to answer</h2>
+        <h2>No proposals to show</h2>
         <p>
-          Nothing is open above the score threshold. Show weak proposals reveals
-          the ones below it — a weak proposal is hidden, never dropped.
+          No proposal is open above the score threshold. Show weak proposals
+          reveals the ones below it — a weak proposal is hidden, never dropped.
         </p>
       </section>
     )
@@ -209,7 +216,7 @@ export function EmptyState({
           {label === undefined || label === ''
             ? 'No proposal of this kind is waiting on a decision.'
             : `No ${label} proposal is waiting on a decision.`}{' '}
-          All shows the ones that are.
+          The other tabs hold what is.
         </p>
       </section>
     )
@@ -225,10 +232,10 @@ export function EmptyState({
   if (kind === 'decided-weak-hidden') {
     return (
       <section className="empty">
-        <h2>Nothing {decided}</h2>
+        <h2>No {decided} proposals to show</h2>
         <p>
-          Nothing {decided} is above the score threshold. Show weak proposals
-          reveals the ones below it.
+          No {decided} proposal is above the score threshold. Show weak
+          proposals reveals the ones below it.
         </p>
       </section>
     )
@@ -241,8 +248,30 @@ export function EmptyState({
           {label === undefined || label === ''
             ? `No proposal of this kind has been ${decided}.`
             : `No ${label} proposal has been ${decided}.`}{' '}
-          All shows every one that has.
+          The other tabs hold what has.
         </p>
+      </section>
+    )
+  }
+  // The Align tab's two. Its rows are pairs of volumes, under no threshold, so
+  // an empty list there hides nothing a control could bring back.
+  if (kind === 'align-clear') {
+    return (
+      <section className="empty">
+        <h2>Nothing to align</h2>
+        <p>
+          No pair of volumes is waiting on a decision. A scan compares the pages
+          of new volumes, joins the ones that match closely, and lists the ones
+          that match in part here.
+        </p>
+      </section>
+    )
+  }
+  if (kind === 'align-decided-none') {
+    return (
+      <section className="empty">
+        <h2>Nothing {decided}</h2>
+        <p>No pair of volumes is {decided}.</p>
       </section>
     )
   }

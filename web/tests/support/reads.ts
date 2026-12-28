@@ -1,6 +1,11 @@
 import { vi } from 'vitest'
+import type { AlignList } from '../../src/alignSuggestions'
 import type { Grid } from '../../src/library'
-import { gridRead, SPLIT_EDITIONS } from '../../src/pageReads'
+import {
+  alignSuggestionsRead,
+  gridRead,
+  SPLIT_EDITIONS,
+} from '../../src/pageReads'
 import { entryOf, read, readSet } from '../../src/reads'
 import { deferred } from './async'
 
@@ -54,4 +59,16 @@ export async function keptSplitEditions() {
     stale: () => entryOf(split.read)?.stale,
     sent: () => split.fetch.mock.calls.length,
   }
+}
+
+/**
+ * The open align suggestions read and kept with nothing drawing them, as the
+ * Align tab left behind leaves them: `stale()` as `keptGrid`'s.
+ */
+export async function keptAlignSuggestions() {
+  const list = address<AlignList>(alignSuggestionsRead('open').address)
+  const kept = readSet([list.read])
+  list.requests[0].resolve({ suggestions: [], counts: { volume: 0 } })
+  await kept
+  return { stale: () => entryOf(list.read)?.stale }
 }
