@@ -3530,28 +3530,33 @@ public struct CatalogStore: Sendable {
         func storedOrIncoming(_ column: String) -> String {
             "CASE WHEN \(keepsStoredReadState) THEN volumes.\(column) ELSE excluded.\(column) END"
         }
+        guard !volumes.isEmpty else { return }
+        // A catalog refresh comes through here with every volume of a source, and `db.execute(sql:)` compiles
+        // its statement at each call.
+        let upsert = try db.cachedStatement(
+            sql: """
+            INSERT INTO volumes (
+                id, sourceID, seriesID, title, volumeNumber, volumeEnd, coverURL, mediaKind, author,
+                remoteWorkID, serverReadState, serverPlacePage, serverPlacePercent
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                sourceID = excluded.sourceID,
+                seriesID = excluded.seriesID,
+                title = excluded.title,
+                volumeNumber = excluded.volumeNumber,
+                volumeEnd = excluded.volumeEnd,
+                coverURL = excluded.coverURL,
+                mediaKind = excluded.mediaKind,
+                author = \(authorOnConflict),
+                remoteWorkID = COALESCE(excluded.remoteWorkID, volumes.remoteWorkID),
+                serverReadState = \(storedOrIncoming("serverReadState")),
+                serverPlacePage = \(storedOrIncoming("serverPlacePage")),
+                serverPlacePercent = \(storedOrIncoming("serverPlacePercent"))
+            """
+        )
         for volume in volumes {
-            try db.execute(
-                sql: """
-                INSERT INTO volumes (
-                    id, sourceID, seriesID, title, volumeNumber, volumeEnd, coverURL, mediaKind, author,
-                    remoteWorkID, serverReadState, serverPlacePage, serverPlacePercent
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    sourceID = excluded.sourceID,
-                    seriesID = excluded.seriesID,
-                    title = excluded.title,
-                    volumeNumber = excluded.volumeNumber,
-                    volumeEnd = excluded.volumeEnd,
-                    coverURL = excluded.coverURL,
-                    mediaKind = excluded.mediaKind,
-                    author = \(authorOnConflict),
-                    remoteWorkID = COALESCE(excluded.remoteWorkID, volumes.remoteWorkID),
-                    serverReadState = \(storedOrIncoming("serverReadState")),
-                    serverPlacePage = \(storedOrIncoming("serverPlacePage")),
-                    serverPlacePercent = \(storedOrIncoming("serverPlacePercent"))
-                """,
+            try upsert.execute(
                 arguments: [
                     volume.id,
                     sourceID,
@@ -3576,30 +3581,34 @@ public struct CatalogStore: Sendable {
         encoder: JSONEncoder,
         db: Database
     ) throws {
+        guard !collectedEditions.isEmpty else { return }
+        // As for the volumes: both statements are compiled once for all the rows.
+        let deleteStale = try db.cachedStatement(
+            sql: """
+            DELETE FROM editions
+            WHERE volumeID = ? AND editionKey = ? AND id != ?
+            """
+        )
+        let upsert = try db.cachedStatement(
+            sql: """
+            INSERT INTO editions (id, volumeID, editionKey, label, pageCount, isDefault, mediaKind, remoteURL, streamMetadata)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                volumeID = excluded.volumeID,
+                editionKey = excluded.editionKey,
+                label = excluded.label,
+                pageCount = excluded.pageCount,
+                isDefault = excluded.isDefault,
+                mediaKind = excluded.mediaKind,
+                remoteURL = excluded.remoteURL,
+                streamMetadata = excluded.streamMetadata
+            """
+        )
         for (volumeID, edition) in collectedEditions {
             // Clear any stale row claiming the same (volumeID, editionKey) under a different ID.
-            try db.execute(
-                sql: """
-                DELETE FROM editions
-                WHERE volumeID = ? AND editionKey = ? AND id != ?
-                """,
-                arguments: [volumeID, edition.key, edition.id]
-            )
+            try deleteStale.execute(arguments: [volumeID, edition.key, edition.id])
             let streamData = try edition.streamMetadata.map { try encoder.encode($0) }
-            try db.execute(
-                sql: """
-                INSERT INTO editions (id, volumeID, editionKey, label, pageCount, isDefault, mediaKind, remoteURL, streamMetadata)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    volumeID = excluded.volumeID,
-                    editionKey = excluded.editionKey,
-                    label = excluded.label,
-                    pageCount = excluded.pageCount,
-                    isDefault = excluded.isDefault,
-                    mediaKind = excluded.mediaKind,
-                    remoteURL = excluded.remoteURL,
-                    streamMetadata = excluded.streamMetadata
-                """,
+            try upsert.execute(
                 arguments: [
                     edition.id,
                     volumeID,

@@ -116,6 +116,13 @@ public enum EPUBArchiveError: Error, LocalizedError, Sendable, Equatable {
 /// Zero-extraction, random-access EPUB 2 & EPUB 3 archive reader backed by `ZIPFoundation`.
 public actor EPUBArchive {
     private static let maxPreallocationBytes: UInt64 = 16 * 1024 * 1024
+    /// The most the container, the OPF or the NCX may inflate to while a book is opened. A real one is
+    /// kilobytes; the limit is what an archive that lies about itself can cost.
+    private static let maxPackageDocumentBytes: UInt64 = 32 * 1024 * 1024
+    /// The most any other entry (a chapter, an image, a font, embedded audio) may inflate to. Each is held
+    /// whole in memory. The navigation document and the cover page are among them: both can be pages of the
+    /// book, with pictures written into their text.
+    private static let maxResourceBytes: UInt64 = 256 * 1024 * 1024
     private static let japaneseSampleMaxItems = 5
     private static let japaneseSampleMaxInspectedItems = 20
     private static let japaneseSampleMaxLetters = 4_000
@@ -176,7 +183,8 @@ public actor EPUBArchive {
             path: "META-INF/container.xml",
             archive: archive,
             byPath: byPath,
-            byLowerPath: byLowerPath
+            byLowerPath: byLowerPath,
+            maxBytes: Self.maxPackageDocumentBytes
         ), let parsedRootfile = ContainerXMLParser.parseRootfilePath(from: containerData) {
             opfPath = Self.normalizePath(Self.percentDecode(parsedRootfile))
         } else if let fallbackOPF = byPath.keys.sorted().first(where: { $0.lowercased().hasSuffix(".opf") }) {
@@ -189,7 +197,8 @@ public actor EPUBArchive {
             path: opfPath,
             archive: archive,
             byPath: byPath,
-            byLowerPath: byLowerPath
+            byLowerPath: byLowerPath,
+            maxBytes: Self.maxPackageDocumentBytes
         ) else {
             throw EPUBArchiveError.missingOPF
         }
@@ -275,7 +284,8 @@ public actor EPUBArchive {
                               path: normalized,
                               archive: archive,
                               byPath: byPath,
-                              byLowerPath: byLowerPath
+                              byLowerPath: byLowerPath,
+                              maxBytes: Self.maxResourceBytes
                           )
                 {
                     for href in CoverHTMLImageExtractor.extractImageHrefs(from: htmlData) {
@@ -316,11 +326,12 @@ public actor EPUBArchive {
 
         if let navItem = opf.manifest.first(where: { $0.properties.contains("nav") }) {
             let navPath = Self.resolveRelativePath(navItem.href, relativeTo: opfPath).path
-            if let navData = try Self.extractEntry(
+            if let navData = try Self.extractContentsFile(
                 path: navPath,
                 archive: archive,
                 byPath: byPath,
-                byLowerPath: byLowerPath
+                byLowerPath: byLowerPath,
+                maxBytes: Self.maxResourceBytes
             ) {
                 let rawNav = EPUB3NavTOCParser.parse(data: navData)
                 tocItems = Self.resolveTOCItems(
@@ -340,11 +351,12 @@ public actor EPUBArchive {
                 })
             if let ncxItem {
                 let ncxPath = Self.resolveRelativePath(ncxItem.href, relativeTo: opfPath).path
-                if let ncxData = try Self.extractEntry(
+                if let ncxData = try Self.extractContentsFile(
                     path: ncxPath,
                     archive: archive,
                     byPath: byPath,
-                    byLowerPath: byLowerPath
+                    byLowerPath: byLowerPath,
+                    maxBytes: Self.maxPackageDocumentBytes
                 ) {
                     let rawNCX = EPUB2NCXParser.parse(data: ncxData)
                     tocItems = Self.resolveTOCItems(
@@ -432,7 +444,8 @@ public actor EPUBArchive {
             path: exactNormalized,
             archive: archive,
             byPath: entriesByPath,
-            byLowerPath: entriesByLowerPath
+            byLowerPath: entriesByLowerPath,
+            maxBytes: Self.maxResourceBytes
         ) {
             return data
         }
@@ -442,7 +455,8 @@ public actor EPUBArchive {
                path: decodedNormalized,
                archive: archive,
                byPath: entriesByPath,
-               byLowerPath: entriesByLowerPath
+               byLowerPath: entriesByLowerPath,
+               maxBytes: Self.maxResourceBytes
            )
         {
             return data
@@ -798,10 +812,14 @@ public actor EPUBArchive {
         path: String,
         archive: Archive,
         byPath: [String: ArchiveItem],
-        byLowerPath: [String: ArchiveItem]
+        byLowerPath: [String: ArchiveItem],
+        maxBytes: UInt64
     ) throws -> Data? {
         guard let entry = lookupEntry(path: path, byPath: byPath, byLowerPath: byLowerPath)?.entry else {
             return nil
+        }
+        guard entry.uncompressedSize <= maxBytes else {
+            throw EPUBArchiveError.invalidEPUB("\(path) is larger than \(maxBytes) bytes.")
         }
         var data = Data()
         if entry.uncompressedSize > 0 {
@@ -809,9 +827,32 @@ public actor EPUBArchive {
             data.reserveCapacity(Int(capped))
         }
         _ = try archive.extract(entry) { chunk in
+            // The declared size is the archive's own claim, and the inflater hands over whatever the
+            // compressed bytes hold, so the limit is held against what has arrived as well.
+            guard UInt64(data.count) + UInt64(chunk.count) <= maxBytes else {
+                throw EPUBArchiveError.invalidEPUB("\(path) inflates to more than \(maxBytes) bytes.")
+            }
             data.append(chunk)
         }
         return data
+    }
+
+    /// As `extractEntry`, but a file over the limit counts as one the book has not got: the next contents file, or the
+    /// reading order, stands in for it.
+    private nonisolated static func extractContentsFile(
+        path: String,
+        archive: Archive,
+        byPath: [String: ArchiveItem],
+        byLowerPath: [String: ArchiveItem],
+        maxBytes: UInt64
+    ) throws -> Data? {
+        do {
+            return try extractEntry(
+                path: path, archive: archive, byPath: byPath, byLowerPath: byLowerPath, maxBytes: maxBytes
+            )
+        } catch EPUBArchiveError.invalidEPUB {
+            return nil
+        }
     }
 
     private nonisolated static func resolveTOCItems(

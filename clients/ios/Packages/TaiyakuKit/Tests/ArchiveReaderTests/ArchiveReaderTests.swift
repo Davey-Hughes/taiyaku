@@ -68,6 +68,48 @@ struct ArchiveReaderTests {
         }
     }
 
+    @Test func testPagePastTheSizeLimitIsRefused() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let cbzURL = tempDir.appendingPathComponent("large.cbz")
+        let atLimit = Data("12345678".utf8)
+        try makeZIP(
+            at: cbzURL,
+            entries: [
+                ("001.jpg", atLimit),
+                ("002.jpg", Data("123456789".utf8)),
+            ]
+        )
+
+        let reader = try CBZArchiveReader(fileURL: cbzURL, listing: .server, maxPageBytes: 8)
+        #expect(reader.pageCount == 2)
+
+        let extracted = try await reader.pageData(at: 0)
+        #expect(extracted == atLimit)
+
+        await #expect(throws: ArchiveReaderError.pageTooLarge(index: 1, limitBytes: 8)) {
+            _ = try await reader.pageData(at: 1)
+        }
+    }
+
+    @Test("A page is refused by what it holds as well as by the size the archive states for it", arguments: [
+        (bytes: 1_000, stated: 4), (bytes: 4, stated: 1_000),
+    ])
+    func testPageWithAWrongStatedSizeIsRefused(bytes: Int, stated: UInt32) async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let cbzURL = tempDir.appendingPathComponent("wrong-size.cbz")
+        try writeDeflatedZIP(at: cbzURL, entries: [("001.jpg", Data(count: bytes))])
+        try stateSize(stated, of: "001.jpg", in: cbzURL)
+
+        let reader = try CBZArchiveReader(fileURL: cbzURL, listing: .server, maxPageBytes: 8)
+        await #expect(throws: ArchiveReaderError.pageTooLarge(index: 0, limitBytes: 8)) {
+            _ = try await reader.pageData(at: 0)
+        }
+    }
+
     @Test func testZIPVerifierRejectsHTMLBody() throws {
         let tempDir = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -286,4 +328,41 @@ struct ArchiveReaderTests {
     private enum ArchiveTestError: Error {
         case imageCreationFailed
     }
+}
+
+/// Writes a ZIP whose entries are compressed, so that what comes out does not depend on their stated size.
+func writeDeflatedZIP(at url: URL, entries: [(String, Data)]) throws {
+    let archive = try Archive(url: url, accessMode: .create)
+    for (path, data) in entries {
+        try archive.addEntry(
+            with: path,
+            type: .file,
+            uncompressedSize: Int64(data.count),
+            compressionMethod: .deflate,
+            provider: { position, size in data.subdata(in: Int(position)..<(Int(position) + size)) }
+        )
+    }
+}
+
+/// Overwrites the uncompressed size that a ZIP states for one entry, in its central directory and before its data.
+func stateSize(_ size: UInt32, of path: String, in url: URL) throws {
+    var bytes = try Data(contentsOf: url)
+    let headers: [(signature: [UInt8], size: Int, name: Int)] = [
+        ([0x50, 0x4B, 0x01, 0x02], 24, 46), ([0x50, 0x4B, 0x03, 0x04], 22, 30),
+    ]
+    for header in headers {
+        var start = bytes.startIndex
+        var isFound = false
+        while !isFound, let found = bytes.range(of: Data(header.signature), in: start..<bytes.endIndex) {
+            let name = found.lowerBound + header.name
+            isFound = bytes[name...].starts(with: path.utf8)
+            if isFound {
+                let field = found.lowerBound + header.size
+                bytes.replaceSubrange(field..<(field + 4), with: withUnsafeBytes(of: size.littleEndian, Array.init))
+            }
+            start = found.upperBound
+        }
+        try #require(isFound)
+    }
+    try bytes.write(to: url)
 }

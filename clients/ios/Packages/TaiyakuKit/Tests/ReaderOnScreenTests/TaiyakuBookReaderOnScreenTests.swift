@@ -748,6 +748,53 @@ extension ReaderOnScreenTests {
             #expect(!controller.currentSnapshot.isHighlightMatchModeOn)
         }
 
+        /// Both editions say nothing of their language, so it is told from their text.
+        @Test("A new copy of the book has its language told anew, and so does another edition")
+        func testLanguageIsToldAnewForANewCopyAndForAnotherEdition() async throws {
+            let (book, editions) = makeSampleBook()
+            func untagged(_ texts: [String: String]) -> TaiyakuBookDocument {
+                TaiyakuBookDocument(
+                    title: book.title,
+                    hub: book.hub,
+                    editions: texts.mapValues { source in
+                        TaiyakuBookEdition(
+                            label: source,
+                            pageProgressionDirection: "rtl",
+                            blocks: book.editions[source]?.blocks ?? [],
+                            documentStarts: [0]
+                        )
+                    },
+                    alignments: book.alignments
+                )
+            }
+            let reader = PagedBook(untagged(["en": "ja", "ja": "en"]), editions, .instant)
+            let controller = reader.controller
+            let window = show(controller)
+            defer {
+                controller.cleanup()
+                window.isHidden = true
+            }
+            try await wait { reader.isReady && controller.isDocumentReadyForTesting }
+            #expect(controller.currentSnapshot.isVertical)
+
+            controller.updateBookDocument(untagged(["en": "en", "ja": "ja"]), editions: editions, isOffline: false)
+            #expect(!controller.currentSnapshot.isVertical)
+            try await wait { controller.isDocumentReadyForTesting }
+            controller.selectActiveEdition("ja")
+            try await wait { controller.isDocumentReadyForTesting && controller.currentSnapshot.activeEditionKey == "ja" }
+            #expect(controller.currentSnapshot.isVertical)
+            #expect(controller.currentSnapshot.showsFuriganaToggle)
+
+            // Wrong answers, so that a snapshot which reads the text again shows it.
+            controller.isJapaneseByEditionKey = ["ja": false, "en": true]
+            #expect(!controller.currentSnapshot.isVertical)
+            #expect(!controller.currentSnapshot.isActiveJapanese)
+            #expect(!controller.currentSnapshot.showsFuriganaToggle)
+            controller.setEditionViewMode(.compare)
+            #expect(controller.currentSnapshot.companionEditionKey == "en")
+            #expect(controller.currentSnapshot.showsFuriganaToggle)
+        }
+
         @Test("Companion internal links map aligned blocks, preserve unaligned blockIndex, and guard offline targets")
         func testCompanionInternalLinkHandling() async throws {
             let jaBlocks = (0..<8).map { i in

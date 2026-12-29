@@ -140,6 +140,39 @@ struct TaiyakuBookPolicyTests {
         #expect(TaiyakuBookPolicy.resolvesToVertical(mode: .interlinear, writingDirection: .vertical, activeEdition: japaneseRTL) == false)
     }
 
+    @Test func testVerticalTakesTheClassificationACallerKeeps() {
+        let untaggedJapanese = Self.bookEdition(label: "Japanese", direction: "rtl", sampleText: "これは日本語の文章です。")
+        let untaggedEnglish = Self.bookEdition(label: "English", direction: "rtl")
+
+        // Without one, an edition with no language tag is classified by its text.
+        #expect(TaiyakuBookPolicy.resolvesToVertical(mode: .oneEdition, writingDirection: .auto, activeEdition: untaggedJapanese) == true)
+        #expect(TaiyakuBookPolicy.resolvesToVertical(mode: .oneEdition, writingDirection: .auto, activeEdition: untaggedEnglish) == false)
+
+        #expect(TaiyakuBookPolicy.resolvesToVertical(mode: .oneEdition, writingDirection: .auto, activeEdition: untaggedJapanese, knownIsJapanese: false) == false)
+        #expect(TaiyakuBookPolicy.resolvesToVertical(mode: .oneEdition, writingDirection: .auto, activeEdition: untaggedEnglish, knownIsJapanese: true) == true)
+        #expect(TaiyakuBookPolicy.resolvesToVertical(mode: .compare, writingDirection: .vertical, activeEdition: untaggedEnglish, knownIsJapanese: true) == false)
+    }
+
+    @Test func testFuriganaToggleTakesTheClassificationsACallerKeeps() {
+        let japanese = Self.bookEdition(label: "Japanese", sampleText: "これは日本語の文章です。")
+        let english = Self.bookEdition(label: "English")
+        func shows(_ mode: BookEditionViewMode, active: Bool?, companion: Bool?) -> Bool {
+            TaiyakuBookPolicy.showsFuriganaToggle(
+                mode: mode,
+                activeEdition: japanese,
+                companionEdition: english,
+                knownActiveIsJapanese: active,
+                knownCompanionIsJapanese: companion
+            )
+        }
+
+        #expect(shows(.oneEdition, active: nil, companion: nil))
+        #expect(!shows(.oneEdition, active: false, companion: true))
+        #expect(!shows(.compare, active: false, companion: nil))
+        #expect(shows(.compare, active: false, companion: true))
+        #expect(shows(.interlinear, active: true, companion: false))
+    }
+
     @Test func testFuriganaToggleVisibleWhenEitherShownEditionIsJapanese() {
         let japanese = Self.bookEdition(label: "Japanese", language: "ja", sampleText: "漢字を読む。")
         let english = Self.bookEdition(label: "English", language: "en")

@@ -1129,7 +1129,9 @@ public final class AppEnvironment {
     public var preferences: ReaderPreferences {
         didSet {
             persistPreferences()
-            coverCache.updateLimit(megabytes: preferences.imageCacheLimitMB)
+            if preferences.imageCacheLimitMB != oldValue.imageCacheLimitMB {
+                coverCache.updateLimit(megabytes: preferences.imageCacheLimitMB)
+            }
             if preferences.readingDirection != oldValue.readingDirection {
                 directionCoordinator.notifyDeviceDefaultChanged()
             }

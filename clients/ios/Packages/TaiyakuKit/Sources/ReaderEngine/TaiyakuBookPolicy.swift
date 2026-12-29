@@ -119,13 +119,18 @@ public enum TaiyakuBookPolicy: Sendable {
 
     /// Compare and interlinear views stay horizontal so aligned passages remain readable side by side
     /// or stacked under each sentence.
+    ///
+    /// `knownIsJapanese` is `TaiyakuBookEngine.isJapanese(edition:)` of `activeEdition` from a caller that
+    /// keeps it: an edition with no usable language tag is classified by sampling its text, which is too
+    /// much to do at every scroll event.
     public static func resolvesToVertical(
         mode: BookEditionViewMode,
         writingDirection: BookWritingDirection,
-        activeEdition: TaiyakuBookEdition
+        activeEdition: TaiyakuBookEdition,
+        knownIsJapanese: Bool? = nil
     ) -> Bool {
         guard mode == .oneEdition else { return false }
-        let isJapanese = TaiyakuBookEngine.isJapanese(edition: activeEdition)
+        let isJapanese = knownIsJapanese ?? TaiyakuBookEngine.isJapanese(edition: activeEdition)
         let prefersVertical = activeEdition.pageProgressionDirection?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased() == "rtl"
@@ -136,18 +141,23 @@ public enum TaiyakuBookPolicy: Sendable {
     }
 
     /// Shows the furigana toggle whenever any currently displayed edition is Japanese.
+    ///
+    /// `knownActiveIsJapanese` and `knownCompanionIsJapanese` are what `knownIsJapanese` is to
+    /// `resolvesToVertical`. The companion's is asked for only when it decides.
     public static func showsFuriganaToggle(
         mode: BookEditionViewMode,
         activeEdition: TaiyakuBookEdition,
-        companionEdition: TaiyakuBookEdition?
+        companionEdition: TaiyakuBookEdition?,
+        knownActiveIsJapanese: Bool? = nil,
+        knownCompanionIsJapanese: @autoclosure () -> Bool? = nil
     ) -> Bool {
-        if TaiyakuBookEngine.isJapanese(edition: activeEdition) {
+        if knownActiveIsJapanese ?? TaiyakuBookEngine.isJapanese(edition: activeEdition) {
             return true
         }
         guard mode != .oneEdition, let companionEdition else {
             return false
         }
-        return TaiyakuBookEngine.isJapanese(edition: companionEdition)
+        return knownCompanionIsJapanese() ?? TaiyakuBookEngine.isJapanese(edition: companionEdition)
     }
 
     /// Two-column spreads apply only to single-edition paged reading.

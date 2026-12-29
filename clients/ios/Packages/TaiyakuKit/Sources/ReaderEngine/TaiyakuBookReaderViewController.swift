@@ -334,7 +334,12 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     public private(set) var preferences: BookReaderPreferences
 
     private let volumeID: String
-    private var book: TaiyakuBookDocument
+    private var book: TaiyakuBookDocument {
+        didSet { isJapaneseByEditionKey = [:] }
+    }
+    /// `TaiyakuBookEngine.isJapanese(edition:)` of each edition of `book` asked about so far. Not private, so that a test
+    /// can put a wrong answer here and see that it is the one used.
+    internal var isJapaneseByEditionKey: [String: Bool] = [:]
     private var editions: [Edition]
     private var isOffline: Bool
     private var activeEditionKey: String
@@ -532,12 +537,14 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             .map { activeTOCEntries[$0].title }
         let progress = currentBookProgress(blockIndex: safeBlock)
         let isVertical = isVerticalMode(effectiveMode: effectiveMode)
-        let isActiveJapanese = activeEdition.map { TaiyakuBookEngine.isJapanese(edition: $0) } ?? false
+        let isActiveJapanese = activeEdition.map { isJapanese($0, editionKey: activeEditionKey) } ?? false
         let showsFurigana = activeEdition.map {
             TaiyakuBookPolicy.showsFuriganaToggle(
                 mode: effectiveMode,
                 activeEdition: $0,
-                companionEdition: companionEdition
+                companionEdition: companionEdition,
+                knownActiveIsJapanese: isActiveJapanese,
+                knownCompanionIsJapanese: companionEditionKey.flatMap { key in companionEdition.map { isJapanese($0, editionKey: key) } }
             )
         } ?? false
 
@@ -3247,8 +3254,20 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         return TaiyakuBookPolicy.resolvesToVertical(
             mode: effectiveMode ?? effectiveViewMode(),
             writingDirection: preferences.writingDirection,
-            activeEdition: activeEdition
+            activeEdition: activeEdition,
+            knownIsJapanese: isJapanese(activeEdition, editionKey: activeEditionKey)
         )
+    }
+
+    /// Whether `edition`, which `book` holds under `editionKey`, is Japanese. Scrolling asks at every event, and an
+    /// edition with no usable language tag is classified by sampling its text, so the answer is kept.
+    private func isJapanese(_ edition: TaiyakuBookEdition, editionKey: String) -> Bool {
+        if let known = isJapaneseByEditionKey[editionKey] {
+            return known
+        }
+        let resolved = TaiyakuBookEngine.isJapanese(edition: edition)
+        isJapaneseByEditionKey[editionKey] = resolved
+        return resolved
     }
 
     private func refreshCompanionSelection() {

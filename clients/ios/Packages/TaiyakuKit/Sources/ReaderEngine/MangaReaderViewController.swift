@@ -337,7 +337,12 @@ public final class MangaReaderViewController: UIViewController {
     private var regroupBreakpointsByEdition: [String: Set<Int>]
     private var landscapePagesByEdition: [String: Set<Int>] = [:]
     private var pageAspectRatios: [String: [Int: CGFloat]] = [:]
-    private var slots: [PageSlot] = []
+    private var slots: [PageSlot] = [] {
+        didSet { shownCompareTable = nil }
+    }
+    /// The compare table that `rebuildSlots()` made `slots` from, or `nil` when `slots` holds anything else.
+    private var shownCompareTable: CompareTable?
+    private(set) var slotRebuildCount = 0
 
     private var isSwappingEdition = false
     private var swapTask: Task<Void, Never>?
@@ -964,7 +969,11 @@ public final class MangaReaderViewController: UIViewController {
             || (layoutMode == .compare && previousCompanionProviderWasNil && companionProvider != nil)
         let shouldCheckCompareSlots = (layoutMode == .compare || previousMode != nextMode || companionChanged)
         if didResolveActiveProvider || shouldCheckCompareSlots {
-            rebuildSlots()
+            // SwiftUI passes the configuration again at every change of state, and the compare table resolves the
+            // whole alignment once for each page. The table in place stands while all it was built from does.
+            if shownCompareTable == nil || shownCompareTable != currentCompareTable {
+                rebuildSlots()
+            }
         }
 
         if didResolveActiveProvider
@@ -1734,23 +1743,7 @@ public final class MangaReaderViewController: UIViewController {
         companion: Edition?
     ) -> [PageSlot] {
         if layoutMode == .compare, let companion {
-            let detail = workDetail
-            let activeKey = edition.key
-            let companionKey = companion.key
-            return SpreadLayoutCalculator.buildCompareSlots(
-                activePageCount: pageCount,
-                activeLabel: edition.label,
-                companionLabel: companion.label,
-                correspondence: { activePage in
-                    guard let detail else { return .unaligned }
-                    return EditionMapper.correspondence(
-                        fromEdition: activeKey,
-                        pageIndex: activePage,
-                        toEdition: companionKey,
-                        detail: detail
-                    )
-                }
-            )
+            return compareTable(active: edition, pageCount: pageCount, companion: companion).slots
         }
         return SpreadLayoutCalculator.buildSlots(
             pageCount: pageCount,
@@ -1767,6 +1760,25 @@ public final class MangaReaderViewController: UIViewController {
             landscapePages: currentLandscapePages,
             breakpoints: currentRegroupBreakpoints,
             companion: companionEdition
+        )
+        shownCompareTable = currentCompareTable
+        slotRebuildCount += 1
+    }
+
+    /// The compare table `rebuildSlots()` would build, or `nil` when it would build another kind of slot.
+    private var currentCompareTable: CompareTable? {
+        guard layoutMode == .compare, let companion = companionEdition else { return nil }
+        return compareTable(active: currentEdition, pageCount: activePageCount, companion: companion)
+    }
+
+    private func compareTable(active: Edition, pageCount: Int, companion: Edition) -> CompareTable {
+        CompareTable(
+            activeKey: active.key,
+            activeLabel: active.label,
+            activePageCount: pageCount,
+            companionKey: companion.key,
+            companionLabel: companion.label,
+            workDetail: workDetail
         )
     }
 

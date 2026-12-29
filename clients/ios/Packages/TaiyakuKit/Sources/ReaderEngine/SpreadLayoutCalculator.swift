@@ -59,6 +59,34 @@ public enum PageSlot: Sendable, Hashable {
     }
 }
 
+/// All that the slots of Compare Editions are built from. They are built from this value and nothing else, so two
+/// equal ones have the same slots, and the reader need not build them to know.
+struct CompareTable: Equatable {
+    let activeKey: String
+    let activeLabel: String
+    let activePageCount: Int
+    let companionKey: String
+    let companionLabel: String
+    let workDetail: TaiyakuWorkDetail?
+
+    var slots: [PageSlot] {
+        SpreadLayoutCalculator.buildCompareSlots(
+            activePageCount: activePageCount,
+            activeLabel: activeLabel,
+            companionLabel: companionLabel,
+            correspondence: { activePage in
+                guard let workDetail else { return .unaligned }
+                return EditionMapper.correspondence(
+                    fromEdition: activeKey,
+                    pageIndex: activePage,
+                    toEdition: companionKey,
+                    detail: workDetail
+                )
+            }
+        )
+    }
+}
+
 /// Pure-Swift layout calculator for single, double-spread (with arbitrary per-page
 /// regroup breakpoints), vertical scroll modes, RTL/LTR index mapping, and prefetch windows.
 public enum SpreadLayoutCalculator: Sendable {

@@ -145,6 +145,7 @@ final class AppDependencies {
                     )
                 }
             )
+            downloadManager.removeStaleStagedFiles()
 
             let environment = AppEnvironment(
                 database: database,

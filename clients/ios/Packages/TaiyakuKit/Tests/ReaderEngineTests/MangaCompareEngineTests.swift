@@ -780,6 +780,77 @@ struct MangaCompareEngineControllerTests {
         #expect(fixture.controller.currentSnapshot.slots[1] == .compare(activePage: 1, companion: .gap(label: "English")))
     }
 
+    @Test func testCompareSlotsAreBuiltAgainOnlyWhenWhatTheyShowChanges() throws {
+        let raw = CompareReaderFixture.makeEdition(key: "raw", label: "Raw", pageCount: 4, isDefault: true)
+        let en = CompareReaderFixture.makeEdition(key: "en", label: "English", pageCount: 4)
+        let fr = CompareReaderFixture.makeEdition(key: "fr", label: "French", pageCount: 4)
+        let providers = ["raw", "en", "fr"].reduce(into: [String: StripProvider]()) { providers, key in
+            providers[key] = StripProvider(sizes: Self.pageSizes)
+        }
+        let detail = CompareReaderFixture.makeThreeEditionDetail()
+        let fixture = try CompareReaderFixture.make(editions: [raw, en, fr], providers: providers, workDetail: detail)
+        defer { fixture.tearDown() }
+        let controller = fixture.controller
+
+        /// Passes a configuration on, as SwiftUI does at every change of state, and returns how often the slots were built.
+        func rebuilds(_ editions: [Edition], _ detail: TaiyakuWorkDetail?) -> Int {
+            let before = controller.slotRebuildCount
+            controller.updateConfiguration(
+                editions: editions,
+                workDetail: detail,
+                providerFactory: { providers[$0.key] },
+                editionMapper: nil,
+                onProgressChange: nil
+            )
+            return controller.slotRebuildCount - before
+        }
+        func companions() -> [CompareCompanionSlot?] {
+            controller.currentSnapshot.slots.map { slot in
+                if case let .compare(_, companion) = slot { companion } else { nil }
+            }
+        }
+        let gapped: [CompareCompanionSlot] = [
+            .aligned(pageIndex: 0, label: "English"), .gap(label: "English"),
+            .aligned(pageIndex: 1, label: "English"), .aligned(pageIndex: 2, label: "English"),
+        ]
+        #expect(companions() == gapped)
+        #expect(rebuilds([raw, en, fr], detail) == 0)
+        #expect(companions() == gapped)
+
+        // The same editions, lined up anew.
+        let straight = TaiyakuWorkDetail(
+            work: detail.work,
+            editions: detail.editions,
+            hub: detail.hub,
+            alignments: [TaiyakuAlignment(from: "raw", to: "en", runs: [TaiyakuRunEntry(a: "0-3", b: "0-3")])]
+        )
+        #expect(rebuilds([raw, en, fr], straight) == 1)
+        #expect(companions() == (0..<4).map { .aligned(pageIndex: $0, label: "English") })
+
+        let renamed = CompareReaderFixture.makeEdition(key: "en", label: "English, new", pageCount: 4)
+        #expect(rebuilds([raw, renamed, fr], straight) == 1)
+        #expect(companions() == (0..<4).map { .aligned(pageIndex: $0, label: "English, new") })
+
+        #expect(rebuilds([raw, renamed, fr], nil) == 1)
+        let relabelled = CompareReaderFixture.makeEdition(key: "raw", label: "Original", pageCount: 4, isDefault: true)
+        #expect(rebuilds([relabelled, renamed, fr], nil) == 1)
+        #expect(companions() == Array(repeating: .unaligned(companionLabel: "English, new", activeLabel: "Original"), count: 4))
+
+        // Slots built for the other companion, and for another layout and back, are kept in the same way.
+        controller.setCompanionEdition(to: "fr")
+        #expect(rebuilds([relabelled, renamed, fr], detail) == 1)
+        #expect(companions() == (0..<4).map { .aligned(pageIndex: $0, label: "French") })
+        controller.setViewportWidth(390)
+        #expect(controller.currentSnapshot.slots == (0..<4).map { .single($0) })
+        controller.setViewportWidth(1024)
+        #expect(rebuilds([relabelled, renamed, fr], detail) == 0)
+        #expect(companions() == (0..<4).map { .aligned(pageIndex: $0, label: "French") })
+
+        controller.swapActiveAndCompanion()
+        #expect(rebuilds([relabelled, renamed, fr], detail) == 0)
+        #expect(companions() == (0..<4).map { .aligned(pageIndex: $0, label: "Original") })
+    }
+
     @Test func testUnmeasuredZeroViewportWidthStartsSingleAndEngagesCompareWhenMeasured() throws {
         let raw = CompareReaderFixture.makeEdition(key: "raw", label: "Raw", pageCount: 4, isDefault: true)
         let en = CompareReaderFixture.makeEdition(key: "en", label: "English", pageCount: 4)

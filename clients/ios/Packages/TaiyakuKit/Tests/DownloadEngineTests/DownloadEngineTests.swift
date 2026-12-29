@@ -1867,6 +1867,117 @@ struct DownloadEngineTests {
         #expect(Set(transport.startedRequests.map(\.id)) == ["src-1:older:raw", "src-1:broken:raw"])
     }
 
+    @Test func testSweepRemovesStagedFilesAndNothingElse() throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let downloadsDir = tempDir.appendingPathComponent("Downloads", isDirectory: true)
+        let volumeDir = downloadsDir.appendingPathComponent("src-1/vol-1", isDirectory: true)
+        try FileManager.default.createDirectory(at: volumeDir, withIntermediateDirectories: true)
+        let staged = [".\(UUID().uuidString).staging.tmp", ".\(UUID().uuidString).thumb.tmp"]
+            .map { volumeDir.appendingPathComponent($0) }
+        let kept = ["raw.cbz", "raw.thumb.jpg", "raw.staging.tmp", ".staging.tmp", ".not-a-uuid.thumb.tmp", ".\(UUID().uuidString).tmp"]
+            .map { volumeDir.appendingPathComponent($0) }
+        for file in staged + kept {
+            try Data("bytes".utf8).write(to: file)
+        }
+        // A directory is left alone whatever its name.
+        let directory = downloadsDir.appendingPathComponent("src-1/.\(UUID().uuidString).staging.tmp", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+
+        DownloadManager.removeStagedFiles(leftIn: downloadsDir)
+
+        for file in staged {
+            #expect(!FileManager.default.fileExists(atPath: file.path), "\(file.path)")
+        }
+        for file in kept + [directory] {
+            #expect(FileManager.default.fileExists(atPath: file.path), "\(file.path)")
+        }
+    }
+
+    /// A sweep that lists nothing before it is let go, so that a file staged meanwhile would be among those it removes.
+    @Test @MainActor func testDownloadThatEndsDuringTheSweepIsStagedAfterIt() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let downloadsDir = tempDir.appendingPathComponent("Downloads", isDirectory: true)
+        let volumeDir = downloadsDir.appendingPathComponent("src-1/vol-1", isDirectory: true)
+        try FileManager.default.createDirectory(at: volumeDir, withIntermediateDirectories: true)
+        let left = volumeDir.appendingPathComponent(".\(UUID().uuidString).staging.tmp")
+        try Data("left".utf8).write(to: left)
+        let transport = MockDownloadTransport()
+        let manager = DownloadManager(
+            downloadStore: DownloadStore(database: try DatabaseManager.inMemory()),
+            transport: transport,
+            downloadsDirectory: downloadsDir
+        )
+        let id = try manager.enqueue(sourceID: "src-1", volumeID: "vol-1", editionKey: "raw", remoteURL: URL(string: "https://example.com/1.cbz")!)
+        let archive = tempDir.appendingPathComponent("taiyaku-dl-1.tmp")
+        try makeValidZIP(at: archive, entries: [("001.png", try makePNGData(width: 8, height: 8))])
+
+        let (gate, opener) = AsyncStream<Void>.makeStream()
+        manager.removeStaleStagedFiles { directory in
+            for await _ in gate {}
+            DownloadManager.removeStagedFiles(leftIn: directory)
+        }
+        transport.emitFinished(id: id, temporaryFileURL: archive)
+        // Time enough for the commit to be over if it did not wait.
+        try await Task.sleep(for: .milliseconds(300))
+        #expect(try FileManager.default.contentsOfDirectory(atPath: volumeDir.path) == [left.lastPathComponent])
+        #expect(FileManager.default.fileExists(atPath: archive.path))
+
+        opener.finish()
+        await manager.waitForPendingCommits()
+        #expect(manager.state(sourceID: "src-1", volumeID: "vol-1", editionKey: "raw").isCompleted)
+        #expect(try Set(FileManager.default.contentsOfDirectory(atPath: volumeDir.path)) == ["raw.cbz", "raw.thumb.jpg"])
+    }
+
+    @Test @MainActor func testCoverOfADownloadAdoptedDuringTheSweepIsDrawnAfterIt() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = DownloadStore(database: try DatabaseManager.inMemory())
+        let downloadsDir = tempDir.appendingPathComponent("Downloads", isDirectory: true)
+        let archiveURL = try makeUnrecordedDownload("vol-1", in: downloadsDir, store: store, page: makePNGData(width: 8, height: 8))
+        let transport = MockDownloadTransport()
+        transport.setReconnectedOSActiveIDs(["src-1:vol-1:raw"])
+        let manager = DownloadManager(downloadStore: store, transport: transport, downloadsDirectory: downloadsDir)
+
+        let (gate, opener) = AsyncStream<Void>.makeStream()
+        manager.removeStaleStagedFiles { _ in for await _ in gate {} }
+        transport.emitFailed(id: "src-1:vol-1:raw", reason: "interrupted")
+        try await Task.sleep(for: .milliseconds(300))
+        let coverURL = DownloadManager.thumbnailURL(forArchiveURL: archiveURL)
+        #expect(manager.state(sourceID: "src-1", volumeID: "vol-1", editionKey: "raw").isCompleted)
+        #expect(!FileManager.default.fileExists(atPath: coverURL.path))
+
+        opener.finish()
+        await manager.waitForPendingCommits()
+        #expect(FileManager.default.fileExists(atPath: coverURL.path))
+    }
+
+    /// The archive in place is completed as the manager is made, which leaves its cover to be drawn.
+    @Test @MainActor func testNoSweepBeginsWhileACoverIsPending() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = DownloadStore(database: try DatabaseManager.inMemory())
+        let downloadsDir = tempDir.appendingPathComponent("Downloads", isDirectory: true)
+        let archiveURL = try makeUnrecordedDownload("vol-1", in: downloadsDir, store: store, page: makePNGData(width: 8, height: 8))
+        let left = archiveURL.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).staging.tmp")
+        try Data("left".utf8).write(to: left)
+        let manager = DownloadManager(downloadStore: store, transport: MockDownloadTransport(), downloadsDirectory: downloadsDir)
+
+        let (sweeps, sweep) = AsyncStream<Void>.makeStream()
+        manager.removeStaleStagedFiles { _ in
+            sweep.yield()
+            sweep.finish()
+        }
+        await manager.waitForPendingCommits()
+        manager.removeStaleStagedFiles { _ in sweep.finish() }
+        var begun = 0
+        for await _ in sweeps { begun += 1 }
+
+        #expect(begun == 0)
+        #expect(FileManager.default.fileExists(atPath: DownloadManager.thumbnailURL(forArchiveURL: archiveURL).path))
+    }
+
     @Test(arguments: [false, true])
     @MainActor
     func testCoverOfAnAdoptedDownloadIsWaitedForAndGoesWithIt(deleted: Bool) async throws {

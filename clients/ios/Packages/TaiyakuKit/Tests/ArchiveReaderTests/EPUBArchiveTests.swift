@@ -1725,6 +1725,101 @@ struct EPUBArchiveTests {
         #expect(endLoc.chapterProgress == 1.0)
     }
 
+    @Test("A book whose package document is over the limit is refused, by what it holds as well as by its stated size", arguments: [
+        (bytes: 33 << 20, stated: nil), (bytes: 33 << 20, stated: 100), (bytes: 0, stated: 100_000_000),
+    ] as [(bytes: Int, stated: UInt32?)])
+    func testOversizedPackageDocumentIsRefused(bytes: Int, stated: UInt32?) throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let url = tempDir.appendingPathComponent("package.epub")
+        try writeDeflatedZIP(at: url, entries: Self.paddedBook(package: bytes, navigation: 0))
+        if let stated { try stateSize(stated, of: "content.opf", in: url) }
+
+        #expect {
+            _ = try EPUBArchive(fileURL: url)
+        } throws: { error in
+            guard case .invalidEPUB = error as? EPUBArchiveError else { return false }
+            return true
+        }
+    }
+
+    /// The navigation document can be a page of the book, with its pictures written into it.
+    @Test func testLargeNavigationDocumentIsRead() throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let url = tempDir.appendingPathComponent("navigation.epub")
+        try writeDeflatedZIP(at: url, entries: Self.paddedBook(package: 0, navigation: 33 << 20))
+
+        #expect(try EPUBArchive(fileURL: url).tableOfContents.map(\.title) == ["The First"])
+    }
+
+    @Test("A contents file over its limit leaves the book to the next one, or to its reading order", arguments: [
+        (ncxBytes: 0, stated: ["nav.xhtml": 300_000_000], title: "By NCX"),
+        (ncxBytes: 0, stated: ["nav.xhtml": 300_000_000, "toc.ncx": 100_000_000], title: "Chapter 1"),
+        (ncxBytes: 33 << 20, stated: ["nav.xhtml": 300_000_000, "toc.ncx": 100], title: "Chapter 1"),
+    ] as [(ncxBytes: Int, stated: [String: UInt32], title: String)])
+    func testOversizedContentsFileIsPassedOver(ncxBytes: Int, stated: [String: UInt32], title: String) throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let url = tempDir.appendingPathComponent("contents.epub")
+        try writeDeflatedZIP(at: url, entries: Self.paddedBook(package: 0, navigation: 0, ncx: ncxBytes))
+        for (path, size) in stated { try stateSize(size, of: path, in: url) }
+
+        #expect(try EPUBArchive(fileURL: url).tableOfContents.map(\.title) == [title])
+    }
+
+    /// Only the size of a contents file is passed over: one whose compressed bytes are damaged still refuses the book.
+    @Test func testDamagedContentsFileRefusesTheBook() throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let url = tempDir.appendingPathComponent("damaged.epub")
+        try writeDeflatedZIP(at: url, entries: Self.paddedBook(package: 0, navigation: 0, ncx: 0))
+        var bytes = try Data(contentsOf: url)
+        // The entry's data follows its name in the header before it. No compressed block begins with these bits.
+        let name = try #require(bytes.range(of: Data("nav.xhtml".utf8)))
+        bytes[name.upperBound] = 0xFF
+        try bytes.write(to: url)
+
+        #expect(throws: (any Error).self) { try EPUBArchive(fileURL: url) }
+    }
+
+    /// A book of one chapter whose package and navigation documents, and its NCX if it has one, end in that many
+    /// spaces.
+    private static func paddedBook(package: Int, navigation: Int, ncx: Int? = nil) -> [(String, Data)] {
+        let ncxItem = ncx == nil ? "" : #"<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>"#
+        let ncxEntry = ncx.map { size in
+            ("toc.ncx", Data("""
+            <ncx xmlns="http://www.daisy.org/z3986/2005/ncx/" version="2005-1">
+              <navMap><navPoint id="n1" playOrder="1"><navLabel><text>By NCX</text></navLabel><content src="ch1.xhtml"/></navPoint></navMap>
+            </ncx>
+            """.utf8) + Data(repeating: 0x20, count: size))
+        }
+        return [
+            ("META-INF/container.xml", Data("""
+            <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+              <rootfiles><rootfile full-path="content.opf" media-type="application/oebps-package+xml"/></rootfiles>
+            </container>
+            """.utf8)),
+            ("content.opf", Data("""
+            <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
+              <metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Padded</dc:title></metadata>
+              <manifest>
+                <item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>
+                <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
+                \(ncxItem)
+              </manifest>
+              <spine><itemref idref="ch1"/></spine>
+            </package>
+            """.utf8) + Data(repeating: 0x20, count: package)),
+            ("nav.xhtml", Data("""
+            <html xmlns="http://www.w3.org/1999/xhtml" xmlns:epub="http://www.idpf.org/2007/ops">
+              <body><nav epub:type="toc"><ol><li><a href="ch1.xhtml">The First</a></li></ol></nav></body>
+            </html>
+            """.utf8) + Data(repeating: 0x20, count: navigation)),
+            ("ch1.xhtml", Data("<html><body><p>Body</p></body></html>".utf8)),
+        ] + (ncxEntry.map { [$0] } ?? [])
+    }
+
     private func makeTempDirectory() throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("taiyaku-epub-tests-\(UUID().uuidString)", isDirectory: true)

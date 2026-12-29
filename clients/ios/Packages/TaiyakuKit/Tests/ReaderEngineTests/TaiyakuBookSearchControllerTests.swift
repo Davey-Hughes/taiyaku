@@ -103,6 +103,87 @@ struct TaiyakuBookSearchControllerTests {
         #expect(controller.isQueryTooShort == false)
     }
 
+    @Test func testSearchControllerKeepsTheHitsOfAQueryAskedForAgain() {
+        let blocks = [
+            TaiyakuBookBlock(text: "No candle burned in the hall.", heading: false),
+            TaiyakuBookBlock(text: "Morning light filled the harbor.", heading: false),
+            TaiyakuBookBlock(text: "Bright light echoed on the water.", heading: false),
+        ]
+        let controller = TaiyakuBookSearchController(editionKey: "en", blocks: blocks)
+        controller.setQuery("light")
+        controller.searchImmediately()
+        #expect(controller.hits.map(\.blockIndex) == [1, 2])
+        _ = controller.selectHit(at: 1)
+
+        // Asked for again, the query keeps its hits and still starts from the first of them.
+        controller.searchImmediately()
+        #expect(controller.hits.map(\.blockIndex) == [1, 2])
+        #expect(controller.activeHitIndex == nil)
+        #expect(controller.hasRecordedBackStackForSession == false)
+
+        // Hits still on screen for an earlier query do not answer the one typed since.
+        controller.setQuery("candle")
+        #expect(controller.isSearching == true)
+        controller.searchImmediately()
+        #expect(controller.isSearching == false)
+        #expect(controller.hits.map(\.blockIndex) == [0])
+
+        // Typed away from and back to before either scan ran, the query's hits stand and nothing is left pending.
+        controller.setQuery("light")
+        controller.setQuery("candle")
+        #expect(controller.isSearching == true)
+        controller.searchImmediately()
+        #expect(controller.isSearching == false)
+        #expect(controller.hits.map(\.blockIndex) == [0])
+
+        // The same query in other blocks is another search.
+        controller.update(editionKey: "en", blocks: Array(blocks.prefix(2)))
+        controller.setQuery("light")
+        controller.searchImmediately()
+        #expect(controller.hits.map(\.blockIndex) == [1])
+    }
+
+    /// A scan makes a new array, so hits in the same storage are hits that were not looked for again.
+    @Test func testSearchControllerScansAgainOnlyForAnotherQueryOrOtherBlocks() async throws {
+        func storage(_ hits: [TaiyakuBookSearchHit]) -> UnsafePointer<TaiyakuBookSearchHit>? {
+            hits.withUnsafeBufferPointer(\.baseAddress)
+        }
+        let blocks = ["A lamp and a light.", "No lamp here.", "Light again."].map {
+            TaiyakuBookBlock(text: $0, heading: false)
+        }
+        let controller = TaiyakuBookSearchController(editionKey: "en", blocks: blocks)
+
+        // Hits that the scan after a pause in typing brought are as good as those Return would bring.
+        controller.setQuery("light", debounceNanoseconds: 1)
+        for _ in 0..<600 where controller.isSearching {
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let first = controller.hits
+        #expect(first.map(\.blockIndex) == [0, 2])
+        controller.setQuery(" light ")
+        controller.searchImmediately()
+        #expect(storage(controller.hits) == storage(first))
+
+        // A scan that was cut short has answered nothing.
+        controller.setQuery("lamp")
+        controller.cancelInFlightSearch()
+        #expect(controller.hits == first)
+        controller.searchImmediately()
+        #expect(controller.hits.map(\.blockIndex) == [0, 1])
+
+        // The query stands while the book under it changes: other blocks, then the same ones in another edition.
+        controller.update(editionKey: "en", blocks: Array(blocks.suffix(2)))
+        #expect(controller.hits.map(\.blockIndex) == [0])
+        controller.update(editionKey: "fr", blocks: Array(blocks.suffix(2)))
+        #expect(controller.hits.map(\.editionKey) == ["fr"])
+
+        controller.clear()
+        #expect(controller.hits.isEmpty)
+        controller.setQuery("lamp")
+        controller.searchImmediately()
+        #expect(controller.hits.map(\.blockIndex) == [0])
+    }
+
     @Test func testSearchControllerDebouncesQueriesAndKeepsLatestQuery() async throws {
         let blocks = [
             TaiyakuBookBlock(text: "Alpha appears once.", heading: false),

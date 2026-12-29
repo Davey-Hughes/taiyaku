@@ -1502,6 +1502,7 @@ public final class DownloadManager {
     @ObservationIgnored private var suspendedForBackgroundIDs: [String] = []
     @ObservationIgnored private var pendingForegroundResumeAttemptByID: [String: UInt64] = [:]
     @ObservationIgnored private var foregroundNotificationToken: ForegroundNotificationToken?
+    @ObservationIgnored private var staleStagedFileSweep: Task<Void, Never>?
     @ObservationIgnored private var postVerificationHook: (@Sendable (_ record: DownloadRecord, _ mediaKind: MediaKind) async -> DownloadPostVerificationOutcome)?
 
     public init(
@@ -1610,6 +1611,59 @@ public final class DownloadManager {
             for task in tasks {
                 await task.value
             }
+        }
+    }
+
+    /// Removes the files a commit staged beside its destination when the app was ended in the middle of
+    /// it. Every other cleanup of them runs in the process that staged them, so they would stay for good.
+    ///
+    /// The app calls this once, as it builds the manager. It does nothing while a commit is pending, and a
+    /// commit that begins while it runs waits for it, so no commit loses a file it has just staged.
+    public func removeStaleStagedFiles() {
+        removeStaleStagedFiles { Self.removeStagedFiles(leftIn: $0) }
+    }
+
+    /// `sweep` is what removes them from the directory it is given. A test holds it back to see who waits.
+    func removeStaleStagedFiles(by sweep: @escaping @Sendable (URL) async -> Void) {
+        guard staleStagedFileSweep == nil, pendingCommitTasksByToken.isEmpty else { return }
+        let downloadsRoot = downloadsDirectory
+        staleStagedFileSweep = Task.detached(priority: .utility) {
+            await sweep(downloadsRoot)
+        }
+    }
+
+    /// The endings of the names a commit stages under: `.<UUID>.staging.tmp` for the archive and
+    /// `.<UUID>.thumb.tmp` for its cover.
+    private nonisolated static let stagedFileSuffixes = [".staging.tmp", ".thumb.tmp"]
+
+    /// Removes every staged file under `downloadsDirectory`, whoever staged it.
+    ///
+    /// A name has to be a dot, a UUID and one of the staged endings. No archive or cover is named so:
+    /// `AppFileDirectories.sanitizePathComponent` never lets a path component begin with a dot.
+    nonisolated static func removeStagedFiles(leftIn downloadsDirectory: URL) {
+        let fileManager = FileManager.default
+        guard let enumerator = fileManager.enumerator(
+            at: downloadsDirectory,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: []
+        ) else {
+            return
+        }
+        var stagedFiles: [URL] = []
+        for case let fileURL as URL in enumerator {
+            let name = fileURL.lastPathComponent
+            guard name.hasPrefix("."),
+                  let suffix = stagedFileSuffixes.first(where: { name.hasSuffix($0) }),
+                  UUID(uuidString: String(name.dropFirst().dropLast(suffix.count))) != nil,
+                  let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey]),
+                  values.isRegularFile == true
+            else {
+                continue
+            }
+            stagedFiles.append(fileURL)
+        }
+        for fileURL in stagedFiles {
+            try? fileManager.removeItem(at: fileURL)
         }
     }
 
@@ -2460,6 +2514,9 @@ public final class DownloadManager {
                     case failed(String)
                 }
 
+                // The sweep removes every staged file it finds, so this commit stages its own after it.
+                await self.staleStagedFileSweep?.value
+
                 let prepared: PreparedArchive = await Task.detached(priority: .utility) {
                     let fileManager = FileManager.default
                     guard ZIPVerifier.isValidZIPHeader(at: temporaryFileURL) else {
@@ -2913,6 +2970,8 @@ public final class DownloadManager {
         guard !FileManager.default.fileExists(atPath: coverURL.path) else { return }
         let token = UUID()
         pendingCommitTasksByToken[token] = Task(priority: .utility) { [weak self] in
+            // The sweep removes every staged file it finds, and the cover is staged before it is put in place.
+            await self?.staleStagedFileSweep?.value
             await Self.generateCoverThumbnailIfPossible(forArchiveAt: archiveURL)
             guard let self else { return }
             self.pendingCommitTasksByToken.removeValue(forKey: token)

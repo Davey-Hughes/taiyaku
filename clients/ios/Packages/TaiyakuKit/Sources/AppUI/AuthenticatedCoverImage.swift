@@ -699,10 +699,15 @@ public final class CoverDiskCache: @unchecked Sendable {
             return
         }
 
+        // Stopping at the limit leaves the cache one cover short of it, so the next store would list and
+        // sort the whole directory again under the lock every lookup waits on. Going a tenth below it
+        // lets that many bytes of covers arrive before the next listing.
+        let lowWaterBytes = limitBytes - limitBytes / 10
         entries.sort { $0.modificationDate < $1.modificationDate }
         let fm = FileManager.default
-        for entry in entries {
-            guard currentTotal > limitBytes else { break }
+        for (index, entry) in entries.enumerated() {
+            // The newest is the cover just stored or shown, so it goes only when it does not fit by itself.
+            guard currentTotal > (index == entries.count - 1 ? limitBytes : lowWaterBytes) else { break }
             try? fm.removeItem(at: entry.imageURL)
             try? fm.removeItem(at: entry.metaURL)
             currentTotal -= entry.totalBytes

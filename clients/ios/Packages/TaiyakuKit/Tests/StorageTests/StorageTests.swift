@@ -649,6 +649,45 @@ struct StorageTests {
         #expect(Set(try catalog.fetchSeries(sourceID: otherSource.id, includeEPUBOnly: true).map(\.id)) == ["ser-other", "ser-inc"])
     }
 
+    /// The rows of one refresh share their statements, and so do the refreshes after it.
+    @Test func testRowWithoutAValueTakesNoneFromTheRowBeforeIt() throws {
+        let catalog = CatalogStore(database: try DatabaseManager.inMemory())
+        let source = Source(id: "src", kind: .opds, name: "OPDS")
+        try catalog.upsertSources([source])
+        let series = Series(id: "ser", sourceID: source.id, title: "Series")
+        func full(_ id: String, in seriesID: String = "ser") -> Volume {
+            Volume(
+                id: id, sourceID: source.id, seriesID: seriesID, title: id, volumeNumber: 1, volumeEnd: 2,
+                coverURL: URL(string: "https://example.com/\(id).jpg"),
+                editions: [Edition(
+                    id: "\(id):raw", key: "raw", label: id, pageCount: 10, isDefault: true, volumeID: id,
+                    remoteURL: URL(string: "https://example.com/\(id).cbz"),
+                    streamMetadata: OPDSStreamMetadata(psePageCount: 10)
+                )],
+                author: "Author of \(id)", remoteWorkID: 7, serverReadState: .inProgress,
+                serverPlace: ServerPlace(page: 3, percent: 30)
+            )
+        }
+        func bare(_ id: String) -> Volume {
+            Volume(
+                id: id, sourceID: source.id, seriesID: series.id, title: id,
+                editions: [Edition(id: "\(id):raw", key: "raw", label: id, pageCount: 0, isDefault: false, volumeID: id)]
+            )
+        }
+        func store(_ volumes: [Volume]) throws {
+            try catalog.upsertCatalog(sourceID: source.id, series: [series], volumes: volumes)
+        }
+        // A volume of a series that is not there ends a refresh in the middle of its rows.
+        #expect(throws: DatabaseError.self) { try store([full("a"), full("b", in: "missing")]) }
+        #expect(try catalog.fetchVolumes(seriesID: series.id).isEmpty)
+
+        let volumes = [full("a"), bare("b"), full("c"), bare("d")]
+        try store(volumes)
+        for volume in volumes {
+            #expect(try catalog.fetchVolume(id: volume.id) == volume)
+        }
+    }
+
     @Test("A volume is added only when the library has neither it nor one with its edition", arguments: [
         (volumeID: "stored", editionID: "new:default"), (volumeID: "other", editionID: "listing:default"),
     ])

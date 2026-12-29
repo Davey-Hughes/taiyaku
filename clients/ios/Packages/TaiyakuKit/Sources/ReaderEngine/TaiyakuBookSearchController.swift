@@ -19,6 +19,8 @@ public final class TaiyakuBookSearchController: Sendable {
     public private(set) var hasRecordedBackStackForSession: Bool = false
 
     private var blocks: [TaiyakuBookBlock]
+    /// The trimmed query that `hits` answers for `editionKey` and `blocks`, or `nil` when `hits` answers none.
+    private var hitsQuery: String?
     private var searchTask: Task<Void, Never>?
     private var searchGeneration: UInt64 = 0
 
@@ -74,6 +76,7 @@ public final class TaiyakuBookSearchController: Sendable {
         }
         self.editionKey = editionKey
         self.blocks = blocks
+        hitsQuery = nil
         activeHitIndex = nil
         hasRecordedBackStackForSession = false
         cancelPendingTask()
@@ -81,6 +84,7 @@ public final class TaiyakuBookSearchController: Sendable {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             hits = []
+            hitsQuery = nil
             isSearching = false
             isQueryTooShort = false
             return
@@ -100,6 +104,7 @@ public final class TaiyakuBookSearchController: Sendable {
         guard !trimmed.isEmpty else {
             cancelPendingTask()
             hits = []
+            hitsQuery = nil
             activeHitIndex = nil
             isSearching = false
             isQueryTooShort = false
@@ -110,6 +115,7 @@ public final class TaiyakuBookSearchController: Sendable {
         guard TaiyakuBookEngine.isSearchQueryReady(trimmed) else {
             cancelPendingTask()
             hits = []
+            hitsQuery = nil
             activeHitIndex = nil
             isSearching = false
             isQueryTooShort = true
@@ -163,18 +169,21 @@ public final class TaiyakuBookSearchController: Sendable {
             }
 
             self.hits = found
+            self.hitsQuery = trimmed
             self.isSearching = false
             self.searchTask = nil
         }
     }
 
-    /// Cancels any pending debounced task and executes the current query synchronously.
+    /// Cancels any pending debounced task and executes the current query synchronously, unless `hits`
+    /// answers it already.
     public func searchImmediately() {
         cancelPendingTask()
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
 
         guard !trimmed.isEmpty else {
             hits = []
+            hitsQuery = nil
             activeHitIndex = nil
             isSearching = false
             isQueryTooShort = false
@@ -184,6 +193,7 @@ public final class TaiyakuBookSearchController: Sendable {
 
         guard TaiyakuBookEngine.isSearchQueryReady(trimmed) else {
             hits = []
+            hitsQuery = nil
             activeHitIndex = nil
             isSearching = false
             isQueryTooShort = true
@@ -195,12 +205,16 @@ public final class TaiyakuBookSearchController: Sendable {
         isSearching = false
         activeHitIndex = nil
         hasRecordedBackStackForSession = false
+        // Return asks for the query whose hits are already here as often as for a new one, and a scan reads
+        // the whole book on the main actor.
+        guard hitsQuery != trimmed else { return }
         hits = TaiyakuBookEngine.search(
             editionKey: editionKey,
             blocks: blocks,
             query: trimmed,
             maxHits: Self.defaultMaxHits
         )
+        hitsQuery = trimmed
     }
 
     /// Cancels any in-flight search without erasing completed hits for the current query.
@@ -250,6 +264,7 @@ public final class TaiyakuBookSearchController: Sendable {
         cancelPendingTask()
         query = ""
         hits = []
+        hitsQuery = nil
         activeHitIndex = nil
         isSearching = false
         isQueryTooShort = false

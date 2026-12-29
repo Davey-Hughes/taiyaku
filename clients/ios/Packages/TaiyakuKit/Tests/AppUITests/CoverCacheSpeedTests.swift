@@ -660,6 +660,64 @@ struct CoverCacheSpeedTests {
         #expect(diskCache.directoryScanCount <= 1, "Storing 30 covers under the byte limit must not scan the tree on every write")
     }
 
+    @Test("CoverDiskCache.store at the limit evicts below it and does not rescan cache directory on every write")
+    func testDiskCacheStoreAtLimitDoesNotRescanTreeOnEveryWrite() throws {
+        let tempDir = try makeTempDirectory("cover-disk-scan-at-limit")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let diskCache = CoverDiskCache(directory: tempDir, limitBytes: 100 * 1024)
+        let payload = Data(repeating: 0xAB, count: 1024)
+
+        // The cache fills at about the 98th cover, so some 200 stores land on a full cache. Each eviction
+        // frees a tenth of the limit, room for about ten more covers before the next one.
+        for i in 0..<300 {
+            let url = URL(string: "https://example.local/covers/\(i).png?v=1")!
+            diskCache.store(payload, for: url, authHeader: nil, sourceID: "src-1")
+        }
+        #expect(diskCache.directoryScanCount <= 50, "Storing covers into a full cache must not scan the tree on every write")
+        #expect(diskCache.totalBytes() <= 100 * 1024)
+    }
+
+    @Test("A cover that nearly fills the limit is kept when it is stored, and one past the limit is not", arguments: [
+        (bytes: 9_500, isKept: true), (bytes: 10_500, isKept: false),
+    ])
+    func testCoverJustStoredIsEvictedOnlyPastTheLimit(bytes: Int, isKept: Bool) throws {
+        let tempDir = try makeTempDirectory("cover-disk-newest")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let clock = OSAllocatedUnfairLock(initialState: Date(timeIntervalSince1970: 1_000_000))
+        let diskCache = CoverDiskCache(directory: tempDir, limitBytes: 10_000, now: { clock.withLock { $0 } })
+        let urls = [1, 2].map { URL(string: "https://example.local/covers/\($0).png?v=1")! }
+
+        diskCache.store(Data(count: 4_000), for: urls[0], authHeader: nil, sourceID: "src-1")
+        clock.withLock { $0 = $0.addingTimeInterval(10) }
+        diskCache.store(Data(count: bytes), for: urls[1], authHeader: nil, sourceID: "src-1")
+
+        #expect(diskCache.lookup(url: urls[0], authHeader: nil, sourceID: "src-1") == nil)
+        #expect((diskCache.lookup(url: urls[1], authHeader: nil, sourceID: "src-1") != nil) == isKept)
+    }
+
+    @MainActor
+    @Test("Only a change of the image cache limit reaches the cover cache")
+    func testOnlyTheLimitPreferenceReachesTheCoverCache() throws {
+        let tempDir = try makeTempDirectory("cover-limit-preference")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let cache = CoverImageCache(diskDirectory: tempDir)
+        let env = AppEnvironment(
+            database: try DatabaseManager.inMemory(),
+            coverCache: cache,
+            userDefaults: InMemoryUserDefaults(suiteName: "taiyaku.cover.limit.\(UUID().uuidString)")
+        )
+        // With its size unknown again, the cache lists its directory as soon as it is given a limit.
+        let cover = URL(string: "https://example.local/covers/1.png?v=1")!
+        cache.diskCache.store(Data(count: 100), for: cover, authHeader: nil, sourceID: "src-1")
+        cache.removeEntries(forSourceID: "src-1")
+        let scans = cache.diskCache.directoryScanCount
+
+        env.preferences.pageMatching.toggle()
+        #expect(cache.diskCache.directoryScanCount == scans)
+        env.preferences.imageCacheLimitMB = env.preferences.imageCacheLimitMB == 256 ? 512 : 256
+        #expect(cache.diskCache.directoryScanCount == scans + 1)
+    }
+
     @Test("CoverImageDecoder.preparedDiskData rejects corrupt bytes and CoverDiskCache.removeEntry updates byte accounting")
     func testPreparedDiskDataRejectsTruncatedImageBytes() throws {
         #expect(CoverImageDecoder.preparedDiskData(from: Data("corrupt-cover-bytes".utf8)) == nil)
