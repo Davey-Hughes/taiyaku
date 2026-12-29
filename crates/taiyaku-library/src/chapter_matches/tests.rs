@@ -2721,3 +2721,332 @@ fn splits_for_does_not_link_chapters_in_disjoint_matching_libraries() {
         "sharing a matching-on library links the same_number copy set"
     );
 }
+
+/// The pairs among some digests are the readable pairs between two of them,
+/// in [`readable`]'s order and whole: a pair with one digest outside them is
+/// left out whichever side it is on, and so is one [`readable`] does not
+/// give, split or waiting on a lookup, though both its digests are asked.
+#[test]
+fn the_pairs_among_digests_are_the_readable_pairs_between_two_of_them() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let mark = a_mark(VERSION, 1);
+    // T's pairs are stored first and last, so S's ids sit between them.
+    store(
+        &conn,
+        "t-c1",
+        &[a_pair(Kind::Volume, "t-c1", "t-v1", 0.96)],
+        &["t-v1"],
+        &mark,
+    )
+    .expect("stores t-c1's lookup");
+    store(
+        &conn,
+        "s-c1",
+        &[
+            a_pair(Kind::Volume, "s-c1", "s-v1", 0.95),
+            a_pair(Kind::Volume, "s-c1", "s-v2", 0.94),
+            a_pair(Kind::Volume, "s-c1", "s-waiting", 0.93),
+            a_pair(Kind::Volume, "s-c1", "t-v1", 0.92),
+            a_pair(Kind::SameNumber, "s-c1", "s-c2", 0.8),
+            a_pair(Kind::SameNumber, "s-c1", "t-c1", 0.7),
+        ],
+        &["s-v1", "s-v2", "s-waiting", "t-v1"],
+        &mark,
+    )
+    .expect("stores s-c1's lookup");
+    store(
+        &conn,
+        "s-c2",
+        &[a_pair(Kind::Volume, "s-c2", "s-v1", 0.91)],
+        &["s-v1"],
+        &mark,
+    )
+    .expect("stores s-c2's lookup");
+    store(
+        &conn,
+        "t-c2",
+        &[
+            a_pair(Kind::Volume, "t-c2", "s-v1", 0.9),
+            a_pair(Kind::SameNumber, "t-c1", "t-c2", 0.75),
+        ],
+        &["s-v1"],
+        &mark,
+    )
+    .expect("stores t-c2's lookup");
+    pair_at(&conn, "s-c1", "s-waiting", (VERSION - 1, 1));
+    set_state(
+        &conn,
+        &[pair_id_of(&conn, "s-c1", "s-v2")],
+        matches::State::Split,
+        None,
+    )
+    .expect("splits s-c1 from s-v2");
+    let every = readable(&conn).expect("reads the readable pairs");
+    assert_eq!(
+        every,
+        pair_rows(
+            &conn,
+            &[
+                ("t-c1", "t-v1"),
+                ("s-c1", "s-v1"),
+                ("s-c1", "t-v1"),
+                ("s-c1", "s-c2"),
+                ("s-c1", "t-c1"),
+                ("s-c2", "s-v1"),
+                ("t-c2", "s-v1"),
+                ("t-c1", "t-c2"),
+            ]
+        ),
+        "the fixture: every pair but the split one and the waiting one"
+    );
+
+    let of_s = ["s-c2", "s-v2", "s-waiting", "s-v1", "s-c1"];
+    assert_eq!(
+        readable_among(&conn, &of_s),
+        Ok(pair_rows(
+            &conn,
+            &[("s-c1", "s-v1"), ("s-c1", "s-c2"), ("s-c2", "s-v1")]
+        )),
+        "S's three, by id: none to or from T's files, nor the split or waiting one"
+    );
+    let all = [
+        "s-c1",
+        "s-c2",
+        "s-v1",
+        "s-v2",
+        "s-waiting",
+        "t-c1",
+        "t-c2",
+        "t-v1",
+    ];
+    assert_eq!(
+        readable_among(&conn, &all),
+        Ok(every),
+        "among every digest, every readable pair"
+    );
+    assert_eq!(
+        readable_among(&conn, &["s-c1", "t-c2"]),
+        Ok(Vec::new()),
+        "each is in a pair, but in none together"
+    );
+    assert_eq!(readable_among(&conn, &[]), Ok(Vec::new()), "among none");
+}
+
+/// A work's panel reads its pairs on every open, so the read must seek each
+/// of the work's digests in the index on `chapter` and never walk
+/// `chapter_match`. Nor may it seek on `chapter` and `other` together: that
+/// is one seek for each two of the digests.
+#[test]
+fn the_pairs_among_digests_are_sought_by_chapter() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    let sql = readable_sql(READABLE_AMONG);
+    let plan: Vec<String> = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .expect("plans")
+        .query_map([Kind::Volume.as_str(), "[]"], |r| r.get(3))
+        .expect("reads the plan")
+        .collect::<Result<_, _>>()
+        .expect("plan rows");
+    assert!(
+        plan.iter()
+            .any(|step| step.starts_with("SEARCH p USING INDEX") && step.ends_with("(chapter=?)")),
+        "{plan:?}"
+    );
+    assert!(
+        !plan
+            .iter()
+            .any(|step| step.split_whitespace().take(2).eq(["SCAN", "p"])),
+        "{plan:?}"
+    );
+}
+
+/// A link by pages is weighed between the whole sets it would join, chapters
+/// the Split has not reached among them: c-15 sits on c-14's pages, but its
+/// copy c-15b is measured not to be c-14's, so the two stay apart. With that
+/// measurement at the copy bar they split as one.
+#[test]
+fn a_split_weighs_the_whole_set_of_a_chapter_on_its_pages() {
+    for (c, together) in [(0.4, false), (COPY_BAR, true)] {
+        let library = Library::open_in_memory().expect("open");
+        let conn = library.conn();
+        let series = plant_series(&conn, "Alpha", None);
+        let vol1 = plant_work_with(&conn, "alpha-1", Some(series), Some(1.0), None, false);
+        let raw = plant_edition(&conn, vol1, "raw");
+        plant_member(&conn, raw, 0, "Alpha/Alpha v01.cbz", "v1", Some(false));
+        let en = plant_edition(&conn, vol1, "en");
+        plant_member(&conn, en, 0, "Alpha/Alpha c014.cbz", "c-14", Some(true));
+        plant_member(&conn, en, 1, "Alpha/Alpha c015.cbz", "c-15", Some(true));
+        let entry = plant_work_with(&conn, "alpha-chapters", Some(series), None, None, true);
+        let loose = plant_edition(&conn, entry, "en");
+        let copy = "Alpha/Alpha c015 [B].cbz";
+        plant_member(&conn, loose, 0, copy, "c-15b", Some(true));
+        let mark = a_mark(VERSION, 3);
+        let on_4_to_6 = [((0, 2), (4, 6))];
+        for (chapter, lookup) in [
+            ("c-15b", vec![]),
+            (
+                "c-14",
+                vec![
+                    on_pages("c-14", "v1", &on_4_to_6),
+                    a_pair(Kind::SameNumber, "c-14", "c-15b", c),
+                ],
+            ),
+            (
+                "c-15",
+                vec![
+                    on_pages("c-15", "v1", &on_4_to_6),
+                    a_pair(Kind::SameNumber, "c-15", "c-15b", 0.8),
+                ],
+            ),
+        ] {
+            store(&conn, chapter, &lookup, &["v1"], &mark)
+                .unwrap_or_else(|e| panic!("stores {chapter}: {e}"));
+        }
+        let [p14, p15] = ["c-14", "c-15"].map(|chapter| pair_id_of(&conn, chapter, "v1"));
+
+        let (of_14, of_15) = if together {
+            (vec![p14, p15], vec![p15, p14])
+        } else {
+            (vec![p14], vec![p15])
+        };
+        assert_eq!(splits_for(&conn, p14), Ok(Some(of_14)), "at {c}");
+        assert_eq!(splits_for(&conn, p15), Ok(Some(of_15)), "at {c}");
+    }
+}
+
+/// How many statements one [`splits_for`] of chapter pair `id` issues, and
+/// what it answers.
+fn statements_splitting(conn: &mut Connection, id: i64) -> (usize, Option<Vec<i64>>) {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+
+    thread_local! {
+        static SPLIT_STATEMENTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    fn count(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(..) = event {
+            SPLIT_STATEMENTS.with(|statements| statements.set(statements.get() + 1));
+        }
+    }
+
+    SPLIT_STATEMENTS.with(|statements| statements.set(0));
+    conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(count))
+        .expect("traces all SQLite statements");
+    let splits = splits_for(conn, id).expect("reads what the split sets apart");
+    conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+        .expect("clears the trace");
+    (SPLIT_STATEMENTS.with(std::cell::Cell::get), splits)
+}
+
+/// A Split of Alpha's c001 walks its own copy set: Beta's and Gamma's
+/// chapters, each two copies linked at the same versions in the same library,
+/// are no part of it, so the Split answers the same and issues the same
+/// number of statements with them stored as without.
+#[test]
+fn a_split_reads_no_chapter_its_copy_set_does_not_reach() {
+    let library = Library::open_in_memory().expect("open");
+    let mut conn = library.conn();
+    let mark = a_mark(VERSION, 3);
+    let alpha = plant_series(&conn, "Alpha", None);
+    let vol1 = plant_work_with(&conn, "alpha-1", Some(alpha), Some(1.0), None, false);
+    let raw = plant_edition(&conn, vol1, "raw");
+    plant_member(&conn, raw, 0, "Alpha/Alpha v01.cbz", "v1", Some(false));
+    let entry = plant_work_with(&conn, "alpha-chapters", Some(alpha), None, None, true);
+    let fan = plant_edition(&conn, entry, "fan");
+    for (ordinal, (path, digest)) in (0..).zip([
+        ("Alpha/Alpha c001 [A].cbz", "c-a"),
+        ("Alpha/Alpha c001 [B].cbz", "c-b"),
+        ("Alpha/Alpha c001 [C].cbz", "c-c"),
+    ]) {
+        plant_member(&conn, fan, ordinal, path, digest, Some(true));
+    }
+    store(
+        &conn,
+        "c-a",
+        &[
+            a_pair(Kind::Volume, "c-a", "v1", 0.95),
+            a_pair(Kind::SameNumber, "c-a", "c-b", 0.8),
+        ],
+        &["v1"],
+        &mark,
+    )
+    .expect("stores c-a");
+    store(
+        &conn,
+        "c-b",
+        &[a_pair(Kind::SameNumber, "c-b", "c-c", 0.8)],
+        &["v1"],
+        &mark,
+    )
+    .expect("stores c-b");
+    store(
+        &conn,
+        "c-c",
+        &[a_pair(Kind::Volume, "c-c", "v1", 0.94)],
+        &["v1"],
+        &mark,
+    )
+    .expect("stores c-c");
+    let (p_a, p_c) = (
+        pair_id_of(&conn, "c-a", "v1"),
+        pair_id_of(&conn, "c-c", "v1"),
+    );
+
+    let (alone, splits_alone) = statements_splitting(&mut conn, p_a);
+    assert_eq!(
+        splits_alone,
+        Some(vec![p_a, p_c]),
+        "the fixture: c-b links c-a to c-c, whose pair to v1 goes with c-a's"
+    );
+
+    for name in ["Beta", "Gamma"] {
+        let series = plant_series(&conn, name, None);
+        let entry = plant_work_with(
+            &conn,
+            &format!("{name}-chapters"),
+            Some(series),
+            None,
+            None,
+            true,
+        );
+        let fan = plant_edition(&conn, entry, "fan");
+        let (a, b) = (format!("{name}-a"), format!("{name}-b"));
+        for (ordinal, (group, digest)) in (0..).zip([("A", &a), ("B", &b)]) {
+            plant_member(
+                &conn,
+                fan,
+                ordinal,
+                &format!("{name}/{name} c001 [{group}].cbz"),
+                digest,
+                Some(true),
+            );
+        }
+        store(
+            &conn,
+            &a,
+            &[a_pair(Kind::SameNumber, &a, &b, 0.8)],
+            &[],
+            &mark,
+        )
+        .expect("stores a copy pair of another series");
+        store(&conn, &b, &[], &[], &mark).expect("marks its other chapter");
+    }
+    let linked = readable(&conn)
+        .expect("reads the readable pairs")
+        .iter()
+        .filter(|pair| links_copies(&pair.new))
+        .count();
+    assert_eq!(linked, 4, "the fixture: two links of Alpha's and two more");
+
+    let (among_others, splits_among_others) = statements_splitting(&mut conn, p_a);
+    assert_eq!(
+        splits_among_others, splits_alone,
+        "the same pairs set apart"
+    );
+    assert_eq!(
+        among_others, alone,
+        "a split issued {alone} statements with only its own copy set stored \
+         and {among_others} beside two other series' copy pairs"
+    );
+}

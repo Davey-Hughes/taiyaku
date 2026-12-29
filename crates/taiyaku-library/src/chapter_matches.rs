@@ -571,26 +571,52 @@ pub fn pairs(conn: &Connection) -> Result<Vec<ChapterPair>, String> {
 ///
 /// As [`pairs`].
 pub fn readable(conn: &Connection) -> Result<Vec<ChapterPair>, String> {
+    read_pairs(conn, &readable_sql(""), [Kind::Volume.as_str()])
+}
+
+/// The pairs [`readable`] gives between two of `digests`, by id, read by the
+/// index on `chapter`: a work's panel asks only of the files the work holds,
+/// and reading every pair in the store for it grows with the library.
+///
+/// # Errors
+///
+/// As [`pairs`].
+pub fn readable_among(conn: &Connection, digests: &[&str]) -> Result<Vec<ChapterPair>, String> {
+    let among = serde_json::to_string(digests).map_err(|e| format!("writing digests: {e}"))?;
+    read_pairs(
+        conn,
+        &readable_sql(READABLE_AMONG),
+        rusqlite::params![Kind::Volume.as_str(), among],
+    )
+}
+
+/// [`readable_among`]'s narrowing of [`readable_sql`], its digests bound as
+/// one JSON array at `?2`. The `+` keeps `other` out of the index's key: with
+/// both columns in it SQLite seeks once for each two of the digests, the
+/// square of a work's files, where the chapters alone are one seek each.
+const READABLE_AMONG: &str = "AND p.chapter IN (SELECT value FROM json_each(?2))
+                AND +p.other IN (SELECT value FROM json_each(?2))";
+
+/// [`readable`]'s statement, further narrowed by `among`, a condition on `p`
+/// opening with `AND`, or empty. [`Kind::Volume`]'s value binds at `?1`.
+fn readable_sql(among: &str) -> String {
     // One statement, so one snapshot: `store` does not hold the job lock and
     // can commit beside a derive, and two reads could pair one lookup's marks
     // with another's pairs.
-    read_pairs(
-        conn,
-        &format!(
-            "SELECT {PAIR_COLUMNS} FROM chapter_match p
-               JOIN chapter_lookup a
-                 ON a.sha256 = p.chapter
-                AND a.fingerprint_version = p.fingerprint_version
-                AND a.scorer_version = p.scorer_version
-              WHERE p.state <> 'split'
-                AND (p.kind = ?1
-                     OR EXISTS (SELECT 1 FROM chapter_lookup b
-                                 WHERE b.sha256 = p.other
-                                   AND b.fingerprint_version = p.fingerprint_version
-                                   AND b.scorer_version = p.scorer_version))
-              ORDER BY p.id"
-        ),
-        [Kind::Volume.as_str()],
+    format!(
+        "SELECT {PAIR_COLUMNS} FROM chapter_match p
+           JOIN chapter_lookup a
+             ON a.sha256 = p.chapter
+            AND a.fingerprint_version = p.fingerprint_version
+            AND a.scorer_version = p.scorer_version
+          WHERE p.state <> 'split'
+            {among}
+            AND (p.kind = ?1
+                 OR EXISTS (SELECT 1 FROM chapter_lookup b
+                             WHERE b.sha256 = p.other
+                               AND b.fingerprint_version = p.fingerprint_version
+                               AND b.scorer_version = p.scorer_version))
+          ORDER BY p.id"
     )
 }
 
@@ -785,34 +811,54 @@ fn copy_set_of(
     let reach = matches::reach(conn)?;
     let declared = crate::chapter_entry::declared_chapters(conn)?;
     let by_hand = crate::chapter_entry::numbered_by_hand(conn)?;
+    let mut linked_to: HashMap<&str, Vec<&str>> = HashMap::new();
+    for pair in &same_links {
+        let (a, b) = (pair.chapter.as_str(), pair.other.as_str());
+        linked_to.entry(a).or_default().push(b);
+        linked_to.entry(b).or_default().push(a);
+    }
     let mut places: HashMap<&str, Vec<crate::chapter_entry::Place>> = HashMap::new();
     let mut libraries: HashMap<&str, BTreeSet<i64>> = HashMap::new();
-    places.insert(chapter, chapter_places(conn, chapter, &declared)?);
-    libraries.insert(chapter, chapter_libraries(conn, chapter, &reach)?);
-    for pair in &same_links {
-        for digest in [pair.chapter.as_str(), pair.other.as_str()] {
-            if !places.contains_key(digest) {
-                places.insert(digest, chapter_places(conn, digest, &declared)?);
-                libraries.insert(digest, chapter_libraries(conn, digest, &reach)?);
-            }
-        }
-    }
     for pair in &chosen {
         let digest = pair.chapter.as_str();
         if !libraries.contains_key(digest) {
             libraries.insert(digest, chapter_libraries(conn, digest, &reach)?);
         }
     }
-    let by_number: Vec<(&str, &str)> = same_links
-        .iter()
-        .map(|pair| (pair.chapter.as_str(), pair.other.as_str()))
-        .filter(|&(a, b)| {
-            places[a]
-                .iter()
-                .any(|pa| *pa != crate::chapter_entry::Place::Numberless && places[b].contains(pa))
-                && !libraries[a].is_disjoint(&libraries[b])
-        })
-        .collect();
+    // The links by number of `chapter`'s set and of each placed chapter's, as
+    // `page_links` weighs whole sets. A link that touches none of these sets is
+    // not weighed: weighing takes two reads a chapter, and the store holds links
+    // of every series.
+    let mut by_number: Vec<(&str, &str)> = Vec::new();
+    let mut walked: HashSet<&str> = HashSet::new();
+    let mut pending: Vec<&str> = chosen.iter().map(|pair| pair.chapter.as_str()).collect();
+    pending.push(chapter);
+    while let Some(digest) = pending.pop() {
+        if !walked.insert(digest) {
+            continue;
+        }
+        for &other in linked_to.get(digest).into_iter().flatten() {
+            // A chapter walked before this one weighed the link from its side.
+            if walked.contains(other) {
+                continue;
+            }
+            for end in [digest, other] {
+                if !places.contains_key(end) {
+                    places.insert(end, chapter_places(conn, end, &declared)?);
+                }
+                if !libraries.contains_key(end) {
+                    libraries.insert(end, chapter_libraries(conn, end, &reach)?);
+                }
+            }
+            let same_place = places[digest].iter().any(|place| {
+                *place != crate::chapter_entry::Place::Numberless && places[other].contains(place)
+            });
+            if same_place && !libraries[digest].is_disjoint(&libraries[other]) {
+                by_number.push((digest, other));
+                pending.push(other);
+            }
+        }
+    }
     let refuting: Vec<(&str, &str)> = of_versions
         .iter()
         .map(|pair| &pair.new)

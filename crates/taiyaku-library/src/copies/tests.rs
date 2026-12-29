@@ -1450,6 +1450,166 @@ fn curation_of_cross_edition_copy_anchor_dormant_hand_and_volume_set_can_pick() 
     assert!(curation.sets.contains_key("raw-2"));
 }
 
+/// What work `work_id`'s panel reads: its curation view, its copies, and the
+/// copy set of each `(edition, digest)` named.
+fn panel(
+    conn: &Connection,
+    work_id: i64,
+    copy_sets: &[(&str, &str)],
+) -> (
+    WorkCuration,
+    BTreeMap<String, Vec<CopyCard>>,
+    Vec<Vec<String>>,
+) {
+    (
+        curation_of(conn, work_id).expect("reads curation"),
+        copies_of(conn, work_id).expect("reads the copies"),
+        copy_sets
+            .iter()
+            .map(|(key, sha256)| {
+                chapter_copy_set_others(conn, work_id, key, sha256).expect("reads the copy set")
+            })
+            .collect(),
+    )
+}
+
+/// S v01's panel reads only the pairs between two files S v01 holds. T v01,
+/// in the same library, then gains pairs of its own and pairs between its
+/// files and S's, of both kinds and from either side, all above every bar and
+/// with ids below and above S's: S's panel is the same to the last field, and
+/// T's reads its own.
+#[test]
+fn a_works_panel_is_the_same_beside_another_works_chapter_pairs() {
+    let library = Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    conn.execute_batch(
+        "INSERT INTO library (id, name, match_by_content) VALUES (1, 'Manga', 1);
+         INSERT INTO root (id, path) VALUES (1, '/srv');
+         INSERT INTO library_root (library_id, root_id) VALUES (1, 1);
+         INSERT INTO series (id, sort_title) VALUES (1, 'S'), (2, 'T');
+         INSERT INTO work (id, content_key, slug, series_id, volume, title, reading, hub, chapter_entry)
+         VALUES (7, 'k7', 's-v01', 1, 1.0, 'S v01', 'rtl', 'raw', 0),
+                (8, 'k8', 't-v01', 2, 1.0, 'T v01', 'rtl', 'raw', 0);
+         INSERT INTO edition (id, work_id, key, label) VALUES
+           (70, 7, 'raw', 'Raw'),
+           (71, 7, 'en', 'English'),
+           (72, 7, 'fan', 'Fan'),
+           (80, 8, 'raw', 'Raw'),
+           (81, 8, 'fan', 'Fan');
+         INSERT INTO member (edition_id, ordinal, path, sha256, pages, root_id, copy_chapter) VALUES
+           (70, 0, '/srv/raw/S v01.cbz', 'v1', 30, 1, 0),
+           (71, 0, '/srv/en/S - c001 [A].cbz', 'c1-a', 10, 1, 1),
+           (72, 0, '/srv/fan/S - c001 [B].cbz', 'c1-b', 10, 1, 1),
+           (72, 1, '/srv/fan/S - c002.cbz', 'c2', 10, 1, 1),
+           (80, 0, '/srv/raw/T v01.cbz', 't-v1', 30, 1, 0),
+           (81, 0, '/srv/fan/T - c001.cbz', 't-c1', 10, 1, 1),
+           (81, 1, '/srv/fan/T - c002.cbz', 't-c2', 10, 1, 1);
+         INSERT INTO spare (edition_id, sha256, path, pages, how, ordinal, pages_before, root_id, copy_chapter) VALUES
+           (72, 'c2-b', '/srv/fan/S - c002 [B].cbz', 10, 'name', 0, 10, 1, 1);
+         INSERT INTO chapter_lookup (sha256, volumes, fingerprint_version, scorer_version) VALUES
+           ('c1-a', 'v', 1, 1), ('c1-b', 'v', 1, 1), ('c2', 'v', 1, 1), ('c2-b', 'v', 1, 1),
+           ('t-c1', 'v', 1, 1), ('t-c2', 'v', 1, 1);
+         INSERT INTO chapter_match
+           (id, kind, chapter, other, c, long_paired, span, chapter_slots, other_slots,
+            chapter_pages, other_pages, runs, fingerprint_version, scorer_version)
+         VALUES
+           (11, 'volume', 'c1-a', 'v1', 0.95, 10, 10, 10, 30, 10, 30, '[]', 1, 1),
+           (12, 'same_number', 'c1-a', 'c1-b', 0.85, 10, 10, 10, 10, 10, 10, '[]', 1, 1),
+           (13, 'same_number', 'c2', 'c2-b', 0.8, 10, 10, 10, 10, 10, 10, '[]', 1, 1);",
+    )
+    .expect("seeds S v01 with its pairs, and T v01 with none");
+    let copy_sets = [("fan", "c1-b"), ("fan", "c2-b"), ("en", "c1-a")];
+    let before = panel(&conn, 7, &copy_sets);
+    let (curation, copies, sets) = &before;
+    let fan = curation.editions["fan"]
+        .chapters
+        .as_ref()
+        .expect("fan's chapters");
+    assert_eq!(
+        (&fan[0].placement, &fan[1].placement),
+        (
+            &Some(ChapterPlacement::CopyAnchor {
+                pair_id: 11,
+                c: 0.95
+            }),
+            &Some(ChapterPlacement::Name)
+        ),
+        "the fixture: c1-b is placed by its copy c1-a's anchor, and c2 by its name"
+    );
+    let placed: Vec<(&str, Option<(i64, f64)>)> = copies
+        .values()
+        .flatten()
+        .map(|card| (card.sha256.as_str(), card.placed))
+        .collect();
+    assert_eq!(
+        placed,
+        [
+            ("c1-a", Some((11, 0.95))),
+            ("c1-b", Some((12, 0.85))),
+            ("c2", Some((13, 0.8))),
+            ("c2-b", Some((13, 0.8))),
+        ],
+        "the fixture: a pair read from its chapter's side and from its other's"
+    );
+    assert_eq!(
+        sets,
+        &[vec![], vec!["c2".to_owned()], vec![]],
+        "the fixture: c2-b is c2's copy in fan, and c1-a's copy sits in another edition"
+    );
+
+    conn.execute_batch(
+        "INSERT INTO chapter_match
+           (id, kind, chapter, other, c, long_paired, span, chapter_slots, other_slots,
+            chapter_pages, other_pages, runs, fingerprint_version, scorer_version)
+         VALUES
+           (4, 'same_number', 'c2', 't-c2', 0.99, 10, 10, 10, 10, 10, 10, '[]', 1, 1),
+           (5, 'volume', 't-c1', 't-v1', 0.96, 10, 10, 10, 30, 10, 30, '[]', 1, 1),
+           (20, 'volume', 'c2', 't-v1', 0.99, 10, 10, 10, 30, 10, 30, '[]', 1, 1),
+           (21, 'volume', 't-c1', 'v1', 0.99, 10, 10, 10, 30, 10, 30, '[]', 1, 1),
+           (22, 'same_number', 'c1-b', 't-c1', 0.99, 10, 10, 10, 10, 10, 10, '[]', 1, 1),
+           (23, 'same_number', 't-c1', 't-c2', 0.99, 10, 10, 10, 10, 10, 10, '[]', 1, 1);",
+    )
+    .expect("seeds T's pairs, and pairs between T's files and S's");
+    let readable: Vec<i64> = chapter_matches::readable(&conn)
+        .expect("reads the readable pairs")
+        .iter()
+        .map(|pair| pair.id)
+        .collect();
+    assert_eq!(
+        readable,
+        [4, 5, 11, 12, 13, 20, 21, 22, 23],
+        "the fixture: derive may read every pair"
+    );
+
+    assert_eq!(panel(&conn, 7, &copy_sets), before, "S v01's panel");
+    let of_t = curation_of(&conn, 8).expect("reads T v01's curation");
+    assert_eq!(
+        of_t.editions["fan"]
+            .chapters
+            .as_ref()
+            .expect("the chapters T's edition holds")[0]
+            .placement,
+        Some(ChapterPlacement::Pages {
+            pair_id: 5,
+            c: 0.96
+        }),
+        "T v01's panel reads T's own pair, not c2's or t-c1's to the other work's volume"
+    );
+
+    // Runs that do not parse fail any read of their row.
+    conn.execute("UPDATE chapter_match SET runs = '?' WHERE id = 5", [])
+        .expect("spoils a pair of T's");
+    assert!(
+        curation_of(&conn, 8).is_err(),
+        "the fixture: T v01's panel reads the pair"
+    );
+    assert_eq!(
+        panel(&conn, 7, &copy_sets),
+        before,
+        "S v01's panel reads no pair of another work's files"
+    );
+}
+
 #[test]
 fn target_volumes_excludes_missing_empty_range_and_entry_works() {
     let library = Library::open_in_memory().expect("open");

@@ -403,7 +403,13 @@ struct WorkReach {
     chapter_entry: bool,
     libraries: HashMap<String, (BTreeSet<i64>, bool)>,
     non_chapter_files: HashSet<String>,
+    /// Each readable chapter pair between two files the work holds, by id
+    /// ([`chapter_matches::readable_among`]). No card reads another: a pair
+    /// labels a file only where `libraries` holds both of its digests.
     pairs: Vec<ChapterPair>,
+    /// Where in `pairs` each digest's pairs sit, on either side, ascending,
+    /// so a card reads its own file's pairs and not every pair of the work.
+    pairs_of: HashMap<String, Vec<usize>>,
 }
 
 impl WorkReach {
@@ -467,13 +473,34 @@ impl WorkReach {
                 non_chapter_files.insert(sha256);
             }
         }
-        let pairs = chapter_matches::readable(conn)?;
+        let held: Vec<&str> = libraries.keys().map(String::as_str).collect();
+        let pairs = chapter_matches::readable_among(conn, &held)?;
+        let mut pairs_of: HashMap<String, Vec<usize>> = HashMap::new();
+        for (at, pair) in pairs.iter().enumerate() {
+            pairs_of
+                .entry(pair.new.chapter.clone())
+                .or_default()
+                .push(at);
+            if pair.new.other != pair.new.chapter {
+                pairs_of.entry(pair.new.other.clone()).or_default().push(at);
+            }
+        }
         Ok(Self {
             chapter_entry,
             libraries,
             non_chapter_files,
             pairs,
+            pairs_of,
         })
+    }
+
+    /// The pairs naming `sha256` on either side, by id.
+    fn pairs_naming(&self, sha256: &str) -> impl Iterator<Item = &ChapterPair> {
+        self.pairs_of
+            .get(sha256)
+            .into_iter()
+            .flatten()
+            .map(|&at| &self.pairs[at])
     }
 
     fn shares_matching(&self, a: &str, b: &str) -> bool {
@@ -495,8 +522,7 @@ impl WorkReach {
 
     fn best_volume_anchor_pair(&self, sha256: &str) -> Option<(&ChapterPair, bool)> {
         let (own, _) = self.libraries.get(sha256)?;
-        self.pairs
-            .iter()
+        self.pairs_naming(sha256)
             .filter(|pair| {
                 pair.new.chapter == sha256
                     && chapter_matches::anchors(&pair.new)
@@ -513,8 +539,7 @@ impl WorkReach {
         let (own, _) = self.libraries.get(sha256)?;
         let by_name = how == How::Name;
         let by_copy = !self.chapter_entry || !shown;
-        self.pairs
-            .iter()
+        self.pairs_naming(sha256)
             .filter_map(|pair| {
                 let is_volume = by_name
                     && pair.new.chapter == sha256
