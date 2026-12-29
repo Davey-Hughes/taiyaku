@@ -196,6 +196,15 @@ struct AppInfoPlistTests {
         )
         #expect(info["NSBonjourServices"] == nil)
     }
+
+    /// Without this text iOS ends the app when a reader saves a picture from a book.
+    @Test("Names a reason for adding a picture to the photo library")
+    func photoLibraryPurpose() throws {
+        #expect(
+            try appPropertyList(named: "Info.plist")["NSPhotoLibraryAddUsageDescription"] as? String
+                == "Taiyaku saves a picture to your photo library when you choose Save to Photos."
+        )
+    }
 }
 
 @Suite("App privacy manifest")

@@ -28,6 +28,8 @@
 	<string>Taiyaku uses the camera to scan API key QR codes from your Taiyaku server.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Taiyaku connects to the server you add on your own network.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>Taiyaku saves a picture to your photo library when you choose Save to Photos.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>processing</string>
