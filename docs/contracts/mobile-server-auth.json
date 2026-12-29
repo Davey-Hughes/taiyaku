@@ -1,0 +1,17 @@
+[
+  {
+    "username": null,
+    "secret": "tyk_example",
+    "authorization": "Basic OnR5a19leGFtcGxl"
+  },
+  {
+    "username": "reader",
+    "secret": "abc:def",
+    "authorization": "Basic cmVhZGVyOmFiYzpkZWY="
+  },
+  {
+    "username": "読者",
+    "secret": "本:01",
+    "authorization": "Basic 6Kqt6ICFOuacrDowMQ=="
+  }
+]

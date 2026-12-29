@@ -1,0 +1,54 @@
+{
+  "cases": [
+    {
+      "detail": {
+        "taiyaku": 1,
+        "work": { "title": "Joined spread", "reading": "rtl" },
+        "hub": "joined",
+        "editions": {
+          "joined": { "label": "Joined", "members": [{ "path": "a.cbz", "sha256": "a", "pages": 4 }], "spreads": [1] },
+          "split": { "label": "Split", "members": [{ "path": "b.cbz", "sha256": "b", "pages": 2 }, { "path": "c.cbz", "sha256": "c", "pages": 4 }] },
+          "other": { "label": "Other", "members": [{ "path": "d.cbz", "sha256": "d", "pages": 5 }] },
+          "loose": { "label": "Loose", "members": [{ "path": "e.cbz", "sha256": "e", "pages": 2 }] }
+        },
+        "alignments": [
+          { "from": "split", "to": "joined", "runs": [{ "a": "0" }, { "a": "1-5", "b": "0-3" }] },
+          { "from": "joined", "to": "other", "runs": [{ "a": "0-1R", "b": "0-1" }, { "a": "1L-3", "b": "2-4" }] }
+        ]
+      },
+      "switches": [
+        { "from": "split", "page": 0, "to": "joined", "match": "gap", "target": 0 },
+        { "from": "split", "page": 3, "to": "joined", "match": "exact", "target": 1 },
+        { "from": "joined", "page": 1, "to": "split", "match": "exact", "target": 2 },
+        { "from": "split", "page": 3, "to": "other", "match": "exact", "target": 2 },
+        { "from": "other", "page": 2, "to": "split", "match": "exact", "target": 3 },
+        { "from": "joined", "page": 1, "to": "loose", "match": "unaligned", "target": 1 },
+        { "from": "joined", "page": 3, "to": "loose", "match": "unaligned", "target": 1 },
+        { "from": "split", "page": 5, "to": "split", "match": "exact", "target": 5 }
+      ]
+    },
+    {
+      "detail": {
+        "taiyaku": 1,
+        "work": { "title": "One half missing", "reading": "ltr" },
+        "hub": "a",
+        "editions": {
+          "a": { "label": "A", "members": [{ "path": "a.cbz", "sha256": "a", "pages": 3 }], "spreads": [1] },
+          "b": { "label": "B", "members": [{ "path": "b.cbz", "sha256": "b", "pages": 7 }] },
+          "c": { "label": "C", "members": [{ "path": "c.cbz", "sha256": "c", "pages": 4 }] }
+        },
+        "alignments": [
+          { "from": "a", "to": "b", "runs": [{ "a": "0-1L", "b": null }, { "a": "1R-2", "b": "3-4" }] },
+          { "from": "a", "to": "c", "runs": [{ "a": "0-2", "b": "0-3" }] },
+          { "from": "b", "to": "c", "runs": [{ "a": "0-2", "b": "0-2" }, { "a": "3-6", "b": null }] }
+        ]
+      },
+      "switches": [
+        { "from": "a", "page": 1, "to": "b", "match": "exact", "target": 3 },
+        { "from": "b", "page": 4, "to": "c", "match": "gap", "target": 2 },
+        { "from": "c", "page": 3, "to": "b", "match": "gap", "target": 5 },
+        { "from": "b", "page": 1, "to": "a", "match": "gap", "target": 0 }
+      ]
+    }
+  ]
+}

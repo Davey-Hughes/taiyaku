@@ -1,6 +1,6 @@
 # Cross-client contracts
 
-Shared JSON fixtures in this directory keep Taiyaku Web (`web/`), iOS (`clients/ios/Packages/TaiyakuKit`), and the Rust server (`crates/`) aligned without code generation or runtime bundle loading. Each platform's existing test suite reads the JSON directly and asserts parity.
+JSON fixtures in this directory record behavior that needs to agree across Taiyaku implementations, without code generation or runtime bundle loading. The table lists the test suites that currently read each fixture.
 
 ## Contracts
 
@@ -12,6 +12,8 @@ Shared JSON fixtures in this directory keep Taiyaku Web (`web/`), iOS (`clients/
 | `reader-palette.json` | Ink dark-chrome RGB tokens and shared book page palettes (Sepia background + ink) | Web `web/tests/contracts.test.ts`; iOS `TaiyakuDesignTests` and `CoreModelsTests` |
 | `cover-geometry.json` | Cover aspect ratio (`2:3`) and responsive cover long edges (`256`, `512`, `768`), and the reading-progress line at a cover's foot (`readLine`: `height` 2 px, a `edge` 1 px shadow above it, a `minFill` of 4 px, and a track of the page colour at `trackMix` percent) | Rust `crates/taiyaku-serve` (`cover::tests`) reads the long edges; Web `web/tests/contracts.test.ts` reads the aspect ratio, the long edges and `readLine`, which it checks against `library.css`'s `.read-line`; iOS `TaiyakuDesignTests` reads the aspect ratio, the long edges and `readLine` |
 | `connect-payload.json` | `taiyaku://connect` QR / deep-link URI encoding, normalization, and rejection cases | Web `web/tests/contracts.test.ts`; iOS `TaiyakuAPITests` |
+| `mobile-server-auth.json` | Outgoing Basic Authorization headers: an API key uses an empty username, and username/password pairs use UTF-8 and keep colons in the password | iOS `TaiyakuAPITests` checks the headers sent by `TaiyakuClient` |
+| `mobile-edition-switch.json` | Manga page correspondence and manual edition-switch targets, including split spreads, inverted and hub-composed paths, direct gaps that take precedence over the hub, and proportional fallback | iOS `TaiyakuAPITests` checks `EditionMapper.correspondence` and `EditionMapper.targetPage` |
 | `progress-protocol.json` | Spread slot expansion (`rtl`/`ltr`) and EPUB revision strings (`epub-v1:<sha256>:<pages>`) | Rust `crates/taiyaku-core` (`slot::tests`), `crates/taiyaku-library` (`end_observation`); iOS `TaiyakuAPITests` |
 | `reading-direction.json` | Account reading direction snapshot, typed writes (including explicit clears), and invalid requests | Rust `crates/taiyaku-serve` (`reading_direction::tests`); iOS `TaiyakuAPITests` |
 | `library-arrangement.json` | An account's library arrangement as it reads (unplaced libraries at the end by name, hidden ones left out, empty groups kept) with the library status's order, and its saves: what each stores, the 409 that answers a stale base or a library not seen, and the copy of each rule's 400, the limit on a save's groups among them, with the bodies that answer the shape 400. Group ids are each account's own: the other account's group has the id the reader's next new group takes, and a save naming it before then answers `no group`; `saves.new_ids` says how a save's new ids follow from what is stored | Rust `crates/taiyaku-library` (`arrangement::tests`) and `crates/taiyaku-serve` (`library_arrangement::tests`); Web `web/tests/libraryArrangement.contract.test.ts` checks the sidebar's rows for each arrangement, the client's reading of each save's answer, and the copy of each rule's 400 but `no group`, which only the store can tell; iOS `CoreModelsTests` (`LibraryArrangementTests.swift`), `TaiyakuAPITests` (`LibraryArrangementAPITests.swift`, `TaiyakuAPITests.swift`) and `AppUITests` (`LibraryGroupTests.swift`, `LibraryArrangementEditorTests.swift`) |
@@ -24,6 +26,10 @@ Shared JSON fixtures in this directory keep Taiyaku Web (`web/`), iOS (`clients/
 | `page-match.json` | The page matcher's thresholds (match score 0.45, blank deviation 20, landscape aspect 1, grey at 480 px) and generated page pairs whose scale and shift it must recover within tolerance, or refuse as weak, blank or landscape | Web `web/tests/contracts.test.ts` and `web/tests/pageMatch/matcher.test.ts`; iOS `ReaderEngineTests` (`PageMatcherTests.swift`) |
 
 In a `browse-terminology.json` case, an absent optional field means `null`, or `false` for a boolean. `showRead` on a series read count defaults to `true`.
+
+In `mobile-server-auth.json`, a null `username` means `secret` is an API key. Each row gives the full expected header value, including `Basic`.
+
+In `mobile-edition-switch.json`, `page` and `target` are zero-based raw page indices within their respective editions, counted across members. Each switch starts from its own raw page, with no spread half carried over from an earlier switch. For an `exact` match, `target` is the mapped page. Switching to the same edition preserves the page. A `gap` is a page with no counterpart on an existing alignment path; `unaligned` means there is no usable path. For either, `target` gives the proportional fallback used for a manual switch.
 
 `archive-pages.json` covers names alone. The iOS client also follows the server's zip reader on what an entry's headers say (its name's encoding, the Info-ZIP Unicode Path field, repeated names, the compression method, directories and links), which `ArchiveDirectoryTests` covers. These differences remain in a copy downloaded from a Taiyaku server. The last comes from the iOS client's own limit, the others from ZIPFoundation, which reads the archive there:
 

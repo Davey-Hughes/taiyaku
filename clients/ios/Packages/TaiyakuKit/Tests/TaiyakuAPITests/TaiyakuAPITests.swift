@@ -8,49 +8,6 @@ import UniformTypeIdentifiers
 @testable import TaiyakuAPI
 
 struct TaiyakuAPITests {
-    @Test func testBasicAuthHeaderForAPIKeyAndPassword() async throws {
-        let apiKeyCreds = TaiyakuCredentials.apiKey("tyk_abc123")
-        let apiKeyHeader = apiKeyCreds.authorizationHeaderValue
-        #expect(apiKeyHeader.hasPrefix("Basic "))
-        #expect(!apiKeyHeader.hasPrefix("Bearer "))
-
-        let apiKeyBase64 = String(apiKeyHeader.dropFirst("Basic ".count))
-        let decodedAPIKeyPair = try #require(Data(base64Encoded: apiKeyBase64).flatMap { String(data: $0, encoding: .utf8) })
-        let apiKeyParts = decodedAPIKeyPair.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
-        #expect(apiKeyParts.count == 2)
-        // taiyaku-serve auth.rs checks looks_like_api_key(&secret) on the password field.
-        #expect(apiKeyParts[1] == "tyk_abc123")
-
-        let basicCreds = TaiyakuCredentials.basic(username: "alice", password: "s3cr:et")
-        let basicHeader = basicCreds.authorizationHeaderValue
-        #expect(basicHeader.hasPrefix("Basic "))
-        let basicBase64 = String(basicHeader.dropFirst("Basic ".count))
-        let decodedBasicPair = try #require(Data(base64Encoded: basicBase64).flatMap { String(data: $0, encoding: .utf8) })
-        #expect(decodedBasicPair == "alice:s3cr:et")
-
-        // Verify the actual HTTP request sent by TaiyakuClient carries the Basic header.
-        let (session, host, cleanup) = makeMockSession { request in
-            let auth = request.value(forHTTPHeaderField: "Authorization")
-            #expect(auth == apiKeyHeader)
-            let response = HTTPURLResponse(
-                url: try #require(request.url),
-                statusCode: 204,
-                httpVersion: nil,
-                headerFields: nil
-            )!
-            return (response, Data())
-        }
-        defer { cleanup() }
-
-        let client = TaiyakuClient(
-            baseURL: URL(string: "https://\(host)")!,
-            credentials: apiKeyCreds,
-            session: session
-        )
-        let progress = try await client.fetchProgress(work: "yotsuba-v01")
-        #expect(progress.isEmpty)
-    }
-
     @Test(arguments: [7, nil] as [Int?], [2, nil] as [Int?])
     func librarySearchEncodesQueryAndDecodesBothCardKinds(libraryID: Int?, searchVersion: Int?) async throws {
         let versionField = searchVersion.map { "\"searchVersion\":\($0), \"query\":\"花嫁 + &?#\"," } ?? ""
@@ -3319,6 +3276,87 @@ struct TaiyakuAPITests {
                 book: true
             )
             #expect(edition.epubRevision == vector.expected)
+        }
+    }
+
+    @Test func mobileServerAuthContract() async throws {
+        struct Row: Decodable {
+            let username: String?
+            let secret, authorization: String
+        }
+
+        let rows = try loadContract("mobile-server-auth", as: [Row].self)
+        try #require(!rows.isEmpty, "mobile-server-auth has no rows")
+        for row in rows {
+            let credentials: TaiyakuCredentials = if let username = row.username {
+                .basic(username: username, password: row.secret)
+            } else {
+                .apiKey(row.secret)
+            }
+            let authorization = LockedBox<String?>(nil)
+            let (session, host, cleanup) = makeMockSession { request in
+                authorization.set(request.value(forHTTPHeaderField: "Authorization"))
+                let url = try #require(request.url)
+                let response = try #require(HTTPURLResponse(
+                    url: url,
+                    statusCode: 204,
+                    httpVersion: nil,
+                    headerFields: nil
+                ))
+                return (response, Data())
+            }
+            defer { cleanup() }
+            let client = TaiyakuClient(
+                baseURL: URL(string: "https://\(host)")!,
+                credentials: credentials,
+                session: session
+            )
+            _ = try await client.fetchProgress(work: "example")
+            #expect(authorization.get() == row.authorization, "Basic auth for \(row.username ?? "an API key")")
+        }
+    }
+
+    @Test func mobileEditionSwitchContract() throws {
+        enum Match: String, Decodable {
+            case exact, gap, unaligned
+        }
+        struct Switch: Decodable {
+            let from, to: String
+            let match: Match
+            let page, target: Int
+        }
+        struct Case: Decodable {
+            let detail: TaiyakuWorkDetail
+            let switches: [Switch]
+        }
+        struct Contract: Decodable { let cases: [Case] }
+
+        let contract = try loadContract("mobile-edition-switch", as: Contract.self)
+        try #require(!contract.cases.isEmpty, "mobile-edition-switch has no cases")
+        for item in contract.cases {
+            try #require(!item.switches.isEmpty, "\(item.detail.work.title) has no switches")
+            for step in item.switches {
+                let description = "\(item.detail.work.title): \(step.from)[\(step.page)] → \(step.to)"
+                let source = try #require(item.detail.editions[step.from], "Unknown source edition: \(description)")
+                let destination = try #require(item.detail.editions[step.to], "Unknown target edition: \(description)")
+                try #require(step.page >= 0 && step.page < source.totalPages, "Source page out of bounds: \(description)")
+                try #require(step.target >= 0 && step.target < destination.totalPages, "Target page out of bounds: \(description)")
+                let match = EditionMapper.correspondence(
+                    fromEdition: step.from, pageIndex: step.page,
+                    toEdition: step.to, detail: item.detail
+                )
+                let expected: EditionPageCorrespondence = switch step.match {
+                case .exact: .aligned(pageIndex: step.target)
+                case .gap: .gap
+                case .unaligned: .unaligned
+                }
+                #expect(match == expected, "Correspondence: \(description)")
+                let page = EditionMapper.targetPage(
+                    fromEdition: step.from, pageIndex: step.page,
+                    toEdition: step.to, detail: item.detail
+                )
+                #expect(page == step.target, "Switch target: \(description)")
+            }
         }
     }
 
