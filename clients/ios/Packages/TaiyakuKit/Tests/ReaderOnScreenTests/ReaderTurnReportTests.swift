@@ -247,17 +247,27 @@ extension ReaderOnScreenTests {
         // MARK: - Books
 
         /// A book of two long chapters.
-        /// `contents` names chapters, 1 or 2, in a table of contents. Without one the reader numbers them.
-        static func archive(title: String = "Book", contents: [Int: String] = [:]) throws -> EPUBArchive {
+        ///
+        /// - Parameters:
+        ///   - contents: Names chapters, 1 or 2, in a table of contents. Without one the reader numbers them.
+        ///   - endings: What the last paragraph of a chapter says.
+        static func archive(
+            title: String = "Book",
+            contents: [Int: String] = [:],
+            language: String? = nil,
+            lineCount: Int = 150,
+            endings: [Int: String] = [:]
+        ) throws -> EPUBArchive {
             let directory = FileManager.default.temporaryDirectory
                 .appendingPathComponent("taiyaku-turn-epub-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let url = directory.appendingPathComponent("test.epub")
-            let paragraphs = (1...150).map { "<p>Line \($0) of a chapter long enough to scroll.</p>" }.joined()
+            let paragraphs = (1...lineCount).map { "<p>Line \($0) of a chapter long enough to scroll.</p>" }.joined()
             func chapter(_ number: Int) -> (String, Data) {
-                ("OEBPS/ch\(number).xhtml", Data("""
+                let ending = endings[number].map { "<p>\($0)</p>" } ?? ""
+                return ("OEBPS/ch\(number).xhtml", Data("""
                 <?xml version="1.0" encoding="UTF-8"?>
-                <html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Chapter \(number)</h1>\(paragraphs)</body></html>
+                <html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Chapter \(number)</h1>\(paragraphs)\(ending)</body></html>
                 """.utf8))
             }
             let links = contents.sorted { $0.key < $1.key }
@@ -283,6 +293,7 @@ extension ReaderOnScreenTests {
                 <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="uid">
                   <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
                     <dc:title>\(title)</dc:title><dc:identifier id="uid">urn:uuid:turn-test</dc:identifier>
+                    \(language.map { "<dc:language>\($0)</dc:language>" } ?? "")
                   </metadata>
                   <manifest>
                     <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>

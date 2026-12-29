@@ -91,6 +91,7 @@ private struct BookReaderRepresentable: UIViewControllerRepresentable {
         var lastArchiveFileURL: URL?
         var lastEditionKey: String?
         var lastAppliedReconciledToken: UUID?
+        let panelWatch = BookPanelWatch()
     }
 
     let volume: Volume
@@ -101,6 +102,9 @@ private struct BookReaderRepresentable: UIViewControllerRepresentable {
     let isActiveSession: Bool
     let preferences: BookReaderPreferences
     let isSystemChromeVisible: Bool
+    let isSearchOpen: Bool
+    /// Whether the search panel stands beside the page, not in a sheet over it.
+    let docksPanels: Bool
     let reconciledTarget: ReconciledReaderTarget?
     let positionProbe: ReaderPositionProbe?
     let bridge: BookReaderBridge
@@ -158,6 +162,11 @@ private struct BookReaderRepresentable: UIViewControllerRepresentable {
         uiViewController.onReachVolumeBoundary = onReachVolumeBoundary
         uiViewController.onFirstContentReady = onFirstContentReady
         uiViewController.setSystemChromeVisible(isSystemChromeVisible)
+        context.coordinator.panelWatch.look(
+            at: BookPanelState(isOpen: isSearchOpen, isDocked: docksPanels),
+            inVerticalBook: uiViewController.currentSnapshot.isVertical,
+            willSlide: uiViewController.dockedPanelWillMove(opens:side:)
+        )
         uiViewController.applyPreferences(preferences)
 
         if context.coordinator.lastArchiveFileURL != archive.fileURL
@@ -237,6 +246,7 @@ public struct BookReaderView: View {
     @State private var searchController: BookSearchController
     @State private var endOfVolume = EndOfVolumeCoordinator()
     @State private var topHUDHeight: CGFloat = 56
+    @State private var panelHeadroom = BookPanelHeadroom()
     @State private var bottomHUDHeight: CGFloat = 108
     @State private var offerRoom = ServerPositionOfferRoom()
     @State private var showTOCSheet = false
@@ -297,8 +307,14 @@ public struct BookReaderView: View {
     }
 
     private var showSystemChrome: Bool {
-        // The text settings close with the menu. Asking for them shows if they ever do not, and a test reads it.
-        bridge.showHUD || showSearchPanel || showAppearanceSheet || showTOCSheet || showEditionSheet
+        bridge.showHUD
+            // Docked beside the page, the search leaves the status bar to the menu: the bar would stand on the first
+            // line of the text.
+            || (showSearchPanel && !usesSidePanel)
+            // The text settings close with the menu. This shows if they ever do not, and a test reads it.
+            || showAppearanceSheet
+            || showTOCSheet
+            || showEditionSheet
     }
 
     public init(
@@ -402,7 +418,16 @@ public struct BookReaderView: View {
                     dockedSearchPanel(isLeading: false)
                 }
             }
+            // Whatever opens or closes the panel, it and what goes with it move as the page's cover expects. A panel
+            // that only turns into the sheet, or back, gets no cover, and the page is not to be seen at every width
+            // on the way.
+            .transaction(value: showSearchPanel) { transaction in
+                if usesSidePanel {
+                    transaction.animation = BookDockedPanel.slide
+                }
+            }
         }
+        .notesPanelHeadroom($panelHeadroom)
         .background {
             keyboardShortcutButtons
         }
@@ -579,6 +604,8 @@ public struct BookReaderView: View {
                 isActiveSession: isActiveSession,
                 preferences: preferences,
                 isSystemChromeVisible: showSystemChrome,
+                isSearchOpen: showSearchPanel,
+                docksPanels: usesSidePanel,
                 reconciledTarget: reconciledTarget,
                 positionProbe: positionProbe,
                 bridge: bridge,
@@ -775,6 +802,7 @@ public struct BookReaderView: View {
             }
 
             makeSearchPanelView(isDocked: true)
+                .belowPanelHeadroom(panelHeadroom)
 
             if isLeading {
                 Rectangle()
@@ -783,7 +811,7 @@ public struct BookReaderView: View {
                     .ignoresSafeArea()
             }
         }
-        .frame(width: 340)
+        .frame(width: BookDockedPanel.width)
         .transition(.move(edge: isLeading ? .leading : .trailing))
     }
 

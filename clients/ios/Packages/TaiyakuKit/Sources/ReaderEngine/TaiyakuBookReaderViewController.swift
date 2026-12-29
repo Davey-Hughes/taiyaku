@@ -347,8 +347,8 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     private var hasNetworkBlock = false
     private var networkBlockTask: Task<Void, Never>?
     private var isSystemChromeVisible = false
-    /// Apart from `isSystemChromeVisible`, which a docked search panel sets as well: with that open, and no menu, a tap
-    /// on a sentence still lights it in the highlight match mode.
+    /// Apart from `isSystemChromeVisible`, which a sheet over the page sets as well: the menu alone decides what a tap
+    /// on the page does.
     var isMenuOpen = false
 
     private var activeCharStarts: [Int] = [0]
@@ -457,17 +457,24 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     /// Stands over the web view from a change of editions, or from a load, until the reader is ready again. Unlike
     /// `pageCover`, which a turn lays and lifts.
     private var editionPicture: BookEditionPicture?
+    /// Stands over the page while a docked panel moves. The view holds it until it has faded.
+    private(set) weak var panelCover: BookPanelCover?
+    private let panelMovement = BookPanelMovement()
     /// The size of the view when a load, or an exchange of the sides, began to wait until the page in view has been
     /// painted at its place. That page is in view until the wait is over. Nil while neither waits.
     private var awaitedPageSize: CGSize?
     /// The edition in the first column of the document on screen, once the web page has done all it has been asked for.
     /// Nil until the document has been prepared.
     private var firstEditionOnPage: String?
+    /// Whether the document asked for last has not come. No other one is on its way then.
+    private var hasDocumentFailed = false
     /// The load asked for last. One that it replaces fails too.
     private var documentNavigation: WKNavigation?
     private var hasStartedInitialLoad = false
     /// How many documents have been asked for; tests read it to tell a reload from a redraw.
     private(set) var documentLoadCount = 0
+    /// How often a document has been given another style or size; tests read it to count the layouts.
+    private(set) var liveStyleUpdateCount = 0
     private var hasReportedFirstContentReady = false
     private var isCleanedUp = false
 
@@ -636,6 +643,8 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         let root = ResizeNoticeView()
         root.willResize = { [weak self] in self?.readUnreadScroll() }
         root.backgroundColor = Self.color(fromHex: preferences.theme.backgroundHex)
+        // While a panel moves, the web view can be wider than the view.
+        root.clipsToBounds = true
         self.view = root
     }
 
@@ -664,11 +673,14 @@ public final class TaiyakuBookReaderViewController: UIViewController {
 
     public override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        if let editionPicture, editionPicture.frame.size != view.bounds.size {
+        panelCover?.fitPage()
+        let frame = panelMovement.pageFrame(in: view)
+        if let editionPicture, editionPicture.frame.size != frame.size {
             liftEditionPicture()
         }
-        guard !isCleanedUp, view.bounds.width >= 200, view.bounds.height >= 200 else { return }
-        webView.frame = view.bounds
+        guard !isCleanedUp, frame.width >= 200, frame.height >= 200 else { return }
+        webView.frame = frame
+        editionPicture?.frame.origin = frame.origin
         // Outside a window the safe area is still zero, and the top inset recorded then is kept.
         guard view.window != nil else { return }
         let metrics = resolvedViewportMetrics()
@@ -685,6 +697,76 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         if decision.shouldScheduleDebounce {
             voidSwipe()
             scheduleResizeStyleFlush()
+        }
+    }
+
+    /// Covers the page with a picture of itself and lays the text out beneath for the size that the page will end at.
+    ///
+    /// To be called before the view gets another size. A panel turned back on its way keeps the picture that is up.
+    func dockedPanelWillMove(opens: Bool, side: BookPanelCover.Side) {
+        guard hasReportedFirstContentReady, !isCleanedUp, view.window != nil else { return }
+        // Of one picture fading over another page, a picture of the screen would show both for as long as it stands.
+        let isCoverFading = panelCover?.isFading == true
+        // Before the page goes to its place, which WebKit has not painted. A page caught between two stands still there.
+        let swipedPage = endOfSlide != nil && !isCoverFading ? view.snapshotView(afterScreenUpdates: false) : nil
+        let showsTwoPages = endTurn() || isCoverFading
+        // Without a document nothing would take the picture down but its cap.
+        if panelCover?.isFading != false, !hasDocumentFailed {
+            panelCover = BookPanelCover.lay(
+                over: view,
+                panelOn: side,
+                background: pageColor,
+                picture: swipedPage ?? (showsTwoPages ? pictureOfOnePage() : nil)
+            )
+        }
+        panelCover?.slideBegan()
+        endTouchOnThePage()
+        tapGesture.dropTouch()
+        endScroll()
+        readStepAtOnce()
+        // The web page still has the lines that the reader has scrolled.
+        readUnreadScroll()
+
+        panelMovement.begin(opens: opens, side: side, in: view) { [weak self] in
+            self?.dockedPanelDidMove()
+        }
+        webView.autoresizingMask = side == .leading ? .flexibleLeftMargin : .flexibleRightMargin
+        view.setNeedsLayout()
+        view.layoutIfNeeded()
+        // The size can be the one laid out already, and a layout pass then asks for nothing that would end in a page
+        // that is ready.
+        scheduleResizeStyleFlush()
+    }
+
+    private func dockedPanelDidMove() {
+        guard !isCleanedUp else { return }
+        webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        // Before the cover hears of the end: a view that has come to another size has the text laid out once more.
+        view.setNeedsLayout()
+        view.layoutIfNeeded()
+        panelCover?.slideEnded()
+    }
+
+    /// Whether the cover of a moving panel hides the page. One that fades already lets it be seen and touched.
+    private var isPageCovered: Bool {
+        panelCover?.isFading == false
+    }
+
+    /// Lets the cover of a moving panel go once WebKit has painted the page.
+    ///
+    /// If another document, layout or size has been asked for by then, the painted page is not the one to show. This is
+    /// called again when that one is there.
+    private func uncoverOncePainted() {
+        guard panelCover != nil else { return }
+        let expectedGeneration = documentGeneration
+        let relayout = relayoutGeneration
+        webView.afterPaintCommit(fallbackWorld: Self.bridgeWorld) { [weak self] in
+            guard let self, !self.isCleanedUp, self.isDocumentReady,
+                  self.documentGeneration == expectedGeneration,
+                  self.relayoutGeneration == relayout,
+                  self.resizeDebounceState.pendingMetrics == nil
+            else { return }
+            self.panelCover?.pageIsReady()
         }
     }
 
@@ -922,13 +1004,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             reloadAtTheReadersPlace()
             return
         }
-        // A scroll view that runs on would carry the page away from the place that is about to be read.
-        let scrollView = webView.scrollView
-        if let unreadStep {
-            scrollView.setContentOffset(unreadStep, animated: false)
-        } else if preferences.layoutMode == .scroll, scrollView.isDecelerating {
-            scrollView.setContentOffset(scrollView.contentOffset, animated: false)
-        }
+        endScroll()
         let hasEndedASlide = endSlide()
         readUnreadScroll()
         let unanswered = unreadScroll
@@ -1045,14 +1121,53 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     /// be there.
     private func layEditionPicture(_ picture: BookEditionPicture?) {
         guard let picture else { return }
-        // The picture gets no touch of a finger that is down already, and its drag would move the page unseen.
+        endTouchOnThePage()
+        view.insertSubview(picture, aboveSubview: webView)
+        editionPicture = picture
+    }
+
+    /// A picture over the page gets no touch of a finger that is down already, and its drag would move the page unseen.
+    private func endTouchOnThePage() {
         if preferences.layoutMode == .paged {
             voidSwipe()
         } else {
             endDrag()
         }
-        view.insertSubview(picture, aboveSubview: webView)
-        editionPicture = picture
+    }
+
+    /// Puts a scrolling book where a step is taking it, and stops one that runs on after a finger: it would carry the
+    /// page away from the place that is about to be read.
+    private func endScroll() {
+        let scrollView = webView.scrollView
+        if let unreadStep {
+            scrollView.setContentOffset(unreadStep, animated: false)
+        } else if preferences.layoutMode == .scroll, scrollView.isDecelerating {
+            scrollView.setContentOffset(scrollView.contentOffset, animated: false)
+        }
+    }
+
+    /// Puts the page that a turn or a swipe brings in at its place. After a turn by tap a picture taken now shows one
+    /// whole page.
+    ///
+    /// A turn that WebKit has not painted yet goes on: until then its cover shows the page before, and that one is
+    /// whole.
+    ///
+    /// - Returns: Whether the screen still shows two pages.
+    private func endTurn() -> Bool {
+        let isTurning = leavingPageCover != nil
+        if isTurning {
+            settlePageTransition()
+        }
+        return endSlide() || isTurning
+    }
+
+    /// One whole page, for when the screen shows two.
+    private func pictureOfOnePage() -> UIView? {
+        // The cover of a turn and an edition's picture stand over text that is not painted yet or is about to go.
+        if let cover = view.subviews.last(where: { $0 === pageCover || $0 === editionPicture }) {
+            return cover.snapshotView(afterScreenUpdates: false)
+        }
+        return webView.pictureOfTheTextInPlace()
     }
 
     private func liftEditionPicture() {
@@ -1477,11 +1592,13 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         networkBlockTask = nil
         resizeDebounceWorkItem?.cancel()
         resizeDebounceWorkItem = nil
+        panelMovement.cancel()
         sameChapterScrubThrottleWorkItem?.cancel()
         sameChapterScrubThrottleWorkItem = nil
         cancelScrollAnchorSync()
         schemeHandler.cancelAllTasks()
         liftEditionPicture()
+        panelCover?.remove()
         if let webView {
             settlePageTransition(liftingCover: true)
             webView.configuration.userContentController.removeAllUserScripts()
@@ -1598,10 +1715,12 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     private func beginOpening(at targetAnchor: TaiyakuBookAnchor, suppressProgressEmit: Bool) {
         // The page that is leaving belongs to the document that goes.
         settlePageTransition(liftingCover: true)
+        panelCover?.pageWillChange()
         // A load that saves nothing by itself leaves the report of the one it replaces to be made.
         suppressNextProgressEmit = suppressProgressEmit && (isDocumentReady || suppressNextProgressEmit)
         documentGeneration &+= 1
         isDocumentReady = false
+        hasDocumentFailed = false
         pageHoldsThePlace = false
         // Nothing is lit in a new document, and an exchange of the sides puts out what is.
         currentSentenceHighlight = nil
@@ -1691,6 +1810,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     }
 
     private func scheduleResizeStyleFlush() {
+        panelCover?.pageWillChange()
         resizeDebounceWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, !self.isCleanedUp else { return }
@@ -1699,6 +1819,8 @@ public final class TaiyakuBookReaderViewController: UIViewController {
                 // The size changed and changed back. UIKit pulls a page near the content's end inwards when
                 // the view grows, and does not bring it back.
                 self.returnToCurrentPage()
+                self.returnToScrolledPlace()
+                self.uncoverOncePainted()
                 return
             }
             // Safe areas can change without the view's size, which is what has a scroll read.
@@ -1713,6 +1835,8 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     ///   turn or jump. Read anew each time, the place would move with every change: a scrolling book shows 24 points of
     ///   the text before it.
     private func applyStyleLive(keepsPlace: Bool, metricsOverride: BookViewportMetrics? = nil) {
+        liveStyleUpdateCount += 1
+        panelCover?.pageWillChange()
         let metrics = metricsOverride ?? resolvedViewportMetrics()
         // Otherwise the next layout pass sees a difference and reflows the page again.
         resizeDebounceState.recordApplied(metrics)
@@ -1752,12 +1876,16 @@ public final class TaiyakuBookReaderViewController: UIViewController {
                 self.updateMetrics(from: dict)
             }
             self.emitSnapshot()
-            guard isPaged else { return }
+            guard isPaged else {
+                if self.relayoutGeneration == relayout { self.uncoverOncePainted() }
+                return
+            }
             // A newer relayout waits for a page of its own, and each wait asks WebKit for paint after paint.
             self.afterScrollViewFollows(orOnce: { [weak self] in self?.relayoutGeneration != relayout }) { [weak self] in
                 guard let self, self.relayoutGeneration == relayout else { return }
                 self.endRelayout()
                 self.returnToCurrentPage()
+                self.uncoverOncePainted()
             }
         }
     }
@@ -1933,6 +2061,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             bringBackToThePlace(webView.scrollView, isOpening: true)
         }
         liftEditionPicture()
+        uncoverOncePainted()
 
         if let place {
             adoptAnchor(from: place, emitProgress: emitsProgress)
@@ -2345,6 +2474,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             isProgrammaticScroll = true
             scrollView.setContentOffset(CGPoint(x: targetX, y: 0), animated: !UIAccessibility.isReduceMotionEnabled)
             scheduleScrollAnchorSync(after: 0.25)
+            unreadStep = CGPoint(x: targetX, y: 0)
         } else {
             let height = max(120.0, Double(webView.bounds.height))
             let step = height * 0.88
@@ -2539,7 +2669,8 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         cover.backgroundColor = view.backgroundColor
         cover.isOpaque = true
         cover.isUserInteractionEnabled = false
-        view.addSubview(cover)
+        // Not on top, where it would show over the cover of a moving panel.
+        view.insertSubview(cover, aboveSubview: webView)
         pageCover = cover
         pageCoverOffsetX = webView.scrollView.contentOffset.x
         return cover
@@ -2911,32 +3042,35 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         endDrag()
     }
 
-    /// Puts a document of pages at the reader's page if a swipe is still taking it there. A picture made on the way
-    /// would show parts of two pages for as long as it stands.
+    /// Where a swipe is taking a document of pages, or takes it back to once the finger lets go. Nil at a page's place.
     ///
     /// The preferences can be those of the next document already, so they are not asked how this one is laid out.
+    private var endOfSlide: CGPoint? {
+        guard let documentLayout, documentLayout.isPaged, isDocumentReady, !isOffsetUnsettled else { return nil }
+        let scrollView = webView.scrollView
+        let place = pagedOffsetX(forPage: currentPageIndex, isRTL: documentLayout.isVertical)
+        guard scrollView.isDecelerating || abs(scrollView.contentOffset.x - place) > 1 else { return nil }
+        return CGPoint(x: place, y: 0)
+    }
+
+    /// Puts a document of pages at the reader's page if a swipe is still taking it there. The picture for a change of
+    /// editions, made on the way, would show parts of two pages for as long as it stands.
     ///
     /// - Returns: Whether it did, and the page is still to be painted at its place.
     private func endSlide() -> Bool {
-        guard let documentLayout, documentLayout.isPaged, isDocumentReady, !isOffsetUnsettled else { return false }
-        let scrollView = webView.scrollView
-        let place = pagedOffsetX(forPage: currentPageIndex, isRTL: documentLayout.isVertical)
-        guard scrollView.isDecelerating || abs(scrollView.contentOffset.x - place) > 1 else { return false }
+        guard let place = endOfSlide else { return false }
         if swipe == .underWay {
             swipe = .overtaken
         }
         endDrag()
         isCorrectingOffset = true
         defer { isCorrectingOffset = false }
-        scrollView.setContentOffset(CGPoint(x: place, y: 0), animated: false)
+        webView.scrollView.setContentOffset(place, animated: false)
         return true
     }
 
     private func endDrag() {
-        let pan = webView.scrollView.panGestureRecognizer
-        guard pan.isEnabled else { return }
-        pan.isEnabled = false
-        pan.isEnabled = true
+        webView.scrollView.panGestureRecognizer.dropTouch()
     }
 
     /// Whether a paged book's scroll offset says nothing, for the moment, about the page the book is at.
@@ -3050,6 +3184,26 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         scrollView.isPagingEnabled = true
     }
 
+    /// Puts a scrolling book back where its place was last set or asked for, for a text that is laid out as it was then.
+    private func returnToScrolledPlace() {
+        let scrollView = webView.scrollView
+        guard preferences.layoutMode == .scroll, isDocumentReady, !isProgrammaticScroll, !isScrollingBookResizing,
+              !scrollView.isDragging, !scrollView.isDecelerating, let place = unreadScroll ?? placeOffset
+        else { return }
+        let isVertical = isVerticalMode()
+        let farthest = isVertical
+            ? max(0, Double(scrollView.contentSize.width - scrollView.bounds.width))
+            : max(0, Double(scrollView.contentSize.height - scrollView.bounds.height))
+        let offset = min(place, farthest)
+        let target = isVertical ? CGPoint(x: farthest - offset, y: 0) : CGPoint(x: 0, y: offset)
+        // The web page counts in whole points and the scroll view in the screen's pixels.
+        guard abs(scrollView.contentOffset.x - target.x) > 2 || abs(scrollView.contentOffset.y - target.y) > 2
+        else { return }
+        isCorrectingOffset = true
+        defer { isCorrectingOffset = false }
+        scrollView.setContentOffset(target, animated: false)
+    }
+
     private func pagedOffsetX(forPage page: Int, isRTL: Bool? = nil) -> CGFloat {
         CGFloat(BookChapterBoundaryDetector.contentOffsetX(
             forPage: page,
@@ -3113,11 +3267,11 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     }
 
     private func resolvedViewportMetrics() -> BookViewportMetrics {
-        let bounds = view.bounds
+        let size = panelMovement.pageSize(in: view)
         let safe = view.safeAreaInsets
         return BookViewportMetrics.resolve(
-            width: Double(bounds.width),
-            height: Double(bounds.height),
+            width: Double(size.width),
+            height: Double(size.height),
             safeAreaTop: Double(safe.top),
             safeAreaBottom: Double(safe.bottom),
             readingLineReserve: BookViewportMetrics.readingLineReserve(
@@ -3172,6 +3326,16 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         if backStack.count > Self.maxBackStackDepth {
             backStack.removeFirst(backStack.count - Self.maxBackStackDepth)
         }
+    }
+
+    /// Reads the place where a step of a scrolling book has ended. It is otherwise read a moment after the step, and the
+    /// text can be laid out sooner than that.
+    private func readStepAtOnce() {
+        guard unreadStep != nil else { return }
+        isProgrammaticScroll = false
+        // Only a scroll whose reading is scheduled is read, and the reading takes the place of the timer.
+        scheduleScrollAnchorSync(after: 0, scrolledTo: currentScrollProgress * (currentScrollMaxOffset ?? 0))
+        readUnreadScroll()
     }
 
     private func cancelScrollAnchorSync() {
@@ -3334,6 +3498,7 @@ extension TaiyakuBookReaderViewController: WKNavigationDelegate {
         guard !isCleanedUp else { return }
         onNotice?("Reader content restarted. Restoring your place.")
         liftEditionPicture()
+        panelCover?.remove()
         reloadDocument(targetAnchor: currentAnchor, suppressProgressEmit: true, keepsPageInView: false)
     }
 
@@ -3352,7 +3517,9 @@ extension TaiyakuBookReaderViewController: WKNavigationDelegate {
     /// The reader never becomes ready in a document that has not come, so nothing else would take the picture down.
     private func documentDidFail(_ navigation: WKNavigation?) {
         guard let navigation, navigation === documentNavigation else { return }
+        hasDocumentFailed = true
         liftEditionPicture()
+        panelCover?.remove()
     }
 }
 
@@ -3463,9 +3630,9 @@ extension TaiyakuBookReaderViewController: UIScrollViewDelegate {
         readUnreadScroll()
     }
 
-    /// A tap on the status bar reaches the scroll view without a touch, so the picture cannot take it.
+    /// A tap on the status bar reaches the scroll view without a touch, so no picture over the page can take it.
     public func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
-        editionPicture == nil
+        editionPicture == nil && !isPageCovered
     }
 
     public func scrollViewDidScrollToTop(_ scrollView: UIScrollView) {
@@ -3488,6 +3655,8 @@ extension TaiyakuBookReaderViewController: UIGestureRecognizerDelegate {
     }
 
     public func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        // The cover takes a touch from the web view beneath, but not from the recognizer of the view that holds both.
+        guard !isPageCovered else { return false }
         if gestureRecognizer === tapGesture {
             prepareForTouch()
         }

@@ -35,7 +35,12 @@ struct ChapterMarkupOnScreenTests {
             let expected = theme == .midnight ? "rgb(214, 207, 194)" : "rgb(59, 46, 30)"
             #expect(try await Reader.wait { try await book.open?.evaluateJavaScript(color) as? String == expected })
         }
-        for page in 1..<pages {
+        // A turn is refused until the layout for the new style has put the page at its place.
+        try #require(try await Reader.wait {
+            book.controller.turnToNextPage()
+            return book.controller.currentSnapshot.pageInChapter == 1
+        })
+        for page in 2..<pages {
             book.controller.turnToNextPage()
             #expect(book.controller.currentSnapshot.pageInChapter == page)
             #expect(book.controller.currentSnapshot.chapterIndex == 0)
