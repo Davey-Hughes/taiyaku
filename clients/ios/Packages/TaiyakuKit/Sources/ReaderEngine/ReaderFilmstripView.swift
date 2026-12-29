@@ -489,7 +489,7 @@ struct ReaderFilmstripView: View {
         ScrollViewReader { proxy in
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(spacing: currentMetrics.cardSpacing) {
-                    ForEach(displayedSlots, id: \.self) { slot in
+                    ForEach(mainActor: displayedSlots, id: \.self) { slot in
                         let presentation = FilmstripPresentationBuilder.presentation(
                             for: slot,
                             pageCount: pageCount,

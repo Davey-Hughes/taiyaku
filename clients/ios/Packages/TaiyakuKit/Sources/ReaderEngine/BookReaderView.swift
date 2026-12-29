@@ -1235,7 +1235,7 @@ private struct BookAppearanceSheet: View {
                 // 1. Background Color Swatches
                 Section("Theme & Background") {
                     LazyVGrid(columns: themeColumns, spacing: 10) {
-                        ForEach(BookTheme.allCases) { theme in
+                        ForEach(mainActor: BookTheme.allCases) { theme in
                             themeSwatch(theme)
                         }
                     }

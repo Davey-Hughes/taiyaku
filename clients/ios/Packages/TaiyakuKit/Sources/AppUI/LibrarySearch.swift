@@ -666,7 +666,7 @@ final class LibrarySearch {
         group.map { "Search Results in \($0)" } ?? "Search Results"
     }
 
-    struct SourceRow: Identifiable {
+    struct SourceRow: Identifiable, Sendable {
         let source: Source
         let items: [Series]
         /// Comes after `items`.

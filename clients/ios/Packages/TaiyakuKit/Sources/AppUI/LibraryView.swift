@@ -1211,7 +1211,7 @@ public struct LibraryView: View {
 
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 22) {
-                ForEach(environment.refreshNotices(for: activeScope)) { notice in
+                ForEach(mainActor: environment.refreshNotices(for: activeScope)) { notice in
                     SourceRefreshNoticeRow(notice: notice) {
                         environment.closeRefreshNotice(sourceID: notice.id)
                     }
@@ -1323,7 +1323,7 @@ public struct LibraryView: View {
         if result.hasResults {
             if let rows = result.sourceRows(scope: request.scope, sources: environment.sources) {
                 // No `id` of the query here: when it changes together with the rows, the old ones stay drawn.
-                ForEach(rows) { row in
+                ForEach(mainActor: rows) { row in
                     SourceSearchRow(row: row, columns: gridColumns) { item in
                         libraryTile(item, source: nil)
                             .accessibilityHint("Source: \(row.source.name)")
@@ -1361,7 +1361,7 @@ public struct LibraryView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 LazyHStack(alignment: .top, spacing: 12) {
-                    ForEach(volumes) { volume in
+                    ForEach(mainActor: volumes) { volume in
                         ContinueReadingCard(
                             volume: volume,
                             coverURL: environment.preferredCoverURL(for: volume),
@@ -1432,10 +1432,10 @@ public struct LibraryView: View {
             .padding(.horizontal, 16)
 
             LazyVGrid(columns: gridColumns, spacing: 18) {
-                ForEach(items) { item in
+                ForEach(mainActor: items) { item in
                     libraryTile(item, source: environment.gridSource(for: item), isSelecting: isSelecting)
                 }
-                ForEach(serverHits) { serverHitTile($0) }
+                ForEach(mainActor: serverHits) { serverHitTile($0) }
             }
             .padding(.horizontal, 16)
         }
@@ -2004,18 +2004,18 @@ struct SourceSearchRow<Tile: View, HitTile: View>: View {
 
             if canExpand && isExpanded {
                 LazyVGrid(columns: columns, spacing: 18) {
-                    ForEach(row.items) { tile($0) }
-                    ForEach(row.serverHits) { hitTile($0) }
+                    ForEach(mainActor: row.items) { tile($0) }
+                    ForEach(mainActor: row.serverHits) { hitTile($0) }
                 }
                 .padding(.horizontal, 16)
             } else {
                 ScrollViewReader { list in
                     ScrollView(.horizontal) {
                         LazyHStack(alignment: .top, spacing: spacing) {
-                            ForEach(row.items) { item in
+                            ForEach(mainActor: row.items) { item in
                                 tile(item).frame(width: tileWidth)
                             }
-                            ForEach(row.serverHits) { hit in
+                            ForEach(mainActor: row.serverHits) { hit in
                                 hitTile(hit).frame(width: tileWidth)
                             }
                         }

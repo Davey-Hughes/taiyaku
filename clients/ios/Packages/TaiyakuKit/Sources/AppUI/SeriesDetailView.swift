@@ -576,14 +576,14 @@ public struct SeriesDetailView: View {
                 }
             } else if displayStyle == .grid {
                 LazyVGrid(columns: gridColumns, spacing: 16) {
-                    ForEach(volumes) { volume in
+                    ForEach(mainActor: volumes) { volume in
                         volumeGridItem(volume, isSelecting: isSelecting)
                     }
                 }
                 .padding(.horizontal, 16)
             } else {
                 LazyVStack(spacing: 10) {
-                    ForEach(volumes) { volume in
+                    ForEach(mainActor: volumes) { volume in
                         volumeListRow(volume, isSelecting: isSelecting)
                     }
                 }

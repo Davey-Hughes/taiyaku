@@ -1917,7 +1917,7 @@ private struct TaiyakuBookAppearanceSheet: View {
             List {
                 Section("Theme & Background") {
                     LazyVGrid(columns: themeColumns, spacing: 10) {
-                        ForEach(BookTheme.allCases) { theme in
+                        ForEach(mainActor: BookTheme.allCases) { theme in
                             themeSwatch(theme)
                         }
                     }
