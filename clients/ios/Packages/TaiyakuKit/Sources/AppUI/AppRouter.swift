@@ -9097,6 +9097,7 @@ public final class AppEnvironment {
             source: source,
             fileURL: publication.primaryAcquisitionLink?.href ?? resolvedPublication.primaryAcquisitionLink?.href
         )
+        takeOverReadingState(underTheIDOf: resolvedPublication, for: volumeID, source: source)
         let edition = Edition(
             id: "\(OPDSAdapter.volumeID(of: publication, sourceID: source.id)):default",
             key: "default",
@@ -9143,6 +9144,20 @@ public final class AppEnvironment {
             directionContext: directionContext,
             directionChoice: directionChoice
         )
+    }
+
+    /// Gives a comic that is being opened the place and the page layout that are stored under the ID in its manifest. A
+    /// Stump server over OPDS 2.0 gives a book an identifier there and none in the feed (O1047).
+    private func takeOverReadingState(underTheIDOf manifest: OPDSPublication, for volumeID: String, source: Source) {
+        guard !hasMoved(source) else { return }
+        do {
+            let listing = OPDSAdapter.volumeID(of: manifest, sourceID: source.id)
+            if try catalogStore.takeOverReadingState(listedAs: listing, for: volumeID) {
+                reloadFromStore(preservingLibraryMembership: true)
+            }
+        } catch {
+            tell(error.localizedDescription)
+        }
     }
 
     /// Saves a book that a person opens from a feed, unless the library has it already: a feed can tell less of a book

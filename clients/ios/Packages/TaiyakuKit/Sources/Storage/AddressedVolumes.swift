@@ -715,21 +715,24 @@ extension Database {
         return id
     }
 
-    /// Gives `newID` what the person has left in `oldID`. Where both have something, the later stays.
-    func moveReadingState(from oldID: String, to newID: String) throws {
+    /// Gives `newID` what the person has left in `oldID`. Where both have something, the later stays, or what `newID`
+    /// has if `keepsExisting`. Nothing is left under `oldID`. The two have to differ.
+    func moveReadingState(from oldID: String, to newID: String, keepsExisting: Bool = false) throws {
         for table in ["reading_progress", "regroup_breakpoints", "landscape_pages"] {
             let arguments: StatementArguments = ["old": oldID, "new": newID]
-            try execute(
-                sql: """
-                DELETE FROM \(table)
-                WHERE volumeID = :new AND EXISTS (
-                    SELECT 1 FROM \(table) other
-                    WHERE other.volumeID = :old AND other.editionKey = \(table).editionKey
-                        AND other.updatedAt > \(table).updatedAt
+            if !keepsExisting {
+                try execute(
+                    sql: """
+                    DELETE FROM \(table)
+                    WHERE volumeID = :new AND EXISTS (
+                        SELECT 1 FROM \(table) other
+                        WHERE other.volumeID = :old AND other.editionKey = \(table).editionKey
+                            AND other.updatedAt > \(table).updatedAt
+                    )
+                    """,
+                    arguments: arguments
                 )
-                """,
-                arguments: arguments
-            )
+            }
             try execute(sql: "UPDATE OR IGNORE \(table) SET volumeID = :new WHERE volumeID = :old", arguments: arguments)
             try execute(sql: "DELETE FROM \(table) WHERE volumeID = ?", arguments: [oldID])
         }

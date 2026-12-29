@@ -1,6 +1,7 @@
 import CoreModels
 import Foundation
 import OPDSClient
+import Storage
 import Testing
 @testable import AppUI
 
@@ -340,6 +341,135 @@ struct OPDSOpenSavesTests {
         }
     }
 
+    @Test("What was kept under the ID in a book's manifest is there when the book is opened", arguments: [
+        false, true,
+    ], [false, true])
+    func stateUnderTheManifestIsTakenOver(isSavedBefore: Bool, isCompleted: Bool) async throws {
+        let library = try await MovingLibrary()
+        let environment = library.environment
+        library.serveBookWithManifest(identifierInManifest: "manifest-1")
+        if isSavedBefore { try await library.refresh() }
+        let formerID = library.volumeID("manifest-1")
+        library.keep(page: 6, isCompleted: isCompleted, breakpoints: [3], landscapePages: [4], under: formerID)
+
+        for _ in 1...2 {
+            try await library.openFirstOfList()
+            let session = try #require(environment.activeReaderSession)
+            #expect(session.volume.id != formerID)
+            #expect(session.initialPage == (isCompleted ? 0 : 6))
+            #expect(session.initialRegroupBreakpointsByEdition == ["default": [3]])
+            #expect(session.initialLandscapePagesByEdition == ["default": [4]])
+            #expect(try library.allVolumes().map(\.progress?.pageIndex) == [6])
+            #expect(environment.series.map(\.unreadCount) == [isCompleted ? 0 : 1])
+            #expect(environment.continueReading.map(\.id) == (isCompleted ? [] : [session.volume.id]))
+            #expect(try library.keepsNothing(under: formerID))
+        }
+        #expect(environment.lastErrorMessage == nil)
+    }
+
+    @Test("What a book has under its own ID stays, and only what it lacks comes from the ID in its manifest", arguments: [
+        -1000.0, 1000,
+    ])
+    func stateOfTheBookItselfStays(ageOfTheOther: Double) async throws {
+        let library = try await MovingLibrary()
+        let environment = library.environment
+        library.serveBookWithManifest(identifierInManifest: "manifest-1")
+        try await library.refresh()
+        let id = try #require(try library.allVolumes().first).id
+        let formerID = library.volumeID("manifest-1")
+        library.keep(page: 2, landscapePages: [1], under: id)
+        library.keep(
+            page: 6, breakpoints: [3], landscapePages: [4], under: formerID, at: Date(timeIntervalSinceNow: -ageOfTheOther)
+        )
+
+        try await library.openFirstOfList()
+        let session = try #require(environment.activeReaderSession)
+        #expect(session.volume.id == id)
+        #expect(session.initialPage == 2)
+        #expect(session.initialRegroupBreakpointsByEdition == ["default": [3]])
+        #expect(session.initialLandscapePagesByEdition == ["default": [1]])
+        #expect(try library.keepsNothing(under: formerID))
+    }
+
+    /// What else can have the ID that is in the manifest of a book.
+    enum OtherOwner: CaseIterable {
+        case volume, listedVolume, download
+    }
+
+    @Test("What belongs to another book or a download stays there", arguments: OtherOwner.allCases)
+    func stateOfAnotherBookStays(owner: OtherOwner) async throws {
+        let library = try await MovingLibrary()
+        library.serveBookWithManifest(identifierInManifest: "manifest-1")
+        let formerID = library.volumeID("manifest-1")
+        let otherID = owner == .listedVolume ? library.volumeID("other") : formerID
+        if owner == .download {
+            try library.execute("""
+            INSERT INTO downloads (sourceID, volumeID, editionKey, stateKind, updatedAt)
+            VALUES ('\(library.source.id)', '\(formerID)', 'default', 'completed', 0)
+            """)
+        }
+        library.keep(page: 6, breakpoints: [3], landscapePages: [4], under: formerID)
+        if owner != .download {
+            // A book that was moved on its server keeps its ID and is listed under another.
+            let listing = owner == .volume ? library.volumeID("other") : formerID
+            let edition = Edition(
+                id: "\(listing):default", key: "default", label: "CBZ", pageCount: 10, isDefault: true, volumeID: otherID
+            )
+            let seriesID = "\(library.source.id):series:other"
+            try library.environment.catalogStore.upsertCatalog(
+                sourceID: library.source.id,
+                series: [Series(id: seriesID, sourceID: library.source.id, title: "Other")],
+                volumes: [Volume(
+                    id: otherID, sourceID: library.source.id, seriesID: seriesID, title: "Other", editions: [edition]
+                )],
+                pruneMissing: false
+            )
+        }
+
+        try await library.openFirstOfList()
+        let session = try #require(library.environment.activeReaderSession)
+        #expect(session.volume.id != formerID)
+        #expect(session.initialPage == 0)
+        #expect(session.initialRegroupBreakpointsByEdition.isEmpty)
+        #expect(session.initialLandscapePagesByEdition.isEmpty)
+        #expect(try library.placeStored(under: formerID) == 6)
+    }
+
+    @Test("A book that cannot be saved keeps its place when its manifest has the ID of the feed")
+    func placeStaysWithEqualIDs() async throws {
+        let library = try await MovingLibrary()
+        library.serveBookWithManifest()
+        try library.execute("CREATE TRIGGER no BEFORE INSERT ON volumes BEGIN SELECT RAISE(ABORT, 'no'); END")
+        try await library.openFirstOfList()
+        let id = try #require(library.environment.activeReaderSession).volume.id
+        library.keep(page: 6, under: id)
+
+        try await library.openFirstOfList()
+        #expect(library.environment.activeReaderSession?.volume.id == id)
+        #expect(library.environment.activeReaderSession?.initialPage == 6)
+        #expect(try library.placeStored(under: id) == 6)
+    }
+
+    @Test("Nothing is taken over when the address of the source changed while the book was being opened")
+    func aSourceThatChangedMeanwhileKeepsTheState() async throws {
+        let library = try await MovingLibrary()
+        library.serveBookWithManifest(identifierInManifest: "manifest-1")
+        let formerID = library.volumeID("manifest-1")
+        library.keep(page: 6, under: formerID)
+        let publication = try #require(try await library.feed(at: "/list").publications.first)
+        let gate = library.server.hold("/books/1/manifest")
+        let opening = Task {
+            try await library.environment.openOPDSPublication(publication, source: library.source)
+        }
+        await gate.reached()
+        try await library.moveServer()
+        gate.open()
+        try await opening.value
+
+        #expect(library.environment.activeReaderSession?.initialPage == 0)
+        #expect(try library.placeStored(under: formerID) == 6)
+    }
+
     @Test("Only a link to one series gives the books behind it a series")
     func seriesOfALink() throws {
         func context(_ path: String, title: String?) throws -> OPDSSeriesContext? {
@@ -362,6 +492,44 @@ extension MovingLibrary {
         let address = try #require(URL(string: "http://\(server.host):25600\(path)"))
         return try await environment.makeOPDSAdapter()
             .detectAndFetchFeed(url: address, authHeader: environment.authHeader(for: source)).feed
+    }
+
+    fileprivate func volumeID(_ identifier: String) -> String {
+        "\(source.id):vol:\(identifier)"
+    }
+
+    fileprivate func openFirstOfList() async throws {
+        let publication = try #require(try await feed(at: "/list").publications.first)
+        try await environment.openOPDSPublication(publication, source: source)
+    }
+
+    /// Stores what a person left in a book, under an ID that the library need not have.
+    fileprivate func keep(
+        page: Int, isCompleted: Bool = false, breakpoints: Set<Int>? = nil, landscapePages: Set<Int>? = nil,
+        under id: String, at date: Date = Date()
+    ) {
+        #expect(throws: Never.self) {
+            try environment.progressStore.saveProgress(ReadingProgress(
+                volumeID: id, editionKey: "default", pageIndex: page, totalPages: 10, isCompleted: isCompleted,
+                updatedAt: date
+            ))
+            let layouts = ReaderLayoutStore(database: environment.database)
+            if let breakpoints {
+                try layouts.saveBreakpoints(breakpoints, volumeID: id, editionKey: "default", updatedAt: date)
+            }
+            if let landscapePages {
+                try layouts.saveLandscapePages(landscapePages, volumeID: id, editionKey: "default", updatedAt: date)
+            }
+        }
+    }
+
+    fileprivate func placeStored(under id: String) throws -> Int? {
+        try environment.progressStore.fetchProgress(volumeID: id, editionKey: "default")?.pageIndex
+    }
+
+    fileprivate func keepsNothing(under id: String) throws -> Bool {
+        try placeStored(under: id) == nil && environment.regroupBreakpoints(forVolumeID: id).isEmpty
+            && environment.landscapePages(forVolumeID: id).isEmpty
     }
 
     /// An OPDS 1.2 catalog with one series, whose books do not say what they are part of.

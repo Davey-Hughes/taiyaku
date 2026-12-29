@@ -1210,6 +1210,34 @@ public struct CatalogStore: Sendable {
         }
     }
 
+    /// Gives a book what the person left in it under `listing`, another ID that its server has for it, and recounts its
+    /// series. What the book has already stays. Returns whether there was anything.
+    ///
+    /// Does nothing when a volume or a download has `listing`, because what is there belongs to that one.
+    public func takeOverReadingState(listedAs listing: String, for volumeID: String) throws -> Bool {
+        guard listing != volumeID else { return false }
+        return try database.dbQueue.write { db in
+            let isUnowned = try Bool.fetchOne(
+                db,
+                sql: """
+                SELECT NOT EXISTS (SELECT 1 FROM volumes WHERE id = :listing)
+                    AND NOT EXISTS (SELECT 1 FROM editions WHERE id = :listing || ':default')
+                    AND NOT EXISTS (SELECT 1 FROM downloads WHERE volumeID = :listing)
+                    AND (EXISTS (SELECT 1 FROM reading_progress WHERE volumeID = :listing)
+                        OR EXISTS (SELECT 1 FROM regroup_breakpoints WHERE volumeID = :listing)
+                        OR EXISTS (SELECT 1 FROM landscape_pages WHERE volumeID = :listing))
+                """,
+                arguments: ["listing": listing]
+            )
+            guard isUnowned == true else { return false }
+            try db.moveReadingState(from: listing, to: volumeID, keepsExisting: true)
+            if let seriesID = try db.seriesID(ofVolume: volumeID) {
+                try Self.recalculateSeriesCounts(seriesID: seriesID, db: db)
+            }
+            return true
+        }
+    }
+
     /// Whether the library has the book that a feed lists as `listing`.
     public func hasVolume(listedAs listing: String) throws -> Bool {
         try database.dbQueue.read { try $0.listedVolumeID(listing) != nil }
