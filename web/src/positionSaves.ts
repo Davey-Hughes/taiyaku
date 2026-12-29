@@ -207,10 +207,15 @@ export class PositionSaveSession {
     this.disposed = true
   }
 
+  /**
+   * Take what the server held as the reader opened. `atIndex` is for a reader
+   * opened at one of the places: that one and the older are known, and of the
+   * newer only those `isOnScreen` says are drawn beside it.
+   */
   seed<P extends { edition: string; save?: string }>(
     positions: readonly P[],
     shown:
-      | { kind: 'atIndex'; index: number }
+      | { kind: 'atIndex'; index: number; isOnScreen?: (p: P) => boolean }
       | { kind: 'onScreenOnly'; isOnScreen: (p: P) => boolean }
       | { kind: 'none' },
     cleared?: string,
@@ -228,7 +233,9 @@ export class PositionSaveSession {
         known = []
         break
       case 'atIndex':
-        known = positions.slice(Math.max(0, shown.index))
+        known = positions.filter(
+          (p, i) => i >= shown.index || shown.isOnScreen?.(p),
+        )
         break
       case 'onScreenOnly':
         known = positions.filter(shown.isOnScreen)

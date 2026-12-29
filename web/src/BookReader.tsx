@@ -92,6 +92,7 @@ import {
   pinRequest,
   putPin,
   columns,
+  comparedKeys,
   sentenceAt,
   sentenceMap,
   sentenceExcerpts,
@@ -264,6 +265,7 @@ import {
   PositionConflictBanner,
 } from './PositionConflictBanner'
 import { loadPrefs, savePrefs } from './prefs'
+import { resumeIndex } from './reading'
 import type { LoadFailure } from './ReaderFailed'
 import type { ReaderHostProps } from './ReaderSessionHost'
 import {
@@ -1172,16 +1174,15 @@ export function BookReader({
       // Remembered where storage allows, and chosen again where not.
     }
   }, [work, others])
-  const columnKeys = useMemo(() => {
-    if (!book || !shownEdition) return []
-    const chosen = [
-      ...new Set(
-        others.filter((k) => k in book.editions && k !== shownEdition),
-      ),
-    ]
-    if (chosen.length === 0 && other) chosen.push(other)
-    return [shownEdition, ...chosen]
-  }, [book, shownEdition, others, other])
+  const columnKeys = useMemo(
+    () =>
+      book && shownEdition ? comparedKeys(book, shownEdition, others) : [],
+    [book, shownEdition, others],
+  )
+  // The layout a book opens in, read once its answers are in: choosing another
+  // must not open it again.
+  const openingLayout = useRef({ mode, others })
+  openingLayout.current = { mode, others }
   // A swap to a compared edition puts it first and the one left in its place.
   const lastRead = useRef<string>(undefined)
   useLayoutEffect(() => {
@@ -1707,6 +1708,7 @@ export function BookReader({
     )
   })
   const carriedEdition = handoff?.carriedEdition
+  const startEdition = handoff?.startEdition
   const endsOnOpening = handoff?.landAtEnd === true
   useEffect(() => {
     const opening = openingBook.current
@@ -1748,13 +1750,19 @@ export function BookReader({
         if (!live) return
         if (read.authError) throw read.authError
         const { positions, cleared, failed: progressFailed } = read
-        const saved = positions[0]
+        const asked =
+          startEdition !== undefined &&
+          Object.hasOwn(loaded.editions, startEdition)
+            ? startEdition
+            : undefined
+        const resumeAt = resumeIndex(positions, asked)
+        const saved: ServerPosition | undefined = positions[resumeAt]
         const resumed = saved && Object.hasOwn(loaded.editions, saved.edition)
         const carried =
           carriedEdition && Object.hasOwn(loaded.editions, carriedEdition)
             ? carriedEdition
             : undefined
-        const key = carried ?? (resumed ? saved.edition : loaded.hub)
+        const key = asked ?? carried ?? (resumed ? saved.edition : loaded.hub)
         const edition = loaded.editions[key]
         const last = Math.max(0, (edition?.blocks.length ?? 1) - 1)
         setBook(loaded)
@@ -1804,24 +1812,48 @@ export function BookReader({
               mappedSpan[1] > mappedSpan[0] &&
               opening.block >= mappedSpan[0] &&
               opening.block < mappedSpan[1])
+        // Compared, the row opened at draws every column's blocks, so a place
+        // in one of them is seen as the book opens.
+        const layout = openingLayout.current
+        const compared =
+          layout.mode === 'compare'
+            ? comparedKeys(loaded, key, layout.others)
+            : []
+        const row =
+          compared.length > 1
+            ? columns(loaded, compared).find(
+                ([[start, end]]) =>
+                  start <= opening.block && opening.block < end,
+              )
+            : undefined
+        const isOnScreen = (p: ServerPosition): boolean => {
+          if (p.edition === opening.edition) return p.slot === opening.block
+          const beside = row?.[compared.indexOf(p.edition)]
+          return (
+            beside !== undefined && beside[0] <= p.slot && p.slot < beside[1]
+          )
+        }
         if (positions.length === 0) {
           posSession.seed(positions, { kind: 'none' }, cleared)
         } else if (landedAtStored) {
-          posSession.seed(positions, { kind: 'atIndex', index: 0 }, cleared)
+          posSession.seed(
+            positions,
+            { kind: 'atIndex', index: resumeAt, isOnScreen },
+            cleared,
+          )
         } else {
           posSession.seed(
             positions,
-            {
-              kind: 'onScreenOnly',
-              isOnScreen: (p) =>
-                p.edition === opening.edition && p.slot === opening.block,
-            },
+            { kind: 'onScreenOnly', isOnScreen },
             cleared,
           )
         }
         saveSessionRef.current = posSession
         clearConflictBanner()
-        savedPosition.current = saved ?? undefined
+        // With none resumed, the newest: a finish it holds in another edition
+        // is not sent again as the reader goes on from there to the next
+        // volume.
+        savedPosition.current = saved ?? positions[0]
         landAtEnd.current = endsOnOpening
         restoreEnd.current =
           sameEdition &&
@@ -1833,7 +1865,7 @@ export function BookReader({
           !input.current.staged &&
           !endsOnOpening &&
           !progressFailed &&
-          saved === undefined
+          positions.length === 0
             ? opening
             : undefined
         setPlace(opening)
@@ -1845,7 +1877,7 @@ export function BookReader({
     return () => {
       live = false
     }
-  }, [work, carriedEdition, endsOnOpening, clearConflictBanner])
+  }, [work, carriedEdition, startEdition, endsOnOpening, clearConflictBanner])
 
   const sendCheckedBookProgressRef = useRef<
     (

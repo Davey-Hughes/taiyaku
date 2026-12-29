@@ -745,7 +745,8 @@ export async function progressSaved(): Promise<void> {
  * opening or a view on its wait. It stays under `scanFeed.ts`'s
  * `SCAN_END_HOLD_MS`, so a held save alone delays a scan's end by this and a
  * round trip, rather than holding it to that cap. A book opened again waits as
- * long for its notes writes still out.
+ * long for its notes writes still out, and a page reader whose address names an
+ * edition for the library to say whether it is a book.
  */
 export const OPENING_SAVE_WAIT_MS = 2000
 

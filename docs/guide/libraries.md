@@ -520,8 +520,11 @@ chapter into a volume by hand.** On `/works/<slug>`:
   chapter-copy picks on `/works/<slug>` without showing `"Found by its name"`,
   and are counted in the scan report under "Extras and ranges listed between
   volumes".
-- **Read** opens the reader on that edition, and on a chapter line jumps to the
-  cumulative page where that chapter starts.
+- **Read** stands beside an edition that has a spare copy or holds chapters,
+  and on each chapter line. It opens the reader on that edition, at your place
+  in it, or at its first page if you have none there. On a chapter line it opens
+  at the cumulative page where that chapter starts. A book's edition opens in the
+  book reader, by the same rule: at your place in it, or at its start.
 
 ### Alignments a scan writes
 

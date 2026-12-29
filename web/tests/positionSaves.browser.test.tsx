@@ -17,6 +17,7 @@ import { BookReader } from '../src/BookReader'
 import { GateContext, type Gated } from '../src/gate'
 import '../src/index.css'
 import type { SeriesDetail, WorkDetail } from '../src/library'
+import type { VolumeHandoff } from '../src/reading'
 import { deferred } from './support/async'
 import { ARTWORK_WITHIN, serveComicArtwork } from './support/comicArtwork'
 import { fakeResolver, whole } from './support/fixtures'
@@ -169,6 +170,7 @@ const pageSrcs = () =>
 async function mountComicReader(
   width = 1200,
   height = 800,
+  handoff?: VolumeHandoff,
 ): Promise<HTMLElement> {
   await serveComicArtwork()
   await page.viewport(width, height)
@@ -176,7 +178,7 @@ async function mountComicReader(
     <MemoryRouter>
       <div style={{ position: 'fixed', inset: 0 }}>
         <GateContext value={administrator}>
-          <App work={WORK} onLeave={() => {}} />
+          <App work={WORK} handoff={handoff} onLeave={() => {}} />
         </GateContext>
       </div>
     </MemoryRouter>,
@@ -522,6 +524,81 @@ describe('comic checked position saves', () => {
       slot: 1,
       knew: { raw: ['s-other-1'] },
     })
+  })
+
+  it('opens the asked edition at its own place in a scrolled strip, and a fresh scroll closes the offer and saves there', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.layout',
+      JSON.stringify({ mode: 'scroll' }),
+    )
+    const places = [
+      { edition: 'raw', slot: 4, updated: 't2', save: 's-raw-4' },
+      { edition: 'en', slot: 2, updated: 't1', save: 's-en-2' },
+    ] satisfies ServerPosition[]
+    ports.getProgressPositions.mockResolvedValue(places)
+    // The strip goes to the place once, as it is drawn, and a page not yet
+    // loaded has no height then, so the pages are loaded first.
+    // Served here too: `mountComicReader` serves them only as it mounts.
+    await serveComicArtwork()
+    const loadedPages = await Promise.all(
+      whole(PAGES).map(async (_, i) => {
+        const image = new Image()
+        image.src = `/api/works/${WORK}/en/pages/${i}?w=1024`
+        await image.decode()
+        return image
+      }),
+    )
+    await mountComicReader(800, 600, { startEdition: 'en' })
+    const area = document.querySelector<HTMLElement>('.page-area')!
+    expect(pageSrcs()).toEqual(
+      loadedPages.map((image) => image.getAttribute('src')),
+    )
+
+    /** How far a slot's group is below the top of the strip. */
+    const below = (slot: number) =>
+      area
+        .querySelector(`[data-comic-scroll-slot="${slot}"]`)!
+        .getBoundingClientRect().top - area.getBoundingClientRect().top
+
+    await expect.poll(() => Math.abs(below(2))).toBeLessThan(2)
+    // Longer than a save waits before it is sent.
+    await new Promise((r) => setTimeout(r, 600))
+    expect(Math.abs(below(2))).toBeLessThan(2)
+    expect(ports.putProgress).not.toHaveBeenCalled()
+    expect(statusBanner()).toBeNull()
+
+    // A turn, since a scroll by hand that stops short of the end saves nothing
+    // until an offer is open.
+    ports.putProgress.mockResolvedValueOnce({
+      kind: 'conflict',
+      positions: places,
+    })
+    await userEvent.keyboard('{ArrowRight}')
+    await expect
+      .poll(() => offerButton()?.textContent)
+      .toBe('Continue from page 5 (Raw)')
+    expect(Math.abs(below(3))).toBeLessThan(2)
+    expect(ports.putProgress).toHaveBeenCalledTimes(1)
+    const refused = ports.putProgress.mock.calls[0][1]
+    expect(refused).toMatchObject({ edition: 'en', slot: 3 })
+    expect(refused.knew).toEqual({ en: ['s-en-2'] })
+
+    // Past the end of the turn's own scroll, so that the next is a fresh one.
+    await new Promise((r) => setTimeout(r, 300))
+    expect(statusBanner()).not.toBeNull()
+    const box = area.getBoundingClientRect()
+    await cdp().send('Input.dispatchMouseEvent', {
+      type: 'mouseWheel',
+      x: box.left + box.width / 2,
+      y: box.top + box.height / 2,
+      deltaX: 0,
+      deltaY: below(1),
+    })
+    await expect.poll(() => statusBanner()).toBeNull()
+    await expect.poll(() => ports.putProgress.mock.calls.length).toBe(2)
+    const saved = ports.putProgress.mock.calls[1][1]
+    expect(saved).toMatchObject({ edition: 'en', slot: 1 })
+    expect(saved.knew).toEqual({ raw: ['s-raw-4'], en: ['s-en-2'] })
   })
 
   it('includes an unanswered save id in knew when closing via pagehide or visibilitychange', async () => {

@@ -251,7 +251,13 @@ import { ringStep } from './ring'
 import { Settings } from './Settings'
 import { lastCall, remember } from './lastCall'
 import { writesOut } from './writesOut'
-import { allSlots, openWork, type Session, type StartupPorts } from './startup'
+import {
+  allSlots,
+  type EditionKind,
+  openWork,
+  type Session,
+  type StartupPorts,
+} from './startup'
 import {
   carrySwap,
   frameOf,
@@ -290,6 +296,7 @@ import { cryptoRandom, ulid } from './ulid'
 import { useDocumentTitle } from './title'
 import { Viewport } from './Viewport.tsx'
 import { WHOLE, clampRect, isWhole, mapView, type Rect } from './viewport'
+import { within } from './within'
 import { useVolumeBoundary } from './useVolumeBoundary'
 import type { VolumeBoundaryDirection } from './volumeBoundary'
 import { VolumeBoundaryBanner } from './VolumeBoundaryBanner'
@@ -468,6 +475,7 @@ export interface AppProps
     | 'onReady'
     | 'onStageError'
     | 'onVolumeTransition'
+    | 'onBookEdition'
   > {
   /** The slug in the URL. `<App key={work}>` is what makes a change remount. */
   work: string
@@ -815,6 +823,40 @@ function isCompareCompanionSlot(
   ).includes(p.slot)
 }
 
+/** Whether a stored place is on screen in the page a reader opens at. */
+function isOnScreenAtOpening(
+  session: Session,
+  prefsMap: Record<string, object>,
+  p: { edition: string; slot: number },
+): boolean {
+  const { state, resolver, editions } = session
+  const chosenMode = sliceFor(prefsMap, layoutModule).mode
+  const layout: Layout =
+    chosenMode === 'compare' && editions.length < 2 ? 'single' : chosenMode
+  const mode: Mode = layout === 'compare' ? 'single' : layout
+  const shown = withBorrow(
+    display(state, resolver),
+    state,
+    resolver,
+    editions,
+    sliceFor(prefsMap, borrowModule),
+  )
+  return (
+    (shown.kind === 'at' &&
+      p.edition === shown.edition &&
+      groupSlotsAt(session, shown.edition, shown.slot, mode, prefsMap).includes(
+        p.slot,
+      )) ||
+    isCompareCompanionSlot(
+      session,
+      layout,
+      compareCompanion(session, layout),
+      prefsMap,
+      p,
+    )
+  )
+}
+
 function endCandidate(view: ComicEndView) {
   const position = view.endPosition()
   return position && { position, enteredView: false }
@@ -1105,6 +1147,7 @@ function App({
   onReady,
   onStageError,
   onVolumeTransition,
+  onBookEdition,
 }: AppProps) {
   const interactive = !staged && !inputLocked
   const stagedAtOpen = useRef(staged)
@@ -1116,10 +1159,16 @@ function App({
   const navContext = useContext(UNSAFE_NavigationContext)
   const drawn = useDrawn()
   const saveSessionRef = useRef<PositionSaveSession | undefined>(undefined)
+  // The edition asked for, where the library could not tell its kind. Its
+  // place may count text blocks, so one whose number matches the page shown
+  // must not pass for a place the reader has seen.
+  const setAsideEdition = useRef<string | undefined>(undefined)
   const [conflictBanner, setConflictBanner] = useState<ConflictBannerState>()
   const conflictBannerRef = useRef<ConflictBannerState | undefined>(undefined)
   const bannerKeyRef = useRef(0)
-  const writeProgressRef = useRef<{ flush: () => void } | undefined>(undefined)
+  const writeProgressRef = useRef<
+    { flush: () => void; cancel: () => void } | undefined
+  >(undefined)
   const skipNextProgressWrite = useRef(false)
   const placingSync = useRef(false)
   const placedAt = useRef<{ left: number; top: number } | undefined>(undefined)
@@ -1172,10 +1221,12 @@ function App({
 
   // The top bar's title, edition labels and series link (spec 2026-09-17
   // §8.3): the library's, with metadata edits applied, which the sidecar's
-  // `work.title` and `editions.*.label` are not. Asked once beside the load
-  // and never waited on: until it answers, or if it fails, the bar names the
-  // edition by its key (`readerTitle.ts`) and links to no series. The answer
-  // can arrive before promotion, when the route cannot use its series yet.
+  // `work.title` and `editions.*.label` are not. Asked once beside the load,
+  // which waits on it only where the address names an edition, to learn whether
+  // that is a book, and then no longer than `OPENING_SAVE_WAIT_MS`. Until it
+  // answers, or if it fails, the bar names the edition by its key
+  // (`readerTitle.ts`) and links to no series. The answer can arrive before
+  // promotion, when the route cannot use its series yet.
   const [detailAnswer, setDetailAnswer] = useState<{
     work: string
     detail: WorkDetail | null
@@ -1185,6 +1236,8 @@ function App({
   const detail = currentDetail ?? undefined
   const detailRef = useRef(detail)
   detailRef.current = detail
+  // The same request, settled to `null` where it failed, for the load below.
+  const detailRead = useRef<Promise<WorkDetail | null>>(undefined)
   // O173: until the work has loaded — and for good if it never does — the tab
   // says the app's name rather than the last screen's. `ReaderHeading` names
   // the work once the reader draws.
@@ -1194,15 +1247,14 @@ function App({
   onSeriesRef.current = onSeries
   useEffect(() => {
     let relevant = true
-    workDetail(work).then(
-      (answer) => {
-        if (relevant) setDetailAnswer({ work, detail: answer })
-      },
-      (err: unknown) => {
-        if (relevant) setDetailAnswer({ work, detail: null })
-        if (!(err instanceof Unauthenticated)) console.error(err)
-      },
-    )
+    const read = workDetail(work).catch((err: unknown) => {
+      if (!(err instanceof Unauthenticated)) console.error(err)
+      return null
+    })
+    detailRead.current = read
+    void read.then((answer) => {
+      if (relevant) setDetailAnswer({ work, detail: answer })
+    })
     return () => {
       relevant = false
     }
@@ -1785,14 +1837,29 @@ function App({
   const openingAtEnd =
     !!handoff?.landAtEnd && session?.state === openingState.current
 
+  const onBookEditionRef = useRef(onBookEdition)
+  onBookEditionRef.current = onBookEdition
   // The four reads, what waits on which, and the notes read's own fallback
   // are `startup.ts`'s `openWork`, where they can be tested. What is left
-  // here is the effect, the `cancelled` flag, two setters for a load that
-  // answered, four for its notes once they have, and one for a load that
-  // did not.
+  // here is the effect, the `cancelled` flag, the library's answer on what
+  // kind the asked edition is, leaving for the book reader where that is a
+  // book, two setters for a load that answered, four for its notes once they
+  // have, and one for a load that did not.
   useEffect(() => {
     let cancelled = false
-    openWork(STARTUP_PORTS, work, handoff)
+    // Set by the effect above, which runs first in the same commit.
+    const detailAsked = detailRead.current!
+    const kindIn = (
+      answer: WorkDetail | null | undefined,
+      edition: string,
+    ): EditionKind => {
+      const listed = answer?.editions.find((e) => e.key === edition)
+      if (!listed) return 'unknown'
+      return listed.book ? 'book' : 'pages'
+    }
+    openWork(STARTUP_PORTS, work, handoff, async (edition) =>
+      kindIn(await within(detailAsked, OPENING_SAVE_WAIT_MS), edition),
+    )
       .then((opened) => {
         // The page is drawn without waiting for this; `n` does wait for it
         // (`notesReadRef`).
@@ -1811,67 +1878,51 @@ function App({
           setNotesHistory(emptyHistory(read.notes.notes))
         })
         if (cancelled) return
+        const asked = handoff?.startEdition
+        if (asked !== undefined && opened.askedKind === 'book') {
+          onBookEditionRef.current?.(asked)
+          return
+        }
+        if (asked !== undefined && opened.askedKind === 'unknown') {
+          // An answer past the limit still counts: a book's place counts text
+          // blocks, so a page saved over it would lose it.
+          void detailAsked.then((answer) => {
+            if (cancelled || kindIn(answer, asked) !== 'book') return
+            // The load's own session where the answer lands before it is drawn.
+            const { state } = sessionRef.current ?? opened.session
+            if (state.authority !== asked) return
+            writeProgressRef.current?.cancel()
+            saveSessionRef.current?.dispose()
+            onBookEditionRef.current?.(asked)
+          })
+        }
         writeProgressRef.current?.flush()
         saveSessionRef.current?.dispose()
         const posSession = new PositionSaveSession()
-        const progress = opened.progress
+        const resumed = opened.positions[opened.resumeAt]
         const state = opened.session.state
         const landedAtStored =
           !handoff?.landAtEnd &&
-          progress !== undefined &&
-          state.authority === progress.edition &&
-          state.slot === progress.slot
+          resumed !== undefined &&
+          state.authority === resumed.edition &&
+          state.slot === resumed.slot
+        const setAside = opened.askedKind === 'unknown' ? asked : undefined
+        setAsideEdition.current = setAside
+        const isOnScreen = (p: ServerPosition) =>
+          p.edition !== setAside &&
+          isOnScreenAtOpening(opened.session, prefsMapRef.current, p)
         if (opened.positions.length === 0) {
           posSession.seed(opened.positions, { kind: 'none' }, opened.cleared)
         } else if (landedAtStored) {
           posSession.seed(
             opened.positions,
-            { kind: 'atIndex', index: 0 },
+            { kind: 'atIndex', index: opened.resumeAt, isOnScreen },
             opened.cleared,
           )
         } else {
-          const prefs = prefsMapRef.current
-          const chosenMode = sliceFor(prefs, layoutModule).mode
-          const openLayout: Layout =
-            chosenMode === 'compare' && opened.session.editions.length < 2
-              ? 'single'
-              : chosenMode
-          const openMode: Mode =
-            openLayout === 'compare' ? 'single' : openLayout
-          const shown = withBorrow(
-            display(state, opened.session.resolver),
-            state,
-            opened.session.resolver,
-            opened.session.editions,
-            sliceFor(prefs, borrowModule),
-          )
-          const visible =
-            shown.kind === 'at'
-              ? groupSlotsAt(
-                  opened.session,
-                  shown.edition,
-                  shown.slot,
-                  openMode,
-                  prefs,
-                )
-              : []
-          const openCompanion = compareCompanion(opened.session, openLayout)
           posSession.seed(
             opened.positions,
-            {
-              kind: 'onScreenOnly',
-              isOnScreen: (p) =>
-                (shown.kind === 'at' &&
-                  p.edition === shown.edition &&
-                  visible.includes(p.slot)) ||
-                isCompareCompanionSlot(
-                  opened.session,
-                  openLayout,
-                  openCompanion,
-                  prefs,
-                  p,
-                ),
-            },
+            { kind: 'onScreenOnly', isOnScreen },
             opened.cleared,
           )
         }
@@ -1884,10 +1935,12 @@ function App({
             handoff?.startPage === undefined &&
             !stagedAtOpen.current,
         )
+        // The newest where none was resumed: its finish is saved already, and a
+        // reader who goes to that edition, and on from its end to the next
+        // volume, does not send it again.
+        const saved = resumed ?? opened.progress
         finishedEdition.current =
-          opened.progress?.end?.kind === 'comic'
-            ? opened.progress.edition
-            : undefined
+          saved?.end?.kind === 'comic' ? saved.edition : undefined
         setSession(opened.session)
         setEtag(opened.etag)
       })
@@ -1928,7 +1981,7 @@ function App({
     return () => {
       cancelled = true
     }
-  }, [work, handoff, clearConflictBanner])
+  }, [work, handoff, clearConflictBanner, sessionRef])
 
   // Depends on `resolver`/`editions` rather than `session` itself, so this
   // subscribes once after load rather than on every keypress — the handler
@@ -2431,7 +2484,7 @@ function App({
   writeProgressRef.current = writeProgress
   const isPositionOnScreen = useConstant(() => (p: ServerPosition): boolean => {
     const current = sessionRef.current
-    if (!current) return false
+    if (!current || p.edition === setAsideEdition.current) return false
     const shown = withBorrow(
       display(current.state, current.resolver),
       current.state,

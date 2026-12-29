@@ -641,6 +641,20 @@ export function columns(book: Book, editions: string[]): [number, number][][] {
   }
 }
 
+/** The editions compared, the one read first: those `kept` that the book holds, else the next one. */
+export function comparedKeys(
+  book: Book,
+  read: string,
+  kept: readonly string[],
+): string[] {
+  const chosen = kept.filter(
+    (key) => key !== read && Object.hasOwn(book.editions, key),
+  )
+  // In a book of one edition the next is the one read, which the set drops.
+  if (chosen.length === 0) chosen.push(nextEdition(book, read))
+  return [...new Set([read, ...chosen])]
+}
+
 /** `edition`'s links to the hub, the hub's own being each block to itself. */
 function hubLinks(book: Book, edition: string): Link[] {
   if (edition !== book.hub) return linksTo(book, edition)

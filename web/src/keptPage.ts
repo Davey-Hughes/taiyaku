@@ -45,6 +45,14 @@ export function readerAt(pathname: string): boolean {
   return READER_PATHS.some((path) => matchPath(path, pathname) !== null)
 }
 
+/** The work the reader at `pathname` shows, as the address spells it. */
+function workRead(pathname: string): string | undefined {
+  for (const path of READER_PATHS) {
+    const work = matchPath(path, pathname)?.params.work
+    if (work !== undefined) return work
+  }
+}
+
 /** What the router hands a render: a location and how it was reached. */
 export type LocationValue = ContextType<typeof UNSAFE_LocationContext>
 
@@ -140,17 +148,19 @@ export function buildPage(pages: Pages, address: string): Pages {
 function underReader(pages: Pages, to: Arrival, putsUnder: boolean): Pages {
   const from = pages.last.at.location.pathname
   // The same reader's own replace (its mark's stamp) and push (O431's
-  // rewrite) leave what is under it, and what it has drawn.
+  // rewrite) leave what is under it, and what it has drawn. A replace by the
+  // work's other reader leaves what is under it too, but has drawn nothing.
   if (from === to.at.location.pathname) return pages
   let page = pages.page
   if (!readerAt(from)) page = pushedOver(pages, to, putsUnder)
   else {
     const address = beneathAddress(to.at.location.state)
-    if (
-      page !== undefined &&
-      (address === undefined || address !== addressOf(page))
-    )
-      page = undefined
+    const kept =
+      address === undefined
+        ? to.at.navigationType === NavigationType.Replace &&
+          workRead(from) === workRead(to.at.location.pathname)
+        : page !== undefined && address === addressOf(page)
+    if (!kept) page = undefined
   }
   return {
     ...pages,

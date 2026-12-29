@@ -224,7 +224,14 @@ nothing is saved; choose it to go there without overwriting the server
 (switching editions — and comic or book mode when a volume holds both — to
 open the offered place), or close it, turn a page, start a fresh scroll in
 scroll mode, or move to the next volume to stay where you are and save your
-place instead. When you open a volume on iOS that was newly finished on
+place instead. On the web, the banner also comes when an administrator opens an
+edition from **Read** on `/works/<slug>`
+([where it stands](libraries.md#placing-and-splitting-chapters)) while a newer
+place of theirs is in another edition: the reader opens at their place in the
+edition chosen, or at its start, and the banner offers the other place when
+they turn a page. If that turn reaches the end of the volume, the web saves the
+volume as finished and shows no banner.
+When you open a volume on iOS that was newly finished on
 another device before this device knew, the same finished offer appears on
 the landing page; choosing it or closing it before moving sends nothing, and
 volumes already known to be finished reopen silently. When a volume is marked

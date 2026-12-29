@@ -5,6 +5,7 @@ import {
   navigate,
   parseReaderTarget,
   restore,
+  resumeIndex,
   swap,
   type ReadingState,
 } from '../src/reading'
@@ -20,6 +21,20 @@ const at = (slot: number): ReadingState => ({
   authority: 'a',
   slot,
   viewing: 'a',
+})
+
+describe('resumeIndex', () => {
+  const positions = [{ edition: 'a' }, { edition: 'b' }]
+
+  it('picks the newest place with no edition asked for', () => {
+    expect(resumeIndex(positions, undefined)).toBe(0)
+    expect(resumeIndex([], undefined)).toBe(-1)
+  })
+
+  it('picks the asked edition’s own place, and none where it has none', () => {
+    expect(resumeIndex(positions, 'b')).toBe(1)
+    expect(resumeIndex(positions, 'c')).toBe(-1)
+  })
 })
 
 describe('display', () => {
@@ -337,7 +352,8 @@ describe('parseReaderTarget and explicit edition/page handoff', () => {
       restore({ edition: 'b', slot: 1 }, 'a', r, { startPage: 99 }),
     ).toEqual({ authority: 'b', slot: 1, viewing: 'b' })
 
-    // Edition without page resumes saved progress only if on the same edition.
+    // Edition without page resumes the place handed over only if it is in that
+    // edition. `openWork` chooses which place that is.
     expect(
       restore({ edition: 'b', slot: 1 }, 'a', r, { startEdition: 'b' }),
     ).toEqual({ authority: 'b', slot: 1, viewing: 'b' })

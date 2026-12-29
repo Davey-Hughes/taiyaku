@@ -180,6 +180,28 @@ describe('PositionSaveSession seeding and old-server mode', () => {
     })
   })
 
+  it('atIndex also knows a newer position that is on screen', () => {
+    const positions = [pos('raw', 2, 'r1'), pos('en', 2, 'w1')]
+    const session = new PositionSaveSession()
+    session.seed(positions, {
+      kind: 'atIndex',
+      index: 1,
+      isOnScreen: (p) => p.edition === 'raw',
+    })
+    expect(session.beginSave('en').wire.knew).toEqual({
+      raw: ['r1'],
+      en: ['w1'],
+    })
+
+    const offScreen = new PositionSaveSession()
+    offScreen.seed(positions, {
+      kind: 'atIndex',
+      index: 1,
+      isOnScreen: () => false,
+    })
+    expect(offScreen.beginSave('en').wire.knew).toEqual({ en: ['w1'] })
+  })
+
   it('onScreenOnly records only positions currently on screen', () => {
     const session = new PositionSaveSession()
     session.seed([pos('raw', 9, 'r2'), pos('en', 5, 'w1')], {

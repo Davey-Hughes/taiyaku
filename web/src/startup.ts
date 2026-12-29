@@ -1,6 +1,8 @@
 /**
  * Opening a work: the four reads, what the first page waits for, and which
- * of them may fail.
+ * of them may fail. Where the address names an edition, the first page also
+ * waits for the caller to say what kind that edition is (`EditionKind`); the
+ * request behind that is the caller's, not a fifth read here.
  *
  * Kept out of `App.tsx` (see that file's own note on `resolver.ts`). What is
  * left there is the `useEffect`, its `cancelled` flag and the setters; every
@@ -24,7 +26,12 @@ import {
 } from './api'
 import type { Direction } from './modules/direction'
 import type { NotesDoc } from './notes'
-import { restore, type ReadingState, type VolumeHandoff } from './reading'
+import {
+  type ReadingState,
+  restore,
+  resumeIndex,
+  type VolumeHandoff,
+} from './reading'
 import type { Position, Resolver } from './resolver'
 import { initialPrevious, orderedEditions, type Alignment } from './session'
 
@@ -103,11 +110,19 @@ export interface NotesRead {
   notesError?: unknown
 }
 
+/** What the library says the asked edition is; `unknown` where it cannot tell. */
+export type EditionKind = 'pages' | 'book' | 'unknown'
+
 export interface Opened {
   session: Session
-  /** Distinguishes a confirmed fresh opening from a read-only restore. */
+  /**
+   * The newest place in any edition, resumed or not. Distinguishes a confirmed
+   * fresh opening from a read-only restore.
+   */
   progress: StoredProgress | undefined
   positions: ServerPosition[]
+  /** Index into `positions` of the place resumed; -1 for none. */
+  resumeAt: number
   cleared?: string
   etag: string | undefined
   /**
@@ -117,6 +132,8 @@ export interface Opened {
    * the note again — so the caller holds note-making back until then.
    */
   notesReady: Promise<NotesRead>
+  /** The asked edition's kind; absent where none was asked for or the work does not hold it. */
+  askedKind?: EditionKind
 }
 
 /**
@@ -127,15 +144,17 @@ export interface Opened {
  * which is what a slug not in the library looks like. Both win over a failed
  * wasm module (`built`). A non-`Unauthenticated` progress failure degrades to `[]`; notes never stop it.
  *
- * **All four reads are sent at once**: none needs another's answer to be sent.
- * The stored position is applied only once the resolver is built, because
- * `restore` needs it to check that a stored slot still exists rather than
- * trusting stale JSON. The notes are not waited for at all (`notesReady`).
+ * **All four reads are sent at once**; `editionKind` is the caller's request,
+ * not a fifth. The stored position waits for the resolver, by which `restore`
+ * checks that a stored slot still exists rather than trusting stale JSON.
+ * The notes are not waited for at all (`notesReady`).
  */
 export async function openWork(
   ports: StartupPorts,
   slug: string,
   handoff?: VolumeHandoff,
+  /** Asked only for a `startEdition` the work holds. Never rejects. */
+  editionKind?: (edition: string) => Promise<EditionKind>,
 ): Promise<Opened> {
   const sidecarRead = ports.sidecar(slug)
   const warm = ports.warmWasm?.()
@@ -179,11 +198,25 @@ export async function openWork(
   )
   const { positions, cleared, authError } = await progressRead
   if (authError) throw authError
-  const progress = positions[0]
-  const state = restore(progress, hub, resolver, handoff)
+  // Asked last, since only the resolver tells whether the work holds the
+  // edition, and whether or not it has a place: a book with none would
+  // otherwise open in the page reader before the caller leaves for it.
+  const asked = handoff?.startEdition
+  const askedKind =
+    asked !== undefined && (resolver.slotCount(asked) ?? 0) > 0
+      ? ((await editionKind?.(asked)) ?? 'unknown')
+      : undefined
+  // A place in an edition that may be a book is set aside, since it may count
+  // text blocks and not pages.
+  const resumeAt =
+    askedKind === undefined || askedKind === 'pages'
+      ? resumeIndex(positions, askedKind === undefined ? undefined : asked)
+      : -1
+  const state = restore(positions[resumeAt], hub, resolver, handoff)
   return {
-    progress,
+    progress: positions[0],
     positions,
+    resumeAt,
     ...(cleared !== undefined ? { cleared } : {}),
     session: {
       work: slug,
@@ -200,6 +233,7 @@ export async function openWork(
     },
     etag: fetched.etag,
     notesReady,
+    ...(askedKind !== undefined ? { askedKind } : {}),
   }
 }
 

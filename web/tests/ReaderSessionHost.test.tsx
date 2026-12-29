@@ -1,4 +1,4 @@
-import { act, useEffect, useLayoutEffect } from 'react'
+import { act, type ReactNode, use, useEffect, useLayoutEffect } from 'react'
 import {
   MemoryRouter,
   Route,
@@ -7,7 +7,7 @@ import {
   useNavigate,
   useNavigationType,
 } from 'react-router'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import {
   BENEATH,
   BENEATH_ADDRESS,
@@ -521,5 +521,181 @@ describe('ReaderSessionHost', () => {
     expect(
       fromWork.querySelector('button')?.getAttribute('data-leave-to'),
     ).toBe('the work')
+  })
+
+  describe('a book’s edition in a page reader’s address', () => {
+    const WORK_PAGE = '/works/vol-1'
+    const READ = '/read/vol-1?edition=novel&page=3'
+
+    /** Both readers and the work page they are opened from, starting at `start`. */
+    function setupReaders(start: string, book?: ReactNode) {
+      const readers = new Map<string, ReaderHostProps>()
+      const arrivals: string[] = []
+      let navigate: ReturnType<typeof useNavigate>
+      let location: ReturnType<typeof useLocation>
+      function TrackLocation() {
+        useBackTracker()
+        navigate = useNavigate()
+        const at = useLocation()
+        location = at
+        const arrival = useNavigationType()
+        useEffect(() => {
+          arrivals.push(`${arrival} ${at.pathname}${at.search}`)
+        }, [arrival, at])
+        return null
+      }
+      const host = (kind: ReaderMediaKind) => (
+        <ReaderSessionHost
+          kind={kind}
+          draw={(props) => {
+            readers.set(`${kind} ${props.work}`, props)
+            return <p data-kind={kind}>{props.work}</p>
+          }}
+        />
+      )
+      const drawn = mount(
+        <MemoryRouter useTransitions initialEntries={[start]}>
+          <TrackLocation />
+          <Routes>
+            <Route path="/works/:slug" element={null} />
+            <Route path="/series/:id" element={null} />
+            <Route path="/read/:work" element={host('comic')} />
+            <Route path="/book/:work" element={book ?? host('book')} />
+          </Routes>
+        </MemoryRouter>,
+      )
+      return {
+        reader: (name: string) => {
+          const props = readers.get(name)
+          if (!props) throw new Error(`No reader for ${name}`)
+          return props
+        },
+        kind: () =>
+          drawn.querySelector('[data-kind]')?.getAttribute('data-kind'),
+        arrivals,
+        address: () => `${location.pathname}${location.search}`,
+        state: () => location.state as unknown,
+        open: (to: string, state?: object) =>
+          act(async () => navigate(to, { state })),
+        go: (steps: number) => act(async () => navigate(steps)),
+        navigate: (to: string) => void navigate(to),
+      }
+    }
+
+    /** A book reader whose code never arrives, so the page reader stays drawn. */
+    const loading = new Promise<never>(() => {})
+    const Loading = () => use(loading)
+
+    /** With the page's activation live, as just after a click, or not. */
+    function activated(isActive: boolean) {
+      Object.defineProperty(navigator, 'userActivation', {
+        configurable: true,
+        value: { isActive },
+      })
+      onTestFinished(() => {
+        Reflect.deleteProperty(navigator, 'userActivation')
+      })
+    }
+
+    it.each([
+      ['no state', undefined],
+      ['a series page’s mark', BENEATH_STATE],
+    ])(
+      'replaces a book’s edition address with the book reader’s, and Back goes where the reader came from: %s',
+      async (_, state) => {
+        const view = setupReaders(WORK_PAGE)
+        await view.open(READ, state)
+        const before = view.state()
+        await act(async () =>
+          view.reader('comic vol-1').onBookEdition?.('novel'),
+        )
+        expect(view.address()).toBe('/book/vol-1?edition=novel')
+        expect(view.arrivals.at(-1)).toBe('REPLACE /book/vol-1?edition=novel')
+        expect(view.kind()).toBe('book')
+        expect(view.reader('book vol-1').handoff).toEqual({
+          startEdition: 'novel',
+        })
+        expect(view.state()).toEqual(before)
+        await view.go(-1)
+        expect(view.address()).toBe(WORK_PAGE)
+      },
+    )
+
+    it('encodes the edition in the book reader’s address', async () => {
+      const view = setupReaders('/read/vol-1?edition=a%26b')
+      await act(async () => view.reader('comic vol-1').onBookEdition?.('a&b'))
+      expect(view.reader('book vol-1').handoff).toEqual({ startEdition: 'a&b' })
+    })
+
+    it('leaves for the book reader once, and only from the address on screen', async () => {
+      const twice = setupReaders(WORK_PAGE)
+      await twice.open(READ)
+      const { onBookEdition } = twice.reader('comic vol-1')
+      expect(onBookEdition).toBeTypeOf('function')
+      await act(async () => {
+        onBookEdition?.('novel')
+        onBookEdition?.('other')
+      })
+      expect(twice.address()).toBe('/book/vol-1?edition=novel')
+      await act(async () => onBookEdition?.('other'))
+      expect(twice.address()).toBe('/book/vol-1?edition=novel')
+
+      const moved = setupReaders(WORK_PAGE)
+      await moved.open(READ)
+      const late = moved.reader('comic vol-1').onBookEdition
+      await act(async () => {
+        moved.navigate('/read/vol-9')
+        late?.('novel')
+      })
+      expect(moved.address()).toBe('/read/vol-9')
+      await act(async () => late?.('novel'))
+      expect(moved.address()).toBe('/read/vol-9')
+    })
+
+    it('hands leaving for the book reader to no staged reader and to no book', () => {
+      const pages = setup()
+      pages.start()
+      expect(pages.reader('vol-1').onBookEdition).toBeTypeOf('function')
+      expect(pages.reader('vol-2').onBookEdition).toBeUndefined()
+      expect(setup('book').reader('vol-1').onBookEdition).toBeUndefined()
+    })
+
+    it('puts no series page under a reader that is leaving for the book', async () => {
+      activated(true)
+      const view = setupReaders(READ)
+      const { onBookEdition, onSeries } = view.reader('comic vol-1')
+      await act(async () => {
+        onBookEdition?.('novel')
+        onSeries(SERIES)
+      })
+      expect(view.address()).toBe('/book/vol-1?edition=novel')
+      expect(view.arrivals.filter((a) => a.startsWith('PUSH'))).toEqual([])
+    })
+
+    it('keeps the reader’s way out when the series arrives before the book is drawn', async () => {
+      const view = setupReaders(READ, <Loading />)
+      const { onBookEdition, onSeries } = view.reader('comic vol-1')
+      await act(async () => {
+        onBookEdition?.('novel')
+        onSeries(SERIES)
+      })
+      expect(view.kind()).toBe('comic')
+      expect(view.reader('comic vol-1').leavesToSeries).toBe(false)
+    })
+
+    it('puts no series page under it at an input before the book is drawn', async () => {
+      activated(false)
+      const view = setupReaders(READ, <Loading />)
+      await act(async () => view.reader('comic vol-1').onSeries(SERIES))
+      await act(async () => view.reader('comic vol-1').onBookEdition?.('novel'))
+      expect(view.kind()).toBe('comic')
+      activated(true)
+      await act(async () => {
+        document.body.dispatchEvent(
+          new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }),
+        )
+      })
+      expect(view.arrivals).toEqual([`POP ${READ}`])
+    })
   })
 })

@@ -11,6 +11,7 @@ import {
 } from './history'
 import { mergeSince, type Note, type NotesDoc, sameNotes } from './notes'
 import { saveNotes, writeGate } from './notesWrite'
+import { within } from './within'
 
 /**
  * How long after the last change the notes are written. `App.tsx`'s
@@ -78,15 +79,6 @@ export function forgetNotesWrites(): void {
   writing.clear()
 }
 
-/** `before`, or `OPENING_SAVE_WAIT_MS` after the call, whichever comes first. */
-function within(before: Promise<unknown>): Promise<void> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const late = new Promise<void>((resolve) => {
-    timer = setTimeout(resolve, OPENING_SAVE_WAIT_MS)
-  })
-  return Promise.race([before, late]).then(() => clearTimeout(timer))
-}
-
 /**
  * A notes request for a session opened under sign-in `account`: refused
  * unsent once that account has signed out, and given up once
@@ -132,7 +124,7 @@ function inTurn(work: string, write: () => Promise<void>): void {
  */
 function readInTurn<T>(work: string, read: () => Promise<T>): Promise<T> {
   const before = writing.get(work)
-  return before ? within(before).then(read) : read()
+  return before ? within(before, OPENING_SAVE_WAIT_MS).then(read) : read()
 }
 
 /**

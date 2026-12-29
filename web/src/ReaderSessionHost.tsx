@@ -56,6 +56,8 @@ export interface ReaderHostProps {
   onReady?: () => void
   onStageError?: (failure: LoadFailure) => void
   onVolumeTransition?: (request: VolumeTransitionRequest) => void
+  /** The address names a book's edition: leave for the book reader. */
+  onBookEdition?: (edition: string) => void
 }
 
 interface ReaderSlot {
@@ -67,6 +69,8 @@ interface ReaderSlot {
 interface ActiveSlot extends ReaderSlot {
   putsSeriesUnder: boolean
   seriesPage?: string
+  /** Its address is being replaced by the book reader's. */
+  leaving?: boolean
 }
 
 interface StagingSlot extends ReaderSlot {
@@ -132,6 +136,8 @@ function ReaderSlots({
   // Readiness, errors and cancellation can race before React renders again.
   const pending = useRef<StagingSlot>(undefined)
   const activeId = useRef<number>(undefined)
+  // The slot leaving for the book reader, known before `leaving` is drawn.
+  const leavingId = useRef<number>(undefined)
 
   // A queued promotion can be superseded by navigation to the outgoing work.
   const newWork = active.work !== urlWork
@@ -225,18 +231,24 @@ function ReaderSlots({
   const { word, phrase, go, toSeries } = useBack(
     active.seriesPage,
     active.putsSeriesUnder,
-    locked,
+    // The book reader's address may wait on its code: a series page put under
+    // this reader meanwhile would bring this reader's address back.
+    locked || active.leaving === true,
   )
   const leaveTo = { word, phrase }
+  /** The history's entry, unless it has moved from the address on screen. */
+  const entryOnScreen = () => {
+    const entry = history?.location ?? location
+    return entry.pathname === location.pathname &&
+      entry.search === location.search &&
+      entry.hash === location.hash
+      ? entry
+      : undefined
+  }
   const start = (request: VolumeTransitionRequest) => {
     if (pending.current || activeId.current !== active.id) return
-    const from = history?.location ?? location
-    if (
-      from.pathname !== location.pathname ||
-      from.search !== location.search ||
-      from.hash !== location.hash
-    )
-      return
+    const from = entryOnScreen()
+    if (!from) return
     const slot: StagingSlot = {
       id: nextSlotId.current++,
       work: request.hint.slug,
@@ -251,6 +263,22 @@ function ReaderSlots({
     pending.current = slot
     setHandoffError(undefined)
     setStaging(slot)
+  }
+
+  const leaveForBook = (slot: ReaderSlot, edition: string) => {
+    if (leavingId.current === slot.id || activeId.current !== slot.id) return
+    const from = entryOnScreen()
+    if (!from) return
+    leavingId.current = slot.id
+    setActive((current) =>
+      current.id === slot.id ? { ...current, leaving: true } : current,
+    )
+    // The entry's whole state goes with it: the marks in it say what is under
+    // the entry and where its way back goes, which the replace leaves as it is.
+    void navigate(
+      `${generatePath(BOOK_READER_PATH, { work: slot.work })}?edition=${encodeURIComponent(edition)}`,
+      { replace: true, state: from.state },
+    )
   }
 
   const finishStaging = (slot: StagingSlot) => {
@@ -322,6 +350,7 @@ function ReaderSlots({
         onSeries: stage
           ? ignore
           : (series) => {
+              if (leavingId.current === slot.id) return
               const seriesPage =
                 series === null ? undefined : `/series/${series.id}`
               setActive((current) =>
@@ -339,6 +368,10 @@ function ReaderSlots({
         onReady: stage && (() => promote(stage)),
         onStageError: stage && ((failure) => stageError(stage, failure)),
         onVolumeTransition: locked ? undefined : start,
+        onBookEdition:
+          stage || kind === 'book'
+            ? undefined
+            : (edition) => leaveForBook(slot, edition),
       })}
     </div>
   )

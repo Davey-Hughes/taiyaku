@@ -52,6 +52,15 @@ export function parseReaderTarget(
   }
 }
 
+/** Index in `positions` (newest first) of the place to resume; -1 for none. */
+export function resumeIndex(
+  positions: readonly { edition: string }[],
+  startEdition: string | undefined,
+): number {
+  if (startEdition === undefined) return positions.length > 0 ? 0 : -1
+  return positions.findIndex((p) => p.edition === startEdition)
+}
+
 function slotForPage(
   resolver: Resolver,
   edition: string,
@@ -67,14 +76,14 @@ function slotForPage(
 }
 
 /**
- * Where to start: at stored progress if there is any, or slot 0 of the hub
- * if there is none. A handoff can show a different edition without changing
+ * Where to start: at the stored place handed over, or at slot 0 of the hub
+ * if none is. A handoff can show a different edition without changing
  * a valid saved position, or land explicitly at the end of the volume.
  *
- * `progress` is `undefined` exactly when the server answered its `GET` with
- * 204 — nothing recorded — not when a fetch failed; `App.tsx`'s load effect
- * is what tells those apart. By default, `authority` and `viewing` both
- * become the stored edition.
+ * `progress` is the place `openWork` chose to resume, which need not be the
+ * newest. It is `undefined` where nothing is recorded or the read failed, and
+ * also where the edition asked for has no place or its place is set aside. By
+ * default, `authority` and `viewing` both become the stored edition.
  *
  * Validated against `resolver` before being trusted — a stored position is
  * data written on one load and read back on a later one, and the sidecar in

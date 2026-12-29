@@ -116,12 +116,12 @@ const administrator: Gated = {
 
 /**
  * The server: `sent` as the book (a 500 for `null`), `saved` as the stored
- * position, and `notes` as the notes, each write of which it keeps and
- * answers with a fresh tag. `puts` are the positions written, `written` the
- * notes documents and `pinned` the pins.
+ * position, or the stored positions newest first, and `notes` as the notes,
+ * each write of which it keeps and answers with a fresh tag. `puts` are the
+ * positions written, `written` the notes documents and `pinned` the pins.
  */
 function server(
-  saved?: { edition: string; slot: number },
+  saved?: { edition: string; slot: number } | ServerPosition[],
   sent: unknown = book,
   notes: Note[] = [],
 ) {
@@ -157,7 +157,9 @@ function server(
       return new Response(null, { status: 204 })
     }
     if (!saved) return new Response(null, { status: 204 })
-    return Response.json({ positions: [{ ...saved, updated: 'now' }] })
+    return Response.json({
+      positions: Array.isArray(saved) ? saved : [{ ...saved, updated: 'now' }],
+    })
   })
   return { fetch, puts, written, pinned }
 }
@@ -173,7 +175,7 @@ const handoffBook = {
 
 async function handoffReader(
   props: Partial<ComponentProps<typeof BookReader>> = {},
-  saved?: StoredProgress,
+  saved?: StoredProgress | ServerPosition[],
   sent: unknown = handoffBook,
 ) {
   const wire = server(saved, sent)
@@ -1065,6 +1067,64 @@ describe('book volume handoffs', () => {
         end: { kind: 'epub', revision: 'the-served-revision' },
       }),
     ])
+  })
+
+  it('does not send again the finish the asked edition opened at', async () => {
+    paged()
+    paging([0, 0, 1, 1, 2, 2])
+    const { host, transition, puts } = await handoffReader(
+      { handoff: { startEdition: 'en' } },
+      [
+        { edition: 'ja', slot: 1, updated: 't2', save: 's-ja-1' },
+        {
+          edition: 'en',
+          slot: 4,
+          end: { kind: 'epub', revision: 'the-served-revision' },
+          updated: 't1',
+          save: 's-en-end',
+        },
+      ],
+    )
+    const text = host.querySelector<HTMLElement>('.book-text')!
+    expect(text.dataset.edition).toBe('en')
+    expect(text.scrollLeft).toBe(2 * 600)
+    layoutEnding(host)
+    press('PageDown')
+    act(() => boundaryPill(host)?.click())
+    expect(transition).toHaveBeenCalledTimes(1)
+    act(() => transition.mock.calls[0][0].commitOutgoing())
+    await progressSaved()
+    expect(puts).toEqual([])
+  })
+
+  it('does not send again the finish of another edition gone to from an asked one with no place', async () => {
+    paged()
+    paging([0, 0, 0, 0, 0, 0])
+    const { host, transition, puts } = await handoffReader(
+      { handoff: { startEdition: 'ja' } },
+      [
+        {
+          edition: 'en',
+          slot: 0,
+          end: { kind: 'epub', revision: 'the-served-revision' },
+          updated: 't1',
+          save: 's-en-end',
+        },
+      ],
+    )
+    const read = () =>
+      host.querySelector<HTMLElement>('.book-text')?.dataset.edition
+    expect(read()).toBe('ja')
+    // All in one frame, so no save of the edition gone to comes between.
+    press(' ')
+    expect(read()).toBe('en')
+    layoutEnding(host)
+    press('PageDown')
+    act(() => boundaryPill(host)?.click())
+    expect(transition).toHaveBeenCalledTimes(1)
+    act(() => transition.mock.calls[0][0].commitOutgoing())
+    await progressSaved()
+    expect(puts).toEqual([])
   })
 
   it('orders the outgoing finish after an earlier save for the same volume', async () => {
@@ -13135,5 +13195,242 @@ describe('checked position saves and conflict banner', () => {
       knew: {},
     })
     expect(offerButton(host)?.textContent).toBe('Continue from 50% (Japanese)')
+  })
+
+  const place = (edition: string, slot: number): ServerPosition => ({
+    edition,
+    slot,
+    updated: 't',
+    save: `s-${edition}-${slot}`,
+  })
+  const answering = (positions: ServerPosition[]) => async () =>
+    Response.json({ positions })
+  const bookText = (host: HTMLElement) =>
+    host.querySelector<HTMLElement>('.book-text')!
+  /** Turn a page and let its save go out. */
+  const turn = async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    press('ArrowRight')
+    await savedProgress()
+  }
+
+  it('opens the asked edition at its own place, knows it, and offers the newer one on the first turn', async () => {
+    paged()
+    paging([0, 1, 2, 3])
+    const positions = [place('en', 3), place('ko', 1)]
+    const { host, puts } = await openCheckedBook({
+      props: { handoff: { startEdition: 'ko' } },
+      getPositions: answering(positions),
+      onPut: (_, count) =>
+        count === 1
+          ? Response.json({ positions }, { status: 409 })
+          : new Response(null, { status: 204 }),
+    })
+    expect(bookText(host).dataset.edition).toBe('ko')
+    expect(bookText(host).scrollLeft).toBe(600)
+    expect(statusBanner(host)).toBeNull()
+
+    await turn()
+    expect(puts[0]).toMatchObject({ edition: 'ko', slot: 2 })
+    expect(puts[0].knew).toEqual({ ko: ['s-ko-1'] })
+    expect(puts).toHaveLength(1)
+    expect(offerButton(host)?.textContent).toBe('Continue from 75% (English)')
+
+    act(() => closeButton(host)!.click())
+    await land()
+    expect(puts).toHaveLength(2)
+    expect(puts[1]).toMatchObject({ edition: 'ko', slot: 2 })
+    expect(puts[1].knew).toEqual({ en: ['s-en-3'], ko: ['s-ko-1'] })
+  })
+
+  it('opens at its own place though a page edition was read last', async () => {
+    paged()
+    paging([0, 1, 2, 3])
+    const { host } = await openCheckedBook({
+      props: { handoff: { startEdition: 'ko' } },
+      getPositions: answering([place('raw', 4), place('ko', 1)]),
+    })
+    expect(bookText(host).dataset.edition).toBe('ko')
+    expect(bookText(host).scrollLeft).toBe(600)
+  })
+
+  it('opens the asked edition at its start where it has no place, not at the counterpart', async () => {
+    paged()
+    paging([0, 1, 2, 3])
+    const elsewhere = await openCheckedBook({
+      props: { handoff: { startEdition: 'ko' } },
+      getPositions: answering([place('en', 3)]),
+    })
+    expect(bookText(elsewhere.host).dataset.edition).toBe('ko')
+    expect(bookText(elsewhere.host).scrollLeft).toBe(0)
+    await turn()
+    expect(elsewhere.puts).toHaveLength(1)
+    expect(elsewhere.puts[0]).toMatchObject({ edition: 'ko', slot: 1 })
+    expect(elsewhere.puts[0].knew).toEqual({})
+    unmount(elsewhere.host)
+
+    paging([0, 1, 2, 3])
+    const nowhere = await openCheckedBook({
+      props: { handoff: { startEdition: 'ko' } },
+      getPositions: answering([]),
+    })
+    expect(bookText(nowhere.host).dataset.edition).toBe('ko')
+    expect(bookText(nowhere.host).scrollLeft).toBe(0)
+  })
+
+  it('opens an asked edition with no place at the figures before its first block', async () => {
+    const covered = {
+      ...percentBook,
+      editions: {
+        en: percentBook.editions.en,
+        ko: {
+          ...percentBook.editions.ko,
+          figures: [{ before: 0, image: 3, alt: 'the cover' }],
+        },
+      },
+    }
+    paged()
+    // The cover on page 0, block 0 on the page after it.
+    paging([1, 2, 3, 4], 0, [0])
+    const { host } = await openCheckedBook({
+      bookData: covered,
+      props: { handoff: { startEdition: 'ko' } },
+      getPositions: answering([place('en', 3)]),
+    })
+    expect(bookText(host).dataset.edition).toBe('ko')
+    expect(host.querySelector('[data-figure] img')).not.toBeNull()
+    expect(bookText(host).scrollLeft).toBe(0)
+  })
+
+  it('resumes the newest place when the book does not hold the asked edition', async () => {
+    paged()
+    paging([0, 1, 2, 3])
+    const { host } = await openCheckedBook({
+      props: { handoff: { startEdition: 'gone' } },
+      getPositions: answering([place('en', 3), place('gone', 1)]),
+    })
+    expect(bookText(host).dataset.edition).toBe('en')
+    expect(bookText(host).scrollLeft).toBe(3 * 600)
+  })
+
+  it('compared, knows a newer place beside the text opened at, and no other', async () => {
+    paged('compare')
+    for (const [slot, knew] of [
+      [1, { en: ['s-en-1'], ko: ['s-ko-1'] }],
+      [3, { ko: ['s-ko-1'] }],
+    ] as const) {
+      paging([0, 1, 2, 3])
+      const { host, puts } = await openCheckedBook({
+        props: { handoff: { startEdition: 'ko' } },
+        getPositions: answering([place('en', slot), place('ko', 1)]),
+      })
+      expect(bookText(host).dataset.edition).toBe('ko')
+      await turn()
+      expect(puts).toHaveLength(1)
+      expect(puts[0].edition).toBe('ko')
+      expect(puts[0].knew).toEqual(knew)
+      unmount(host)
+    }
+  })
+
+  it('compared, knows a place beside the start of an asked edition with none of its own', async () => {
+    paged('compare')
+    paging([0, 1, 2, 3])
+    const { host, puts } = await openCheckedBook({
+      props: { handoff: { startEdition: 'ko' } },
+      getPositions: answering([place('en', 0)]),
+    })
+    expect(bookText(host).dataset.edition).toBe('ko')
+    await turn()
+    expect(puts).toHaveLength(1)
+    expect(puts[0]).toMatchObject({ edition: 'ko', slot: 1 })
+    expect(puts[0].knew).toEqual({ en: ['s-en-0'] })
+  })
+
+  it('compared, with no edition asked for and not opened at the stored place, knows a place beside the text and no other', async () => {
+    paged('compare')
+    for (const [slot, knew] of [
+      [0, { ko: ['s-ko-0'] }],
+      [2, {}],
+    ] as const) {
+      paging([0, 1, 2, 3])
+      // The newest place is in an edition of pages, which no book holds.
+      const { host, puts } = await openCheckedBook({
+        getPositions: answering([place('raw', 4), place('ko', slot)]),
+      })
+      expect(bookText(host).dataset.edition).toBe('en')
+      await turn()
+      expect(puts).toHaveLength(1)
+      expect(puts[0]).toMatchObject({ edition: 'en', slot: 1 })
+      expect(puts[0].knew).toEqual(knew)
+      unmount(host)
+    }
+  })
+
+  it('compared, goes by the columns kept for the book, not the next edition', async () => {
+    const threeEditions = {
+      ...percentBook,
+      editions: { ...percentBook.editions, zh: percentBook.editions.ko },
+      alignments: [
+        ...percentBook.alignments,
+        { ...percentBook.alignments[0], to: 'zh' },
+      ],
+    }
+    paged('compare')
+    localStorage.setItem('taiyaku.book-columns.w', JSON.stringify(['en']))
+    paging([0, 1, 2, 3])
+    const { puts } = await openCheckedBook({
+      bookData: threeEditions,
+      props: { handoff: { startEdition: 'ko' } },
+      getPositions: answering([place('zh', 1), place('en', 1), place('ko', 1)]),
+    })
+    await turn()
+    expect(puts).toHaveLength(1)
+    expect(puts[0].knew).toEqual({ en: ['s-en-1'], ko: ['s-ko-1'] })
+  })
+
+  it('saves no finish on opening an asked edition whose end is on the first screen, with a place elsewhere', async () => {
+    paged()
+    paging([0, 0, 0, 0])
+    // Laid out before the reader mounts: it looks for the end one frame after
+    // it opens, and not again once it could not tell.
+    vi.spyOn(Element.prototype, 'clientHeight', 'get').mockImplementation(
+      function (this: Element) {
+        return this.classList.contains('book-text') ? 800 : 0
+      },
+    )
+    const measured = Object.getOwnPropertyDescriptor(
+      Range.prototype,
+      'getClientRects',
+    )
+    Object.defineProperty(Range.prototype, 'getClientRects', {
+      configurable: true,
+      value: () => [new DOMRect(24, 40, 10, 20)],
+    })
+    onTestFinished(() => {
+      if (measured)
+        Object.defineProperty(Range.prototype, 'getClientRects', measured)
+      else Reflect.deleteProperty(Range.prototype, 'getClientRects')
+    })
+    const opening = async (positions: ServerPosition[]) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      const reader = await openCheckedBook({
+        props: { handoff: { startEdition: 'ko' } },
+        getPositions: answering(positions),
+      })
+      await savedProgress()
+      expect(bookText(reader.host).dataset.edition).toBe('ko')
+      unmount(reader.host)
+      return reader.puts
+    }
+
+    // The control: with no place at all, this opening is a finish.
+    expect(await opening([])).toEqual([
+      expect.objectContaining({
+        edition: 'ko',
+        end: { kind: 'epub', revision: 'rev-ko' },
+      }),
+    ])
+    expect(await opening([place('en', 0)])).toEqual([])
   })
 })

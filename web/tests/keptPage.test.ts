@@ -240,6 +240,27 @@ describe('arrive', () => {
     },
   )
 
+  it('keeps the page under a reader whose address is replaced by the other reader’s, for the same work', () => {
+    const work: Arrival = { at: loc('/works/vol-1', 'w1', Push), idx: 1 }
+    const read: Arrival = {
+      at: loc('/read/vol-1?edition=novel', 'r1', Push),
+      idx: 2,
+    }
+    const reading = readerDrew(arrive(firstPages(work), read, true))
+    const replacedBy = (path: string) =>
+      arrive(reading, { at: loc(path, 'b1', Replace), idx: 2 }, true)
+    const pushed: Arrival = { at: loc('/book/vol-1', 'b1', Push), idx: 3 }
+
+    const book = replacedBy('/book/vol-1?edition=novel')
+    expect(book.page).toEqual({ id: 0, hidden: true, at: work.at })
+    expect(book.drawn).toBe(false)
+    const back: Arrival = { at: loc('/works/vol-1', 'w1', Pop), idx: 1 }
+    expect(arrive(book, back, true).page).toEqual({ id: 0, hidden: false })
+
+    expect(replacedBy('/book/vol-2').page).toBeUndefined()
+    expect(arrive(reading, pushed, true).page).toBeUndefined()
+  })
+
   it.each([
     ['the page kept', READING, '/series/7?edition=en'],
     ['the page built', BUILT, BUILT_AT],

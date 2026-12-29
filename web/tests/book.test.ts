@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   blockAt,
   columns,
+  comparedKeys,
   type Block,
   type Book,
   CHARACTERS_BEFORE_UNITS,
@@ -108,6 +109,27 @@ describe('a swap', () => {
     expect(counterpart(book, 'en', 'fr', 2)).toBe(2)
     expect(counterpart(book, 'en', 'fr', 4)).toBe(2)
     expect(counterpart(book, 'en', 'ko', 4)).toBe(4)
+  })
+})
+
+describe('the editions compared', () => {
+  it('are the one read and those kept that the book holds, each once', () => {
+    expect(comparedKeys(book, 'ko', ['en'])).toEqual(['ko', 'en'])
+    expect(comparedKeys(book, 'en', ['ko', 'gone', 'en', 'fr', 'ko'])).toEqual([
+      'en',
+      'ko',
+      'fr',
+    ])
+  })
+
+  it('are the one read and the next where none kept is left', () => {
+    expect(comparedKeys(book, 'fr', [])).toEqual(['fr', 'ko'])
+    expect(comparedKeys(book, 'ko', ['gone', 'ko'])).toEqual(['ko', 'en'])
+  })
+
+  it('are the one read alone in a book of one edition', () => {
+    const alone = { ...book, editions: { en: book.editions.en } }
+    expect(comparedKeys(alone, 'en', ['ko'])).toEqual(['en'])
   })
 })
 

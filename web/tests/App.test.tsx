@@ -57,6 +57,7 @@ import {
   describe,
   expect,
   it,
+  type Mock,
   onTestFinished,
   vi,
 } from 'vitest'
@@ -9386,5 +9387,347 @@ describe('checked position saves and conflict banner', () => {
     expect(statusBanner(host)).toBeNull()
     expect(routerLocation).toBe(`/book/${WORK}`)
     expect(ports.putProgress).toHaveBeenCalledTimes(1)
+  })
+
+  describe('an address that names an edition', () => {
+    /** The library's answer, with `en` a book. */
+    const bookDetail = (): WorkDetail => {
+      const base = libraryDetail()
+      return {
+        ...base,
+        editions: base.editions.map((ed) =>
+          ed.key === 'en' ? { ...ed, book: true } : ed,
+        ),
+      }
+    }
+    /** The library's answer held open, and the reader opened past its limit. */
+    async function openPastLimit() {
+      const answer = deferred<WorkDetail>()
+      ports.workDetail.mockReturnValue(answer.promise)
+      ports.getProgressPositions.mockResolvedValue([])
+      const onBookEdition = vi.fn()
+      const host = await open({
+        handoff: { startEdition: 'en' },
+        onBookEdition,
+      })
+      await advance(OPENING_SAVE_WAIT_MS)
+      return { answer, host, onBookEdition }
+    }
+    /** Every save still due, sent. */
+    async function sendSaves() {
+      await advance(1000)
+      act(() => {
+        window.dispatchEvent(new Event('pagehide'))
+      })
+      await settle()
+    }
+    const at = (edition: string, slot: number) => ({
+      edition,
+      slot,
+      updated: `t${slot}`,
+      save: `s-${edition}-${slot}`,
+    })
+
+    it.each([
+      ['no place', { startEdition: 'en' }, []],
+      ['its own place', { startEdition: 'en' }, [at('en', 2)]],
+      [
+        'a newer place elsewhere',
+        { startEdition: 'en' },
+        [at('raw', 4), at('en', 2)],
+      ],
+    ])(
+      'leaves for the book reader, drawing and saving nothing, when the asked edition is a book: %s',
+      async (_, handoff, positions) => {
+        ports.workDetail.mockResolvedValue(bookDetail())
+        ports.getProgressPositions.mockResolvedValue(positions)
+        const onBookEdition = vi.fn()
+        const host = await open({ handoff, onBookEdition })
+        expect(pages(host)).toEqual([])
+        expect(onBookEdition).toHaveBeenCalledExactlyOnceWith('en')
+        await sendSaves()
+        expect(pages(host)).toEqual([])
+        expect(ports.putProgress).not.toHaveBeenCalled()
+        expect(onBookEdition).toHaveBeenCalledTimes(1)
+      },
+    )
+
+    it('leaves for the book reader when the address names a page too', async () => {
+      ports.workDetail.mockResolvedValue(bookDetail())
+      ports.getProgressPositions.mockResolvedValue([at('en', 2)])
+      const onBookEdition = vi.fn()
+      const host = await open({
+        handoff: { startEdition: 'en', startPage: 3 },
+        onBookEdition,
+      })
+      expect(pages(host)).toEqual([])
+      expect(onBookEdition).toHaveBeenCalledExactlyOnceWith('en')
+      await sendSaves()
+      expect(ports.putProgress).not.toHaveBeenCalled()
+    })
+
+    it('stays where the address names no edition', async () => {
+      ports.workDetail.mockResolvedValue(bookDetail())
+      ports.getProgressPositions.mockResolvedValue([at('en', 2)])
+      const onBookEdition = vi.fn()
+      const host = await open({ onBookEdition })
+      expect(pages(host)).toEqual([expect.stringContaining('/en/pages/2')])
+      expect(onBookEdition).not.toHaveBeenCalled()
+    })
+
+    it('opens at the limit when the library has not answered', async () => {
+      ports.workDetail.mockReturnValue(deferred<WorkDetail>().promise)
+      ports.getProgressPositions.mockResolvedValue([])
+      const host = await open({ handoff: { startEdition: 'en' } })
+      await advance(OPENING_SAVE_WAIT_MS - 1)
+      expect(pages(host)).toEqual([])
+      await advance(1)
+      expect(pages(host)).toEqual([expect.stringContaining('/en/pages/0')])
+    })
+
+    it('leaves for the book reader when the library answers after the limit', async () => {
+      const { answer, host, onBookEdition } = await openPastLimit()
+      expect(pages(host)).toEqual([expect.stringContaining('/en/pages/0')])
+      press('ArrowLeft')
+      await act(async () => {
+        answer.resolve(bookDetail())
+      })
+      await settle()
+      press('ArrowLeft')
+      await sendSaves()
+      expect(ports.putProgress).not.toHaveBeenCalled()
+      expect(onBookEdition).toHaveBeenCalledExactlyOnceWith('en')
+    })
+
+    it('stays when the library answers after the reader has changed edition', async () => {
+      const { answer, host, onBookEdition } = await openPastLimit()
+      press('1')
+      await settle()
+      press('ArrowLeft')
+      await act(async () => {
+        answer.resolve(bookDetail())
+      })
+      await settle()
+      expect(pages(host)).toEqual([expect.stringContaining('/raw/pages/1')])
+      await sendSaves()
+      expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(
+        WORK,
+        expect.objectContaining({ edition: 'raw', slot: 1 }),
+      )
+      expect(onBookEdition).not.toHaveBeenCalled()
+    })
+
+    // A refusal that a failed test never used would answer the next test's save.
+    afterEach(() => {
+      ports.putProgress.mockReset().mockResolvedValue({ kind: 'saved' })
+    })
+
+    const asked = { handoff: { startEdition: 'en' } }
+    const save = (call: number) => ports.putProgress.mock.calls[call][1]
+    const refuseOnce = (positions: ReturnType<typeof at>[]) =>
+      ports.putProgress.mockResolvedValueOnce({ kind: 'conflict', positions })
+    const layout = (mode: 'single' | 'compare') =>
+      localStorage.setItem('taiyaku.prefs.layout', JSON.stringify({ mode }))
+    const finishOf = (edition: string) => ({
+      kind: 'comic',
+      at: { sha256: edition, nth: 0, page: 5 },
+    })
+    /** Give the final page its artwork, in view, and let a save fall due. */
+    async function showEndArtwork(host: HTMLElement) {
+      const image = pageArea(host).querySelector<HTMLImageElement>(
+        'img[data-comic-end-cell]',
+      )!
+      expect(image).not.toBeNull()
+      Object.defineProperties(image, {
+        currentSrc: { value: image.src, configurable: true },
+        complete: { value: true, configurable: true },
+        naturalWidth: { value: 400, configurable: true },
+        naturalHeight: { value: 600, configurable: true },
+      })
+      vi.spyOn(image, 'getBoundingClientRect').mockReturnValue(
+        new DOMRect(100, 100, 300, 450),
+      )
+      vi.spyOn(pageArea(host), 'getBoundingClientRect').mockReturnValue(
+        new DOMRect(0, 0, 900, 700),
+      )
+      act(() => image.dispatchEvent(new Event('load')))
+      await advance(400)
+    }
+    /** Go on to the next volume from the final page. */
+    async function confirmNextVolume(
+      host: HTMLElement,
+      request: Mock<(result: VolumeTransitionRequest) => void>,
+    ) {
+      press('ArrowLeft')
+      click(
+        host.querySelector<HTMLButtonElement>('.volume-boundary-pill-armed')!,
+      )
+      expect(request).toHaveBeenCalledTimes(1)
+      act(() => {
+        request.mock.calls[0][0].commitOutgoing()
+      })
+      await settle()
+    }
+
+    it('opens the asked edition at its own place, knows it, and offers the newer one on the first turn', async () => {
+      const places = [at('raw', 4), at('en', 2)]
+      ports.getProgressPositions.mockResolvedValue(places)
+      const toTheOffer = async () => {
+        ports.putProgress.mockClear()
+        refuseOnce(places)
+        const host = await open(asked)
+        expect(pages(host)).toEqual([expect.stringContaining('/en/pages/2')])
+        await advance(400)
+        expect(statusBanner(host)).toBeNull()
+        expect(ports.putProgress).not.toHaveBeenCalled()
+
+        press('ArrowLeft')
+        await advance(400)
+        expect(save(0)).toMatchObject({ edition: 'en', slot: 3 })
+        expect(save(0).knew).toEqual({ en: ['s-en-2'] })
+        expect(ports.putProgress).toHaveBeenCalledTimes(1)
+        expect(offerButton(host)?.textContent).toBe(
+          'Continue from page 5 (Raw, monochrome)',
+        )
+        return host
+      }
+
+      const closing = await toTheOffer()
+      click(closeButton(closing)!)
+      await settle()
+      expect(statusBanner(closing)).toBeNull()
+      expect(ports.putProgress).toHaveBeenCalledTimes(2)
+      expect(save(1)).toMatchObject({ edition: 'en', slot: 3 })
+      expect(save(1).knew).toEqual({ raw: ['s-raw-4'], en: ['s-en-2'] })
+      unmount(closing)
+
+      const taking = await toTheOffer()
+      click(offerButton(taking)!)
+      await settle()
+      expect(pages(taking)).toEqual([expect.stringContaining('/raw/pages/4')])
+      await sendSaves()
+      expect(ports.putProgress).toHaveBeenCalledTimes(1)
+    })
+
+    it.each<[string, () => void]>([
+      [
+        'the read failed',
+        () => {
+          const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
+          onTestFinished(() => logged.mockRestore())
+          ports.workDetail.mockRejectedValue(new Error('no server'))
+        },
+      ],
+      [
+        'the answer does not list the edition',
+        () => {
+          const base = libraryDetail()
+          ports.workDetail.mockResolvedValue({
+            ...base,
+            editions: base.editions.filter((ed) => ed.key !== 'en'),
+          })
+        },
+      ],
+      [
+        'the read is out past the limit',
+        () => ports.workDetail.mockReturnValue(deferred<WorkDetail>().promise),
+      ],
+    ])(
+      'opens at page 1 and does not count the asked edition’s place as seen when the library cannot tell its kind: %s',
+      async (_, answer) => {
+        answer()
+        const openWith = async (place: ReturnType<typeof at>) => {
+          ports.putProgress.mockClear()
+          ports.getProgressPositions.mockResolvedValue([place])
+          const host = await open(asked)
+          await advance(OPENING_SAVE_WAIT_MS)
+          expect(pages(host)).toEqual([expect.stringContaining('/en/pages/0')])
+          return host
+        }
+
+        const further = await openWith(at('en', 2))
+        refuseOnce([at('en', 2)])
+        press('ArrowLeft')
+        await advance(400)
+        expect(save(0)).toMatchObject({ edition: 'en', slot: 1 })
+        expect(save(0).knew).toEqual({})
+        expect(offerButton(further)?.textContent).toBe('Continue from page 3')
+        unmount(further)
+
+        // The place's number is the page opened at.
+        const opening = await openWith(at('en', 0))
+        press('ArrowLeft')
+        await advance(400)
+        expect(save(0).knew).toEqual({})
+        unmount(opening)
+
+        // The place's number is the page turned to.
+        const turned = await openWith(at('en', 1))
+        refuseOnce([at('en', 1)])
+        press('ArrowLeft')
+        await advance(400)
+        expect(save(0)).toMatchObject({ edition: 'en', slot: 1 })
+        expect(statusBanner(turned)).not.toBeNull()
+      },
+    )
+
+    it('in compare, knows the companion’s newer place when it is beside the page opened at', async () => {
+      layout('compare')
+      ports.getProgressPositions.mockResolvedValue([at('raw', 2), at('en', 2)])
+      await open(asked)
+      press('ArrowLeft')
+      await advance(400)
+      expect(save(0).knew).toEqual({ raw: ['s-raw-2'], en: ['s-en-2'] })
+    })
+
+    it('sends the finish and shows no banner when the first turn reaches the end', async () => {
+      layout('single')
+      ports.getProgressPositions.mockResolvedValue([at('raw', 2), at('en', 4)])
+      const host = await open(asked)
+      press('ArrowLeft')
+      await settle()
+      await showEndArtwork(host)
+      expect(ports.putProgress).toHaveBeenCalledTimes(1)
+      expect(save(0)).toMatchObject({
+        edition: 'en',
+        slot: 5,
+        end: finishOf('en'),
+      })
+      expect(save(0)).not.toHaveProperty('knew')
+      expect(statusBanner(host)).toBeNull()
+    })
+
+    it('does not send again the finish the asked edition opened at', async () => {
+      offerAdjacentVolumes()
+      layout('single')
+      ports.getProgressPositions.mockResolvedValue([
+        at('raw', 2),
+        { ...at('en', 5), end: finishOf('en') },
+      ])
+      const request = vi.fn<(result: VolumeTransitionRequest) => void>()
+      const host = await open({ ...asked, onVolumeTransition: request })
+      await showEndArtwork(host)
+      await confirmNextVolume(host, request)
+      expect(ports.putProgress).not.toHaveBeenCalled()
+    })
+
+    it('does not send again the finish of another edition gone to from an asked one with no place', async () => {
+      offerAdjacentVolumes()
+      layout('single')
+      ports.getProgressPositions.mockResolvedValue([
+        { ...at('raw', 5), end: finishOf('raw') },
+      ])
+      const request = vi.fn<(result: VolumeTransitionRequest) => void>()
+      const host = await open({
+        handoff: { startEdition: 'en', startPage: 5 },
+        onVolumeTransition: request,
+      })
+      press('1')
+      await settle()
+      expect(pages(host)).toEqual([expect.stringContaining('/raw/pages/5')])
+      await showEndArtwork(host)
+      await confirmNextVolume(host, request)
+      expect(ports.putProgress).not.toHaveBeenCalled()
+    })
   })
 })

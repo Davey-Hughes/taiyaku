@@ -17,8 +17,14 @@ import {
   WorkMissing,
   WorkNotFound,
 } from '../src/api'
+import type { VolumeHandoff } from '../src/reading'
 import type { Resolver } from '../src/resolver'
-import { allSlots, openWork, type StartupPorts } from '../src/startup'
+import {
+  allSlots,
+  type EditionKind,
+  openWork,
+  type StartupPorts,
+} from '../src/startup'
 
 const resolver = fakeResolver({ a: whole(8), b: bSlots }, {})
 
@@ -165,6 +171,162 @@ describe('openWork', () => {
     })
     expect(session.state).toEqual({ authority: 'jp', slot: 15, viewing: 'jp' })
     expect(session.previous).toBe('en')
+  })
+
+  it('waits to hear what kind the asked edition is, place or no place', async () => {
+    const { ports } = scripted({
+      progress: async () => ({
+        positions: [{ edition: 'a', slot: 5, updated: '2026-12-16 09:00:00' }],
+      }),
+    })
+    const kind = deferred<EditionKind>()
+    const editionKind = vi.fn(() => kind.promise)
+    const settled = vi.fn()
+    const opening = openWork(
+      ports,
+      'gotoubun',
+      { startEdition: 'b' },
+      editionKind,
+    )
+    void opening.then(settled)
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(settled).not.toHaveBeenCalled()
+    expect(editionKind.mock.calls).toEqual([['b']])
+
+    kind.resolve('pages')
+    const opened = await opening
+    expect(opened.session.state).toEqual({
+      authority: 'b',
+      slot: 0,
+      viewing: 'b',
+    })
+    expect(opened.askedKind).toBe('pages')
+  })
+
+  it('cannot tell the asked edition’s kind with no one to ask', async () => {
+    const { ports } = scripted()
+    const opened = await openWork(ports, 'gotoubun', { startEdition: 'b' })
+    expect(opened.askedKind).toBe('unknown')
+  })
+
+  it.each([
+    ['none', undefined],
+    ['one it does not hold', { startEdition: 'gone' }],
+  ])(
+    'does not ask where no edition is named, or the work does not hold it: %s',
+    async (_, handoff) => {
+      const { ports } = scripted({
+        progress: async () => ({
+          positions: [
+            { edition: 'a', slot: 5, updated: '2026-12-16 09:00:00' },
+          ],
+        }),
+      })
+      const editionKind = vi.fn(() => deferred<EditionKind>().promise)
+      const opened = await openWork(ports, 'gotoubun', handoff, editionKind)
+      expect(opened.session.state).toEqual({
+        authority: 'a',
+        slot: 5,
+        viewing: 'a',
+      })
+      expect(editionKind).not.toHaveBeenCalled()
+      expect(opened).not.toHaveProperty('askedKind')
+    },
+  )
+
+  describe('the place an asked edition opens at', () => {
+    const at = (edition: string, slot: number) => ({
+      edition,
+      slot,
+      updated: `2026-12-16 09:00:0${slot}`,
+      save: `s-${edition}-${slot}`,
+    })
+    const openAt = (
+      positions: ReturnType<typeof at>[],
+      handoff: VolumeHandoff,
+      kind: EditionKind = 'pages',
+    ) =>
+      openWork(
+        scripted({ progress: async () => ({ positions }) }).ports,
+        'gotoubun',
+        handoff,
+        async () => kind,
+      )
+
+    it('opens the asked edition at its own place, behind a newer one elsewhere', async () => {
+      const positions = [at('a', 5), at('b', 4)]
+      const opened = await openAt(positions, { startEdition: 'b' })
+      expect(opened.session.state).toEqual({
+        authority: 'b',
+        slot: 4,
+        viewing: 'b',
+      })
+      expect(opened.resumeAt).toBe(1)
+      expect(opened.progress).toStrictEqual(positions[0])
+    })
+
+    it('opens the asked edition at its start where it has no place', async () => {
+      const opened = await openAt([at('a', 5)], { startEdition: 'b' })
+      expect(opened.session.state).toEqual({
+        authority: 'b',
+        slot: 0,
+        viewing: 'b',
+      })
+      expect(opened.resumeAt).toBe(-1)
+    })
+
+    it('resumes the newest place when the work does not hold the asked edition', async () => {
+      const opened = await openAt([at('a', 5), at('gone', 3)], {
+        startEdition: 'gone',
+      })
+      expect(opened.session.state).toEqual({
+        authority: 'a',
+        slot: 5,
+        viewing: 'a',
+      })
+      expect(opened.resumeAt).toBe(0)
+    })
+
+    it('opens at the page named, not at the asked edition’s place', async () => {
+      const opened = await openAt([at('a', 5), at('b', 2)], {
+        startEdition: 'b',
+        startPage: 4,
+      })
+      expect(opened.session.state).toEqual({
+        authority: 'b',
+        slot: 5,
+        viewing: 'b',
+      })
+      expect(opened.resumeAt).toBe(1)
+    })
+
+    it('sets aside the asked edition’s place where its kind is not known', async () => {
+      const opened = await openAt(
+        [at('b', 4)],
+        { startEdition: 'b' },
+        'unknown',
+      )
+      expect(opened.session.state).toEqual({
+        authority: 'b',
+        slot: 0,
+        viewing: 'b',
+      })
+      expect(opened.resumeAt).toBe(-1)
+    })
+
+    it('sets it aside at a page named too', async () => {
+      const opened = await openAt(
+        [at('b', 5)],
+        { startEdition: 'b', startPage: 4 },
+        'unknown',
+      )
+      expect(opened.session.state).toEqual({
+        authority: 'b',
+        slot: 5,
+        viewing: 'b',
+      })
+      expect(opened.resumeAt).toBe(-1)
+    })
   })
 
   /**
