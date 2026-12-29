@@ -273,6 +273,18 @@ TAIYAKU_LIVE_SERVER_URL=<url> TAIYAKU_LIVE_SERVER_KEY=<key> swift test --package
 xcodegen generate --spec clients/ios/project.yml
 ```
 
+## Privacy Manifest
+
+`App/PrivacyInfo.xcprivacy` tells Apple why the app uses certain system features, and that it neither tracks people nor collects data. Apple counts data as collected only when the developer or a partner can get at it; the app sends reading places and sign-in details only to the servers a person adds. App Store Connect refuses an upload that uses one of these features without a reason. Apple lists [the calls that need one](https://developer.apple.com/documentation/bundleresources/app-privacy-configuration/nsprivacyaccessedapitypes/nsprivacyaccessedapitype) and [the reasons it accepts](https://developer.apple.com/documentation/bundleresources/app-privacy-configuration/nsprivacyaccessedapitypes/nsprivacyaccessedapitypereasons).
+
+| Feature | Reason | What the app does with it |
+|---|---|---|
+| File timestamps | `C617.1` | Reads the dates of its own cached files, to remove the oldest first, and calls `stat` to check whether a download is still there |
+| System boot time | `35F9.1` | Times touches, page turns and short waits. Neither the boot time nor anything worked out from it may leave the device, except the time between two events in the app |
+| User defaults | `CA92.1` | Keeps its own settings and records |
+
+When a change uses a call from Apple's list in a new way, such as reading the free disk space or the dates of a file outside the app's own directories, add its reason to the file, to this table and to `AppPrivacyManifestTests` (in `Tests/AppUITests/AppAboutTests.swift`). GRDB and ZIPFoundation bring manifests of their own.
+
 ## Simulator Builds
 
 After generating `clients/ios/Taiyaku.xcodeproj`, build for iPhone and iPad Simulators:

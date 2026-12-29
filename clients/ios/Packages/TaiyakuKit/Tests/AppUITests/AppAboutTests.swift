@@ -171,25 +171,63 @@ struct AppAboutTests {
     }
 }
 
+/// A property list in the app target's directory, which this package's tests can only read from the checkout.
+private func appPropertyList(named name: String) throws -> [String: Any] {
+    let iosRoot = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent() // AppUITests
+        .deletingLastPathComponent() // Tests
+        .deletingLastPathComponent() // TaiyakuKit
+        .deletingLastPathComponent() // Packages
+        .deletingLastPathComponent() // ios
+    let url = iosRoot.appending(path: "App/\(name)", directoryHint: .notDirectory)
+    let plist = try PropertyListSerialization.propertyList(from: Data(contentsOf: url), options: [], format: nil)
+    return try #require(plist as? [String: Any])
+}
+
 @Suite("App Info.plist")
 struct AppInfoPlistTests {
     @Test("Names a reason for local network access and lists no Bonjour services")
     func localNetworkPurpose() throws {
-        let iosRoot = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent() // AppUITests
-            .deletingLastPathComponent() // Tests
-            .deletingLastPathComponent() // TaiyakuKit
-            .deletingLastPathComponent() // Packages
-            .deletingLastPathComponent() // ios
-        let plistURL = iosRoot.appending(path: "App/Info.plist", directoryHint: .notDirectory)
-        let plist = try PropertyListSerialization.propertyList(from: Data(contentsOf: plistURL), options: [], format: nil)
-        let info = try #require(plist as? [String: Any])
+        let info = try appPropertyList(named: "Info.plist")
 
         #expect(
             info["NSLocalNetworkUsageDescription"] as? String
                 == "Taiyaku connects to the server you add on your own network."
         )
         #expect(info["NSBonjourServices"] == nil)
+    }
+}
+
+@Suite("App privacy manifest")
+struct AppPrivacyManifestTests {
+    @Test("Gives Apple's reason for each system feature the app uses")
+    func requiredReasons() throws {
+        let manifest = try appPropertyList(named: "PrivacyInfo.xcprivacy")
+        let entries = try #require(manifest["NSPrivacyAccessedAPITypes"] as? [[String: Any]])
+        let reasons = try entries.map { entry in
+            (
+                try #require(entry["NSPrivacyAccessedAPIType"] as? String),
+                try #require(entry["NSPrivacyAccessedAPITypeReasons"] as? [String])
+            )
+        }
+
+        #expect(entries.count == 3)
+        #expect(
+            Dictionary(reasons, uniquingKeysWith: +) == [
+                "NSPrivacyAccessedAPICategoryFileTimestamp": ["C617.1"],
+                "NSPrivacyAccessedAPICategorySystemBootTime": ["35F9.1"],
+                "NSPrivacyAccessedAPICategoryUserDefaults": ["CA92.1"],
+            ]
+        )
+    }
+
+    @Test("Declares no tracking and no collected data")
+    func noTrackingOrCollection() throws {
+        let manifest = try appPropertyList(named: "PrivacyInfo.xcprivacy")
+
+        #expect(manifest["NSPrivacyTracking"] as? Bool == false)
+        #expect((manifest["NSPrivacyTrackingDomains"] as? [Any])?.isEmpty == true)
+        #expect((manifest["NSPrivacyCollectedDataTypes"] as? [Any])?.isEmpty == true)
     }
 }
 
