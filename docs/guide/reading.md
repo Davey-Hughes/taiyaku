@@ -198,6 +198,13 @@ no saved position of its own yet — it appears only because the previous volume
 is finished — so marking it unread has nothing to clear and leaves it visible;
 marking it read finishes it so the volume after it, if any, can appear instead.
 
+A volume's `i` panel has the same two actions at its top, for that volume
+alone: in Continue, on standalone books in the library grid and in search
+results, and on its series page's grid layout. Only what applies is shown:
+**Mark as read** unless the volume is finished, **Mark as unread** unless it is
+unread, so a part-read volume has both. They need **Panel** set to show the
+`i`.
+
 In vertical text, the reader keeps the selected Latin typeface and uses
 bundled Japanese glyphs where that face has none. Publisher Default and the
 serif choices use Shippori Mincho B1; the sans-serif and monospace choices use

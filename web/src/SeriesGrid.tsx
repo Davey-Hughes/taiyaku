@@ -143,6 +143,7 @@ function TileList({
               shown={w.editions.find((e) => e.key === w.opens) ?? w.editions[0]}
               eager={eager}
               state={state}
+              narrow={narrow}
               meta={editionCount(w.editions.length)}
               selection={selection}
               selectionList="grid"

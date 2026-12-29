@@ -1,8 +1,9 @@
 /**
  * What a screen hands `useVolumePanel` for a grid of `VolumeTile`s: how the
- * open panel follows its tile, and where an Escape's close sends focus.
- * Apart from `VolumeTile.tsx` because `useComponentExportOnlyModules`
- * refuses a function and a component in one, as `gate.ts` says.
+ * open panel follows its tile, and what in a tile takes focus from a panel
+ * that closes or goes. Apart from `VolumeTile.tsx` because
+ * `useComponentExportOnlyModules` refuses a function and a component in one,
+ * as `gate.ts` says.
  */
 import { useMemo } from 'react'
 import { keepsApart, useBrowsePrefs } from './browseModule'
@@ -42,6 +43,7 @@ export function useGridPanel({
     follow: followTile,
     laidFor,
     backTo: tileFocusTarget,
+    closesUndrawn: true,
     // The address, not the narrowing: `page` is compared by identity, and a
     // narrowing is a new object at each render of the page.
     page: narrowedTo('/', narrow),
@@ -76,9 +78,10 @@ export function followTile(
 }
 
 /**
- * Where an Escape's close sends focus back to in `tile`: its `i`, or its
- * link or corner ↓ where Panel was set to Off while a refused save kept the
- * panel open, which leaves the tile no `i`.
+ * What in `tile` takes focus from a panel: from its own, closed by Escape, or
+ * from one that went with its tile, where `tile` is one of those left. Its
+ * `i`, or its link or corner ↓ where it has none: a series' tile, or a
+ * volume's where Panel was set to Off while a refused save kept the panel open.
  */
 export function tileFocusTarget(tile: HTMLElement): HTMLElement | null {
   return (

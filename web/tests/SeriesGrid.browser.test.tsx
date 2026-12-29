@@ -336,7 +336,7 @@ describe('a book’s panel through a change of arrangement', () => {
     const area = contentOf(main)
     // The fixture tells: the grid is drawn apart, the sixth book ending a row.
     expect({
-      sections: host.querySelectorAll('section').length,
+      sections: host.querySelectorAll('section.grid-section').length,
       ends: Math.abs(rect(sixth()).right - area.right) < 0.5,
     }).toEqual({ sections: 2, ends: true })
     expect(

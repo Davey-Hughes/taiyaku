@@ -228,6 +228,53 @@ describe('the Continue row’s panel beside the row’s list (O417)', () => {
   })
 })
 
+describe('the marks at the top of the Continue row’s panel', () => {
+  it('stands the marks side by side, or one above the other where they do not fit', async () => {
+    const { host, cards } = await drawn(1280, 240)
+    const panel = await open(host, cards[0])
+    await document.fonts.ready
+    const buttons = [
+      ...panel.querySelectorAll<HTMLButtonElement>('.volume-marks button'),
+    ]
+    // The fixture tells: a part-read card has both.
+    expect(buttons.map((b) => b.textContent)).toEqual([
+      'Mark as read',
+      'Mark as unread',
+    ])
+    const [read, unread] = buttons
+    expect(rect(unread).top, 'side by side').toBeCloseTo(rect(read).top, 0)
+
+    panel.style.width = '9rem'
+    expect(rect(unread).top, 'one above the other').toBeGreaterThanOrEqual(
+      rect(read).bottom,
+    )
+    const style = getComputedStyle(panel)
+    const left =
+      rect(panel).left + panel.clientLeft + Number.parseFloat(style.paddingLeft)
+    const right =
+      rect(panel).left +
+      panel.clientLeft +
+      panel.clientWidth -
+      Number.parseFloat(style.paddingRight)
+    for (const button of buttons) {
+      expect
+        .soft(rect(button).left, button.textContent ?? '')
+        .toBeGreaterThanOrEqual(left - 0.5)
+      expect
+        .soft(rect(button).right, button.textContent ?? '')
+        .toBeLessThanOrEqual(right + 0.5)
+    }
+
+    // Narrower than either label, where a label that could break would.
+    const lines = buttons.map((b) => rect(b).height)
+    panel.style.width = '5rem'
+    expect(
+      buttons.map((b) => rect(b).height),
+      'each label on one line',
+    ).toEqual(lines)
+  })
+})
+
 // Each card's `i` waits, shows and sits on its cover by the rules a volume
 // tile's `i` keeps (`library.css`), and jsdom draws no hover: so a real
 // mouse, outside `act`, under each device's pointer rules.

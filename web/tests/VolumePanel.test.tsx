@@ -1,4 +1,4 @@
-import { act, createRef, useState } from 'react'
+import { act, createRef, useLayoutEffect, useRef, useState } from 'react'
 import { MemoryRouter } from 'react-router'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Me } from '../src/api'
@@ -79,6 +79,7 @@ function stubState(
     detail: detail === undefined ? {} : { [slug]: detail },
     tile: createRef(),
     box: createRef(),
+    boxRef: () => {},
     editor: createRef(),
     reveal: vi.fn(),
     toggle: vi.fn(),
@@ -175,6 +176,17 @@ describe('VolumePanel cover controls', () => {
 
   afterEach(() => {
     vi.unstubAllGlobals()
+  })
+
+  it('draws the marks first, for an administrator and a reader', () => {
+    const w = work()
+    for (const who of [ADMIN, READER]) {
+      const host = mountPanel(w, stubState(w.slug), who)
+      expect(
+        host.querySelector('.tile-panel')?.firstElementChild?.className,
+        `admin: ${who.admin}`,
+      ).toBe('volume-marks')
+    }
   })
 
   it('hides cover controls for non-admin users and when no gate sits above the panel', () => {
@@ -962,5 +974,60 @@ describe('VolumePanel slimmed popover curation link', () => {
       expect(host.querySelector('.tile-panel input[type="radio"]')).toBeNull()
       expect(host.querySelector('.tile-panel button[name="split"]')).toBeNull()
     }
+  })
+})
+
+describe('the focus of a panel that goes with its tile', () => {
+  it('stays where another part of the page took it as the tile went', async () => {
+    const w = work()
+    vi.mocked(library.work).mockResolvedValue({
+      ...w,
+      alignments: [],
+      series: null,
+    })
+    function Taker() {
+      const box = useRef<HTMLInputElement>(null)
+      useLayoutEffect(() => {
+        box.current?.focus()
+      }, [])
+      return <input ref={box} />
+    }
+    function Page({ gone }: { gone: boolean }) {
+      const state = useVolumePanel({
+        follow: () => undefined,
+        page: 1,
+        backTo: (tile) => tile.querySelector('button'),
+      })
+      return (
+        <main>
+          <ul>
+            {!gone && (
+              <li ref={state.tile}>
+                <button type="button" onClick={() => state.reveal(w.slug)}>
+                  open
+                </button>
+                {state.open === w.slug && (
+                  <VolumePanel state={state} work={w} />
+                )}
+              </li>
+            )}
+            <li>
+              <button type="button">next</button>
+            </li>
+          </ul>
+          {gone && <Taker />}
+        </main>
+      )
+    }
+    const host = mount(<Page gone={false} />)
+    const opener = host.querySelector('button')
+    if (opener === null) throw new Error('no opener')
+    await press(opener)
+    const mark = host.querySelector<HTMLButtonElement>('.volume-marks button')
+    mark?.focus()
+    // The fixture tells: focus in the panel.
+    expect(document.activeElement?.textContent).toBe('Mark as read')
+    rerender(<Page gone={true} />)
+    expect(document.activeElement).toBe(host.querySelector('input'))
   })
 })

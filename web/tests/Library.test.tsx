@@ -3540,7 +3540,16 @@ describe('the Continue row’s panel — O417', () => {
         },
       ],
     }))
-    vi.mocked(metadata.patchWork).mockReset()
+    // Answered by default: the page unmounted after a case saves a title still
+    // unsaved in its open panel.
+    vi.mocked(metadata.patchWork)
+      .mockReset()
+      .mockImplementation(async (_, { title = '' }) => ({
+        taiyaku_library: 1,
+        updated: '2026-11-22T00:00:00Z',
+        title,
+        persisted: true,
+      }))
   })
 
   /** The address the page is drawn at, and the status it is drawn under. */
@@ -3642,6 +3651,12 @@ describe('the Continue row’s panel — O417', () => {
     need(card.querySelector<HTMLAnchorElement>(':scope > a'), 'link')
   const titlesOf = (host: HTMLElement) =>
     cards(host).map((li) => li.querySelector('.title')?.textContent)
+  /** The panel's first stop: the first of its marks. */
+  const markIn = (host: HTMLElement) =>
+    need(
+      panelOf(host)?.querySelector<HTMLButtonElement>('.volume-marks button'),
+      'mark',
+    )
   const fieldIn = (host: HTMLElement) =>
     need(
       panelOf(host)?.querySelector<HTMLTextAreaElement>(
@@ -3854,6 +3869,430 @@ describe('the Continue row’s panel — O417', () => {
     ])
   })
 
+  /** Every request answered 204, as the marks route answers. */
+  const answerMarks = () => {
+    const fetch = vi.fn(async () => new Response(null, { status: 204 }))
+    vi.stubGlobal('fetch', fetch)
+    onTestFinished(() => {
+      vi.unstubAllGlobals()
+    })
+    return fetch
+  }
+
+  /** The addresses the marks went to, among the page's other requests. */
+  const marksSent = (fetch: ReturnType<typeof answerMarks>) =>
+    (fetch.mock.calls as unknown as [string][])
+      .map(([url]) => url)
+      .filter((url) => url.startsWith('/api/library/marks'))
+
+  /** The press on the panel's `label`, and the reads after it landed. */
+  const pressMark = async (panel: Element, label: string) => {
+    const button = [...panel.querySelectorAll('button')].find(
+      (b) => b.textContent === label,
+    )
+    await press(need(button, label))
+    await land()
+  }
+
+  it('marks a volume read from its panel in Continue, and closes the panel as the card goes', async () => {
+    const fetch = answerMarks()
+    const host = await row('button', who(), undefined, {
+      path: '/?library=1',
+      status: defaultStatus,
+    })
+    await pressI(host, 0)
+    vi.mocked(library.home).mockResolvedValue({
+      continuing: [lost, heron],
+      added: [],
+      read: [],
+    })
+    await pressMark(need(panelOf(host), 'panel'), 'Mark as read')
+
+    expect(marksSent(fetch)).toEqual(['/api/library/marks?library=1'])
+    expect(titlesOf(host)).toEqual(['Lost v01', 'Heron v05'])
+    expect(host.querySelector('.tile-panel')).toBeNull()
+  })
+
+  it('keeps a book’s panel open in the grid after a mark', async () => {
+    const fetch = answerMarks()
+    const lamp = work({ id: 31, slug: 'lamp-alone', title: 'Lamp Alone' })
+    vi.mocked(library.grid).mockResolvedValue({ series: [], unfiled: [lamp] })
+    const host = await row('button', who(), undefined, {
+      path: '/?library=1',
+      status: defaultStatus,
+    })
+    const tile = need(host.querySelector('ul.grid > li'), 'the book’s tile')
+    await press(need(tile.querySelector('.panel-open'), 'the book’s i'))
+    await land()
+    vi.mocked(library.grid).mockResolvedValue({
+      series: [],
+      unfiled: [{ ...lamp, unread: false, finished: true }],
+    })
+    await pressMark(
+      need(tile.querySelector('.tile-panel'), 'the book’s panel'),
+      'Mark as read',
+    )
+
+    expect(marksSent(fetch)).toEqual(['/api/library/marks?library=1'])
+    expect(
+      [...tile.querySelectorAll('.tile-panel .volume-marks button')].map(
+        (b) => b.textContent,
+      ),
+    ).toEqual(['Mark as unread'])
+  })
+
+  describe('a mark that takes the open panel’s tile out of the view', () => {
+    const lamp = work({ id: 31, slug: 'lamp-alone', title: 'Lamp Alone' })
+    const moth = work({ id: 32, slug: 'moth-alone', title: 'Moth Alone' })
+    const finished = { ...lamp, unread: false, finished: true }
+
+    /** What has focus: its label, or its tag where it has none. */
+    const focused = () =>
+      document.activeElement?.getAttribute('aria-label') ??
+      document.activeElement?.tagName
+
+    /** The mark pressed, with focus on it where `focus`, as a key's press has it. */
+    const markRead = async (host: HTMLElement, focus: boolean) => {
+      const panel = need(host.querySelector('.tile-panel'), 'panel')
+      const mark = need(
+        panel.querySelector<HTMLButtonElement>('.volume-marks button'),
+        'mark',
+      )
+      if (focus) await focusOn(mark)
+      await pressMark(panel, 'Mark as read')
+    }
+
+    /** The grid under the Unread chip, its first book's panel open. */
+    const unreadGrid = async (books: library.WorkCard[], me = who()) => {
+      answerMarks()
+      vi.mocked(library.grid).mockResolvedValue({ series: [], unfiled: books })
+      const host = await row('button', me, undefined, {
+        path: '/?library=1&show=unread',
+        status: defaultStatus,
+      })
+      const i = need(
+        host.querySelector<HTMLButtonElement>('ul.grid .panel-open'),
+        'the book’s i',
+      )
+      await press(i)
+      await land()
+      expect(openBook(host)).toBe('Lamp Alone')
+      return host
+    }
+    /** The title of the grid tile whose panel is drawn. */
+    const openBook = (host: HTMLElement) =>
+      host
+        .querySelector('.grid .tile-panel')
+        ?.closest('li')
+        ?.querySelector('.title')?.textContent
+    const gridTitles = (host: HTMLElement) =>
+      [...host.querySelectorAll('ul.grid .title')].map((t) => t.textContent)
+
+    it('gives focus to the next card with an i, past an unreadable one', async () => {
+      answerMarks()
+      const host = await row('button', who())
+      await pressI(host, 0)
+      continuing(lost, heron)
+      await markRead(host, true)
+      expect(titlesOf(host)).toEqual(['Lost v01', 'Heron v05'])
+      expect(focused()).toBe('details for Heron v05')
+    })
+
+    it('gives focus to the last card with an i where none is left after it', async () => {
+      answerMarks()
+      const host = await row('button', who())
+      await pressI(host, 2)
+      continuing(bride, lost)
+      await markRead(host, true)
+      expect(titlesOf(host)).toEqual(['Bride v02', 'Lost v01'])
+      expect(focused()).toBe('details for Bride v02')
+    })
+
+    it('gives focus to main where the row goes with its last card', async () => {
+      answerMarks()
+      continuing(bride)
+      const host = await row('button', who())
+      await pressI(host, 0)
+      continuing()
+      await markRead(host, true)
+      expect(host.querySelector('section.continue')).toBeNull()
+      expect(focused()).toBe('MAIN')
+    })
+
+    it('gives focus to the book now in the place of one a chip leaves out', async () => {
+      const host = await unreadGrid([lamp, moth])
+      vi.mocked(library.grid).mockResolvedValue({
+        series: [],
+        unfiled: [finished, moth],
+      })
+      await markRead(host, true)
+      expect(gridTitles(host)).toEqual(['Moth Alone'])
+      expect(focused()).toBe('details for Moth Alone')
+    })
+
+    it('gives focus to the link of a series now in the place of a book, which has no i', async () => {
+      const host = await unreadGrid([lamp, moth])
+      vi.mocked(library.grid).mockResolvedValue({
+        series: [series({ id: 7, title: 'Meadow' })],
+        unfiled: [finished, moth],
+      })
+      await markRead(host, true)
+      expect(gridTitles(host)).toEqual(['Meadow', 'Moth Alone'])
+      expect(document.activeElement?.getAttribute('href')).toBe(
+        '/series/7?library=1',
+      )
+    })
+
+    it('gives focus to main where the chip leaves no tile', async () => {
+      const host = await unreadGrid([lamp])
+      vi.mocked(library.grid).mockResolvedValue({
+        series: [],
+        unfiled: [finished],
+      })
+      await markRead(host, true)
+      expect(gridTitles(host)).toEqual([])
+      expect(focused()).toBe('MAIN')
+    })
+
+    // Pressed with no focus taken, as Safari presses a button: focus that
+    // moved to another tile would close the panel by itself.
+    it('draws no panel when the tile comes back', async () => {
+      const host = await unreadGrid([lamp, moth])
+      vi.mocked(library.grid).mockResolvedValue({
+        series: [],
+        unfiled: [finished, moth],
+      })
+      await markRead(host, false)
+      expect(gridTitles(host)).toEqual(['Moth Alone'])
+      expect(focused(), 'focus never in the panel').toBe('BODY')
+
+      vi.mocked(library.grid).mockResolvedValue({
+        series: [],
+        unfiled: [lamp, moth],
+      })
+      await flush(() => {
+        invalidateLibraryViews()
+      })
+      await land()
+      expect(gridTitles(host)).toEqual(['Lamp Alone', 'Moth Alone'])
+      expect(openBook(host)).toBeUndefined()
+    })
+
+    const save = (title: string): metadata.PatchResult => ({
+      taiyaku_library: 1,
+      updated: '2026-11-22T00:00:00Z',
+      title,
+      persisted: true,
+    })
+    const titleIn = (host: HTMLElement) =>
+      need(
+        host.querySelector<HTMLTextAreaElement>(
+          ".tile-panel textarea[name='title']",
+        ),
+        'Title field',
+      )
+
+    /** The mark pressed with the read after it held, and what lands that read. */
+    const markHeld = async (host: HTMLElement) => {
+      const [homeRead, gridRead] = [
+        deferred<Awaited<ReturnType<typeof library.home>>>(),
+        deferred<Awaited<ReturnType<typeof library.grid>>>(),
+      ]
+      vi.mocked(library.home).mockReturnValue(homeRead.promise)
+      vi.mocked(library.grid).mockReturnValue(gridRead.promise)
+      await markRead(host, true)
+      return async (
+        continuing: library.WorkCard[],
+        unfiled: library.WorkCard[],
+      ) => {
+        await flush(() => {
+          homeRead.resolve({ continuing, added: [], read: [] })
+          gridRead.resolve({ series: [], unfiled })
+        })
+        await land()
+      }
+    }
+
+    it.each(['the row', 'the grid'] as const)(
+      'saves a title typed while the mark is out, as the tile goes from %s',
+      async (place) => {
+        vi.mocked(metadata.patchWork).mockResolvedValue(save('Typed'))
+        let host: HTMLElement
+        if (place === 'the grid') {
+          host = await unreadGrid([lamp, moth], who({ admin: true }))
+        } else {
+          answerMarks()
+          host = await row('button', who({ admin: true }))
+          await pressI(host, 0)
+        }
+        const landed = await markHeld(host)
+        await focusOn(titleIn(host))
+        await typeInto(titleIn(host), 'Typed')
+        expect(metadata.patchWork).not.toHaveBeenCalled()
+
+        await landed([lost, heron], [finished, moth])
+        expect(host.querySelector('.tile-panel')).toBeNull()
+        expect(vi.mocked(metadata.patchWork).mock.calls).toEqual([
+          [
+            place === 'the grid' ? 'lamp-alone' : 'bride-v02',
+            { title: 'Typed' },
+          ],
+        ])
+        expect(focused()).toBe(
+          place === 'the grid'
+            ? 'details for Moth Alone'
+            : 'details for Heron v05',
+        )
+      },
+    )
+
+    it.each(['the row', 'the grid'] as const)(
+      'opens the panel asked for while a save was out, though the marked tile goes from %s first',
+      async (place) => {
+        const saved = deferred<metadata.PatchResult>()
+        vi.mocked(metadata.patchWork).mockReturnValueOnce(saved.promise)
+        let host: HTMLElement
+        if (place === 'the grid') {
+          host = await unreadGrid([lamp, moth], who({ admin: true }))
+        } else {
+          answerMarks()
+          host = await row('button', who({ admin: true }))
+          await pressI(host, 0)
+        }
+        await focusOn(titleIn(host))
+        await typeInto(titleIn(host), 'Typed')
+        const landed = await markHeld(host)
+        const others = [
+          ...host.querySelectorAll<HTMLButtonElement>(
+            place === 'the grid'
+              ? '.grid .panel-open'
+              : '.continue .panel-open',
+          ),
+        ]
+        await focusOn(others[1])
+        await press(others[1])
+        expect(titleIn(host).value, 'held open by the save').toBe('Typed')
+
+        await landed([lost, heron], [finished, moth])
+        await flush(() => saved.resolve(save('Typed')))
+        await land()
+        expect(titleIn(host).value).toBe(
+          place === 'the grid' ? 'Moth Alone' : 'Heron v05',
+        )
+      },
+    )
+
+    // The marked panel's listeners are still on as focus is moved off its tile,
+    // and would take that for focus leaving it and drop the move.
+    it.each(['the row', 'the grid'] as const)(
+      'opens the panel asked for while a save was out, with focus back in the marked one as its tile goes from %s',
+      async (place) => {
+        const saved = deferred<metadata.PatchResult>()
+        vi.mocked(metadata.patchWork).mockReturnValueOnce(saved.promise)
+        let host: HTMLElement
+        if (place === 'the grid') {
+          host = await unreadGrid([lamp, moth], who({ admin: true }))
+        } else {
+          answerMarks()
+          host = await row('button', who({ admin: true }))
+          await pressI(host, 0)
+        }
+        await focusOn(titleIn(host))
+        await typeInto(titleIn(host), 'Typed')
+        const landed = await markHeld(host)
+        const other = need(
+          host.querySelectorAll<HTMLButtonElement>(
+            place === 'the grid'
+              ? '.grid .panel-open'
+              : '.continue .panel-open',
+          )[1],
+          'the other i',
+        )
+        await focusOn(other)
+        await press(other)
+        await focusOn(titleIn(host))
+
+        await landed([lost, heron], [finished, moth])
+        await flush(() => saved.resolve(save('Typed')))
+        await land()
+        expect(titleIn(host).value).toBe(
+          place === 'the grid' ? 'Moth Alone' : 'Heron v05',
+        )
+        expect(focused()).toBe(
+          place === 'the grid'
+            ? 'details for Moth Alone'
+            : 'details for Heron v05',
+        )
+      },
+    )
+
+    // The move goes with its save: left waiting after a refusal, it would
+    // open a panel once this tile goes, long after it was asked for.
+    it('opens no panel for a move its save refused, once the tile goes', async () => {
+      vi.mocked(metadata.patchWork).mockRejectedValue(
+        new Error('the library is read-only'),
+      )
+      const host = await unreadGrid([lamp, moth], who({ admin: true }))
+      await focusOn(titleIn(host))
+      await typeInto(titleIn(host), 'Typed')
+      const other = need(
+        host.querySelectorAll<HTMLButtonElement>('.grid .panel-open')[1],
+        'the other book’s i',
+      )
+      await focusOn(other)
+      await press(other)
+      await land()
+      expect(openBook(host), 'held open by the refusal').toBe('Lamp Alone')
+      vi.mocked(library.grid).mockResolvedValue({
+        series: [],
+        unfiled: [finished, moth],
+      })
+      await markRead(host, false)
+      expect(gridTitles(host)).toEqual(['Moth Alone'])
+      expect(openBook(host)).toBeUndefined()
+    })
+
+    // The press itself decides where focus goes, once the panel has closed.
+    it('sends focus to no card as a press outside closes the panel', async () => {
+      const host = await row('button', who())
+      await pressI(host, 0)
+      await focusOn(markIn(host))
+      await pressOn(need(host.querySelector('main'), 'main'))
+      expect(panelOf(host)).toBeNull()
+      expect(focused()).toBe('BODY')
+    })
+
+    it('leaves focus the person has put elsewhere, a refused save holding the panel open', async () => {
+      vi.mocked(metadata.patchWork).mockRejectedValue(
+        new Error('the library is read-only'),
+      )
+      const host = await row('button', who({ admin: true }))
+      await pressI(host, 0)
+      await focusOn(fieldIn(host))
+      await typeInto(fieldIn(host), 'Bride, the second')
+      const chip = need(
+        host.querySelector<HTMLButtonElement>('.library-chips button'),
+        'chip',
+      )
+      await focusOn(chip)
+      await land()
+      expect(panelOf(host), 'held open').not.toBeNull()
+      continuing(lost, heron)
+      await flush(() => {
+        invalidateLibraryViews()
+      })
+      await land()
+      expect(titlesOf(host)).toEqual(['Lost v01', 'Heron v05'])
+      expect(panelOf(host)).toBeNull()
+      expect(document.activeElement).toBe(chip)
+      // Sent once more as the panel goes, as every close sends it.
+      expect(vi.mocked(metadata.patchWork).mock.calls).toEqual([
+        ['bride-v02', { title: 'Bride, the second' }],
+        ['bride-v02', { title: 'Bride, the second' }],
+      ])
+    })
+  })
+
   describe('↓ Download at the panel’s foot', () => {
     /** Heron read in its second edition, which its card shows. */
     const heronInEnglish = work({
@@ -3981,13 +4420,13 @@ describe('the Continue row’s panel — O417', () => {
     expect(
       { taken: await pressTab(), focus: document.activeElement },
       'Tab from i',
-    ).toEqual({ taken: true, focus: fieldIn(host) })
+    ).toEqual({ taken: true, focus: markIn(host) })
     expect(
       {
         taken: await pressTab({ shiftKey: true }),
         focus: document.activeElement,
       },
-      'Shift+Tab from the Title field',
+      'Shift+Tab from the first mark',
     ).toEqual({ taken: true, focus: iOf(first) })
     await focusOn(
       need(panelOf(host)?.querySelector<HTMLElement>('a.get'), '↓ Download'),
@@ -4026,17 +4465,20 @@ describe('the Continue row’s panel — O417', () => {
     expect(await pressTab(), 'Tab inside the panel').toBe(false)
   })
 
-  it('passes over a panel with no stop, a reader’s, for Tab from its card’s i', async () => {
+  it('goes from a card’s i to the mark in a reader’s panel', async () => {
     const host = await row('button', who({ can_download: false }))
     await pressI(host, 0)
-    // The fixture tells: the panel is open and holds nothing Tab stops on.
+    // The fixture tells: the mark is all the panel holds for Tab to stop on.
     expect(
       need(panelOf(host), 'panel').querySelectorAll(
         'a[href], button, input, select, textarea, [tabindex]',
       ),
-    ).toHaveLength(0)
+    ).toHaveLength(1)
     await focusOn(iOf(cards(host)[0]))
-    expect(await pressTab()).toBe(false)
+    expect(
+      { taken: await pressTab(), focus: document.activeElement },
+      'Tab from i',
+    ).toEqual({ taken: true, focus: markIn(host) })
   })
 
   it('goes back by Shift+Tab from the next readable card’s link to the panel’s last stop while a save that failed holds the panel open, and leaves Shift+Tab from its own card’s link to the document’s order', async () => {
@@ -4531,9 +4973,30 @@ describe('the Continue row’s panel — O417', () => {
       const { host, go } = await keptInTheTab()
       await pressI(host, 2)
       expect(panelOf(host)).not.toBeNull()
+      await focusOn(markIn(host))
       await go()
       expect(titlesOf(host)).toEqual(['Bride v02', 'Lost v01', 'Heron v05'])
       expect(panelOf(host)).toBeNull()
+      // The page moved to is not entered at a card.
+      expect(document.activeElement).toBe(document.body)
+    })
+
+    it('saves a title still being typed at a move to another library', async () => {
+      vi.mocked(metadata.patchWork).mockResolvedValue({
+        taiyaku_library: 1,
+        updated: '2026-11-22T00:00:00Z',
+        title: 'Heron, the fifth',
+        persisted: true,
+      })
+      const { host, go } = await keptInTheTab()
+      await pressI(host, 2)
+      await focusOn(fieldIn(host))
+      await typeInto(fieldIn(host), 'Heron, the fifth')
+      await go()
+      expect(panelOf(host)).toBeNull()
+      expect(vi.mocked(metadata.patchWork).mock.calls).toEqual([
+        ['heron-v05', { title: 'Heron, the fifth' }],
+      ])
     })
 
     // Held against the move leaving `choosing` as it was: the change to
@@ -4587,10 +5050,45 @@ describe('the Continue row’s panel — O417', () => {
       await land()
       await pressI(host, 2)
       expect(panelOf(host)).not.toBeNull()
+      await focusOn(markIn(host))
       rerender(slotAt('hidden', 0))
       rerender(slotAt('visible', 1))
       await land()
       expect(panelOf(host)).toBeNull()
+      // The page come back to is not entered at a card.
+      expect(document.activeElement).toBe(document.body)
+    })
+
+    it('saves a title still being typed, once, as the home is hidden under a reader', async () => {
+      vi.mocked(metadata.patchWork).mockResolvedValue({
+        taiyaku_library: 1,
+        updated: '2026-11-22T00:00:00Z',
+        title: 'Heron, the fifth',
+        persisted: true,
+      })
+      const slotAt = (mode: 'visible' | 'hidden', reveals: number) => (
+        <Activity mode={mode}>
+          <Reveals.Provider value={reveals}>
+            {rowTree('button', who({ admin: true }))}
+          </Reveals.Provider>
+        </Activity>
+      )
+      let host!: HTMLElement
+      await act(async () => {
+        host = mount(slotAt('visible', 0))
+      })
+      await land()
+      await pressI(host, 2)
+      await focusOn(fieldIn(host))
+      await typeInto(fieldIn(host), 'Heron, the fifth')
+      const typed = [['heron-v05', { title: 'Heron, the fifth' }]]
+      rerender(slotAt('hidden', 0))
+      await land()
+      expect(vi.mocked(metadata.patchWork).mock.calls).toEqual(typed)
+      rerender(slotAt('visible', 1))
+      await land()
+      expect(panelOf(host)).toBeNull()
+      expect(vi.mocked(metadata.patchWork).mock.calls).toEqual(typed)
     })
 
     it('closes the Continue panel where the read after it has no such card, and draws no panel when the card comes back', async () => {
@@ -5420,6 +5918,42 @@ describe('the search bar — spec §2', () => {
       '/series/7?library=1',
     )
     expect(vi.mocked(library.search)).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps a book’s panel open among the hits after a mark, its buttons following the new state', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(null, { status: 204 })),
+    )
+    onTestFinished(() => {
+      vi.unstubAllGlobals()
+    })
+    const lamp = work({ id: 31, slug: 'lamp-alone', title: 'Lamp Alone' })
+    vi.mocked(library.work).mockResolvedValue({
+      ...lamp,
+      series: null,
+      alignments: [],
+    })
+    const answer = (book: library.WorkCard) =>
+      vi
+        .mocked(library.search)
+        .mockResolvedValue({ series: [], unfiled: [book], query: 'lamp' })
+    answer(lamp)
+    const host = await viewAt('/?q=lamp')
+    const tile = host.querySelector('.search-hits ul.grid > li')
+    await press(tile!.querySelector('.panel-open')!)
+    const marks = () =>
+      [
+        ...tile!.querySelectorAll<HTMLButtonElement>(
+          '.tile-panel .volume-marks button',
+        ),
+      ].map((b) => b.textContent)
+    expect(marks()).toEqual(['Mark as read'])
+
+    answer({ ...lamp, unread: false, finished: true })
+    await press(tile!.querySelector('.volume-marks button')!)
+    await settle()
+    expect(marks()).toEqual(['Mark as unread'])
   })
 
   it('does not select stale hits during a typed query’s wait', async () => {

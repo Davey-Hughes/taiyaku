@@ -604,7 +604,8 @@ export function Library() {
   const mayDownload = who?.can_download === true
   const rowPanelId = useId()
   // A close by Escape, or by the card leaving the row's view, gives focus
-  // back to the card's `i`.
+  // back to the card's `i`; and where the card itself goes, focus in its panel
+  // goes to another card's.
   const backTo = (card: HTMLElement) =>
     card.querySelector<HTMLElement>(':scope > .panel-open')
   // A card's panel lies under the row, over the chips and the grid (O417), as a
@@ -673,10 +674,8 @@ export function Library() {
       restyled.disconnect()
     }
   }
-  // The cards a panel can be drawn under, as the hook's works: a read after
-  // a press in the panel that leaves its card unreadable then sends focus to
-  // `main`, as one that takes the card away does. One array per read, which
-  // the hook compares to tell a read's answer from a render.
+  // The cards a panel can be drawn under. One array per read, which the hook
+  // compares to tell a read's answer from a render.
   const continuing = home?.continuing
   const continueOrder = useMemo(
     () => continuing?.map((w): CoverKey => `book:${w.id}`) ?? [],
@@ -718,6 +717,7 @@ export function Library() {
     // layout effect (its hook is called first) has laid the row.
     laidFor: continuing,
     backTo,
+    closesUndrawn: true,
     // The address, not the narrowing, which is compared by identity.
     page: scope,
     // A book drawn in the row and in the grid has a detail read by each
@@ -733,23 +733,14 @@ export function Library() {
     stripDrawn && panel !== 'off'
       ? panelCards?.find((w) => w.slug === rowPanel.open)
       : undefined
-  // A panel its card can no longer draw closes: the strip gone, the panel
-  // switched off, or the card gone from the row or unreadable on a read. Left
-  // open, it would come back under the card, with nobody having asked, once
-  // the card is drawn again (O417).
-  const orphaned = rowPanel.open !== undefined && openCard === undefined
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `orphaned` is the trigger; `close` reads only the hook's refs and setter, so any render's serves.
-  useEffect(() => {
-    if (orphaned) rowPanel.close()
-  }, [orphaned])
   // Tab joins the open card and its panel (O417), which lies after the
   // row's list in the document, away from its card: from the card's last
   // stop into the panel, from the panel's last stop on to the next card
   // with a stop, which the document's order would pass for the chips, and
   // from the row's last stop on past a panel under an earlier card;
   // Shift+Tab mirrors each, as nesting gives the series page. Every other
-  // Tab keeps the document's order, which passes a panel with no stop; one
-  // that missed the panel closes it, as focus outside does.
+  // Tab keeps the document's order; one that missed the panel closes it, as
+  // focus outside does.
   const tabAcross = (event: KeyboardEvent) => {
     if (event.key !== 'Tab' || event.ctrlKey || event.metaKey || event.altKey)
       return
@@ -1022,6 +1013,7 @@ export function Library() {
                   id={rowPanelId}
                   state={rowPanel}
                   work={openCard}
+                  narrow={narrowed}
                   foot={download}
                 />
               )}

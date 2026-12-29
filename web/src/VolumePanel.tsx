@@ -13,12 +13,13 @@ import {
   uploadWorkCover,
 } from './customCovers'
 import { useGate } from './gate'
-import type { AlignmentCard, EditionCard, WorkCard } from './library'
+import type { AlignmentCard, EditionCard, Narrow, WorkCard } from './library'
 import { messageOf } from './message'
 import { MetadataEditor } from './MetadataEditor'
 import { type PatchResult, patchWork, type WorkEdit } from './metadata'
 import { invalidateLibraryViews } from './pageReads'
 import type { CoverFlags, CoverWrites, Detail, PanelState } from './volumePanel'
+import { VolumeMarks } from './VolumeMarks.tsx'
 
 /**
  * `patchWork`, then every Library view address marked stale: the screen's
@@ -257,19 +258,23 @@ function CoverEditor({
 }
 
 /**
- * The open volume's panel, `state.box`: quick actions (Title form and stamp
- * section, Cover editor, alignment summary, and for administrators the link to
- * `/works/:slug`), then the screen's `foot`. `id` is for a screen that draws
- * the panel away from its `i`, which then names it in `aria-controls`.
+ * The open volume's panel, `state.box`: quick actions (the read marks, for
+ * every account; Title form and stamp section, Cover editor, alignment
+ * summary, and for administrators the link to `/works/:slug`), then the
+ * screen's `foot`. `id` is for a screen that draws the panel away from its
+ * `i`, which then names it in `aria-controls`.
  */
 export function VolumePanel({
   state,
   work: w,
+  narrow,
   foot,
   id,
 }: {
   state: PanelState
   work: WorkCard
+  /** The library or group the page is narrowed to, which a mark keeps to. */
+  narrow?: Narrow
   foot?: ReactNode
   id?: string
 }) {
@@ -293,7 +298,10 @@ export function VolumePanel({
     !('error' in known) &&
     known.curation === true
   return (
-    <div ref={state.box} id={id} className="tile-panel">
+    <div ref={state.boxRef} id={id} className="tile-panel">
+      {/* Keyed by volume, so that a mark that is out, or refused, stays with
+          the volume it was pressed on. */}
+      <VolumeMarks key={`marks:${w.slug}`} work={w} narrow={narrow} />
       {mayEdit && (
         // **In the panel, not beside the title** — C3 §5's "contextual, from
         // the thing being corrected": the correction is prompted by looking at

@@ -9,7 +9,9 @@
  * in one, as `gate.ts` says.
  */
 import {
+  type RefCallback,
   type RefObject,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -21,9 +23,10 @@ import {
   work as fetchWork,
   type WorkDetail,
 } from './library'
+import { landFocus } from './landFocus'
 import { messageOf } from './message'
 import type { TitleFlush } from './MetadataEditor'
-import { useOnReveal } from './pageSlot'
+import { useOnReveal, useReveals } from './pageSlot'
 
 /**
  * What a volume's panel draws from `/api/library/works/{slug}`, or why it
@@ -138,11 +141,20 @@ export interface PanelScreen {
    */
   page: unknown
   /**
-   * The element of `tile` a close by Escape gives focus back to. Called as
-   * passed by the render that opened the panel, so what it closes over is
-   * that render's.
+   * The element of `tile` that takes focus from the panel: on a close by
+   * Escape, called as passed by the render that opened the panel, so what it
+   * closes over is that render's; and once the open tile has gone from the
+   * page, asked of the tiles left.
    */
   backTo: (tile: HTMLElement) => HTMLElement | null
+  /**
+   * Whether a panel the page no longer draws closes: its tile gone from the
+   * list, and in the Continue row its card unreadable or the panel switched
+   * off, where a grid's tile still draws one. Left open, it would come back
+   * with nobody having asked, once the tile is drawn again (O417). Unset on the
+   * series page, which keeps its panel through the table.
+   */
+  closesUndrawn?: boolean
   /**
    * Which list of tiles the panel is drawn in, where the page draws its
    * tiles anew while it stays (Library's grid and its search hits): a change
@@ -167,6 +179,8 @@ export interface PanelState {
   /** Refs for the open tile, the open panel and its editor. */
   tile: RefObject<HTMLLIElement | null>
   box: RefObject<HTMLDivElement | null>
+  /** The open panel's own `ref`, which fills `box`. */
+  boxRef: RefCallback<HTMLDivElement>
   editor: RefObject<TitleFlush | null>
   /** Opens `slug`'s panel and reads its detail once. */
   reveal: (slug: string) => void
@@ -220,6 +234,7 @@ export function useVolumePanel({
   follow,
   laidFor,
   backTo,
+  closesUndrawn = false,
   page,
   drawn,
   onDetailChanged,
@@ -283,6 +298,8 @@ export function useVolumePanel({
   const editor = useRef<TitleFlush>(null)
   /** The newest `choosePanel` call; one waiting on a save is then dropped. */
   const choosing = useRef<symbol>(undefined)
+  /** The volume whose panel that call opens, while it waits on a save. */
+  const waitingFor = useRef<string>(undefined)
   const selectionEntry = useRef<AbortSignal>(undefined)
   const enteringSelection = () => selectionEntry.current?.aborted === false
   /**
@@ -292,6 +309,38 @@ export function useVolumePanel({
   const opened = useRef<string>(undefined)
   /** The `choosePanel` call `leave` made. */
   const leaving = useRef<symbol>(undefined)
+  /** Where the open panel's tile was, once a draw took the panel with focus in it. */
+  const lost = useRef<{
+    list: Element | null
+    at: number
+    main: HTMLElement | null
+  }>(undefined)
+  // One function for the life of the hook: a new one would have React detach
+  // and attach the ref at every draw. A ref is detached while its element is
+  // still in the page, so the focus and the tile's place can still be read.
+  const boxRef = useCallback((panel: HTMLDivElement) => {
+    openPanel.current = panel
+    return () => {
+      openPanel.current = null
+      // A close made here has already saved the title, and sent focus where it
+      // belongs or left it to the press that made it.
+      if (opened.current === undefined) return
+      // Any other way out loses the editor with what is typed in it, and no
+      // later close finds one to ask. Nobody waits on this save: the panel its
+      // refusal would be shown in is gone.
+      void editor.current?.flush()
+      if (!panel.contains(document.activeElement)) return
+      // The grid's tile holds its panel, and its own ref is detached first. A
+      // Continue row that goes whole has detached its card's: no list is left.
+      const tile = panel.closest('li') ?? openTile.current
+      const list = tile?.parentElement ?? null
+      lost.current = {
+        list,
+        at: tile && list ? [...list.children].indexOf(tile) : 0,
+        main: panel.closest('main'),
+      }
+    }
+  }, [])
 
   // A page shown again from under a reader, or rendered for another series or
   // library, arrives with no panel open, and a change waiting on the
@@ -311,6 +360,7 @@ export function useVolumePanel({
   useLayoutEffect(() => {
     opened.current = undefined
     choosing.current = undefined
+    waitingFor.current = undefined
   }, [arrivals])
   useOnReveal(arrive)
 
@@ -328,6 +378,50 @@ export function useVolumePanel({
     setDrawnAt(drawn)
     arrive()
   }
+
+  // A read, after a mark in the panel or after anything else, can take the
+  // open panel's tile away, or leave it unable to draw the panel. Focus in the
+  // panel would be dropped with it, and the next Tab would start again at the
+  // top of the page: it goes to the first tile that can take it from that
+  // place on, else to the nearest before, else to `main`. Nothing scrolls, as
+  // nobody moved.
+  const reveals = useReveals()
+  const shownAt = useRef({ page, reveals })
+  useLayoutEffect(() => {
+    const gone = lost.current
+    const was = shownAt.current
+    lost.current = undefined
+    shownAt.current = { page, reveals }
+    if (openPanel.current !== null) return
+    // Read before focus moves: the gone panel's listeners are still on, take
+    // the move for focus leaving it, and drop the call that waits.
+    const next = waitingFor.current
+    // A page moved to or shown again closes its panel as it arrives, and is
+    // not entered at a tile. A hidden page detaches its refs too. Something
+    // else drawn at the same time may have taken focus.
+    const at = document.activeElement
+    if (
+      gone !== undefined &&
+      was.page === page &&
+      was.reveals === reveals &&
+      (at === null || at === document.body)
+    ) {
+      const stops = gone.list?.isConnected
+        ? [...gone.list.children].map((tile) => backTo(tile as HTMLElement))
+        : []
+      const target =
+        stops.slice(gone.at).find((stop) => stop !== null) ??
+        stops
+          .slice(0, gone.at)
+          .reverse()
+          .find((stop) => stop !== null)
+      if (target) target.focus({ preventScroll: true })
+      else if (gone.main !== null) landFocus(gone.main)
+    }
+    // Another volume's panel asked for, and waiting on the save of the one
+    // gone, opens now: with the editor gone nothing is left to wait for.
+    if (closesUndrawn && open !== undefined) choosePanel(next)
+  })
 
   // The screen lays the open panel as it opens and while it stays open, and
   // again when `laidFor` changes.
@@ -360,6 +454,7 @@ export function useVolumePanel({
       if (entry?.signal.aborted) return
       const answer =
         next === opened.current ? null : (editor.current?.flush() ?? null)
+      waitingFor.current = answer === null ? undefined : next
       if (answer === null) {
         opened.current = next
         setOpen(next)
@@ -367,8 +462,13 @@ export function useVolumePanel({
         return
       }
       void answer.then((stored) => {
-        if (stored && choosing.current === call) ask()
-        else entry?.refused()
+        const newest = choosing.current === call
+        if (stored && newest) {
+          ask()
+          return
+        }
+        if (newest) waitingFor.current = undefined
+        entry?.refused()
       })
     }
     ask()
@@ -523,6 +623,7 @@ export function useVolumePanel({
     detail,
     tile: openTile,
     box: openPanel,
+    boxRef,
     editor,
     reveal,
     toggle,

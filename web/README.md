@@ -55,7 +55,7 @@ beyond React since the project began, spec C1 §1:
 | Route | Renders |
 | ----- | ------- |
 | `/` | the library grid — `Library.tsx`: a continue strip, three filter chips and an `added` sort, all client-side over `library.ts`'s `/api/library/*` client, under a search bar. `?library=N` narrows the page and its search to one library, and `?group=G` to the libraries of one of the account's groups together. The search bar is `SearchBar.tsx` over `searchHits.ts`: `?q=` in the URL, debounced through `debounce.ts` at the reader's own 250 ms, and while it holds a query its hits replace the grid and the chips, the sort and the continue strip go. Migration 8 tokenises both FTS5 indexes `trigram`, answering any query of three characters or more in either script; `browse::search`'s `LIKE` path answers the two `trigram` cannot. The grid and the hits are both `SeriesGrid.tsx` |
-| `/series/:id` | one series and its volumes — `Series.tsx`: a grid or a table layout, an edition selector that dims a volume rather than removing it, and an optional `i` panel naming a verdict and a paired count from `/api/library/works/{slug}` |
+| `/series/:id` | one series and its volumes — `Series.tsx`: a grid or a table layout, an edition selector that dims a volume rather than removing it, and an optional `i` panel, which marks the volume read or unread and names a verdict and a paired count from `/api/library/works/{slug}` |
 | `/search` | a redirect — `Search.tsx`: to `/` with its `q` and its `library` or `group`, so an old search link lands on the search bar with its hits |
 | `/read/:work` | the comic reader (`App.tsx`) |
 | `/book/:work` | the EPUB reader (`BookReader.tsx`) |

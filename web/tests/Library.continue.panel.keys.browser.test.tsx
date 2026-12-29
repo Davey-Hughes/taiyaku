@@ -50,6 +50,7 @@ vi.mock('../src/library', async (importOriginal) => ({
   oneSeries: vi.fn(),
   search: vi.fn(),
   work: vi.fn(),
+  markCovers: vi.fn(),
 }))
 
 vi.mock('../src/metadata', async (importOriginal) => ({
@@ -66,7 +67,7 @@ const OVERFLOWING = 12
 /** The cards' titles, in the row's order. */
 const TITLES = inProgress(ENTRIES).map((w) => w.title)
 
-/** A reader who may neither edit nor download: the panel draws no stop. */
+/** A reader who may neither edit nor download: the panel's marks are its only stops. */
 const READER: Me = {
   user_id: 2,
   admin: false,
@@ -107,6 +108,7 @@ beforeEach(() => {
       curation: true,
     }
   })
+  vi.mocked(library.markCovers).mockResolvedValue(undefined)
   vi.mocked(metadata.patchWork).mockImplementation(async (_, fields) => ({
     taiyaku_library: 1,
     updated: '2026-11-22T00:00:00Z',
@@ -126,10 +128,12 @@ async function drawn(
   who: Me,
   {
     width = 1280,
+    height,
     coverSize,
     entries = ENTRIES,
   }: {
     width?: number
+    height?: number
     coverSize?: number
     entries?: number
   } = {},
@@ -142,6 +146,7 @@ async function drawn(
   await mouse.moveTo(0, 0)
   const host = await homePage({
     width,
+    height,
     coverSize,
     who,
   })
@@ -276,7 +281,7 @@ describe('Tab through the Continue row with no panel open (O417)', () => {
 })
 
 describe('Tab between a Continue card and its panel (O417)', () => {
-  it('goes from the card’s i into the panel’s Title field, the panel staying open, and Shift+Tab goes back to i', async () => {
+  it('goes from the card’s i to the panel’s first mark, the panel staying open, and Shift+Tab goes back to i', async () => {
     const { host, cards } = await drawn(ADMIN)
     await fromView(host)
     await keys('{Tab}{Tab}{Tab}{Tab}')
@@ -294,7 +299,7 @@ describe('Tab between a Continue card and its panel (O417)', () => {
       },
       'Tab from i',
     ).toEqual({
-      focus: 'the panel’s Title field',
+      focus: 'the panel’s Mark as read',
       open: 'true',
       drawn: true,
     })
@@ -306,7 +311,7 @@ describe('Tab between a Continue card and its panel (O417)', () => {
         open: iOf(cards[1]).getAttribute('aria-expanded'),
         drawn: panelIn(host) !== null,
       },
-      'Shift+Tab from the Title field',
+      'Shift+Tab from the first mark',
     ).toEqual({ focus: 'card 2’s i', open: 'true', drawn: true })
   })
 
@@ -317,11 +322,11 @@ describe('Tab between a Continue card and its panel (O417)', () => {
     await fromView(host)
     await keys('{Tab}{Tab}{Tab}{Tab}{Enter}')
     await waitFor('card 2’s panel', () => openFor(host, cards[1]))
-    // Into the panel, a title typed, and on past the cover control to its
-    // last stop; the Title field's save goes as focus leaves it, and is held
-    // out.
+    // Into the panel, past the marks, a title typed, and on past the cover
+    // control to its last stop; the Title field's save goes as focus leaves
+    // it, and is held out.
     const typed = `${TITLES[1]} (2)`
-    await keys(`{Tab}${TO_TEXT_END} (2){Tab}{Tab}{Tab}`)
+    await keys(`{Tab}{Tab}{Tab}${TO_TEXT_END} (2){Tab}{Tab}{Tab}`)
     // The fixture tells: focus on the panel's last stop, a save out.
     expect({
       focus: focusIn(host),
@@ -353,7 +358,7 @@ describe('Tab between a Continue card and its panel (O417)', () => {
 
     await keys('{Tab}{Enter}')
     await waitFor('card 3’s panel', () => openFor(host, cardsIn(host)[2]))
-    await keys('{Tab}{Tab}{Tab}{Tab}')
+    await keys('{Tab}{Tab}{Tab}{Tab}{Tab}{Tab}')
     // The fixture tells: focus on the last card's panel's last stop.
     expect(focusIn(host)).toBe('the panel’s ↓ Download')
     await keys('{Tab}')
@@ -373,7 +378,7 @@ describe('Tab between a Continue card and its panel (O417)', () => {
     await waitFor('card 2’s panel', () => openFor(host, cards[1]))
     // A title typed, then on past the panel's end: the save sent as focus
     // leaves the field fails, and the panel stays open to say so.
-    await keys(`{Tab}${TO_TEXT_END} (2){Tab}{Tab}{Tab}{Tab}`)
+    await keys(`{Tab}{Tab}{Tab}${TO_TEXT_END} (2){Tab}{Tab}{Tab}{Tab}`)
     await waitFor(
       'the failure',
       () => panelIn(host)?.querySelector('p.failure') != null,
@@ -411,7 +416,7 @@ describe('Tab between a Continue card and its panel (O417)', () => {
     await fromView(host)
     await keys('{Tab}{Tab}{Tab}{Tab}{Enter}')
     await waitFor('card 2’s panel', () => openFor(host, cards[1]))
-    await keys(`{Tab}${TO_TEXT_END} (2){Tab}{Tab}{Tab}{Tab}`)
+    await keys(`{Tab}{Tab}{Tab}${TO_TEXT_END} (2){Tab}{Tab}{Tab}{Tab}`)
     await waitFor(
       'the failure',
       () => panelIn(host)?.querySelector('p.failure') != null,
@@ -429,7 +434,7 @@ describe('Tab between a Continue card and its panel (O417)', () => {
     expect(focusIn(host), 'Tab from card 3’s i').toBe('the first chip')
   })
 
-  it('passes over a reader’s panel, which has no stop: Tab from i goes to the next card’s link', async () => {
+  it('goes through a reader’s panel, whose marks are its stops, to the next card’s link', async () => {
     const { host, cards } = await drawn(READER)
     await fromView(host)
     await keys('{Tab}{Tab}{Tab}{Tab}{Enter}')
@@ -437,17 +442,19 @@ describe('Tab between a Continue card and its panel (O417)', () => {
       'the panel’s alignment detail',
       () => panelIn(host)?.querySelector('.alignment-panel li') != null,
     )
-    // The fixture tells: focus on the open card's i, and nothing in its
-    // panel Tab could stop on.
+    // The fixture tells: focus on the open card's i, and the marks all Tab
+    // can stop on in its panel.
     expect({
       focus: focusIn(host),
       open: iOf(cards[1]).getAttribute('aria-expanded'),
       stops: need(host, 'section.continue > .tile-panel').querySelectorAll(
         'a[href], button, input, select, textarea, [tabindex]',
       ).length,
-    }).toEqual({ focus: 'card 2’s i', open: 'true', stops: 0 })
+    }).toEqual({ focus: 'card 2’s i', open: 'true', stops: 2 })
 
     await keys('{Tab}')
+    expect(focusIn(host)).toBe('the panel’s Mark as read')
+    await keys('{Tab}{Tab}')
     expect(focusIn(host)).toBe('card 3’s link')
   })
 })
@@ -466,9 +473,9 @@ describe('Escape from a Continue card’s panel (O417)', () => {
     await fromView(host)
     await keys('{Tab}{Tab}{Tab}{Tab}{Enter}')
     await waitFor('card 2’s panel', () => openFor(host, cards[1]))
-    await keys('{Tab}{Tab}{Tab}')
-    // The fixture tells: focus on the panel's curation link past its Title
-    // and cover controls, whose own Escape puts its title back.
+    await keys('{Tab}{Tab}{Tab}{Tab}{Tab}')
+    // The fixture tells: focus on the panel's curation link past its marks,
+    // Title and cover controls, whose own Escape puts its title back.
     expect(focusIn(host)).toBe('the panel’s Chapters & copies →')
 
     await keys('{Escape}')
@@ -492,6 +499,80 @@ describe('Escape from a Continue card’s panel (O417)', () => {
   })
 })
 
+describe('a mark that takes its card out of the Continue row', () => {
+  /**
+   * Card `n` marked read from its panel by keys, and home then read without
+   * it; `before` runs with focus on the mark.
+   */
+  async function markAway(
+    host: HTMLElement,
+    n: number,
+    before: () => void = () => {},
+  ) {
+    const left = inProgress(cardsIn(host).length).filter((_, i) => i !== n - 1)
+    await fromView(host)
+    await keys(`${'{Tab}'.repeat(2 * n)}{Enter}`)
+    await waitFor('the panel', () => openFor(host, cardsIn(host)[n - 1]))
+    await keys('{Tab}')
+    // The fixture tells: focus in the panel, on the mark pressed next.
+    expect(focusIn(host)).toBe('the panel’s Mark as read')
+    vi.mocked(library.home).mockResolvedValue({
+      continuing: left,
+      added: [],
+      read: [],
+    })
+    await byHand(before)
+    await keys('{Enter}')
+    await waitFor('the card gone', () => cardsIn(host).length === left.length)
+    await waitFor('the panel closed', () => panelIn(host) === null)
+  }
+
+  it.each([
+    ['the card now in its place', 2, 'card 2’s i'],
+    ['the last card, where it was the last', 4, 'card 3’s i'],
+  ] as const)('leaves focus on the i of %s', async (_, n, focus) => {
+    const { host } = await drawn(READER, { entries: 4 })
+    await markAway(host, n)
+    expect({ focus: focusIn(host), ring: ringed() }).toEqual({
+      focus,
+      ring: true,
+    })
+  })
+
+  it('leaves focus on the page’s main where no row is left', async () => {
+    const { host } = await drawn(READER, { entries: 1 })
+    await markAway(host, 1)
+    const main = need(host, '.library > main')
+    expect(document.activeElement === main, focusIn(host)).toBe(true)
+    // On from the page's top, and `main` no stop of its own once left.
+    await keys('{Tab}')
+    expect({
+      inMain: main.contains(document.activeElement),
+      stop: main.hasAttribute('tabindex'),
+    }).toEqual({ inMain: true, stop: false })
+  })
+
+  it('scrolls nothing as focus goes to a card above the view', async () => {
+    const { host, cards } = await drawn(READER, { height: 500 })
+    const main = need(host, '.library > main')
+    let scrolled = 0
+    await markAway(host, 1, () => {
+      const i = rect(iOf(cards[1]))
+      main.scrollTop += i.bottom - rect(main).top + 8
+      scrolled = main.scrollTop
+      // The fixture tells: the next card's i above the view, the mark in it.
+      expect({
+        i: rect(iOf(cards[1])).bottom < rect(main).top,
+        mark: rect(document.activeElement as Element).top >= rect(main).top,
+      }).toEqual({ i: true, mark: true })
+    })
+    expect({ focus: focusIn(host), scrolled: main.scrollTop }).toEqual({
+      focus: 'card 1’s i',
+      scrolled,
+    })
+  })
+})
+
 describe('Shift+Tab back into the Continue row from below (O417)', () => {
   // Held against the arm from the stop after the row left out: Shift+Tab
   // then meets the open panel before the cards after its own.
@@ -503,7 +584,7 @@ describe('Shift+Tab back into the Continue row from below (O417)', () => {
     await fromView(host)
     await keys('{Tab}{Tab}{Tab}{Tab}{Enter}')
     await waitFor('card 2’s panel', () => openFor(host, cards[1]))
-    await keys(`{Tab}${TO_TEXT_END} (2)`)
+    await keys(`{Tab}{Tab}{Tab}${TO_TEXT_END} (2)`)
     await byHand(async () => {
       need(host, '.library-chip-group > button').focus()
     })

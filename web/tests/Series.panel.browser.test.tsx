@@ -1,6 +1,6 @@
 import { act } from 'react'
 import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
-import { page, userEvent } from 'vitest/browser'
+import { cdp, page, userEvent } from 'vitest/browser'
 // **Required**, the same reason `Config.browser.test.tsx` gives.
 import '../src/index.css'
 import type { Me } from '../src/api'
@@ -29,6 +29,7 @@ vi.mock('../src/library', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/library')>()),
   oneSeries: vi.fn(),
   work: vi.fn(),
+  markCovers: vi.fn(),
 }))
 vi.mock('../src/metadata', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/metadata')>()),
@@ -122,6 +123,7 @@ const KEY = '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08'
 beforeEach(() => {
   vi.clearAllMocks()
   serve(volumes())
+  vi.mocked(library.markCovers).mockResolvedValue(undefined)
   vi.mocked(metadata.patchWork).mockImplementation(async (_, fields) => ({
     taiyaku_library: 1,
     updated: '2026-11-14T00:00:00Z',
@@ -670,12 +672,13 @@ describe('a volume’s panel over the rows below (O283)', () => {
     expect(look(panel)).toEqual(look(view))
   })
 
-  it('holds the Title field, the stamp section, the cover section, the alignment detail and ↓ Download, top to bottom, 12 px apart, the alignment detail bare', async () => {
+  it('holds the marks, the Title field, the stamp section, the cover section, the alignment detail and ↓ Download, top to bottom, 12 px apart, the alignment detail bare', async () => {
     onTestFinished(pointerRulesAs('mouse'))
     const { tiles } = await drawn({ width: 1280, who: STAMPER })
     const panel = await open(tiles[0])
     const parts = [...panel.children]
     expect(parts.map((el) => el.className)).toEqual([
+      'volume-marks',
       'metadata-editor',
       'stamp-comicinfo',
       'cover-editor',
@@ -690,13 +693,14 @@ describe('a volume’s panel over the rows below (O283)', () => {
       expect.closeTo(12, 0),
       expect.closeTo(12, 0),
       expect.closeTo(12, 0),
+      expect.closeTo(12, 0),
     ])
 
     // The alignment detail drawn bare: it spans the panel's line, and its
     // text starts at its top-left corner, no border, padding or margin
     // between them.
-    const detail = rect(parts[3])
-    const text = rect(parts[3].firstElementChild)
+    const detail = rect(parts[4])
+    const text = rect(parts[4].firstElementChild)
     // From the panel's own box, not `clientWidth`, which is rounded.
     const outer = rect(panel)
     const style = getComputedStyle(panel)
@@ -724,8 +728,8 @@ describe('a volume’s panel over the rows below (O283)', () => {
       textTop: expect.closeTo(13, 0),
     })
     // The stamp section's heading starts at its part's top.
-    expect(rect(parts[1].querySelector(':scope > h3')).top).toBeCloseTo(
-      rect(parts[1]).top,
+    expect(rect(parts[2].querySelector(':scope > h3')).top).toBeCloseTo(
+      rect(parts[2]).top,
       0,
     )
   })
@@ -1138,6 +1142,100 @@ describe('closing a volume’s panel (O283)', () => {
       ).toBeNull()
     },
   )
+})
+
+describe('the marks at the top of a volume’s panel', () => {
+  const marksIn = (panel: Element) => [
+    ...panel.querySelectorAll<HTMLButtonElement>('.volume-marks button'),
+  ]
+
+  it('moves focus from Mark as unread to Mark as read as a key’s press takes the first away', async () => {
+    serve(volumes({ 0: { unread: false, finished: true } }))
+    const { tiles } = await drawn({ width: 1280 })
+    const panel = await open(tiles[0])
+    // From the volume's i, the stop before the panel.
+    await real(async () => {
+      iOf(tiles[0]).focus()
+    })
+    await real(() => userEvent.keyboard('{Tab}'))
+    // The fixture tells: focus on the one mark a finished volume has.
+    expect(marksIn(panel).map((b) => b.textContent)).toEqual(['Mark as unread'])
+    expect(document.activeElement).toBe(marksIn(panel)[0])
+
+    serve(volumes())
+    await real(() => userEvent.keyboard('{Enter}'))
+    await settleUntil(
+      'Mark as read',
+      () => marksIn(panel)[0]?.textContent === 'Mark as read',
+      2000,
+    )
+    expect({
+      marks: marksIn(panel).map((b) => b.textContent),
+      open: tiles[0].contains(panel),
+      focus: document.activeElement?.textContent,
+      ring: document.activeElement?.matches(':focus-visible'),
+    }).toEqual({
+      marks: ['Mark as read'],
+      open: true,
+      focus: 'Mark as read',
+      ring: true,
+    })
+  })
+
+  // The key held down goes on pressing whatever has focus, and once the mark
+  // lands that is the button that undoes it.
+  it('takes one press from Enter held down through the mark', async () => {
+    const { tiles } = await drawn({ width: 1280 })
+    const panel = await open(tiles[0])
+    await real(async () => {
+      marksIn(panel)[0].focus()
+    })
+    expect(document.activeElement?.textContent).toBe('Mark as read')
+    serve(volumes({ 0: { unread: false, finished: true } }))
+    const enter = (type: 'keyDown' | 'keyUp', autoRepeat = false) =>
+      real(() =>
+        cdp().send('Input.dispatchKeyEvent', {
+          type,
+          key: 'Enter',
+          code: 'Enter',
+          windowsVirtualKeyCode: 13,
+          ...(type === 'keyDown' ? { text: '\r', autoRepeat } : {}),
+        }),
+      )
+    await enter('keyDown')
+    await settleUntil(
+      'focus on Mark as unread',
+      () => document.activeElement?.textContent === 'Mark as unread',
+      2000,
+    )
+    await enter('keyDown', true)
+    await enter('keyDown', true)
+    await enter('keyUp')
+    const marked = () =>
+      vi.mocked(library.markCovers).mock.calls.map(([action]) => action)
+    expect(marked()).toEqual(['read'])
+
+    // A press of its own is taken.
+    await enter('keyDown')
+    await enter('keyUp')
+    expect(marked()).toEqual(['read', 'unread'])
+  })
+
+  it('meets the 44 px coarse target on phone', async () => {
+    onTestFinished(pointerRulesAs('phone'))
+    serve(volumes({ 0: { unread: false } }))
+    const { tiles } = await drawn({ width: 390 })
+    const marks = marksIn(await open(tiles[0]))
+    expect(marks.map((b) => b.textContent)).toEqual([
+      'Mark as read',
+      'Mark as unread',
+    ])
+    for (const mark of marks) {
+      expect
+        .soft(rect(mark).height, mark.textContent ?? '')
+        .toBeGreaterThanOrEqual(44)
+    }
+  })
 })
 
 describe('the slimmed volume panel’s curation link', () => {

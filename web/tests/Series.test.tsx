@@ -320,6 +320,60 @@ describe('Series, grid layout', () => {
     }
   })
 
+  it('marks a volume from its panel in the page’s library', async () => {
+    const fetch = vi.fn().mockResolvedValue(new Response(null, { status: 204 }))
+    vi.stubGlobal('fetch', fetch)
+    try {
+      const host = await settleWith(
+        { panel: 'button' },
+        who(),
+        '/series/7?library=3',
+      )
+      const tile = await openTile(host)
+      await act(async () => {
+        tile.querySelector<HTMLButtonElement>('.volume-marks button')?.click()
+      })
+      expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+        '/api/library/marks?library=3',
+      ])
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('keeps a volume’s panel open after a mark, its buttons following the new state', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(null, { status: 204 })),
+    )
+    onTestFinished(() => {
+      vi.unstubAllGlobals()
+    })
+    vi.mocked(library.oneSeries).mockResolvedValue({
+      series: card(),
+      works: [work()],
+    })
+    const host = await settleWith({ panel: 'button' }, who())
+    const tile = await openTile(host)
+    const marks = () =>
+      [
+        ...tile.querySelectorAll<HTMLButtonElement>(
+          '.tile-panel .volume-marks button',
+        ),
+      ].map((b) => b.textContent)
+    expect(marks()).toEqual(['Mark as read'])
+
+    vi.mocked(library.oneSeries).mockResolvedValue({
+      series: card(),
+      works: [work({ unread: false, finished: true })],
+    })
+    await act(async () => {
+      tile.querySelector<HTMLButtonElement>('.volume-marks button')?.click()
+    })
+    await land()
+    expect(marks()).toEqual(['Mark as unread'])
+  })
+
   it('table has no Select', async () => {
     const host = await settleWith({ layout: 'table' })
     expect(host.querySelector('table')).not.toBeNull()
@@ -1063,7 +1117,16 @@ describe('Series, the work-level editor', () => {
       })
       // Reset, not only cleared: a once-answer a case left unused would
       // otherwise answer the next case's first call.
-      vi.mocked(metadata.patchWork).mockReset()
+      // Answered by default: the page unmounted after a case saves a title still
+      // unsaved in its open panel.
+      vi.mocked(metadata.patchWork)
+        .mockReset()
+        .mockImplementation(async (_, { title = '' }) => ({
+          taiyaku_library: 1,
+          updated: '2026-11-22T00:00:00Z',
+          title,
+          persisted: true,
+        }))
       vi.mocked(library.oneSeries).mockReset()
       vi.mocked(library.oneSeries).mockResolvedValue({
         series: card(),
@@ -2973,7 +3036,16 @@ describe('Series, closing a volume’s panel (O283)', () => {
     vi.clearAllMocks()
     // Reset, not only cleared: a once-answer a case left unused would
     // otherwise answer the next case's first call.
-    vi.mocked(metadata.patchWork).mockReset()
+    // Answered by default: the page unmounted after a case saves a title still
+    // unsaved in its open panel.
+    vi.mocked(metadata.patchWork)
+      .mockReset()
+      .mockImplementation(async (_, { title = '' }) => ({
+        taiyaku_library: 1,
+        updated: '2026-11-22T00:00:00Z',
+        title,
+        persisted: true,
+      }))
     vi.mocked(library.oneSeries).mockReset()
     vi.mocked(library.work).mockResolvedValue({
       ...work(),

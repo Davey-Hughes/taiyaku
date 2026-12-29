@@ -2551,6 +2551,36 @@
   gap: var(--space-2);
 }
 
+/* An open volume's two marks, at the top of its panel. */
+.volume-marks {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  overflow-wrap: anywhere;
+}
+
+/* Side by side; two that do not fit stand one above the other at full width.
+ * A label never breaks. */
+.volume-marks .mark-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+/* The panel's type and a narrow side padding, for the longer label to fit on
+ * one line in a panel 9rem wide. */
+.volume-marks .mark-actions button {
+  flex: 1 1 auto;
+  padding-inline: var(--space-2);
+  font-size: var(--text-ui);
+  white-space: nowrap;
+}
+
+.volume-marks .mark-failure {
+  color: var(--danger);
+  font-size: var(--text-meta);
+}
+
 .cover-editor .cover-note {
   color: var(--muted);
   font-size: var(--text-meta);
@@ -2574,7 +2604,8 @@
 .tile-panel .alignment-panel p,
 .tile-panel .stamp-comicinfo > h3,
 .tile-panel .cover-editor > h3,
-.tile-panel .cover-editor p {
+.tile-panel .cover-editor p,
+.tile-panel .volume-marks p {
   margin: 0;
 }
 
@@ -2973,6 +3004,7 @@
   .series-cover-button,
   .series-cover-panel button,
   .tile-panel a.curation-link,
+  .tile-panel .volume-marks button,
   .work-curation button,
   .work-curation a.read-link,
   .work-curation .placement-combobox-input,

@@ -478,6 +478,7 @@ export function Series() {
                     shown={shown}
                     eager={i < firstScreen}
                     state={volumePanel}
+                    narrow={narrow === 'invalid' ? undefined : narrow}
                     selection={selection}
                     order={volumeOrder}
                   />

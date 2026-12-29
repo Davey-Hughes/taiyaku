@@ -12,6 +12,7 @@ import { useGate } from './gate'
 import {
   type EditionCard,
   editionDownload,
+  type Narrow,
   unreadable,
   type WorkCard,
 } from './library'
@@ -172,6 +173,7 @@ export function VolumeTile({
   shown,
   eager,
   state,
+  narrow,
   meta,
   selection,
   selectionList = 'volumes',
@@ -182,6 +184,8 @@ export function VolumeTile({
   shown: EditionCard | undefined
   eager: boolean
   state: PanelState
+  /** The library or group the page is narrowed to, for the panel's marks. */
+  narrow?: Narrow
   /** A line under the title, as a series tile's count is. */
   meta?: string
   selection?: CoverSelection
@@ -262,6 +266,7 @@ export function VolumeTile({
         <VolumePanel
           state={state}
           work={w}
+          narrow={narrow}
           foot={panel === 'button' && download}
         />
       )}
