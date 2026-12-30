@@ -6,6 +6,37 @@ public enum StorageError: Error, Sendable {
     case invalidEnumValue(column: String, value: String)
 }
 
+extension DatabaseCollation {
+    /// Compares every run of the digits 0 to 9 as a number, so that `#2` comes before `#10`, and all else byte by
+    /// byte, as SQLite does. A comparison that follows the device's language is no choice here: in Japanese it puts
+    /// 下巻 before 上巻.
+    static let digitRuns = DatabaseCollation("digitRuns") { lhs, rhs in
+        func isDigit(_ byte: UInt8) -> Bool { (UInt8(ascii: "0")...UInt8(ascii: "9")).contains(byte) }
+        func takeNumber(_ text: inout Substring.UTF8View) -> Substring.UTF8View {
+            let run = text.prefix(while: isDigit)
+            text = text[run.endIndex...]
+            return run.drop { $0 == UInt8(ascii: "0") }
+        }
+
+        var (left, right) = (lhs[...].utf8, rhs[...].utf8)
+        while let l = left.first, let r = right.first {
+            if isDigit(l), isDigit(r) {
+                let (a, b) = (takeNumber(&left), takeNumber(&right))
+                if a.count != b.count { return a.count < b.count ? .orderedAscending : .orderedDescending }
+                if a.lexicographicallyPrecedes(b) { return .orderedAscending }
+                if b.lexicographicallyPrecedes(a) { return .orderedDescending }
+            } else if l != r {
+                return l < r ? .orderedAscending : .orderedDescending
+            } else {
+                left.removeFirst()
+                right.removeFirst()
+            }
+        }
+        if left.isEmpty { return right.isEmpty ? .orderedSame : .orderedAscending }
+        return .orderedDescending
+    }
+}
+
 /// Owns the GRDB `DatabaseQueue` and runs schema migrations.
 public final class DatabaseManager: Sendable {
     public let dbQueue: DatabaseQueue
@@ -33,11 +64,16 @@ public final class DatabaseManager: Sendable {
         }
     }
 
-    /// Creates an ephemeral in-memory database for unit tests.
-    public static func inMemory() throws -> DatabaseManager {
+    private static var configuration: Configuration {
         var config = Configuration()
         config.foreignKeysEnabled = true
-        let dbQueue = try DatabaseQueue(configuration: config)
+        config.prepareDatabase { $0.add(collation: .digitRuns) }
+        return config
+    }
+
+    /// Creates an ephemeral in-memory database for unit tests.
+    public static func inMemory() throws -> DatabaseManager {
+        let dbQueue = try DatabaseQueue(configuration: configuration)
         return try DatabaseManager(dbQueue: dbQueue)
     }
 
@@ -46,9 +82,7 @@ public final class DatabaseManager: Sendable {
         let directory = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
 
-        var config = Configuration()
-        config.foreignKeysEnabled = true
-        let dbQueue = try DatabaseQueue(path: url.path, configuration: config)
+        let dbQueue = try DatabaseQueue(path: url.path, configuration: configuration)
         return try DatabaseManager(dbQueue: dbQueue)
     }
 

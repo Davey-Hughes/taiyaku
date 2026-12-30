@@ -2349,7 +2349,7 @@ public struct CatalogStore: Sendable {
             sql += " AND mediaKind != ?"
             arguments += [MediaKind.epub.rawValue]
         }
-        sql += " ORDER BY COALESCE(volumeNumber, 1e18) ASC, title ASC, id ASC"
+        sql += " ORDER BY COALESCE(volumeNumber, 1e18) ASC, title COLLATE \(DatabaseCollation.digitRuns.name) ASC, id ASC"
 
         let rows = try Row.fetchAll(db, sql: sql, arguments: arguments)
         guard !rows.isEmpty else { return [:] }
@@ -2821,7 +2821,7 @@ public struct CatalogStore: Sendable {
                 arguments += [MediaKind.epub.rawValue]
             }
 
-            sql += " ORDER BY COALESCE(v.volumeNumber, 1e18) ASC, v.title ASC, v.id ASC"
+            sql += " ORDER BY COALESCE(v.volumeNumber, 1e18) ASC, v.title COLLATE \(DatabaseCollation.digitRuns.name) ASC, v.id ASC"
 
             let rows = try Row.fetchAll(db, sql: sql, arguments: arguments)
             return try hydrateVolumes(

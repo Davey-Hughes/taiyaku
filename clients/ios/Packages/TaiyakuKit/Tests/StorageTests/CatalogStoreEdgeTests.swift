@@ -25,10 +25,12 @@ struct CatalogStoreEdgeTests {
         )
     }
 
-    private func volume(_ id: String, in series: String, number: Double = 1, cover: URL? = nil) -> Volume {
+    private func volume(
+        _ id: String, in series: String, title: String? = nil, number: Double? = 1, cover: URL? = nil
+    ) -> Volume {
         let edition = Edition(id: "\(id):default", key: "default", label: "", pageCount: 10, isDefault: true, volumeID: id)
         return Volume(
-            id: id, sourceID: "s", seriesID: series, title: id, volumeNumber: number, coverURL: cover, editions: [edition]
+            id: id, sourceID: "s", seriesID: series, title: title ?? id, volumeNumber: number, coverURL: cover, editions: [edition]
         )
     }
 
@@ -156,6 +158,55 @@ struct CatalogStoreEdgeTests {
             let shown = try catalog.fetchSeries(sourceID: source, sortOrder: .recentlyUpdated).map(\.id)
             #expect(shown == ["Dog", "Bee", "Cat", "Ant", "Fox"])
         }
+    }
+
+    /// Stores the volumes of one series in the order given.
+    private func storeSeries(_ stored: [(id: String, title: String, number: Double?)]) throws {
+        try catalog.upsertSources([Source(id: "s", kind: .taiyaku, name: "Server")])
+        try catalog.upsertCatalog(
+            sourceID: "s", series: [series("a", kind: .book)],
+            volumes: stored.map { volume($0.id, in: "a", title: $0.title, number: $0.number) }
+        )
+    }
+
+    /// As text, #10 comes before #2.
+    @Test func volumesWithoutANumberComeByTheNumbersInTheirTitles() throws {
+        try storeSeries([("a", "X #10", nil), ("b", "X #2", nil), ("c", "X #1", nil)])
+        #expect(try catalog.fetchVolumes(seriesID: "a").map(\.title) == ["X #1", "X #2", "X #10"])
+    }
+
+    /// All but the numbers compares as bytes, whatever language the device is set to. By a Japanese one's rules
+    /// 下巻 comes before 上巻 and 後編 before 前編, and by an English one's `x #2` before `X #10`.
+    @Test func titlesCompareAlikeInEveryLanguage() throws {
+        let titles = [
+            "X", "X #2", "X #2 b", "X #010", "X #10a", "X #99999999999999999999", "X #100000000000000000000",
+            "X 上巻", "X 下巻", "X 前編", "X 後編", "x #2",
+        ]
+        try storeSeries(titles.enumerated().reversed().map { ("\(99 - $0.offset)", $0.element, nil) })
+        #expect(try catalog.fetchVolumes(seriesID: "a").map(\.title) == titles)
+    }
+
+    @Test func volumesWithANumberComeFirstAndByIt() throws {
+        try storeSeries([("a", "X #10", nil), ("b", "X #2", nil), ("c", "Y", 10), ("d", "Z", 2)])
+        #expect(try catalog.fetchVolumes(seriesID: "a").map(\.title) == ["Z", "Y", "X #2", "X #10"])
+    }
+
+    @Test func volumesOfOneTitleComeByTheirID() throws {
+        try storeSeries([("c", "X #2", nil), ("b", "X #2", nil), ("a", "X #10", nil)])
+        #expect(try catalog.fetchVolumes(seriesID: "a").map(\.id) == ["b", "c", "a"])
+    }
+
+    /// A book that names no volume of its own shows the one that its series would list first.
+    @Test(arguments: [
+        ([("a", "X #10", nil), ("b", "X #2", nil)], "b"),
+        ([("a", "X 下巻", nil), ("b", "X 上巻", nil)], "b"),
+        ([("a", "x #2", nil), ("b", "X #10", nil)], "b"),
+        ([("a", "X #2", nil), ("b", "Y", 10), ("c", "Z", 2)], "c"),
+        ([("c", "X #2", nil), ("b", "X #2", nil), ("a", "X #10", nil)], "b"),
+    ] as [([(id: String, title: String, number: Double?)], String)])
+    func aBookOfSeveralVolumesShowsTheFirst(stored: [(id: String, title: String, number: Double?)], first: String) throws {
+        try storeSeries(stored)
+        #expect(try catalog.fetchStandaloneVolumes(for: [series("a", kind: .book)])["a"]?.id == first)
     }
 
     // MARK: - Rows of a newer version
