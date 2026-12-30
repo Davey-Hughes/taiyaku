@@ -727,3 +727,438 @@ fn only_books_are_in_a_reading_order() {
         ]
     );
 }
+
+/// The shape of a root holding a CBZ at each of `paths`.
+fn comics(paths: &[&'static str]) -> Shape {
+    let entries: Vec<Entry> = paths.iter().map(|path| file(path, "zip")).collect();
+    Shape::of(entries, &[])
+}
+
+/// Holds each book of a root, a CBZ, to the issue it is, or `None`.
+#[track_caller]
+fn assert_issues(expected: &[(&'static str, Option<&str>)]) {
+    let paths: Vec<_> = expected.iter().map(|(path, _)| *path).collect();
+    let shape = comics(&paths);
+    let read: Vec<_> = (paths.iter())
+        .map(|path| (*path, shape.issue(path).map(ToString::to_string)))
+        .collect();
+    let expected: Vec<_> = (expected.iter())
+        .map(|(path, issue)| (*path, issue.map(str::to_owned)))
+        .collect();
+    assert_eq!(read, expected);
+}
+
+/// Holds each book of a root, a CBZ, to the series it is in with no volume and
+/// issues read, or `None`.
+#[track_caller]
+fn assert_issue_series(expected: &[(&'static str, Option<&str>)]) {
+    let paths: Vec<_> = expected.iter().map(|(path, _)| *path).collect();
+    let shape = comics(&paths);
+    let series = |path: &str| shape.issue_series(path).or_else(|| shape.series_of(path));
+    let read: Vec<_> = paths.iter().map(|path| (*path, series(path))).collect();
+    assert_eq!(read, expected);
+}
+
+#[test]
+fn a_doubtful_number_needs_a_certain_one_beside_it() {
+    assert_issues(&[
+        ("A/Wolverine Origins 005.cbz", Some("Wolverine Origins #5")),
+        ("A/Wolverine Origins 41.cbz", Some("Wolverine Origins #41")),
+        ("A/WOLVERINE origins 42.cbz", Some("WOLVERINE origins #42")),
+        ("B/Wolverine Origins 41.cbz", None),
+        ("B/Wolverine 005.cbz", Some("Wolverine #5")),
+        ("C/Wolverine Origins 41.cbz", None),
+        ("C/Wolverine Origins 42.cbz", None),
+        ("Novels/Catch 22.cbz", None),
+    ]);
+}
+
+#[test]
+fn a_subtitle_leaves_a_number_as_doubtful_as_it_was() {
+    assert_issues(&[
+        (
+            "A/Blueberry 09 - Fort Navajo.cbz",
+            Some("Blueberry #9 - Fort Navajo"),
+        ),
+        (
+            "A/Blueberry 10 - Lone Eagle (1972).cbz",
+            Some("Blueberry #10 - Lone Eagle"),
+        ),
+        ("A/Blueberry 13-14 - Steel Fingers.cbz", None),
+        ("A/Catch 22 - A Novel.cbz", None),
+        ("B/Blueberry 10 - Lone Eagle.cbz", None),
+        ("B/Blueberry 11 - Steel Fingers.cbz", None),
+        ("Novels/Catch 22 - A Novel.cbz", None),
+    ]);
+}
+
+#[test]
+fn words_shared_up_to_differing_numbers_make_issues() {
+    assert_issues(&[
+        (
+            "A/Aquaman v6 - Sword of Atlantis 040.cbz",
+            Some("Aquaman v6 - Sword of Atlantis #40"),
+        ),
+        (
+            "A/Aquaman v6 - Sword of ATLANTIS 041.cbz",
+            Some("Aquaman v6 - Sword of ATLANTIS #41"),
+        ),
+        // One number, twice.
+        ("B/Aquaman v6 - Sword of Atlantis 040 (a).cbz", None),
+        ("B/Aquaman v6 - Sword of Atlantis 040 (b).cbz", None),
+        // Other words.
+        ("C/Aquaman v6 - Sword of Atlantis 040.cbz", None),
+        ("C/Aquaman v6 - To Serve and Protect 041.cbz", None),
+        // One in each of two directories.
+        ("D/Aquaman v6 - Sword of Atlantis 041.cbz", None),
+        (
+            "E/Invincible v24 - The End of All Things, Part 01.cbz",
+            None,
+        ),
+        (
+            "E/Invincible v25 - The End of All Things, Part 02.cbz",
+            None,
+        ),
+    ]);
+}
+
+#[test]
+fn a_volume_two_files_share_is_the_runs() {
+    let expected = [
+        ("A/Fantastic Four v3 012.cbz", true),
+        ("A/Fantastic Four v3 Annual 1999.cbz", true),
+        ("A/FANTASTIC FOUR v03 Annual 2000 (c2).cbz", true),
+        ("A/Fantastic Four 013.cbz", false),
+        // With no issue beside them.
+        ("B/Fantastic Four v3 Annual 1999.cbz", false),
+        ("B/Fantastic Four v3 Annual 2000.cbz", false),
+        // Alone with its number, or its title.
+        ("C/Fantastic Four 012.cbz", false),
+        ("C/Fantastic Four v3 Annual 1999.cbz", false),
+        ("C/Fantastic Four v4 Annual 2000.cbz", false),
+        ("C/Fantastic Force v4 Annual 2001.cbz", false),
+        // Parts and chapters share the volume they are of, and so do two copies
+        // of a range.
+        ("D/Naruto 012.cbz", false),
+        ("D/Naruto v03 (1 of 2).cbz", false),
+        ("D/Naruto v03 (2 of 2).cbz", false),
+        ("D/Naruto v04 c030.cbz", false),
+        ("D/Naruto v04 c031.cbz", false),
+        ("D/Naruto v05-06 (a).cbz", false),
+        ("D/Naruto v05-06 (b).cbz", false),
+        // Words stand between its run and its number.
+        ("E/Aquaman v6 - Sword of Atlantis 040.cbz", true),
+        ("E/Aquaman v6 - Sword of Atlantis 041.cbz", true),
+        ("F/Fantastic Four v3 012.cbz", true),
+    ];
+    let paths = expected.map(|(path, _)| path);
+    let shape = comics(&paths);
+    assert_eq!(
+        paths.map(|path| (path, shape.volume_is_a_runs(path))),
+        expected
+    );
+}
+
+/// Each directory holds an issue, and a `vN` that two of its files share.
+#[test]
+fn a_volume_that_is_there_twice_stays_a_volume() {
+    let expected = [
+        ("A/Dungeon Meshi 095 (2022).cbz", false),
+        ("A/Dungeon Meshi v01 (2017).cbz", false),
+        ("A/Dungeon Meshi v01 (2019).cbz", false),
+        ("A/Dungeon Meshi v02.cbz", false),
+        // With no other volume beside it.
+        ("B/Dungeon Meshi 095.cbz", false),
+        ("B/Dungeon Meshi v01 (a).cbz", false),
+        ("B/Dungeon Meshi v01 (b).cbz", false),
+        // Named in two ways.
+        ("C/Berserk 364.cbz", false),
+        ("C/Berserk v01 - The Black Swordsman.cbz", false),
+        ("C/Berserk v01 - Black Swordsman.cbz", false),
+        ("C/Berserk v01 2003.cbz", false),
+        ("C/Berserk v01 2004.cbz", false),
+        // An issue has it, so it is no volume's.
+        ("D/X-Force v1 002.cbz", true),
+        ("D/X-Force v01 (2002).cbz", true),
+        ("D/X-Force v02 (2003).cbz", false),
+        // One annual, twice.
+        ("E/Fantastic Four 012.cbz", false),
+        ("E/Fantastic Four v3 Annual 1999 (a).cbz", false),
+        ("E/Fantastic Four v3 Annual 1999 (b).cbz", false),
+        // Annuals of two runs, where no issue has either `vN`.
+        ("F/Fantastic Four 012.cbz", false),
+        ("F/Fantastic Four v3 Annual 1999.cbz", true),
+        ("F/Fantastic Four v3 Annual 2000.cbz", true),
+        ("F/Fantastic Four v3 Sketchbook.cbz", true),
+        ("F/Fantastic Four v3 (1998).cbz", true),
+        ("F/Fantastic Four v4 Annual.cbz", true),
+        ("F/Fantastic Four v4 Special.cbz", true),
+    ];
+    let paths = expected.map(|(path, _)| path);
+    let shape = comics(&paths);
+    assert_eq!(
+        paths.map(|path| (path, shape.volume_is_a_runs(path))),
+        expected
+    );
+}
+
+#[test]
+fn a_run_directory_is_its_own_series() {
+    assert_issue_series(&[
+        (
+            "Daredevil/Daredevil v1 (1964-1998)/Daredevil 001.cbz",
+            Some("Daredevil v1 (1964-1998)"),
+        ),
+        (
+            "Daredevil/Daredevil v1 (1964-1998)/The Movie.cbz",
+            Some("Daredevil v1 (1964-1998)"),
+        ),
+        (
+            "Daredevil/Daredevil v2 (1998-2009)/Daredevil 001.cbz",
+            Some("Daredevil v2 (1998-2009)"),
+        ),
+        // It holds no issue, so it is a volume of the series above it, the run
+        // or not.
+        ("Daredevil/Daredevil v3/Cover.cbz", Some("Daredevil")),
+        (
+            "Daredevil/Daredevil v1 (1964-1998)/v01/Cover.cbz",
+            Some("Daredevil v1 (1964-1998)"),
+        ),
+        // The numbers go on, under another title.
+        ("Batman/Azrael v1/Azrael 001.cbz", Some("Azrael v1")),
+        ("Batman/Azrael v2/Azrael 002.cbz", Some("Azrael v2")),
+        // One alone.
+        ("Elektra/Elektra v2/Elektra 001.cbz", Some("Elektra v2")),
+        // Alone in a directory that is no volume.
+        ("Man-Bat (1976)/Man-Bat 001.cbz", Some("Man-Bat (1976)")),
+        ("Look Back/Look Back.cbz", None),
+        // A root is no series.
+        ("Batman 001.cbz", None),
+    ]);
+}
+
+/// So a caller can tell a series that issues give from the directory's own.
+#[test]
+fn the_series_a_directory_has_already_is_not_an_issues() {
+    let shape = comics(&[
+        "Batman/Batman 001.cbz",
+        "Batman/Batman 002.cbz",
+        "Hulk/Hulk 001.cbz",
+    ]);
+    assert_eq!(shape.issue_series("Batman/Batman 001.cbz"), None);
+    assert_eq!(shape.issue_series("Hulk/Hulk 001.cbz"), Some("Hulk"));
+}
+
+#[test]
+fn a_story_cut_into_volumes_stays_whole() {
+    assert_issue_series(&[
+        ("Naruto/Naruto v01/Naruto 001.cbz", Some("Naruto")),
+        ("Naruto/Naruto v02/Naruto 008.cbz", Some("Naruto")),
+        ("Bleach (2001)/v01/Bleach 001.cbz", Some("Bleach (2001)")),
+        ("Bleach (2001)/v02/Bleach 008.cbz", Some("Bleach (2001)")),
+    ]);
+    assert_issue_series(&[
+        ("Naruto/Naruto v01/Naruto 001.cbz", Some("Naruto v01")),
+        ("Naruto/Naruto v01/Naruto 008.cbz", Some("Naruto v01")),
+        ("Naruto/Naruto v02/Naruto 008.cbz", Some("Naruto v02")),
+        ("Naruto/Naruto v03/Naruto 009.cbz", Some("Naruto v03")),
+    ]);
+}
+
+#[test]
+fn a_name_that_says_nothing_takes_the_one_above() {
+    assert_issue_series(&[
+        (
+            "Batman/One Shots/Batman 001.cbz",
+            Some("Batman - One Shots"),
+        ),
+        ("BATMAN/annuals/Batman 001.cbz", Some("BATMAN - annuals")),
+        ("Fantastic Four/v1/FF 001.cbz", Some("Fantastic Four v1")),
+        (
+            "Fantastic Four/V2 (1996-1997)/FF 001.cbz",
+            Some("Fantastic Four V2 (1996-1997)"),
+        ),
+        ("Hulk/v1/Annuals/Hulk 001.cbz", Some("Hulk v1 - Annuals")),
+        // It holds no issue, and the directory above holds one, in it or in
+        // another beside it.
+        ("Thor/Thor 001.cbz", Some("Thor")),
+        ("Thor/Specials/Loki.cbz", Some("Thor - Specials")),
+        ("Thor/Specials/Sif.cbz", Some("Thor - Specials")),
+        ("Loki/Loki (2004)/Loki 001.cbz", Some("Loki (2004)")),
+        ("Loki/Specials/Loki.cbz", Some("Loki - Specials")),
+        ("Loki/Specials/Sif.cbz", Some("Loki - Specials")),
+        // One unnumbered book alone is in no series.
+        ("Thor/One Shots/Loki.cbz", None),
+        // No issue is in this directory's tree.
+        ("Naruto/One Shots/A.cbz", Some("One Shots")),
+        ("Naruto/One Shots/B.cbz", Some("One Shots")),
+        ("Naruto/v01/A.cbz", Some("Naruto")),
+        ("Naruto/v02/B.cbz", Some("Naruto")),
+        // It says more.
+        (
+            "Batman/Annuals 1961-1970/Batman 001.cbz",
+            Some("Annuals 1961-1970"),
+        ),
+        // Nothing is above a root's top.
+        ("Annuals/Batman 001.cbz", Some("Annuals")),
+        ("v1/Batman 001.cbz", Some("v1")),
+    ]);
+}
+
+#[test]
+fn more_than_half_make_a_reading_order() {
+    let expected = [
+        ("Over/01 Uncanny X-Men 346.cbz", Some(1.0)),
+        ("Over/01.05 Generation X 029.cbz", Some(1.05)),
+        ("Over/X-Men 070.cbz", None),
+        ("Half/01 Uncanny X-Men 346.cbz", None),
+        ("Half/02 Generation X 029.cbz", None),
+        ("Half/X-Men 070.cbz", None),
+        ("Half/X-Man 030.cbz", None),
+        // A year is no place, and counts as none.
+        ("Years/01 Captain America 430.cbz", None),
+        ("Years/1994 Captain America Annual 13.cbz", None),
+        // A book that is no issue has a place among them.
+        ("Mixed/01 Uncanny X-Men 346.cbz", Some(1.0)),
+        ("Mixed/02 Epilogue.cbz", Some(2.0)),
+        // No issue is here.
+        ("Books/01 Dune.cbz", None),
+        ("Books/02 Dune Messiah.cbz", None),
+    ];
+    let paths = expected.map(|(path, _)| path);
+    let shape = comics(&paths);
+    assert_eq!(
+        paths.map(|path| (path, shape.reading_place(path))),
+        expected
+    );
+    let annual = "Years/1994 Captain America Annual 13.cbz";
+    assert_issues(&[
+        (
+            "Years/Captain America Annual 012.cbz",
+            Some("Captain America Annual #12"),
+        ),
+        (
+            "Years/01 Captain America 430.cbz",
+            Some("Captain America #430"),
+        ),
+        (annual, Some("Captain America Annual #13")),
+    ]);
+}
+
+#[test]
+fn a_number_two_issues_of_one_title_open_with_is_the_titles() {
+    let expected = [
+        ("A/100 Bullets 001.cbz", Some("100 Bullets #1")),
+        ("A/100 Bullets 002.cbz", Some("100 Bullets #2")),
+        ("A/52 001.cbz", Some("52 #1")),
+        ("A/52 v1 002.cbz", Some("52 #2")),
+        ("A/3 Cable 034.cbz", Some("Cable #34")),
+        // One issue twice, and two titles, share a place.
+        ("B/11 Cable 034 (a).cbz", Some("Cable #34")),
+        ("B/11 Cable 034 (b).cbz", Some("Cable #34")),
+        ("B/11 Incredible Hulk 444.cbz", Some("Incredible Hulk #444")),
+        ("B/12 Cable 035.cbz", Some("Cable #35")),
+        // No title opens with a zero.
+        ("C/08. Thor 001.cbz", Some("Thor #1")),
+        ("C/08. Thor 002.cbz", Some("Thor #2")),
+    ];
+    assert_issues(&expected);
+    let shape = comics(&expected.map(|(path, _)| path));
+    assert_eq!(shape.reading_place("B/11 Cable 034 (a).cbz"), Some(11.0));
+    assert_eq!(shape.reading_place("A/100 Bullets 001.cbz"), None);
+}
+
+/// What stands in parentheses or after a dash is no title, so without its
+/// number `52 001 - The Start (digital)` has none.
+#[test]
+fn a_number_that_is_the_whole_title_stays() {
+    let of = |title: &str, number| Some(format!("{title} #{number}"));
+    let expected = [
+        ("A/52 001 (2006) (digital).cbz", of("52", 1), None),
+        ("A/52 002 (2006) (digital).cbz", of("52", 2), None),
+        // Another title's number stands beside it.
+        (
+            "B/100 Bullets 001 (1999) (digital).cbz",
+            of("100 Bullets", 1),
+            None,
+        ),
+        (
+            "B/100 Bullets 002 (1999) (digital).cbz",
+            of("100 Bullets", 2),
+            None,
+        ),
+        ("B/52 001 (2006) (digital).cbz", of("52", 1), None),
+        ("B/52 v1 002 (2006) (digital).cbz", of("52", 2), None),
+        ("B/52 v1 Annual (2006) (digital).cbz", None, None),
+        (
+            "B/52 v2 Annual 001 (2006) (digital).cbz",
+            of("52 Annual", 1),
+            None,
+        ),
+        ("C/52 001 (2006) (digital).cbz", of("52", 1), None),
+        (
+            "D/100 Bullets 001 (1999) (digital).cbz",
+            of("100 Bullets", 1),
+            None,
+        ),
+        ("E/52. 001 (2006) (digital).cbz", of("52.", 1), None),
+        (
+            "E/52. 002 - The Start.cbz",
+            Some("52. #2 - The Start".to_owned()),
+            None,
+        ),
+        // A title may be all digits, of an issue or of a book.
+        ("F/10. Venom 001.cbz", of("Venom", 1), Some(10.0)),
+        (
+            "F/11. 1602 001 (2003) (digital).cbz",
+            of("1602", 1),
+            Some(11.0),
+        ),
+        ("F/11. 1602 002.cbz", of("1602", 2), Some(11.0)),
+        ("F/12. 1602 (2004) (digital).cbz", None, Some(12.0)),
+        ("F/13 1602 003.cbz", of("1602", 3), Some(13.0)),
+        // A range is no issue, and still of 52.
+        ("G/01 Venom 001.cbz", of("Venom", 1), Some(1.0)),
+        ("G/02 Venom 002.cbz", of("Venom", 2), Some(2.0)),
+        ("G/52 001-002 (2006) (digital).cbz", None, None),
+    ];
+    let paths = expected.clone().map(|(path, ..)| path);
+    let shape = comics(&paths);
+    for (path, issue, place) in expected {
+        let read = shape.issue(path).map(ToString::to_string);
+        assert_eq!((read, shape.reading_place(path)), (issue, place), "{path}");
+    }
+}
+
+#[test]
+fn a_number_before_a_dot_is_the_reading_orders() {
+    let expected = [
+        ("A/10. Venom 001.cbz", Some("Venom #1"), Some(10.0)),
+        ("A/11. Deadpool 011.cbz", Some("Deadpool #11"), Some(11.0)),
+        ("A/11. Deadpool 012.cbz", Some("Deadpool #12"), Some(11.0)),
+        ("A/12. Thor 001.cbz", Some("Thor #1"), Some(12.0)),
+        // Rule 4 reads a title from these two, and it is the same one.
+        ("B/10. Venom 001.cbz", Some("Venom #1"), Some(10.0)),
+        (
+            "B/11. Deadpool v1 011.cbz",
+            Some("Deadpool #11"),
+            Some(11.0),
+        ),
+        (
+            "B/11. Deadpool v1 012.cbz",
+            Some("Deadpool #12"),
+            Some(11.0),
+        ),
+        // No other number stands beside theirs.
+        ("C/11. Deadpool 011.cbz", Some("Deadpool #11"), Some(11.0)),
+        ("C/11. Deadpool 012.cbz", Some("Deadpool #12"), Some(11.0)),
+        // No title would be left.
+        ("D/52. 001.cbz", Some("52. #1"), None),
+        ("D/52. 002.cbz", Some("52. #2"), None),
+    ];
+    assert_issues(&expected.map(|(path, issue, _)| (path, issue)));
+    let shape = comics(&expected.map(|(path, ..)| path));
+    for (path, _, place) in expected {
+        assert_eq!(shape.reading_place(path), place, "{path}");
+    }
+}

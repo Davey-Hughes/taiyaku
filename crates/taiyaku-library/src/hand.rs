@@ -477,6 +477,43 @@ pub fn rename_from(conn: &Connection, work_id: i64, old: &Path) -> Result<bool, 
     Ok(std::fs::rename(old, &new_path).is_ok())
 }
 
+/// Remove the document at this work's address where the root keeps documents: the root
+/// `or_at` is in, for a work that has no file. The rows hold what it says, so [`reconcile`] writes it again if
+/// the change that moves the address is rolled back. One a newer taiyaku wrote stays
+/// (O264), as does one that cannot be removed.
+///
+/// # Errors
+///
+/// Returns an error if SQLite fails resolving the address.
+pub(crate) fn withdraw(conn: &Connection, work_id: i64, or_at: i64) -> Result<(), String> {
+    let keeps = match root_keeps_documents(conn, work_id)? {
+        Some(keeps) => Some(keeps),
+        None => root_keeps_documents(conn, or_at)?,
+    };
+    if keeps != Some(true) {
+        return Ok(());
+    }
+    let key: String = conn
+        .query_row(
+            "SELECT content_key FROM work WHERE id = ?1",
+            [work_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| format!("reading the content key of work {work_id}: {e}"))?;
+    let beside = match path_for(conn, work_id)? {
+        Some(path) => Some(path),
+        None => path_for(conn, or_at)?,
+    };
+    if let Some(path) = beside.map(|path| path.with_file_name(file_name(&key)))
+        && crate::migrate::declared_version(&path, "taiyaku_library")
+            .is_some_and(|declared| declared <= u64::from(crate::librarydoc::VERSION))
+    {
+        // What stays is reported by [`reconcile`].
+        let _ = std::fs::remove_file(path);
+    }
+    Ok(())
+}
+
 /// The title the document at `path` carries, for an [`Orphan`]: `None` where
 /// it carries none or cannot be read, since the file is reported either way.
 pub(crate) fn title_in(path: &Path) -> Option<String> {

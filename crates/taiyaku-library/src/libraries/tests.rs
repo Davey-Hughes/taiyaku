@@ -177,7 +177,7 @@ fn a_rename_is_refused_a_name_another_library_holds_in_another_case() {
 /// A work is in no library where no member of it is under a directory:
 /// `imported` and `imported too` are held under none, and the three held
 /// under the directory, one of them also by a member under none, are in its
-/// library.
+/// library. One with no edition is a book nobody can see.
 #[test]
 fn unfiled_works_counts_only_works_in_no_library() {
     let parent = crate::tests::tempdir("libraries-unfiled");
@@ -191,6 +191,7 @@ fn unfiled_works_counts_only_works_in_no_library() {
     seed_work(&conn, "held", &[("raw", Some(root.id))]);
     seed_work(&conn, "held too", &[("raw", Some(root.id))]);
     seed_work(&conn, "partly", &[("raw", None), ("en", Some(root.id))]);
+    seed_work(&conn, "with no edition", &[]);
     assert_eq!(unfiled_works(&conn).expect("counts"), 2);
 }
 

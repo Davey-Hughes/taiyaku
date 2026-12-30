@@ -79,6 +79,7 @@ const derived = (over: Partial<Derived> = {}): Derived => ({
   spares: 0,
   copy_editions: 0,
   ranged: 0,
+  issues: 0,
   retired_editions: 0,
   unretired_editions: 0,
   dropped_page_flags: 0,
@@ -120,7 +121,7 @@ describe('ScanReport', () => {
     // Counted rather than spot-checked, because the failure this guards is a
     // field quietly dropped on the way out.
     const host = mount(<ScanReport outcome={finished()} />)
-    expect(host.querySelectorAll('[data-field]')).toHaveLength(71)
+    expect(host.querySelectorAll('[data-field]')).toHaveLength(72)
     expect(
       Array.from(host.querySelectorAll('[data-field*="chapter"]'), (row) =>
         row.getAttribute('data-field'),
@@ -279,7 +280,7 @@ describe('ScanReport', () => {
     const row = took.querySelector('[data-field="taken_over"]')
     expect(row?.querySelector('dt')?.textContent).toBe('Taken over')
     expect(row?.querySelector('dd')?.textContent).toBe('4')
-    expect(took.querySelectorAll('[data-field]')).toHaveLength(72)
+    expect(took.querySelectorAll('[data-field]')).toHaveLength(73)
 
     const none = mount(<ScanReport outcome={finished()} />)
     expect(none.querySelector('[data-field="taken_over"]')).toBeNull()
@@ -827,6 +828,7 @@ describe('ScanReport', () => {
             spares: 5,
             copy_editions: 7,
             ranged: 11,
+            issues: 906,
             retired_editions: 13,
           }),
         })}
@@ -839,6 +841,7 @@ describe('ScanReport', () => {
       'spares',
       'copy_editions',
       'ranged',
+      'issues',
       'retired_editions',
     ].map((field) => {
       const row = host.querySelector(`[data-field="${field}"]`)
@@ -867,6 +870,7 @@ describe('ScanReport', () => {
       ['spares', 'Spare copies', '5'],
       ['copy_editions', 'Copies shown as editions of their own', '7'],
       ['ranged', 'Books named by a range of volumes', '11'],
+      ['issues', 'Comic issues', '906'],
       [
         'retired_editions',
         'Editions retired, each file a spare, shown elsewhere or gone',
@@ -885,10 +889,10 @@ describe('ScanReport', () => {
       ),
     ).toEqual([true, true, true])
     expect(
-      ['spares', 'copy_editions', 'ranged', 'retired_editions'].map(
+      ['spares', 'copy_editions', 'ranged', 'issues', 'retired_editions'].map(
         (field) => fields.indexOf(field) > done,
       ),
-    ).toEqual([true, true, true, true])
+    ).toEqual([true, true, true, true, true])
   })
 
   it('marks a zero count and leaves a non-zero count unmarked', () => {
@@ -1028,7 +1032,7 @@ describe('ScanReport', () => {
     expect(lines[0].previousElementSibling?.className).toBe('report-heading')
     expect(lines[0].nextElementSibling?.tagName).toBe('DL')
     // A sentence and not a row: the rows the report draws are the same.
-    expect(host.querySelectorAll('[data-field]')).toHaveLength(71)
+    expect(host.querySelectorAll('[data-field]')).toHaveLength(72)
   })
 
   it('says a kept rule 1 that is off is off', () => {

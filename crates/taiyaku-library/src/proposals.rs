@@ -41,7 +41,7 @@
 //!
 //! - `edition-of` — [`raise_edition_of`], scored from §6's two signals: a
 //!   vocabulary hit in the suffix, and an equal volume count between the
-//!   two series.
+//!   two series. Not asked where either shows a comic issue.
 //! - `same-series` — [`raise_same_series`], §5's second use of
 //!   `series_title`: a directory whose name matches any known title of a
 //!   series joins that series, which is what relates 「五等分の花嫁」 to
@@ -269,12 +269,25 @@ fn proposal_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Proposal> {
 /// which counts a work whose files are all missing as held. No screen shows
 /// that work, so nobody can judge a question about it; the row stays, and is
 /// asked again once a file is back.
+///
+/// Nor is an `edition-of` asked where either side shows an issue: `Daredevil -
+/// Yellow` is a story of its own beside `Daredevil`. Its row stays the same way.
 fn asked() -> String {
     format!(
         "(p.state != '{STATE_OPEN}' \
-          OR ({} AND (p.target_id IS NULL OR {})))",
+          OR ({} AND (p.target_id IS NULL OR {}) AND NOT {}))",
         crate::browse::series_shown("p.subject_id"),
         crate::browse::series_shown("p.target_id"),
+        about_issues(),
+    )
+}
+
+/// Whether a `proposal` row `p` is an `edition-of` where either side shows an issue.
+fn about_issues() -> String {
+    format!(
+        "(p.kind = '{KIND_EDITION_OF}' AND ({} OR {}))",
+        crate::browse::series_shows_issue("p.subject_id"),
+        crate::browse::series_shows_issue("p.target_id"),
     )
 }
 
@@ -1310,17 +1323,23 @@ pub fn resolves(conn: &Connection, id: i64, rule: &ProposedRule) -> Result<Resol
     })
 }
 
-/// Every open proposal, whether or not anybody is asked it ([`asked`]).
+/// Every open proposal a rule can answer, also one about a series that shows no
+/// book, which nobody is asked ([`asked`]).
 ///
-/// A rule reads files, not the inbox: it moves the files of a series that shows
-/// no book, and answers the question about it. Without that question here, the
-/// series would count as collateral and refuse the rule.
+/// A rule reads files, not the inbox: it moves the files of such a series, and
+/// answers the question about it. Without that question here, the series would
+/// count as collateral and refuse the rule.
+///
+/// Not one [`about_issues`], which is no question: its subject is collateral, as
+/// where no row asks, and refuses the rule. So it does with no book to show, if
+/// the target shows an issue.
 fn every_open(conn: &Connection) -> Result<Vec<Proposal>, String> {
     let failed = |e: rusqlite::Error| format!("listing every open proposal: {e}");
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT {PROPOSAL_COLUMNS} FROM proposal p WHERE p.state = ?1 \
-              ORDER BY p.score DESC, p.id"
+            "SELECT {PROPOSAL_COLUMNS} FROM proposal p WHERE p.state = ?1 AND NOT {} \
+              ORDER BY p.score DESC, p.id",
+            about_issues()
         ))
         .map_err(failed)?;
     let rows = stmt
@@ -1996,8 +2015,8 @@ pub struct Side {
     /// showing, not an error, so this goes to that function's own source —
     /// [`crate::derive::rel_paths_for_series`] — instead.
     pub directories: Vec<String>,
-    /// Every `work` row against this series, whether or not it carries a
-    /// volume number: [`volume_count`], the same count §6's equal-volumes
+    /// Every `work` row with an edition against this series, whether or not it
+    /// carries a volume number: [`volume_count`], the same count §6's equal-volumes
     /// signal is scored from, so the expanded row and the score beside it
     /// are reading one number.
     pub volume_count: usize,
@@ -2342,9 +2361,9 @@ fn volumes_held(volume: f64, end: Option<f64>) -> Vec<f64> {
 }
 
 /// The work heading `series_id` and its hub edition: its lowest-numbered
-/// volume, else its unnumbered work with the lowest id, else its chapter
-/// entry. `None` where the series has no `work` row, or where the work's
-/// `hub` names no `edition` row.
+/// volume, else its first comic issue, else its unnumbered work with the lowest
+/// id, else its chapter entry. `None` where the series has no `work` row, or
+/// where the work's `hub` names no `edition` row.
 ///
 /// **`volume IS NULL` sorts last, rather than SQLite's own order.** A plain
 /// `ORDER BY volume` puts NULLs first, so a one-shot beside eleven numbered
@@ -2362,7 +2381,8 @@ fn first_volume(conn: &Connection, series_id: i64) -> Result<Option<FirstVolume>
     let work: Option<(i64, String, String)> = conn
         .query_row(
             "SELECT id, slug, hub FROM work WHERE series_id = ?1 \
-             ORDER BY chapter_entry, volume IS NULL, volume, volume_end IS NOT NULL, id \
+             ORDER BY chapter_entry, volume IS NULL, volume, volume_end IS NOT NULL, \
+                      issue_order IS NULL, issue_order, id \
              LIMIT 1",
             [series_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -2569,13 +2589,16 @@ fn scored_reasons(conn: &Connection, proposal: &Proposal) -> Result<Vec<Reason>,
 struct SeriesRow {
     id: i64,
     sort_title: String,
+    /// [`crate::browse::series_shows_issue`]'s answer.
+    shows_issue: bool,
 }
 
 /// Every series that shows a book, by id: the ones [`raise`] may ask about.
 fn shown_series(conn: &Connection) -> Result<Vec<SeriesRow>, String> {
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT s.id, s.sort_title FROM series s WHERE {} ORDER BY s.id",
+            "SELECT s.id, s.sort_title, {} FROM series s WHERE {} ORDER BY s.id",
+            crate::browse::series_shows_issue("s.id"),
             crate::browse::series_shown("s.id")
         ))
         .map_err(|e| format!("listing series: {e}"))?;
@@ -2584,6 +2607,7 @@ fn shown_series(conn: &Connection) -> Result<Vec<SeriesRow>, String> {
             Ok(SeriesRow {
                 id: r.get(0)?,
                 sort_title: r.get(1)?,
+                shows_issue: r.get(2)?,
             })
         })
         .map_err(|e| format!("listing series: {e}"))?;
@@ -2617,14 +2641,16 @@ fn series_id_by_sort_title(conn: &Connection, sort_title: &str) -> Result<Option
     .map_err(|e| format!("looking up the series `{sort_title}`: {e}"))
 }
 
-/// Every `work` row against `series_id`, whether or not it carries a volume
-/// number — a series of one-shots all sharing `volume IS NULL` is as much
+/// Every `work` row with an edition against `series_id`, whether or not it carries a
+/// volume number — a series of one-shots all sharing `volume IS NULL` is as much
 /// "equal" between two series as a series of ten matching volumes is — but
 /// its chapter entry: the entry holds the loose chapters no volume holds, so
 /// counted, two series of chapters alone would agree on one volume.
 fn volume_count(conn: &Connection, series_id: i64) -> Result<i64, String> {
     conn.query_row(
-        "SELECT COUNT(*) FROM work WHERE series_id = ?1 AND chapter_entry = 0",
+        "SELECT COUNT(*) FROM work
+          WHERE series_id = ?1 AND chapter_entry = 0
+            AND EXISTS (SELECT 1 FROM edition WHERE work_id = work.id)",
         [series_id],
         |r| r.get(0),
     )
@@ -2836,7 +2862,8 @@ fn raise_edition_of(conn: &Connection, series: &[SeriesRow]) -> Result<usize, St
 /// Each `(base, suffixed, suffix)` where `suffixed`'s `sort_title` is
 /// `base`'s, `" - "` and a suffix that is not empty: bases in `series`' order
 /// and under each its suffixed series in that order, which is the order a
-/// first raise numbers their proposals in.
+/// first raise numbers their proposals in. None where either shows an issue, as
+/// [`asked`] says.
 ///
 /// **One run of the sorted titles per base.** Ordered by bytes, as `str`
 /// compares, the titles starting with a prefix stand together from the first
@@ -2845,7 +2872,7 @@ fn edition_of_pairs(series: &[SeriesRow]) -> Vec<(&SeriesRow, &SeriesRow, &str)>
     let mut by_title: Vec<usize> = (0..series.len()).collect();
     by_title.sort_unstable_by(|&a, &b| series[a].sort_title.cmp(&series[b].sort_title));
     let mut pairs = Vec::new();
-    for base in series {
+    for base in series.iter().filter(|base| !base.shows_issue) {
         let prefix = format!("{} - ", base.sort_title);
         let from = by_title.partition_point(|&at| series[at].sort_title < prefix);
         let mut run: Vec<usize> = by_title[from..]
@@ -2856,7 +2883,7 @@ fn edition_of_pairs(series: &[SeriesRow]) -> Vec<(&SeriesRow, &SeriesRow, &str)>
         run.sort_unstable();
         for suffixed in run.into_iter().map(|at| &series[at]) {
             let suffix = &suffixed.sort_title[prefix.len()..];
-            if suffixed.id != base.id && !suffix.is_empty() {
+            if suffixed.id != base.id && !suffix.is_empty() && !suffixed.shows_issue {
                 pairs.push((base, suffixed, suffix));
             }
         }

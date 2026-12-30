@@ -382,6 +382,8 @@ export interface Derived {
   copy_editions: number
   /** Works whose name is a range of volumes, each a book of its own. Counted on every derive. */
   ranged: number
+  /** Works shown as a comic's issues, each a book with a number of its own. Counted on every derive. */
+  issues: number
   /**
    * Editions this derive did not write, each of whose files is a spare, shown
    * by an edition it wrote, or gone, so deleted rather than left serving a

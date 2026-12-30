@@ -107,7 +107,9 @@ pub fn is_referenced(conn: &Connection, sha256: &str) -> Result<bool, String> {
     conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM series WHERE custom_cover_sha256 = ?1)
              OR EXISTS (SELECT 1 FROM work WHERE custom_cover_sha256 = ?1)
-             OR EXISTS (SELECT 1 FROM edition WHERE custom_cover_sha256 = ?1)",
+             OR EXISTS (SELECT 1 FROM edition WHERE custom_cover_sha256 = ?1)
+             OR EXISTS (SELECT 1 FROM work, json_each(work.issue_put_away) e
+                         WHERE e.value ->> 'cover' = ?1)",
         [sha256],
         |row| row.get(0),
     )

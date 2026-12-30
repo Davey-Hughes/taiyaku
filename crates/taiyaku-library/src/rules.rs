@@ -74,7 +74,20 @@
 //! Seven by Ivy Crane` would qualify `13. Luminous Seven` and does not qualify
 //! `Luminous Seven`. A directory's own name keeps its number.
 //!
-//! # Six kinds
+//! **A fifth exception: a comic issue is no volume**
+//! (`docs/superpowers/specs/2026-12-25-comics-issues-design.md`), where a rule
+//! of kind [`RuleKind::BuiltinIssue`] is on and in scope, wherever it stands.
+//! The [`Shape`] knows which books are issues and which `vN` is a run's
+//! number, so the volume the built-in rule read from one is dropped and the
+//! entry resolves again without seeded rule 4, which would name the series
+//! `Batman` from `Batman vs Predator 001`. So is a chapter the built-in rule
+//! read in parentheses, as from `(c2)`. The directory rule then gives any
+//! book there with no volume the series the shape has for it, and O89's
+//! reconcile leaves another rule's series alone, so a rule that joins runs
+//! joins them all. A volume or a chapter that any other rule gave stands, and
+//! such a book is no issue.
+//!
+//! # Seven kinds
 //!
 //! - [`RuleKind::Prefix`] — the one-click case, "this whole directory is
 //!   raw": `pattern` is tested as a literal prefix of whichever string
@@ -106,6 +119,9 @@
 //!   language where no other rule, before or after it, sets one, over the
 //!   root's default. The `thumbnails` beside `mangas` is left unread
 //!   ([`Resolved::unread_by`]).
+//! - [`RuleKind::BuiltinIssue`] — reads comic issues, as the fifth exception
+//!   says: a book the [`Shape`] knows as one carries [`Resolved::issue`]. Like
+//!   the directory rule it reads no `match_on` string.
 //!
 //! # A malformed pattern disables its own rule and nothing else
 //!
@@ -143,14 +159,14 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::scan::Root;
-use shape::Shape;
+use shape::{Issue, Shape};
 
 /// One field an [`Engine`] can decide, and the key [`Resolved::provenance`]
 /// tracks per field.
 ///
 /// Declared in the order the store spec lists them (§4): series, the edition
 /// key, the material kind, the language, the volume and chapter numbers, and
-/// the title.
+/// the title. The comic issue a book is ([`shape::Issue`]) comes after them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Field {
     Series,
@@ -160,6 +176,7 @@ pub enum Field {
     Volume,
     Chapter,
     Title,
+    Issue,
 }
 
 /// The sentinel [`Resolved::provenance`] records for a field decided by the
@@ -184,7 +201,7 @@ pub fn is_root_fallback(id: i64) -> bool {
     id == ROOT_FALLBACK
 }
 
-/// The six shapes a `rule` row's `kind` column takes.
+/// The seven shapes a `rule` row's `kind` column takes.
 ///
 /// `Field` is a different enum — this one is the *kind of rule*, not a
 /// property it can set — and the two are kept apart on purpose: a rule whose
@@ -198,19 +215,21 @@ pub enum RuleKind {
     BuiltinChapter,
     BuiltinSeries,
     BuiltinTitletree,
+    BuiltinIssue,
 }
 
 impl RuleKind {
     /// Every kind. [`FromStr`] reads the names of these and no others, and
     /// its refusal lists the same ones, so what it says to write is always
     /// what it takes.
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Prefix,
         Self::Regex,
         Self::BuiltinVolume,
         Self::BuiltinChapter,
         Self::BuiltinSeries,
         Self::BuiltinTitletree,
+        Self::BuiltinIssue,
     ];
 
     /// The value the `rule.kind` column holds for this kind.
@@ -222,6 +241,7 @@ impl RuleKind {
             Self::BuiltinChapter => "builtin-chapter",
             Self::BuiltinSeries => "builtin-series",
             Self::BuiltinTitletree => "builtin-titletree",
+            Self::BuiltinIssue => "builtin-issue",
         }
     }
 }
@@ -232,7 +252,7 @@ impl FromStr for RuleKind {
     /// # Errors
     ///
     /// Returns an error naming `s` and every kind there is, if `s` is none of
-    /// the six values the `rule.kind` column holds. A person with a rules file
+    /// the seven values the `rule.kind` column holds. A person with a rules file
     /// from another build has only this message to correct it by.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         (Self::ALL.into_iter())
@@ -363,6 +383,12 @@ pub struct Resolved {
     layout_chapter: bool,
     /// Private so only the layout's rule writes it; see [`Resolved::unread_by`].
     unread_by: Option<i64>,
+    /// Private so only the rule for issues writes the two; see
+    /// [`Resolved::issue`] and [`Resolved::reading_place`].
+    issue: Option<Issue>,
+    reading_place: Option<f64>,
+    /// Private as the two are; see [`Resolved::has_no_volume`].
+    no_volume: bool,
 }
 
 impl Resolved {
@@ -390,6 +416,28 @@ impl Resolved {
         self.unread_by
     }
 
+    /// The comic issue the book is, where [`RuleKind::BuiltinIssue`] is on. One
+    /// has no volume and is no chapter.
+    #[must_use]
+    pub fn issue(&self) -> Option<&Issue> {
+        self.issue.as_ref()
+    }
+
+    /// Where the book comes in a directory of issues in reading order
+    /// ([`Shape::reading_place`]), where [`RuleKind::BuiltinIssue`] is on and
+    /// the book has no volume.
+    #[must_use]
+    pub fn reading_place(&self) -> Option<f64> {
+        self.reading_place
+    }
+
+    /// Whether [`RuleKind::BuiltinIssue`] read the book as one with no volume:
+    /// an issue, or another book whose `vN` is its run's number.
+    #[must_use]
+    pub fn has_no_volume(&self) -> bool {
+        self.no_volume
+    }
+
     fn empty() -> Self {
         Self {
             series: None,
@@ -405,6 +453,9 @@ impl Resolved {
             through: None,
             layout_chapter: false,
             unread_by: None,
+            issue: None,
+            reading_place: None,
+            no_volume: false,
         }
     }
 
@@ -422,6 +473,7 @@ impl Resolved {
             Field::Volume | Field::Chapter => {
                 unreachable!("volume and chapter are set through `set_number`, not `set`")
             }
+            Field::Issue => unreachable!("only `Engine::resolve` sets an issue"),
         }
         self.provenance.insert(field, rule_id);
     }
@@ -571,15 +623,30 @@ impl Engine {
     /// fields it provides — and fall back to `root`'s own defaults for
     /// whatever no rule decided.
     ///
-    /// **Four exceptions, all in the module doc:** O89's restored qualifier,
-    /// seeded rule 4 on a lone book, which needs a volume, a chapter phrase in
-    /// the series' title, which is no chapter, and a reading-order number,
-    /// which is no part of the series rule 4 reads.
+    /// **Five exceptions, all in the module doc:** O89's restored qualifier,
+    /// seeded rule 4 on a lone book, a chapter phrase in the series' title, a
+    /// reading-order number and a comic issue.
     #[must_use]
     pub fn resolve(&self, root: &Root, shape: &Shape, rel_path: &str) -> Resolved {
         let mut skipped = Vec::new();
+        let mut issue_rule = None;
         loop {
-            let mut resolved = self.resolve_without(Some(root.id), shape, rel_path, &skipped);
+            let beside_issues = issue_rule.is_some();
+            let mut resolved =
+                self.resolve_without(Some(root.id), shape, rel_path, &skipped, beside_issues);
+            if let Some(rule_id) = issue_rule {
+                read_issue(rule_id, shape, rel_path, &mut resolved);
+            } else {
+                issue_rule = self.issue_rule(root.id, shape, rel_path, &resolved);
+                if issue_rule.is_some() {
+                    if has_no_volume(shape, rel_path) {
+                        let four = self.rules.iter().filter(|c| c.seeded_rule_four);
+                        skipped.extend(four.map(|c| c.rule.id));
+                    }
+                    // Set once, so this ends too.
+                    continue;
+                }
+            }
             apply_root_fallback(root, &mut resolved);
             // Against the final volume, so a volume any rule read keeps the
             // series rule 4 gave: `Alone - v01.cbz` is a one-volume series.
@@ -604,8 +671,50 @@ impl Engine {
     /// `copies::chapters_of`, which falls back to it only for a row with no
     /// chapter declared and no `copy_chapter` the derive recorded.
     pub(crate) fn reads_chapter(&self, root_id: Option<i64>, rel_path: &str) -> bool {
-        self.resolve_without(root_id, &Shape::default(), rel_path, &[])
+        self.resolve_without(root_id, &Shape::default(), rel_path, &[], false)
             .is_chapter()
+    }
+
+    /// The rule for issues, where one is on for the root and has a say in the
+    /// entry `resolved` without it: the module doc's fifth exception.
+    fn issue_rule(
+        &self,
+        root_id: i64,
+        shape: &Shape,
+        rel_path: &str,
+        resolved: &Resolved,
+    ) -> Option<i64> {
+        let no_volume = has_no_volume(shape, rel_path);
+        if !no_volume && !shape.is_beside_issues(rel_path) && shape.issue_series(rel_path).is_none()
+        {
+            return None;
+        }
+        // A number a name gives can be a run's or stand in parentheses, and
+        // one from any other rule is the admin's.
+        let can_drop = |field, kind| {
+            let decided_by = resolved.provenance.get(&field);
+            no_volume
+                && decided_by
+                    .and_then(|id| self.rule(*id))
+                    .is_some_and(|r| r.kind == kind)
+        };
+        let volume = resolved.volume.is_some() && !can_drop(Field::Volume, RuleKind::BuiltinVolume);
+        let chapter = resolved.layout_chapter
+            || (resolved.chapter.is_some() && !can_drop(Field::Chapter, RuleKind::BuiltinChapter));
+        if volume || chapter {
+            return None;
+        }
+        (self.rules.iter())
+            .map(|compiled| &compiled.rule)
+            .filter(|rule| rule.root_id.is_none_or(|scope| scope == root_id))
+            .find(|rule| rule.enabled && rule.kind == RuleKind::BuiltinIssue)
+            .map(|rule| rule.id)
+    }
+
+    fn rule(&self, id: i64) -> Option<&Rule> {
+        (self.rules.iter())
+            .map(|compiled| &compiled.rule)
+            .find(|rule| rule.id == id)
     }
 
     /// Whether rule `id` is seeded rule 4 as seeded.
@@ -616,13 +725,15 @@ impl Engine {
     }
 
     /// [`Engine::resolve`]'s one pass, every rule whose id `skipped` holds
-    /// left out.
+    /// left out. `beside_issues` is whether the rule for issues has a say in
+    /// the entry's series.
     fn resolve_without(
         &self,
         root_id: Option<i64>,
         shape: &Shape,
         rel_path: &str,
         skipped: &[i64],
+        beside_issues: bool,
     ) -> Resolved {
         let mut resolved = Resolved::empty();
         // O89: the last series a directory-reading rule set, with that rule's
@@ -681,7 +792,11 @@ impl Engine {
                     }
                     None => (false, None),
                 },
-                RuleKind::BuiltinSeries => match shape.series_of(rel_path) {
+                RuleKind::BuiltinSeries => match shape
+                    .issue_series(rel_path)
+                    .filter(|_| beside_issues)
+                    .or_else(|| shape.series_of(rel_path))
+                {
                     Some(series) => {
                         resolved.set(Field::Series, rule.id, series.to_owned());
                         (true, None)
@@ -715,6 +830,8 @@ impl Engine {
                         (false, None)
                     }
                 }
+                // Read once every rule has: see [`Engine::issue_rule`].
+                RuleKind::BuiltinIssue => (false, None),
             };
             // The literal `set_*` columns first, so a `Regex` rule's own
             // named capture (applied next) still gets the final word on any
@@ -762,6 +879,7 @@ impl Engine {
             && let (Some(current), Some((directory, directory_rule, directory_captured))) =
                 (resolved.series.as_deref(), from_directory.as_ref())
             && qualifies(directory, current)
+            && (!beside_issues || self.is_rule_four(resolved.provenance[&Field::Series]))
         {
             let (directory, directory_rule) = (directory.clone(), *directory_rule);
             series_was_captured = *directory_captured;
@@ -795,12 +913,7 @@ impl Engine {
         series_was_captured: bool,
         resolved: &mut Resolved,
     ) {
-        let rule_of = |id: &i64| {
-            self.rules
-                .iter()
-                .map(|compiled| &compiled.rule)
-                .find(|rule| rule.id == *id)
-        };
+        let rule_of = |id: &i64| self.rule(*id);
         let Some(rule) = resolved
             .provenance
             .get(&Field::Chapter)
@@ -883,6 +996,30 @@ impl Engine {
         }
         Some([numbered, title])
     }
+}
+
+/// Whether the shape knows `rel_path` as an issue or its `vN` as a run's, so
+/// that no number the built-in rules read from its name is its own where
+/// [`RuleKind::BuiltinIssue`] is on.
+pub(crate) fn has_no_volume(shape: &Shape, rel_path: &str) -> bool {
+    shape.issue(rel_path).is_some() || shape.volume_is_a_runs(rel_path)
+}
+
+/// What rule `rule_id`, the one for issues, decides once every other rule has.
+fn read_issue(rule_id: i64, shape: &Shape, rel_path: &str, resolved: &mut Resolved) {
+    if has_no_volume(shape, rel_path) {
+        resolved.no_volume = true;
+        resolved.volume = None;
+        resolved.through = None;
+        resolved.chapter = None;
+        resolved.provenance.remove(&Field::Volume);
+        resolved.provenance.remove(&Field::Chapter);
+    }
+    if let Some(issue) = shape.issue(rel_path) {
+        resolved.issue = Some(issue.clone());
+        resolved.provenance.insert(Field::Issue, rule_id);
+    }
+    resolved.reading_place = shape.reading_place(rel_path);
 }
 
 /// Whether `rule` reads its series from the entry's directory, for O89's
@@ -1258,6 +1395,11 @@ pub(crate) fn fields_settable_by(rule: &Rule) -> std::collections::BTreeSet<Fiel
         RuleKind::BuiltinTitletree => {
             fields.insert(Field::Series);
             fields.insert(Field::Language);
+        }
+        // What it clears as well as what it sets: it takes the volume a run's
+        // `vN` gave and the series of seeded rule 4 off an issue.
+        RuleKind::BuiltinIssue => {
+            fields.extend([Field::Series, Field::Volume, Field::Chapter, Field::Issue]);
         }
         RuleKind::Prefix => {}
     }

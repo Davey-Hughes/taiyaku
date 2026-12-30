@@ -3684,6 +3684,8 @@ fn a_work_card_carries_the_end_of_its_range() {
         custom_cover_sha256: None,
         cleared: None,
         place: None,
+        issue: None,
+        issue_track: None,
     };
     assert_eq!(
         (
@@ -3717,6 +3719,8 @@ fn work_json_carries_place_only_when_part_read() {
         custom_cover_sha256: None,
         cleared: None,
         place,
+        issue: None,
+        issue_track: None,
     };
     assert_eq!(
         super::work_json(&card(Some(Place {
@@ -3727,6 +3731,64 @@ fn work_json_carries_place_only_when_part_read() {
         Some(&serde_json::json!({"page": 19, "percent": 40}))
     );
     assert_eq!(super::work_json(&card(None)).get("place"), None);
+}
+
+/// An issue says which it is under one key, which any other work goes without, as
+/// it does the run of a book with no number where it is in none.
+#[test]
+fn a_work_card_says_which_issue_it_is() {
+    use taiyaku_library::browse::{IssueCard, WorkCard};
+
+    let card = |issue, issue_track| WorkCard {
+        id: 7,
+        slug: "w".into(),
+        title: "W".into(),
+        volume: None,
+        volume_end: None,
+        editions: Vec::new(),
+        aligned: false,
+        pages: 24,
+        opens: "en".into(),
+        unread: true,
+        finished: false,
+        author: None,
+        custom_cover_sha256: None,
+        cleared: None,
+        place: None,
+        issue,
+        issue_track,
+    };
+    let said = |issue, issue_track| {
+        let json = super::work_json(&card(issue, issue_track));
+        (json.get("issue").cloned(), json.get("issue_track").cloned())
+    };
+    let issue = |title: &str, track, tag: Option<&str>| IssueCard {
+        number: "24A".into(),
+        title: title.into(),
+        track,
+        tag: tag.map(str::to_owned),
+    };
+
+    assert_eq!(
+        said(Some(issue("Batman", Some(0), Some("#24A"))), None),
+        (
+            Some(serde_json::json!({
+                "number": "24A", "title": "Batman", "track": 0, "tag": "#24A",
+            })),
+            None
+        )
+    );
+    assert_eq!(
+        said(Some(issue("Batman Annual", None, None)), None),
+        (
+            Some(serde_json::json!({
+                "number": "24A", "title": "Batman Annual", "track": null, "tag": null,
+            })),
+            None
+        )
+    );
+    assert_eq!(said(None, Some(1)), (None, Some(serde_json::json!(1))));
+    assert_eq!(said(None, None), (None, None));
 }
 
 /// A series row's `cover` is null when the series has no cover edition, or
@@ -3803,6 +3865,8 @@ fn a_cover_with_no_page_zero_is_null() {
         custom_cover_sha256: None,
         cleared: None,
         place: None,
+        issue: None,
+        issue_track: None,
     };
     let editions = &super::work_json(&work)["editions"];
     assert_eq!(editions[0]["cover"], serde_json::Value::Null);

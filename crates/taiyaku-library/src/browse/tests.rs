@@ -3125,6 +3125,103 @@ fn a_query_too_short_for_trigram_is_answered_by_like() {
     );
 }
 
+/// An issue's title marks its number (`Batman #N`), which a reader types
+/// without the mark, or with the zeros of the file's name.
+#[test]
+fn search_finds_an_issue_by_its_number_however_it_is_typed() {
+    let library = Library::open_in_memory().expect("in-memory");
+    import_a_work(&library, "Placeholder", "/issue/taiyaku.json");
+    let conn = library.conn();
+    conn.execute_batch(
+        "INSERT INTO series (id, sort_title) VALUES (1, 'Zeta');
+         UPDATE work SET series_id = 1;",
+    )
+    .expect("files the work under a name no query holds");
+
+    for (title, query, found) in [
+        ("Batman #236", "Batman 236", true),
+        ("Batman #236", "batman236", true),
+        ("Batman #236", "Batman 23", true),
+        ("Batman #236", "Batman #236", true),
+        ("Batman #236", "#236", true),
+        ("Batman #236", "236", true),
+        ("Batman #236", "Batman 36", false),
+        ("Batman #236", "Batman 237", false),
+        ("Batman #236", "Superman 236", false),
+        // Only a number typed with zeros is matched with zeros.
+        ("Earth 1 #5", "100", false),
+        ("Blueberry #10 - General Golden Mane", "Blueberry 10", true),
+        (
+            "Blueberry #10 - General Golden Mane",
+            "blueberry 10 general",
+            true,
+        ),
+        ("Superman #-1", "Superman -1", true),
+        ("Batman #24A", "Batman 024a", true),
+        ("Animal Man #0.5", "Animal Man 0.5", true),
+        // The zeros of the file's name.
+        ("Aquaman #12", "Aquaman 012", true),
+        ("Aquaman #12", "Aquaman #012", true),
+        ("Aquaman #12", "Aquaman 0012", true),
+        ("Aquaman #12", "aquaman012", true),
+        ("Aquaman #12", "012", true),
+        ("Aquaman #12", "#012", true),
+        ("Aquaman #120", "Aquaman 012", false),
+        ("Aquaman #17", "007", false),
+        ("Aquaman #12", "Aquaman 0000000012", false),
+        // One number of several is the issue's.
+        ("Area 51 #12", "Area 51 12", true),
+        ("Agent 007 #12", "Agent 007 12", true),
+        ("Agent 007 #12", "Agent 007 012", true),
+        ("Agent 007 #12", "Agent 007 #012", true),
+        // A number without a mark is found as it is written.
+        ("Batman 236 (1971)", "Batman 236", true),
+        ("Batman 236 (1971)", "#236", false),
+        ("Batman 236 (1971)", "Batman #236", false),
+        ("Batman 12", "Batman 012", false),
+        ("Batman 12", "Batman #012", false),
+        ("Batman 012", "#012", false),
+        // Nor is every `#` a number's.
+        ("C# Primer", "C#", true),
+        ("C# Primer", "C Primer", false),
+        ("C# Primer #7", "C# Primer 7", true),
+        ("C# Primer #7", "C Primer 7", false),
+    ] {
+        conn.execute("UPDATE work SET title = ?1", [title])
+            .expect("names the work");
+        let hits = search(&conn, &Access::Every, 1, query, None).expect("searches");
+        assert_eq!(hits.series.len() == 1, found, "`{query}` for `{title}`");
+        assert!(hits.unfiled.is_empty());
+    }
+}
+
+/// A bare number is inside `#N` as it stands, in the middle of a word. Read as
+/// typed it is a whole word, and ranks with the titles that have no mark.
+#[test]
+fn search_ranks_an_issues_number_typed_bare_as_a_whole_word() {
+    let library = Library::open_in_memory().expect("in-memory");
+    let titles = ["Batman #236", "Alpha 2360", "Batman 236 Annual"];
+    for title in titles {
+        import_a_work(&library, title, &format!("/{title}/taiyaku.json"));
+    }
+    let conn = library.conn();
+    let found = |query| -> Vec<String> {
+        let hits = search(&conn, &Access::Every, 1, query, None).expect("searches");
+        hits.unfiled.into_iter().map(|work| work.title).collect()
+    };
+
+    assert_eq!(
+        found("236"),
+        ["Batman 236 Annual", "Batman #236", "Alpha 2360"],
+        "the whole words by title, then the start of one"
+    );
+    assert_eq!(
+        found("Batman 236"),
+        ["Batman #236", "Batman 236 Annual"],
+        "the whole title, then the start of one"
+    );
+}
+
 /// Wildcards typed into the search box are literals rather than pattern operators.
 #[test]
 fn a_wildcard_typed_into_the_search_box_is_a_literal() {
@@ -8524,4 +8621,128 @@ fn one_series_breaks_equal_between_order_ties_by_extra_then_end() {
         .expect("series exists");
     let titles: Vec<&str> = works.iter().map(|w| w.title.as_str()).collect();
     assert_eq!(titles, ["Chapters 8-10", "Chapters 8-12", "Extra 8"]);
+}
+
+/// A store of the archives named, two pages each, scanned and derived, with each work of
+/// the series `Batgirl` in its order.
+fn batgirl(files: &[&str]) -> (Library, crate::tests::TempDir, Vec<WorkCard>) {
+    let tree = crate::tests::tempdir("browse-batgirl");
+    for file in files {
+        write_archive(&tree.path().join("Batgirl").join(format!("{file}.cbz")), 2);
+    }
+    let library = Library::open_in_memory().expect("in-memory");
+    let cards = {
+        let conn = library.conn();
+        let root = scan::add_root(&conn, tree.path()).expect("adds the directory");
+        scan::scan_root(&conn, &root).expect("scans");
+        derive::derive(&conn).expect("derives");
+        let series = the_series(&conn);
+        one_series(&conn, &Access::Every, 1, series, None)
+            .expect("reads the series")
+            .expect("shows a book")
+            .1
+    };
+    (library, tree, cards)
+}
+
+/// A book with no volume is first, as ever: only an issue in the series puts it after.
+#[test]
+fn a_series_with_no_issue_is_listed_as_before() {
+    let (library, _tree, cards) = batgirl(&[
+        "Batgirl v10",
+        "Batgirl v02",
+        "Batgirl Sketchbook",
+        "Batgirl c101",
+    ]);
+    let titles: Vec<&str> = cards.iter().map(|card| card.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        [
+            "Batgirl Sketchbook",
+            "Batgirl v02",
+            "Batgirl v10",
+            "Chapter 101"
+        ]
+    );
+    assert!(cards.iter().all(|card| card.issue.is_none()));
+    let ordered: i64 = (library.conn())
+        .query_row(
+            "SELECT count(*) FROM work
+              WHERE issue_track IS NOT NULL OR issue_order IS NOT NULL OR issue_tag IS NOT NULL",
+            [],
+            |row| row.get(0),
+        )
+        .expect("counts the ordered");
+    assert_eq!(ordered, 0);
+}
+
+#[test]
+fn a_card_says_which_issue_its_work_is() {
+    let issue = |number: &str, title: &str, track, tag: Option<&str>| IssueCard {
+        number: number.to_string(),
+        title: title.to_string(),
+        track: Some(track),
+        tag: tag.map(str::to_string),
+    };
+
+    let (library, _tree, cards) = batgirl(&["Batgirl 001", "Batgirl 023.1", "Batgirl Sketchbook"]);
+    let issues: Vec<Option<IssueCard>> = cards.into_iter().map(|card| card.issue).collect();
+    assert_eq!(
+        issues,
+        [
+            Some(issue("1", "Batgirl", 0, Some("#1"))),
+            Some(issue("23.1", "Batgirl", 0, Some("#23.1"))),
+            None
+        ]
+    );
+    // One a person gave a volume is named by that.
+    let conn = library.conn();
+    conn.execute("UPDATE work SET volume = 3 WHERE issue_label = '1'", [])
+        .expect("gives it a volume");
+    let volume = one_series(&conn, &Access::Every, 1, the_series(&conn), None)
+        .expect("reads the series")
+        .expect("shows a book")
+        .1
+        .into_iter()
+        .find(|card| card.volume.is_some());
+    assert_eq!(volume.expect("the volume").issue, None);
+
+    let (_library, _tree, cards) = batgirl(&["Batgirl 001", "Batgirl 002", "Batgirl Annual 001"]);
+    let issues: Vec<Option<IssueCard>> = cards.into_iter().map(|card| card.issue).collect();
+    assert_eq!(
+        issues,
+        [
+            Some(issue("1", "Batgirl", 0, None)),
+            Some(issue("2", "Batgirl", 0, None)),
+            Some(issue("1", "Batgirl Annual", 1, None)),
+        ],
+        "the number alone names none of them where there are two titles"
+    );
+}
+
+/// A reading order has a book with no number in its place too, and Continue offers it
+/// there, so its card has to say what it runs on with.
+#[test]
+fn a_card_says_what_a_book_with_no_number_runs_on_with() {
+    let (_library, _tree, cards) = batgirl(&[
+        "1 Batgirl 057",
+        "2 Robin 057",
+        "3 Epilogue",
+        "Batgirl Sketchbook",
+    ]);
+    let runs: Vec<_> = (cards.iter())
+        .map(|card| {
+            let issue = card.issue.as_ref().map(|issue| issue.track);
+            (card.title.as_str(), issue, card.issue_track)
+        })
+        .collect();
+    assert_eq!(
+        runs,
+        [
+            ("Batgirl #57", Some(Some(0)), None),
+            ("Robin #57", Some(Some(0)), None),
+            ("3 Epilogue", None, Some(0)),
+            ("Batgirl Sketchbook", None, None),
+        ]
+    );
 }

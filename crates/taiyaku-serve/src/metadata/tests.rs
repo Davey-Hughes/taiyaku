@@ -1499,6 +1499,119 @@ async fn patching_a_works_volume_writes_the_row_and_the_document() {
     assert_eq!(stored, 3.5, "the row itself must carry the new volume");
 }
 
+/// The title of each book on the page of the series `name`, in its order.
+fn listed(state: &crate::ServeState, name: &str) -> Vec<String> {
+    let conn = state.library.conn();
+    let id: i64 = conn
+        .query_row("SELECT id FROM series WHERE sort_title = ?1", [name], |r| {
+            r.get(0)
+        })
+        .expect(name);
+    let page = taiyaku_library::browse::one_series(&conn, &Access::Every, 1, id, None);
+    let (_, books) = page.expect("reads the series").expect("shows a book");
+    books.into_iter().map(|book| book.title).collect()
+}
+
+/// The slug of the book titled `title`.
+fn slug_of(state: &crate::ServeState, title: &str) -> String {
+    let conn = state.library.conn();
+    conn.query_row("SELECT slug FROM work WHERE title = ?1", [title], |r| {
+        r.get(0)
+    })
+    .expect(title)
+}
+
+/// A run and its annuals, of which there are more once an issue of the run leaves, and
+/// a run of two issues that it goes between by the number it had.
+const TWO_RUNS: [&str; 6] = [
+    "Batgirl/Batgirl #1.cbz",
+    "Batgirl/Batgirl #2.cbz",
+    "Batgirl/Batgirl Annual #1.cbz",
+    "Batgirl/Batgirl Annual #2.cbz",
+    "Robin/Robin #1.cbz",
+    "Robin/Robin #3.cbz",
+];
+
+/// No scan runs here: the answer alone leaves both in order.
+#[tokio::test]
+async fn filing_an_issue_by_hand_orders_both_series() {
+    let (router, state, _fixture) = test_support::router_over_scanned_comics(&TWO_RUNS);
+    assert_eq!(
+        listed(&state, "Batgirl"),
+        [
+            "Batgirl #1",
+            "Batgirl #2",
+            "Batgirl Annual #1",
+            "Batgirl Annual #2"
+        ]
+    );
+    let slug = slug_of(&state, "Batgirl #2");
+
+    let response = send_json(
+        &router,
+        Method::PATCH,
+        &format!("/api/library/works/{slug}"),
+        &serde_json::json!({
+            "series": {
+                "titles": [{ "title": "Robin", "kind": "romaji", "primary": true }],
+                "chosen": true
+            }
+        }),
+    )
+    .await;
+    let status = response.status();
+    let text = test_support::body_string(response).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+
+    assert_eq!(
+        listed(&state, "Robin"),
+        ["Robin #1", "Robin #3", "Batgirl #2"]
+    );
+    assert_eq!(
+        listed(&state, "Batgirl"),
+        ["Batgirl Annual #1", "Batgirl Annual #2", "Batgirl #1"]
+    );
+}
+
+/// It is a volume from then on, before the issues, which have no more of it.
+#[tokio::test]
+async fn a_hand_volume_leaves_the_issues() {
+    let (router, state, _fixture) = test_support::router_over_scanned_comics(&TWO_RUNS);
+    let slug = slug_of(&state, "Batgirl #2");
+
+    let response = send_json(
+        &router,
+        Method::PATCH,
+        &format!("/api/library/works/{slug}"),
+        &serde_json::json!({ "volume": 7.0 }),
+    )
+    .await;
+    let status = response.status();
+    let text = test_support::body_string(response).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+
+    assert_eq!(
+        listed(&state, "Batgirl"),
+        [
+            "Batgirl #2",
+            "Batgirl Annual #1",
+            "Batgirl Annual #2",
+            "Batgirl #1"
+        ]
+    );
+    let conn = state.library.conn();
+    let volumes_in_order: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM work
+              WHERE volume IS NOT NULL
+                AND (issue_track IS NOT NULL OR issue_order IS NOT NULL OR issue_tag IS NOT NULL)",
+            [],
+            |r| r.get(0),
+        )
+        .expect("counts them");
+    assert_eq!(volumes_in_order, 0);
+}
+
 /// `SeriesEdit.reading` is applied by `apply_series_edit`'s own
 /// `if let Some(reading)` arm.
 #[tokio::test]

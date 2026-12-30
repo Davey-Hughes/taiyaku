@@ -146,14 +146,15 @@ it left.
 **A scan finds a series by its directory.** A directory holding several books,
 or even one whose name carries a volume or chapter number, is a series named
 after it, and a directory below a root's top named as a volume belongs to the
-series above it. A book with no number in its name, alone in its directory,
-stands alone in no series, beside the series on the library page, and so does
-one directly in a library's directory unless its name reads a series before a
-volume number marked with a lower-case `v`, as `One Piece v01.cbz` does. This
-is the first of the default rules. It replaces the rule that took the series
-from the first directory under the root, in that rule's place where you moved
-it; where you changed that rule's pattern or settings, or turned it off, yours
-is kept, and the scan report and the rule list say so.
+series above it, unless it holds [comic issues](#comic-issues). A book with no
+number in its name, alone in its directory, stands alone in no series, beside the
+series on the library page, and so does one directly in a library's directory
+unless its name reads a series before a volume number marked with a lower-case
+`v`, as `One Piece v01.cbz` does. This is the first of the default rules. It
+replaces the rule that took the series from the first directory under the root,
+in that rule's place where you moved it; where you changed that rule's pattern or
+settings, or turned it off, yours is kept, and the scan report and the rule list
+say so.
 
 **A chapter's series named like its volumes' but for punctuation is read as
 theirs.** Chapter files often spell a series without the punctuation the
@@ -233,6 +234,60 @@ on the `name`, the pattern `^([0-9.]+ +)?X-Force v` with `set_series` `X-Force`
 keeps the whole title together, with or without reading-order numbers. Join only
 what is one run: of the books that share a volume number and an edition, a
 joined series shows one, and the rest become spares, which readers do not see.
+
+### Comic issues
+
+A comic archive (`.cbz`, `.cbr` and the like) named by a title and a number is an
+issue: `Batman 236 (1971).cbz` is a book of its own, `Batman #236`, in its
+directory's series. Its number orders and labels it, and never makes two files
+copies of one book.
+
+**What counts as an issue.** The number counts where it has a `#`
+(`Mickey Mouse #034`), a leading zero (`05`), three digits (`Uncanny X-Men 346`)
+or an "of" (`03 (of 06)`). Any other, as in `Wolverine Origins 41`, counts only
+where the directory holds an issue of the same title with a number of that kind,
+so a lone `Catch 22` is a book like any other. A subtitle may follow either kind
+(`Blueberry 10 - General Golden Mane`). A file named by a chapter, a volume
+(`Mob Psycho 100 - v01`), a range (`504-507`) or a year alone is no issue, and nor
+is one whose volume a rule of yours gives. One beside the issues that gives no
+number is a book titled by its file's name.
+
+**Each directory of issues is a series,** also one named like a volume, and the
+`v1` before an issue's number is its run's, not a volume. So
+`Daredevil v1 (1964-1998)` and `Daredevil v2 (1998-2009)` are two series. A
+directory named only `One Shots`, `Annuals`, `Specials` or `v1` takes the name
+above it too: `Batman/One Shots` is `Batman - One Shots`. Volume directories that
+cut one story, as `Naruto/Naruto v01/Naruto 001.cbz` does, stay in the series
+above them where that has the same title and no number is in two of them.
+
+**Order.** A series lists its volumes first, then its issues by number: those of
+the title with the most issues, then the others by name, so annuals follow their
+run. Where more than half the files of a directory open with a reading-order
+number (`01 Uncanny X-Men 346`, `02 Generation X 029`), that is the order. Files
+with neither kind of number come last.
+
+**The next issue.** Continue and the end of an issue offer the next one of the
+same title, or the next in the reading order. They never go from a run to its
+annuals, and after the last issue they offer nothing. Once you have read any of
+the run, Continue goes on with that, even where you read an annual last. The end
+of an annual still leads to the next annual.
+
+**Variant covers.** Two files that would have the same title, such as two covers
+of `Aquaman 012`, are both listed, each under its file's name. After either, the
+next offered is issue 13.
+
+**Joining a run kept in several directories.** Add a rule that matches its files
+and names their series, as for the runs of volumes above: of kind `regex`, on the
+`name`, the pattern `^Uncanny X-Men [0-9]` with `set_series` `Uncanny X-Men`. The
+joined series is ordered by title and number, so join only directories whose
+numbers go on from one another. Two runs that both start at 1 would be mixed
+together, and Continue would take their first issues for two covers of one.
+
+**Turning it off.** Issues are read by the default rule of kind `builtin-issue`,
+which you can turn off in the [rule editor](#the-rule-editor). A `v1` is then a
+volume wherever it stands, so all the issues of such a run are volume 1 and one of
+them hides the rest. Turn it on, and the issues are back with their readers'
+places. The scan report counts them under "Comic issues".
 
 ## The Libraries screen
 
@@ -583,6 +638,11 @@ changed: a refused import lists the kinds this build reads. Nothing here is
 hidden in code; the seeded rules are ordinary rows, written once per database
 by the migrations and scoped to every root, not seeded per root by a scan.
 
+An import replaces the whole list. A file exported before taiyaku read
+[comic issues](#comic-issues) has no `builtin-issue` rule, so importing it turns
+them off. To keep them, copy that rule into the file from a fresh export first, or
+add a rule of that kind in the rule editor afterwards.
+
 ## Proposals
 
 The web app's **More → Proposals** inbox shows an administrator suggestions
@@ -592,6 +652,8 @@ threshold, and open [align suggestions](#align-suggestions), regardless of the
 filters in the inbox. The badge and any open inbox refresh after a scan
 (including a CLI scan) or a library update. An open proposal is left out while a
 series it names has no book in the library, and is back once the series has one.
+Nobody is asked whether one series is an edition of another while either shows
+[comic issues](#comic-issues).
 
 1. Expand a proposal in **Open** to compare the two sides. Review or edit
    the suggested rule and wait for the preview to finish. It estimates what

@@ -295,6 +295,7 @@ const derived = (over: Partial<Derived> = {}): Derived => ({
   spares: 0,
   copy_editions: 0,
   ranged: 0,
+  issues: 0,
   retired_editions: 0,
   unretired_editions: 0,
   dropped_page_flags: 0,

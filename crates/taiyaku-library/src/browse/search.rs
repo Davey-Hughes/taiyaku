@@ -150,6 +150,21 @@ struct PreparedQuery {
     space_canonical: String,
     compact: String,
     ignores_separators: bool,
+    /// Whether a `#` marks a number in the query.
+    marks_a_number: bool,
+    /// The widths to write a title's marked number in, so that it reads as the
+    /// query may have it: 0 for as it is, and each one that a number in the
+    /// query is padded to with zeros.
+    number_widths: Vec<usize>,
+}
+
+/// The widest number that is matched with its leading zeros. Every title is
+/// written anew for each width in the query, so the widths need a bound.
+const WIDEST_PADDED: usize = 8;
+
+/// How many ASCII digits `text` starts with.
+fn digits_len(text: &str) -> usize {
+    text.bytes().take_while(u8::is_ascii_digit).count()
 }
 
 impl PreparedQuery {
@@ -166,6 +181,8 @@ impl PreparedQuery {
                 space_canonical: String::new(),
                 compact: String::new(),
                 ignores_separators: false,
+                marks_a_number: false,
+                number_widths: Vec::new(),
             });
         }
         let tokens: Vec<&str> = literal.split(ignored).filter(|t| !t.is_empty()).collect();
@@ -175,20 +192,77 @@ impl PreparedQuery {
         let canonical = tokens.join(" ");
         let space_canonical = format!(" {canonical}");
         let compact = tokens.concat();
+        let marks_a_number = tokens
+            .iter()
+            .any(|t| t.strip_prefix('#').is_some_and(|n| digits_len(n) > 0));
+        // A query without a digit cannot hold a marked number, and one that
+        // marks its number writes it as titles do, but for the zeros.
+        let mut number_widths = Vec::new();
+        if !marks_a_number && compact.contains(|c: char| c.is_ascii_digit()) {
+            number_widths.push(0);
+        }
+        for number in canonical.split(|c: char| !c.is_ascii_digit()) {
+            let width = number.len();
+            let padded = number.starts_with('0') && (2..=WIDEST_PADDED).contains(&width);
+            if padded && !number_widths.contains(&width) {
+                number_widths.push(width);
+            }
+        }
         Some(Self {
             literal,
             canonical,
             space_canonical,
             compact,
             ignores_separators: true,
+            marks_a_number,
+            number_widths,
         })
     }
 }
 
+/// `text` with each number that a `#` marks padded with zeros to `width`
+/// digits, and without the `#` unless `marked`. `None` where it marks none.
+fn with_numbers_as_typed(text: &str, marked: bool, width: usize) -> Option<String> {
+    let mut written = String::with_capacity(text.len() + width);
+    let mut rest = text;
+    let mut any = false;
+    while let Some((before, after)) = rest.split_once('#') {
+        written.push_str(before);
+        rest = after;
+        // An issue's number can be negative: `#-1`.
+        let number = after.strip_prefix('-').unwrap_or(after);
+        let digits = digits_len(number);
+        if digits == 0 || marked {
+            written.push('#');
+        }
+        if digits > 0 {
+            any = true;
+            written.push_str(&after[..after.len() - number.len()]);
+            written.extend(std::iter::repeat_n('0', width.saturating_sub(digits)));
+            rest = number;
+        }
+    }
+    written.push_str(rest);
+    any.then_some(written)
+}
+
 /// Assigns the lowest matching tier from `docs/contracts/library-search-ranking.json`,
-/// or `None` when the text does not match.
+/// or `None` when the text does not match. The text is read as it stands and with
+/// its marked numbers as the query writes them, so `Batman N` and `Batman 0N`
+/// find `Batman #N`. The better reading counts: as it stands, a bare number is
+/// only the middle of the word `#N`.
 fn score_text(query: &PreparedQuery, raw: &str) -> Option<u8> {
     let text = normalize(raw);
+    let as_typed = (query.number_widths.iter())
+        .filter_map(|&width| with_numbers_as_typed(&text, query.marks_a_number, width))
+        .filter_map(|text| score_normalized(query, &text));
+    score_normalized(query, &text)
+        .into_iter()
+        .chain(as_typed)
+        .min()
+}
+
+fn score_normalized(query: &PreparedQuery, text: &str) -> Option<u8> {
     if !query.ignores_separators {
         if text == query.literal {
             return Some(0);

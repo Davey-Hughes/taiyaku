@@ -615,6 +615,21 @@ fn fields_settable_by_names_the_layouts_series_and_language() {
     );
 }
 
+/// The rule for issues gives a book its issue, and takes a volume, a chapter
+/// and a series off it.
+#[test]
+fn fields_settable_by_names_what_the_rule_for_issues_clears() {
+    assert_eq!(
+        fields_settable_by(&rule(5, "builtin-issue", "", "name")),
+        std::collections::BTreeSet::from([
+            Field::Series,
+            Field::Volume,
+            Field::Chapter,
+            Field::Issue
+        ])
+    );
+}
+
 /// A `regex` rule's `edition` and `title` captures, and the rule that a
 /// capture which will not parse as a number sets nothing rather than
 /// erroring.
@@ -676,18 +691,19 @@ fn rule_kind_and_match_on_refuse_a_string_outside_their_fixed_vocabulary() {
     assert!("nowhere".parse::<MatchOn>().is_err());
 }
 
-/// The six kinds and the value the `rule.kind` column holds for each.
-const KINDS: [(RuleKind, &str); 6] = [
+/// The seven kinds and the value the `rule.kind` column holds for each.
+const KINDS: [(RuleKind, &str); 7] = [
     (RuleKind::Prefix, "prefix"),
     (RuleKind::Regex, "regex"),
     (RuleKind::BuiltinVolume, "builtin-volume"),
     (RuleKind::BuiltinChapter, "builtin-chapter"),
     (RuleKind::BuiltinSeries, "builtin-series"),
     (RuleKind::BuiltinTitletree, "builtin-titletree"),
+    (RuleKind::BuiltinIssue, "builtin-issue"),
 ];
 
 /// [`replace_all`] writes a kind's `Display` to the column [`read`] parses it
-/// from, so each of the six must come back as itself.
+/// from, so each of the seven must come back as itself.
 #[test]
 fn every_rule_kind_reads_back_from_the_string_it_writes() {
     assert_eq!(RuleKind::ALL, KINDS.map(|(kind, _)| kind));
@@ -739,12 +755,12 @@ fn rules_export_and_import_round_trip() {
     assert_eq!(export_json(&second.conn()).expect("export"), json);
 }
 
-/// A fresh library's export is exactly the five seeded defaults, the
-/// directory rule in seeded rule 1's place and the Titletree rule last —
+/// A fresh library's export is exactly the six seeded defaults, the
+/// directory rule in seeded rule 1's place and the rule for issues last —
 /// pinned so the round trip above is proven against real content and not
 /// against two empty tables agreeing with nothing.
 #[test]
-fn a_fresh_librarys_export_names_the_five_seeded_defaults() {
+fn a_fresh_librarys_export_names_the_six_seeded_defaults() {
     let library = Library::open_in_memory().expect("open");
     let json = export_json(&library.conn()).expect("export");
     for pattern in [
@@ -753,6 +769,7 @@ fn a_fresh_librarys_export_names_the_five_seeded_defaults() {
         r#""kind": "builtin-chapter""#,
         r#""pattern": "^(?<series>.+?)[ _-]+v""#,
         r#""kind": "builtin-titletree""#,
+        r#""kind": "builtin-issue""#,
     ] {
         assert!(json.contains(pattern), "{pattern} missing from {json}");
     }
@@ -781,8 +798,8 @@ fn an_export_is_ordered_by_ordinal_so_a_reimport_layers_the_same_way() {
     let ordinals: Vec<i64> = exported.iter().map(|rule| rule.ordinal).collect();
     assert_eq!(
         ordinals,
-        vec![1, 2, 3, 4, 5],
-        "the five seeded defaults, ascending — a descending export reimports inverted"
+        vec![1, 2, 3, 4, 5, 6],
+        "the six seeded defaults, ascending — a descending export reimports inverted"
     );
 }
 
@@ -1152,8 +1169,8 @@ fn replace_all_preserves_the_ids_it_is_given_and_mints_only_for_the_rest() {
     let seeded = read(&conn).expect("reading the seeded rules").0;
     assert_eq!(
         seeded.iter().map(|r| r.id).collect::<Vec<_>>(),
-        vec![5, 2, 3, 4, 6],
-        "the five seeded defaults, by id — the fixture this test's own reasoning depends on"
+        vec![5, 2, 3, 4, 6, 7],
+        "the six seeded defaults, by id — the fixture this test's own reasoning depends on"
     );
 
     let first = seeded[0].clone();
@@ -1162,15 +1179,15 @@ fn replace_all_preserves_the_ids_it_is_given_and_mints_only_for_the_rest() {
         id: 0,
         ..rule(50, "prefix", "brand-new", "path")
     };
-    let proposed = vec![first.clone(), new_rule, rule_4.clone(), seeded[4].clone()];
+    let proposed = vec![first.clone(), new_rule, rule_4.clone(), seeded[5].clone()];
 
     replace_all(&conn, &proposed).expect("replace_all over a valid list");
 
     let after = read(&conn).expect("reading after the replace").0;
     assert_eq!(
         after.iter().map(|r| r.id).collect::<Vec<_>>(),
-        vec![5, 4, 6, 7],
-        "rules 5, 4 and 6 must keep exactly the ids they came in with, the new rule must be \
+        vec![5, 4, 7, 8],
+        "rules 5, 4 and 7 must keep exactly the ids they came in with, the new rule must be \
          minted the next id after the highest one this call was told to keep, and rule 2, \
          dropped from the list entirely, must be gone rather than merely unmatched"
     );
@@ -1185,11 +1202,11 @@ fn replace_all_preserves_the_ids_it_is_given_and_mints_only_for_the_rest() {
         "rule 4's own columns must be exactly what was proposed for it, not merely its id"
     );
     assert_eq!(
-        kept[&6], &seeded[4],
-        "rule 6's own columns must be exactly what was proposed for it, not merely its id"
+        kept[&7], &seeded[5],
+        "rule 7's own columns must be exactly what was proposed for it, not merely its id"
     );
     assert_eq!(
-        kept[&7].pattern, "brand-new",
+        kept[&8].pattern, "brand-new",
         "the minted rule must hold the new rule's own content"
     );
 }
@@ -3306,4 +3323,242 @@ fn a_chapter_phrase_in_the_layouts_title_is_no_chapter() {
         );
         assert!(title_only.is_chapter(), "{match_on}: the layout's mark");
     }
+}
+
+// -- comic issues -----------------------------------------------------------
+
+/// A root of comics, with a manga beside them.
+const COMICS: [&str; 27] = [
+    "Batman (1940)/Batman 236 (c2).cbz",
+    "Batman (1940)/Batman 237.cbz",
+    "Batman (1940)/Batman vs Predator 001.cbz",
+    "Batman (1940)/Batman - Year One v01.cbz",
+    "Batman (1940)/The Killing Joke.cbz",
+    "X-Men (1993)/X-Men Unlimited v1 032.cbz",
+    "X-Men (1993)/X-Men Unlimited v1 033.cbz",
+    "Daredevil/Daredevil v1 (1964-1998)/Daredevil 001.cbz",
+    "Daredevil/Daredevil v2 (1998-2009)/Daredevil 001.cbz",
+    "Daredevil/Daredevil v2 (1998-2009)/Daredevil v2 Annual 1999.cbz",
+    "Daredevil/Daredevil v2 (1998-2009)/Daredevil v2 Annual 2000 (c2).cbz",
+    "Daredevil/Daredevil v2 (1998-2009)/Daredevil v05-06.cbz",
+    "Daredevil/Daredevil v2 (1998-2009)/Daredevil c003.cbz",
+    "Daredevil/Daredevil v2 (1998-2009)/The Movie.cbz",
+    "Man-Bat (1976)/Man-Bat 001.cbz",
+    "Look Back/Look Back.cbz",
+    "Onslaught/01 Uncanny X-Men 346.cbz",
+    "Onslaught/02 Generation X 029.cbz",
+    "Onslaught/03 Epilogue.cbz",
+    "Naruto/Naruto v01.cbz",
+    "Naruto/Naruto v02-03.cbz",
+    "Naruto/Naruto v04 c030.cbz",
+    "Naruto/Naruto c031.cbz",
+    "mangas/Mossyharbour (EN)/Batman/Batman 001.cbz",
+    "Batman (1940)/Batman vs Superman.cbz",
+    "Daredevil/One Shots/Born Again.cbz",
+    "Daredevil/One Shots/Parts of a Hole.cbz",
+];
+
+/// The directory rule and seeded rules 2, 3 and 4, then the rule for issues.
+fn the_defaults_and_issues() -> Vec<Rule> {
+    let mut rules = the_directory_rule_then_defaults("parent");
+    rules.push(rule(5, "builtin-issue", "", "name"));
+    rules
+}
+
+/// What `rules` read of `path` in the root of [`COMICS`].
+fn read_comic(rules: &[Rule], path: &str) -> Resolved {
+    assert!(COMICS.contains(&path), "{path}");
+    engine_of(rules).resolve(&root(), &shape_of(&COMICS), path)
+}
+
+fn issue_of(resolved: &Resolved) -> Option<String> {
+    resolved.issue().map(ToString::to_string)
+}
+
+#[test]
+fn an_issue_has_no_volume_and_its_directorys_series() {
+    let last = the_defaults_and_issues();
+    let mut first = last.clone();
+    first[4].ordinal = 0;
+    for rules in [last, first] {
+        for (path, issue, series) in [
+            // The `(c2)` is no chapter 2.
+            (COMICS[0], Some("Batman #236"), "Batman (1940)"),
+            (COMICS[5], Some("X-Men Unlimited #32"), "X-Men (1993)"),
+            (COMICS[6], Some("X-Men Unlimited #33"), "X-Men (1993)"),
+            (COMICS[7], Some("Daredevil #1"), "Daredevil v1 (1964-1998)"),
+            (COMICS[8], Some("Daredevil #1"), "Daredevil v2 (1998-2009)"),
+            // No issues, and their `v2` is the run's.
+            (COMICS[9], None, "Daredevil v2 (1998-2009)"),
+            (COMICS[10], None, "Daredevil v2 (1998-2009)"),
+            (COMICS[13], None, "Daredevil v2 (1998-2009)"),
+            // No issue is in its directory, and one is beside that.
+            (COMICS[25], None, "Daredevil - One Shots"),
+        ] {
+            let resolved = read_comic(&rules, path);
+            assert_eq!(issue_of(&resolved).as_deref(), issue, "{path}");
+            assert_eq!(resolved.series.as_deref(), Some(series), "{path}");
+            assert_eq!(
+                (resolved.volume, resolved.through(), resolved.chapter),
+                (None, None, None),
+                "{path}"
+            );
+            let decided_by: Vec<_> = resolved.provenance.into_iter().collect();
+            let mut expected = vec![(Field::Series, 1)];
+            expected.extend(issue.map(|_| (Field::Issue, 5)));
+            assert_eq!(decided_by, expected, "{path}");
+        }
+    }
+}
+
+#[test]
+fn an_issues_place_is_its_directorys_reading_order() {
+    let rules = the_defaults_and_issues();
+    for (path, issue, place) in [
+        (COMICS[16], Some("Uncanny X-Men #346"), Some(1.0)),
+        (COMICS[17], Some("Generation X #29"), Some(2.0)),
+        (COMICS[18], None, Some(3.0)),
+        (COMICS[1], Some("Batman #237"), None),
+    ] {
+        let resolved = read_comic(&rules, path);
+        assert_eq!(issue_of(&resolved).as_deref(), issue, "{path}");
+        assert_eq!(resolved.reading_place(), place, "{path}");
+    }
+}
+
+#[test]
+fn rule_four_names_no_issue() {
+    let resolved = read_comic(&the_defaults_and_issues(), COMICS[2]);
+    assert_eq!(
+        issue_of(&resolved).as_deref(),
+        Some("Batman vs Predator #1")
+    );
+    assert_eq!(resolved.series.as_deref(), Some("Batman (1940)"));
+    assert_eq!(resolved.provenance[&Field::Series], 1);
+
+    // A name with no number is rule 4's to read, and the directory's qualifier
+    // outlives it.
+    let resolved = read_comic(&the_defaults_and_issues(), COMICS[24]);
+    assert_eq!(resolved.series.as_deref(), Some("Batman (1940)"));
+
+    // At a root's top no directory names one, and rule 4 doesn't either.
+    let path = "Batman vs Predator 001.cbz";
+    let shape = shape_of(&[path]);
+    let resolved = engine_of(&the_defaults_and_issues()).resolve(&root(), &shape, path);
+    assert_eq!(
+        issue_of(&resolved).as_deref(),
+        Some("Batman vs Predator #1")
+    );
+    assert_eq!(resolved.series, None);
+}
+
+#[test]
+fn an_admins_volume_rule_stands() {
+    for captures in ["volume", "chapter"] {
+        let pattern = format!(r"^X-Men Unlimited v1 (?<{captures}>\d+)");
+        let mut rules = the_directory_rule_then_defaults("parent");
+        rules.push(rule(6, "regex", &pattern, "name"));
+        let before = read_comic(&rules, COMICS[5]);
+        assert!([before.volume, before.chapter].contains(&Some(32.0)));
+
+        rules.push(rule(5, "builtin-issue", "", "name"));
+        assert_eq!(read_comic(&rules, COMICS[5]), before, "{captures}");
+    }
+}
+
+#[test]
+fn an_admins_series_rule_stands_and_the_file_stays_an_issue() {
+    let mut literal = rule(6, "prefix", "Daredevil/", "path");
+    literal.set_series = Some("Daredevil".to_owned());
+    let captured = rule(6, "regex", "^(?<series>Daredevil|Batman)", "name");
+    for admins in [literal, captured] {
+        let mut rules = the_defaults_and_issues();
+        rules.push(admins);
+        for (path, issue) in [
+            (COMICS[7], Some("Daredevil #1")),
+            (COMICS[8], Some("Daredevil #1")),
+            (COMICS[9], None),
+        ] {
+            let resolved = read_comic(&rules, path);
+            assert_eq!(resolved.series.as_deref(), Some("Daredevil"), "{path}");
+            assert_eq!(resolved.provenance[&Field::Series], 6, "{path}");
+            assert_eq!(issue_of(&resolved).as_deref(), issue, "{path}");
+            assert_eq!(resolved.volume, None, "{path}");
+        }
+    }
+    // The directory's name is the title with a qualifier.
+    let mut rules = the_defaults_and_issues();
+    rules.push(rule(6, "regex", "^(?<series>Batman|The)", "name"));
+    let series = |path| read_comic(&rules, path).series;
+    assert_eq!(series(COMICS[1]).as_deref(), Some("Batman"));
+    assert_eq!(series(COMICS[4]).as_deref(), Some("The"));
+}
+
+#[test]
+fn a_collected_volume_beside_issues_is_filed_as_before() {
+    let before = the_directory_rule_then_defaults("parent");
+    for (path, volume, through) in [
+        (COMICS[3], Some(1.0), None),
+        (COMICS[11], Some(5.0), Some(6.0)),
+        // Nor is a chapter anything else, by its name or by Titletree's layout.
+        (COMICS[12], None, None),
+        (COMICS[23], None, None),
+    ] {
+        let mut rules = before.clone();
+        rules.push(rule(6, "builtin-titletree", "", "path"));
+        let expected = read_comic(&rules, path);
+        assert_eq!((expected.volume, expected.through()), (volume, through));
+        rules.push(rule(5, "builtin-issue", "", "name"));
+        assert_eq!(read_comic(&rules, path), expected, "{path}");
+    }
+}
+
+#[test]
+fn a_lone_issue_is_in_its_directorys_series() {
+    let resolved = read_comic(&the_defaults_and_issues(), COMICS[14]);
+    assert_eq!(issue_of(&resolved).as_deref(), Some("Man-Bat #1"));
+    assert_eq!(resolved.series.as_deref(), Some("Man-Bat (1976)"));
+    assert_eq!(resolved.provenance[&Field::Series], 1);
+}
+
+#[test]
+fn a_lone_unnumbered_book_is_in_none() {
+    let resolved = read_comic(&the_defaults_and_issues(), COMICS[15]);
+    assert_eq!(
+        (resolved.series.as_deref(), issue_of(&resolved)),
+        (None, None)
+    );
+}
+
+/// Off, for another root, or not there at all: each is the same, and nothing
+/// the shape knows of the issues shows.
+#[test]
+fn with_the_rule_off_every_name_reads_as_before() {
+    let without = the_directory_rule_then_defaults("parent");
+    let mut off = the_defaults_and_issues();
+    off[4].enabled = false;
+    let mut elsewhere = the_defaults_and_issues();
+    elsewhere[4].root_id = Some(2);
+    for path in COMICS {
+        let before = read_comic(&without, path);
+        assert_eq!(read_comic(&off, path), before, "{path}");
+        assert_eq!(read_comic(&elsewhere, path), before, "{path}");
+        assert_eq!((issue_of(&before), before.reading_place()), (None, None));
+    }
+    let man_bat = read_comic(&off, COMICS[14]);
+    assert_eq!(man_bat.series, None, "a lone book's directory is no series");
+    let daredevil = read_comic(&off, COMICS[7]);
+    assert_eq!(daredevil.series.as_deref(), Some("Daredevil"));
+}
+
+#[test]
+fn the_rule_for_issues_changes_no_manga() {
+    let without = the_directory_rule_then_defaults("parent");
+    let mut on = the_defaults_and_issues();
+    on[4].root_id = Some(1);
+    for path in &COMICS[19..23] {
+        assert_eq!(read_comic(&on, path), read_comic(&without, path), "{path}");
+    }
+    let issue = read_comic(&on, COMICS[1]);
+    assert!(issue.issue().is_some(), "control: the rule is on");
 }

@@ -12,6 +12,8 @@ export interface AdjacentVolumeHint {
   readonly currentShortLabel: string
   readonly targetShortLabel: string
   readonly targetTitle: string
+  /** Present, and true, only where the target is a comic issue. */
+  readonly targetIsIssue?: true
   /**
    * The active edition's key, when the target has an edition of this
    * reader's media kind under the same key; absent otherwise, so the target
@@ -26,15 +28,39 @@ export interface AdjacentVolumes {
   readonly currentShortLabel: string
   readonly previous?: AdjacentVolumeHint
   readonly next?: AdjacentVolumeHint
-  readonly inSeries: boolean
+  /**
+   * Whether no work this reader could open comes before the current one in the
+   * series, or after it. A run can end with no `next` where the series goes on,
+   * as with its annuals.
+   */
+  readonly startsSeries: boolean
+  readonly endsSeries: boolean
 }
 
-/** A volume as the boundary pill names it: `Vol. 1`, `Vol. 1–3`, or its title. */
+/**
+ * A work as the boundary pill names it: `Vol. 1`, `Vol. 1–3`, a comic issue's
+ * `#236`, or its title.
+ */
 export function volumeShortLabel(
-  work: Pick<WorkCard, 'volume' | 'volume_end' | 'title'>,
+  work: Pick<WorkCard, 'volume' | 'volume_end' | 'title' | 'issue'>,
 ): string {
   if (work.volume !== null) return volumeWords(work.volume, work.volume_end)
-  return work.title.trim() || 'this volume'
+  return work.issue?.tag ?? (work.title.trim() || 'this volume')
+}
+
+/**
+ * Whether a reader goes from one of these to the other, as Continue does
+ * (`next_volume.rs`): between issues of one track, but not to another cover of
+ * the same issue, and between books that are in none.
+ */
+function runsOn(a: WorkCard, b: WorkCard): boolean {
+  const track = (work: WorkCard) => work.issue?.track ?? work.issue_track
+  // Titles that differ only in case are one, as the server has them.
+  const cover = ({ issue }: WorkCard) =>
+    issue && `${issue.number} ${issue.title.toLowerCase()}`
+  return (
+    track(a) === track(b) && (a.issue === undefined || cover(a) !== cover(b))
+  )
 }
 
 function editionMatchesKind(
@@ -46,7 +72,7 @@ function editionMatchesKind(
 
 /**
  * The volumes either side of `currentSlug` that this reader's media kind can
- * open, in the series' own order.
+ * open and that it [runs on]({@link runsOn}) with, in the series' own order.
  *
  * Volumes whose files are missing stay in the list: stepping into one
  * surfaces the recoverable missing-files error, where skipping it would
@@ -60,15 +86,19 @@ export function resolveAdjacentVolumes(
   kind: ReaderMediaKind,
   activeEditionKey: string | undefined,
 ): AdjacentVolumes | undefined {
-  const filtered = works.filter(
+  const current = works.find((work) => work.slug === currentSlug)
+  if (current === undefined) return undefined
+  const readable = works.filter(
     (work) =>
-      work.slug === currentSlug ||
+      work === current ||
       work.editions.some((e) => editionMatchesKind(e, kind)),
   )
-  const index = filtered.findIndex((work) => work.slug === currentSlug)
-  if (index === -1) return undefined
+  const filtered = readable.filter(
+    (work) => work === current || runsOn(current, work),
+  )
+  const index = filtered.indexOf(current)
 
-  const currentShortLabel = volumeShortLabel(filtered[index])
+  const currentShortLabel = volumeShortLabel(current)
   const hint = (
     target: WorkCard | undefined,
   ): AdjacentVolumeHint | undefined => {
@@ -82,6 +112,7 @@ export function resolveAdjacentVolumes(
       currentShortLabel,
       targetShortLabel: volumeShortLabel(target),
       targetTitle: target.title,
+      ...(target.issue ? { targetIsIssue: true } : {}),
       ...(carries ? { carriedEditionKey: activeEditionKey } : {}),
       ...(kind === 'comic'
         ? { comicEditionKeys: eligible.map((e) => e.key) }
@@ -93,6 +124,7 @@ export function resolveAdjacentVolumes(
     currentShortLabel,
     previous: hint(filtered[index - 1]),
     next: hint(filtered[index + 1]),
-    inSeries: true,
+    startsSeries: readable[0] === current,
+    endsSeries: readable.at(-1) === current,
   }
 }

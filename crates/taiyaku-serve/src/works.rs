@@ -70,6 +70,14 @@ impl Work {
         self.missing.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Whether a listing of every work names it: not one that [`Self::is_missing`],
+    /// nor one with no edition, as a comic's issue is while its file is in another
+    /// book. It opens nothing, and stands for its readers' places alone.
+    #[must_use]
+    pub fn is_listed(&self) -> bool {
+        !self.is_missing() && !self.sidecar().editions.is_empty()
+    }
+
     /// Carry the library's mark, as a registry refresh read it.
     pub(crate) fn set_missing(&self, missing: bool) {
         self.missing

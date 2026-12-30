@@ -2305,6 +2305,29 @@ describe('Series, the alignment panel', () => {
     )
   })
 
+  it('calls a comic issue an issue, not a volume', async () => {
+    const issue = work({
+      volume: null,
+      title: 'Batman #236',
+      issue: { number: '236', title: 'Batman', track: 0, tag: '#236' },
+      editions: [edition()],
+    })
+    vi.mocked(library.oneSeries).mockResolvedValue({
+      series: card(),
+      works: [issue],
+    })
+    vi.mocked(library.work).mockResolvedValue({
+      ...issue,
+      series: { id: 7, title: 'Batman' },
+      alignments: [],
+    })
+    const host = await settleWith({ panel: 'button' })
+    await open(host)
+    expect(host.querySelector('.alignment-panel')?.textContent).toBe(
+      'This issue has one edition, so there is nothing to pair it with.',
+    )
+  })
+
   /**
    * The second case: a volume with two editions and no alignments is not
    * "one edition, nothing to pair with" — that sentence is false on this

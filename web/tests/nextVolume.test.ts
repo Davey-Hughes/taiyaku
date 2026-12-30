@@ -45,6 +45,24 @@ describe('volumeShortLabel', () => {
     ).toBe('Vol. 1–3')
   })
 
+  it('says an issue by its number, or by its title where the number is not enough', () => {
+    const issue = { number: '236', title: 'Batman', track: 0 }
+    expect(
+      volumeShortLabel({
+        volume: null,
+        title: 'The Joker Returns',
+        issue: { ...issue, tag: '#236' },
+      }),
+    ).toBe('#236')
+    expect(
+      volumeShortLabel({
+        volume: null,
+        title: 'Batman #236',
+        issue: { ...issue, tag: null },
+      }),
+    ).toBe('Batman #236')
+  })
+
   it('trims unnumbered work titles', () => {
     expect(
       volumeShortLabel({
@@ -90,7 +108,8 @@ describe('resolveAdjacentVolumes', () => {
         targetTitle: 'Second Arc',
         comicEditionKeys: ['raw'],
       },
-      inSeries: true,
+      startsSeries: true,
+      endsSeries: false,
     })
 
     const middle = resolveAdjacentVolumes('v2', works, 'comic', undefined)
@@ -110,7 +129,8 @@ describe('resolveAdjacentVolumes', () => {
         targetTitle: 'Third Arc',
         comicEditionKeys: ['raw'],
       },
-      inSeries: true,
+      startsSeries: false,
+      endsSeries: false,
     })
 
     const last = resolveAdjacentVolumes('v3', works, 'comic', undefined)
@@ -124,7 +144,8 @@ describe('resolveAdjacentVolumes', () => {
         comicEditionKeys: ['raw'],
       },
       next: undefined,
-      inSeries: true,
+      startsSeries: false,
+      endsSeries: true,
     })
   })
 
@@ -292,5 +313,164 @@ describe('resolveAdjacentVolumes', () => {
 
     const fromV3 = resolveAdjacentVolumes('v3', works, 'comic', 'raw')
     expect(fromV3?.previous?.slug).toBe('v2-missing')
+  })
+})
+
+/**
+ * O961: what follows an issue is what Continue offers after it
+ * (`next_volume.rs`), and the same the other way.
+ */
+describe('resolveAdjacentVolumes among comic issues', () => {
+  const issue = (
+    slug: string,
+    number: string,
+    title: string,
+    track: number,
+  ): WorkCard =>
+    work({
+      slug,
+      title: `${title} #${number}`,
+      volume: null,
+      issue: { number, title, track, tag: null },
+    })
+  const other = (slug: string, over: Partial<WorkCard> = {}): WorkCard =>
+    work({ slug, title: slug, volume: null, ...over })
+
+  /** The slugs before and after each of `works`, by its own. */
+  const around = (works: WorkCard[]) =>
+    Object.fromEntries(
+      works.map(({ slug }) => {
+        const found = resolveAdjacentVolumes(slug, works, 'comic', undefined)
+        return [slug, [found?.previous?.slug, found?.next?.slug]]
+      }),
+    )
+
+  it('goes from an issue to the next of its run, and from an annual to the next annual', () => {
+    expect(
+      around([
+        issue('b12', '12', 'Batgirl', 0),
+        issue('b13', '13', 'Batgirl', 0),
+        issue('a1', '1', 'Batgirl Annual', 1),
+        issue('a2', '2', 'Batgirl Annual', 1),
+      ]),
+    ).toEqual({
+      b12: [undefined, 'b13'],
+      b13: ['b12', undefined],
+      a1: [undefined, 'a2'],
+      a2: ['a1', undefined],
+    })
+  })
+
+  it('passes over another cover of the issue, both ways', () => {
+    expect(
+      around([
+        issue('a11', '11', 'Aquaman', 0),
+        issue('a12', '12', 'Aquaman', 0),
+        issue('a12-variant', '12', 'AQUAMAN', 0),
+        issue('a13', '13', 'Aquaman', 0),
+      ]),
+    ).toEqual({
+      a11: [undefined, 'a12'],
+      a12: ['a11', 'a13'],
+      'a12-variant': ['a11', 'a13'],
+      a13: ['a12-variant', undefined],
+    })
+  })
+
+  it('follows a directory in reading order, whatever the titles', () => {
+    expect(
+      around([
+        issue('batgirl', '57', 'Batgirl', 0),
+        issue('robin', '57', 'Robin', 0),
+        // One with no number, which the order still has a place for.
+        other('interlude', { issue_track: 0 }),
+        issue('batgirl-58', '58', 'Batgirl', 0),
+        issue('no-place', '1', 'Batgirl', 1),
+        other('afterword'),
+      ]),
+    ).toEqual({
+      batgirl: [undefined, 'robin'],
+      robin: ['batgirl', 'interlude'],
+      interlude: ['robin', 'batgirl-58'],
+      'batgirl-58': ['interlude', undefined],
+      'no-place': [undefined, undefined],
+      afterword: [undefined, undefined],
+    })
+  })
+
+  it('goes neither from a volume to an issue nor from an issue to a volume', () => {
+    expect(
+      around([
+        other('v01', { volume: 1 }),
+        other('v02', { volume: 2 }),
+        issue('b1', '1', 'Batgirl', 0),
+        issue('b2', '2', 'Batgirl', 0),
+        other('sketchbook'),
+      ]),
+    ).toEqual({
+      v01: [undefined, 'v02'],
+      v02: ['v01', 'sketchbook'],
+      b1: [undefined, 'b2'],
+      b2: ['b1', undefined],
+      sketchbook: ['v02', undefined],
+    })
+  })
+
+  /** Whether each of `works` starts and ends the series, by its slug. */
+  const edges = (works: WorkCard[]) =>
+    Object.fromEntries(
+      works.map(({ slug }) => {
+        const found = resolveAdjacentVolumes(slug, works, 'comic', undefined)
+        return [slug, [found?.startsSeries, found?.endsSeries]]
+      }),
+    )
+
+  it('ends the series after the last annual, and starts it at the first of the run', () => {
+    expect(
+      edges([
+        issue('b49', '49', 'Batman', 0),
+        issue('b50', '50', 'Batman', 0),
+        issue('a1', '1', 'Batman Annual', 1),
+        issue('a2', '2', 'Batman Annual', 1),
+      ]),
+    ).toEqual({
+      b49: [true, false],
+      b50: [false, false],
+      a1: [false, false],
+      a2: [false, true],
+    })
+  })
+
+  it('ends no series at the last volume before issues, nor starts one at the first issue', () => {
+    expect(
+      edges([
+        other('v01', { volume: 1 }),
+        other('v02', { volume: 2 }),
+        issue('b1', '1', 'Batman', 0),
+      ]),
+    ).toEqual({ v01: [true, false], v02: [false, false], b1: [false, true] })
+  })
+
+  it('counts no work this reader cannot open when it says where a series ends', () => {
+    const epub = { editions: [edition({ key: 'en', book: true })] }
+    expect(
+      edges([
+        other('before', { volume: 1, ...epub }),
+        issue('b1', '1', 'Batman', 0),
+        other('after', epub),
+      ]).b1,
+    ).toEqual([true, true])
+  })
+
+  it('says of a target that it is an issue, and of a volume nothing', () => {
+    const next = (works: WorkCard[]) =>
+      resolveAdjacentVolumes(works[0].slug, works, 'comic', undefined)?.next
+    expect(
+      next([issue('b1', '1', 'Batman', 0), issue('b2', '2', 'Batman', 0)])
+        ?.targetIsIssue,
+    ).toBe(true)
+    expect(
+      next([other('v01', { volume: 1 }), other('v02', { volume: 2 })]),
+    ).not.toHaveProperty('targetIsIssue')
   })
 })

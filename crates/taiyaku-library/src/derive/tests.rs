@@ -10734,6 +10734,9 @@ fn write_roots_survives_a_root_deleted_after_its_own_group_was_built() {
         series: Some("Series".to_string()),
         volume: Some(1.0),
         through: None,
+        issue: None,
+        reading_place: None,
+        no_volume: false,
         entry: false,
         between: None,
         entry_address: None,
@@ -10854,6 +10857,9 @@ fn write_roots_propagates_a_non_foreign_key_error_rather_than_treating_it_as_a_v
         series: Some("Series".to_string()),
         volume: Some(1.0),
         through: None,
+        issue: None,
+        reading_place: None,
+        no_volume: false,
         entry: false,
         between: None,
         entry_address: None,
@@ -13828,6 +13834,9 @@ fn copied_group(conn: &Connection, primary: (i64, &str), copy: (i64, &str)) -> s
         series: Some("Foo".to_string()),
         volume: Some(1.0),
         through: None,
+        issue: None,
+        reading_place: None,
+        no_volume: false,
         entry: false,
         between: None,
         entry_address: None,
@@ -13918,6 +13927,9 @@ fn keep_primaries_reads_the_candidates_own_edition() {
                 series: Some("Foo".to_string()),
                 volume: Some(1.0),
                 through: None,
+                issue: None,
+                reading_place: None,
+                no_volume: false,
                 edition_key: derive::DEFAULT_EDITION_KEY.to_string(),
                 titled: None,
                 unless_held: None,
@@ -13971,6 +13983,9 @@ fn staged_at(root_id: i64, path: &str, sha256: &str) -> super::Staged {
         series: Some("Foo".to_string()),
         volume: Some(1.0),
         through: None,
+        issue: None,
+        reading_place: None,
+        no_volume: false,
         edition_key: derive::DEFAULT_EDITION_KEY.to_string(),
         titled: None,
         unless_held: None,
@@ -16859,7 +16874,15 @@ fn a_reading_migration_27_held_is_dropped_by_the_derive_that_writes_its_work() {
     write_archive(&tree.path().join(PART2), 4);
     with_the_old_seeds(&conn);
     conn.execute_batch(&format!(
-        "DROP INDEX member_by_path;
+        "ALTER TABLE series DROP COLUMN issue_name;
+         ALTER TABLE work DROP COLUMN issue_put_away;
+         ALTER TABLE work DROP COLUMN issue_tag;
+         ALTER TABLE work DROP COLUMN issue_order;
+         ALTER TABLE work DROP COLUMN issue_track;
+         ALTER TABLE work DROP COLUMN issue_reading;
+         ALTER TABLE work DROP COLUMN issue_title;
+         ALTER TABLE work DROP COLUMN issue_label;
+         DROP INDEX member_by_path;
          DROP INDEX series_title_by_title;
          DROP INDEX work_by_sidecar_path;
          DROP INDEX alignment_by_work;

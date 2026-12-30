@@ -726,7 +726,7 @@ fn apply_library(conn: &Connection, work_id: i64, path: &Path) -> Result<(), Str
     let text = read_sibling(path)?;
     let doc =
         librarydoc::LibraryDoc::from_json(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-    librarydoc::apply(conn, work_id, &doc)
+    crate::derive::issues::settling(conn, work_id, |conn| librarydoc::apply(conn, work_id, &doc))
 }
 
 #[cfg(test)]

@@ -21,7 +21,7 @@
 import { getJson, sendJson } from './api'
 import type { Derived, Root } from './config'
 
-/** The six values `rule.kind` holds — `rules.rs`'s own `FromStr`. */
+/** The seven values `rule.kind` holds — `rules.rs`'s own `FromStr`. */
 export const RULE_KINDS = [
   'prefix',
   'regex',
@@ -29,6 +29,7 @@ export const RULE_KINDS = [
   'builtin-chapter',
   'builtin-series',
   'builtin-titletree',
+  'builtin-issue',
 ] as const
 
 /** Which of a `rel_path`'s three derived strings a rule is tested against. */
@@ -469,16 +470,18 @@ export function ruleMechanism(rule: Rule): string {
           ? ['series']
           : rule.kind === 'builtin-titletree'
             ? ['series', 'chapter', 'language']
-            : (
-                [
-                  [rule.set_series, 'series'],
-                  [rule.set_edition_key, 'edition'],
-                  [rule.set_kind, 'kind'],
-                  [rule.set_language, 'language'],
-                ] as const
-              )
-                .filter(([value]) => value !== null && value !== '')
-                .map(([, name]) => name)
+            : rule.kind === 'builtin-issue'
+              ? ['issue']
+              : (
+                  [
+                    [rule.set_series, 'series'],
+                    [rule.set_edition_key, 'edition'],
+                    [rule.set_kind, 'kind'],
+                    [rule.set_language, 'language'],
+                  ] as const
+                )
+                  .filter(([value]) => value !== null && value !== '')
+                  .map(([, name]) => name)
   return sets.length > 0
     ? `${how} on ${rule.match_on} → ${sets.join(', ')}`
     : `${how} on ${rule.match_on}`

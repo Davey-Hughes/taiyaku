@@ -34,8 +34,16 @@ export function continueCaption(
   end: number | null,
   words: string | null,
 ): string {
-  const vol = volume === null ? null : volumeWords(volume, end)
-  return [vol, words].filter((part) => part !== null).join(' · ')
+  return caption(volume === null ? null : volumeWords(volume, end), words)
+}
+
+/** The same for a comic issue, whose tag (`#236`) stands for the volume. */
+export function issueCaption(tag: string | null, words: string | null): string {
+  return caption(tag, words)
+}
+
+function caption(which: string | null, words: string | null): string {
+  return [which, words].filter((part) => part !== null).join(' · ')
 }
 
 /** A series tile's caption: its volume count, then "N read" when shown. */

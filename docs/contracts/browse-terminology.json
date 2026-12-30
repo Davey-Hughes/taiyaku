@@ -34,6 +34,13 @@
     { "volume": 4, "words": null, "expected": "Vol. 4" },
     { "volume": null, "words": null, "expected": "" }
   ],
+  "issueCaptions": [
+    { "tag": "#236", "words": "page 3", "expected": "#236 · page 3" },
+    { "tag": "#236", "words": "Up next", "expected": "#236 · Up next" },
+    { "tag": "#23.1", "words": null, "expected": "#23.1" },
+    { "tag": null, "words": "page 3", "expected": "page 3" },
+    { "tag": null, "words": null, "expected": "" }
+  ],
   "seriesReadCounts": [
     { "count": 5, "finished": 2, "expected": "5 volumes · 2 read" },
     { "count": 5, "finished": 0, "expected": "5 volumes" },

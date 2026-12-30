@@ -43,6 +43,7 @@ export type VolumeBoundaryBannerState =
   | {
       readonly kind: 'end-of-series'
       readonly currentShortLabel: string
+      /** Whether this is the series' own edge, and not only the work's. */
       readonly inSeries: boolean
     }
   | {
@@ -138,7 +139,8 @@ function edgeMessage(
   inSeries: boolean,
 ): string {
   const label = currentShortLabel.trim()
-  // A work outside any series has no series to reach the edge of.
+  // A work outside any series has no series to reach the edge of, and one at
+  // the edge of its run can have the rest of the series beyond it.
   if (!inSeries) return label ? `${word} of ${label}` : `${word} of volume`
   return label ? `${word} of ${label} · ${word} of series` : `${word} of series`
 }

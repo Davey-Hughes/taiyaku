@@ -2035,6 +2035,18 @@ async fn the_works_feed_leaves_a_missing_work_out_for_an_account_that_sees_every
     );
 }
 
+/// Nor a work with no edition, which no link of the feed could open.
+#[tokio::test]
+async fn the_works_feed_leaves_out_a_work_with_no_edition() {
+    let (router, state, _fixture, [present, empty, _]) =
+        crate::test_support::router_over_a_live_library_of_two_directories();
+    crate::test_support::leave_no_edition(&state, &empty);
+
+    let listed = listed_as(&router, "/opds/v1.2/works", &present).await;
+    assert!(listed.is_some(), "the other work");
+    assert_eq!(listed_as(&router, "/opds/v1.2/works", &empty).await, None);
+}
+
 /// O91: nor to a reader granted the directory the missing work is under.
 #[tokio::test]
 async fn the_works_feed_leaves_a_missing_work_out_under_a_grant() {

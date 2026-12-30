@@ -37,6 +37,8 @@ interface KnownDetail {
   editions: EditionCard[]
   /** In no series: the panel calls it a book, and a volume otherwise. */
   book: boolean
+  /** A comic issue, which the panel calls an issue, in a series or in none. */
+  issue?: boolean
   /** Whether this work holds a custom cover; sent to an administrator alone. */
   custom_cover?: boolean
   /** Whether `/works/:slug` curation is available for this caller. */
@@ -86,6 +88,7 @@ function detailOf(w: WorkDetail): KnownDetail {
     alignments: w.alignments,
     editions: w.editions,
     book: w.series === null,
+    ...(w.issue === undefined ? {} : { issue: true }),
     ...(w.custom_cover === undefined ? {} : { custom_cover: w.custom_cover }),
     ...(w.curation === true ? { curation: true } : {}),
   }

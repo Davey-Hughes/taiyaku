@@ -275,6 +275,27 @@ pub struct WorkCard {
     /// does not see or past the edition's end, a book with no usable block
     /// offsets, or members of mixed or unconfirmed formats.
     pub place: Option<Place>,
+    /// The comic issue it is, `None` for any other work and for one with a
+    /// volume, which a person gives an issue.
+    pub issue: Option<IssueCard>,
+    /// [`IssueCard::track`] for a book that is no issue: one with no number in a
+    /// directory in reading order. `None` for any other work, and for an issue.
+    pub issue_track: Option<i64>,
+}
+
+/// A comic issue as the browse screens name it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueCard {
+    /// Its number as shown: `236`, `23.1`, `24A` or `-1`.
+    pub number: String,
+    /// The title in its file's name, without the number.
+    pub title: String,
+    /// The issues of its series that Continue takes as one run, 0 the main one
+    /// ([`crate::derive::issues::settle`]). `None` for one in no series.
+    pub track: Option<i64>,
+    /// What stands for the number under its cover, `#236`: `None` where its
+    /// series' issues have several titles, which the work's title tells apart.
+    pub tag: Option<String>,
 }
 
 /// A part-read work's place as its reader shows it (O132).
@@ -1557,8 +1578,9 @@ fn alignments_of(
 }
 
 /// One row of [`works_of`]'s listing: id, slug, title, volume, range's end,
-/// hub, custom cover digest, whether an alignment is in the grant, and any
-/// mark-as-unread clear id for the calling reader.
+/// hub, custom cover digest, whether an alignment is in the grant, any
+/// mark-as-unread clear id for the calling reader, the issue it is, and
+/// [`WorkCard::issue_track`].
 type WorkRow = (
     i64,
     String,
@@ -1569,6 +1591,8 @@ type WorkRow = (
     Option<String>,
     bool,
     Option<String>,
+    Option<IssueCard>,
+    Option<i64>,
 );
 
 /// Precomputed newest positions, finished work IDs and part-read works'
@@ -1628,7 +1652,8 @@ fn work_rows(
     // then `progress_clear`'s `user_id`, then `query.extra`. See the module header.
     let sql = format!(
         "SELECT DISTINCT w.id, w.slug, w.title, w.volume, w.volume_end, w.hub,
-                         w.custom_cover_sha256, {aligned}, pc.clear_id
+                         w.custom_cover_sha256, {aligned}, pc.clear_id,
+                         w.issue_label, w.issue_title, w.issue_track, w.issue_tag
            FROM work w
            {listed}
            LEFT JOIN progress_clear pc ON pc.user_id = ? AND pc.work_id = w.id
@@ -1645,16 +1670,31 @@ fn work_rows(
 
     let mut stmt = prepare(conn, &sql).map_err(|e| format!("preparing the work listing: {e}"))?;
     stmt.query_map(params.as_slice(), |row| {
+        let volume: Option<f64> = row.get(3)?;
+        let number: Option<String> = row.get(9)?;
+        let track: Option<i64> = row.get(11)?;
+        let issue = match number.filter(|_| volume.is_none()) {
+            Some(number) => Some(IssueCard {
+                number,
+                title: row.get(10)?,
+                track,
+                tag: row.get(12)?,
+            }),
+            None => None,
+        };
+        let runs_on = track.filter(|_| issue.is_none());
         Ok((
             row.get(0)?,
             row.get(1)?,
             row.get(2)?,
-            row.get(3)?,
+            volume,
             row.get(4)?,
             row.get(5)?,
             row.get(6)?,
             row.get(7)?,
             row.get(8)?,
+            issue,
+            runs_on,
         ))
     })
     .map_err(|e| format!("listing works: {e}"))?
@@ -1695,7 +1735,19 @@ fn cards_of(
     Ok(rows
         .into_iter()
         .map(
-            |(id, slug, title, volume, volume_end, hub, custom_cover_sha256, aligned, cleared)| {
+            |(
+                id,
+                slug,
+                title,
+                volume,
+                volume_end,
+                hub,
+                custom_cover_sha256,
+                aligned,
+                cleared,
+                issue,
+                issue_track,
+            )| {
                 let editions = editions.remove(&id).unwrap_or_default();
                 let pages = editions.iter().map(|e| e.pages).max().unwrap_or(0);
                 let position = positions.get(&id);
@@ -1733,6 +1785,8 @@ fn cards_of(
                     custom_cover_sha256,
                     cleared,
                     place,
+                    issue,
+                    issue_track,
                 }
             },
         )
@@ -1983,13 +2037,14 @@ pub(crate) fn opening_editions(
 /// Between-volume works share their anchor volume's number and sort before
 /// (`between_side = -1`) or after (`+1`) it, keeping real half-volumes between
 /// anchors. A range follows the volume it starts at, even if it was written
-/// first.
+/// first. Issues follow the volumes, as [`crate::derive::issues::settle`] has them.
 ///
-/// **The one spelling:** [`one_series`] lists a series in it, [`cover_edition`]
-/// falls back to its first work, and [`crate::next_volume`] takes Continue's
-/// next volume from it.
+/// **The one spelling:** [`one_series`], [`cover_edition`] and
+/// [`crate::next_volume`] all take a series' order from it.
 pub(crate) const SERIES_ORDER: &str = "\
     w.chapter_entry, \
+    w.issue_order IS NOT NULL, \
+    w.issue_order, \
     COALESCE(w.volume, w.between_volume), \
     COALESCE(w.between_side, 0), \
     w.between_order, \
@@ -2525,6 +2580,17 @@ fn visible_series(access: &Access) -> String {
 /// a listing shows somebody: some work of it is present and has an edition.
 pub(crate) fn series_shown(id: &str) -> String {
     series_with_an_edition(id, &Access::Every)
+}
+
+/// Whether the series `id` names, a column of the statement around it, shows a comic
+/// issue. [`crate::derive::issues::settle`] orders the books of just those series, so
+/// this says what [`SERIES_ORDER`] does. `work.issue_label` alone does not: an issue
+/// whose file is gone keeps it.
+pub(crate) fn series_shows_issue(id: &str) -> String {
+    format!(
+        "EXISTS (SELECT 1 FROM work w
+                 WHERE w.series_id = {id} AND w.issue_order IS NOT NULL)"
+    )
 }
 
 fn series_with_an_edition(id: &str, access: &Access) -> String {

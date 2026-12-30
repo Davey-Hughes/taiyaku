@@ -423,7 +423,7 @@ pub(crate) async fn works(
 /// may call it there.
 ///
 /// **A missing work is named in no feed, to any caller** (O91, pre-deploy
-/// spec §5): the registry's `Work::is_missing`.
+/// spec §5), nor is one with no edition: the registry's `Work::is_listed`.
 fn works_feed(
     state: &ServeState,
     visible: Option<&HashMap<String, HashSet<String>>>,
@@ -437,9 +437,9 @@ fn works_feed(
     let mut entries = String::new();
     for work in state.works.snapshot().iter() {
         // First and for every caller: `visible` is `None` for
-        // `Access::Every`, so only the registry's mark leaves a missing work
-        // out for it.
-        if work.is_missing() {
+        // `Access::Every`, so only the registry leaves a missing or empty
+        // work out for it.
+        if !work.is_listed() {
             continue;
         }
         // A work absent from `visible`'s keys has no edition inside the

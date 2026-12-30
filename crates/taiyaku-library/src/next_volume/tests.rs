@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use super::*;
 use crate::finished::tests::comic_position;
 use crate::finished::{finished, newest_positions};
-use crate::scan::tests::write_pages;
+use crate::scan::tests::{write_archive, write_pages};
 use crate::{Library, derive, scan};
 
 /// Every work's arrival, and every file's, unless a test moves it: before
@@ -866,4 +866,292 @@ fn continue_distinguishes_equal_between_order_by_between_extra() {
 
     position(&conn, extra, true, T2);
     assert_eq!(nexts(&conn, &Access::Every), [next(s.v(15), T2)]);
+}
+
+/// Directories of a library `Comics`, each holding the files named, two pages each.
+struct Issues {
+    library: Library,
+    roots: Vec<i64>,
+    _dirs: Vec<crate::tests::TempDir>,
+}
+
+/// An [`Issues`] whose directories hold `directories`' files, all in one series.
+fn issues_in(directories: &[&[&str]]) -> Issues {
+    let library = Library::open_in_memory().expect("in-memory");
+    let mut roots = Vec::new();
+    let mut dirs = Vec::new();
+    {
+        let conn = library.conn();
+        for (at, files) in directories.iter().enumerate() {
+            let dir = crate::tests::tempdir(&format!("next-issue-{at}"));
+            for file in *files {
+                write_archive(&dir.path().join("Batgirl").join(format!("{file}.cbz")), 2);
+            }
+            let root = scan::add_root_in(&conn, dir.path(), scan::InLibrary::Named("Comics"))
+                .expect("adds a directory");
+            scan::scan_root(&conn, &root).expect("scans");
+            roots.push(root.id);
+            dirs.push(dir);
+        }
+        // The collected volumes' own series is the run's too.
+        conn.execute(
+            "INSERT INTO rule (ordinal, kind, pattern, match_on, set_series)
+             VALUES (100, 'regex', '^Batgirl', 'name', 'Batgirl')",
+            [],
+        )
+        .expect("files the volumes with the issues");
+        derive::derive(&conn).expect("derives");
+        conn.execute("UPDATE work SET imported = ?1", [ARRIVED])
+            .expect("dates every arrival");
+        conn.execute("UPDATE scan_entry SET first_seen = ?1", [ARRIVED])
+            .expect("dates every file's arrival");
+        let series: i64 = conn
+            .query_row(
+                "SELECT count(DISTINCT coalesce(series_id, 0)) FROM work",
+                [],
+                |row| row.get(0),
+            )
+            .expect("counts the series");
+        assert_eq!(series, 1, "the fixture: every book in one series");
+    }
+    Issues {
+        library,
+        roots,
+        _dirs: dirs,
+    }
+}
+
+/// The work whose file is `file`.
+fn of(conn: &Connection, file: &str) -> i64 {
+    conn.query_row(
+        "SELECT e.work_id FROM edition e JOIN member m ON m.edition_id = e.id
+          WHERE m.path LIKE '%/' || ?1 || '.cbz'",
+        [file],
+        |row| row.get(0),
+    )
+    .unwrap_or_else(|e| panic!("the work showing {file}: {e}"))
+}
+
+/// Reader 1 has read `files` in this order, each finished where it says so, and no
+/// other. Answers what comes next.
+fn after(conn: &Connection, account: &Access, files: &[(&str, bool)]) -> Vec<i64> {
+    conn.execute("DELETE FROM progress", [])
+        .expect("clears the positions");
+    for ((file, to_end), hour) in files.iter().zip(10..) {
+        let at = format!("2026-08-02 {hour}:00:00");
+        position(conn, of(conn, file), *to_end, &at);
+    }
+    (nexts(conn, account).into_iter())
+        .map(|next| next.work_id)
+        .collect()
+}
+
+/// An annual read last still leads to the run's next issue, and never on to the next
+/// annual or past the issue a reader is in.
+#[test]
+fn an_annual_never_moves_a_reader_past_the_run() {
+    let s = issues_in(&[&[
+        "Batgirl #11",
+        "Batgirl #12",
+        "Batgirl #13",
+        "Batgirl Annual #1",
+        "Batgirl Annual #2",
+    ]]);
+    let conn = s.library.conn();
+    let all = &Access::Every;
+
+    let both = [("Batgirl #12", true), ("Batgirl Annual #1", true)];
+    assert_eq!(after(&conn, all, &both), [of(&conn, "Batgirl #13")]);
+    assert_eq!(
+        nexts(&conn, all),
+        [next(of(&conn, "Batgirl #13"), "2026-08-02 11:00:00")],
+        "dated by the annual, the series' newest read"
+    );
+    // A run they are part-way through is what they go on with, the annual done or not.
+    let halfway = [("Batgirl #12", false), ("Batgirl Annual #1", true)];
+    assert_eq!(after(&conn, all, &halfway), Vec::<i64>::new());
+    let in_the_annual = [("Batgirl #12", true), ("Batgirl Annual #1", false)];
+    assert_eq!(
+        after(&conn, all, &in_the_annual),
+        [of(&conn, "Batgirl #13")]
+    );
+}
+
+#[test]
+fn only_annuals_read_offers_the_next_annual() {
+    let s = issues_in(&[&[
+        "Batgirl #1",
+        "Batgirl #2",
+        "Batgirl #3",
+        "Batgirl Annual #1",
+        "Batgirl Annual #2",
+        "Batgirl Special #1",
+        "Batgirl Special #2",
+    ]]);
+    let conn = s.library.conn();
+    let all = &Access::Every;
+
+    let one = [("Batgirl Annual #1", true)];
+    assert_eq!(after(&conn, all, &one), [of(&conn, "Batgirl Annual #2")]);
+    let two = [("Batgirl Special #1", true), ("Batgirl Annual #1", true)];
+    assert_eq!(after(&conn, all, &two), [of(&conn, "Batgirl Annual #2")]);
+    let two = [("Batgirl Annual #1", true), ("Batgirl Special #1", true)];
+    assert_eq!(after(&conn, all, &two), [of(&conn, "Batgirl Special #2")]);
+}
+
+/// The next in the order, a book with no number among them, then none: the issue
+/// without a place is no part of it.
+#[test]
+fn a_reading_order_offers_the_next_whatever_its_title() {
+    let s = issues_in(&[&["1 Batgirl #57", "2 Robin #57", "3 Epilogue", "Batgirl #58"]]);
+    let conn = s.library.conn();
+    let all = &Access::Every;
+
+    let first = [("1 Batgirl #57", true)];
+    assert_eq!(after(&conn, all, &first), [of(&conn, "2 Robin #57")]);
+    let second = [("2 Robin #57", true)];
+    assert_eq!(after(&conn, all, &second), [of(&conn, "3 Epilogue")]);
+    let last = [("3 Epilogue", true)];
+    assert_eq!(after(&conn, all, &last), Vec::<i64>::new());
+}
+
+/// In a reading order the other cover of the issue just read is passed over too.
+#[test]
+fn a_variant_is_not_next() {
+    let covers = ["Batgirl #12 (Cover A)", "BATGIRL #12 (Cover B)"];
+    let s = issues_in(&[&[covers[0], covers[1], "Batgirl #13"]]);
+    let conn = s.library.conn();
+    for cover in covers {
+        let read = [(cover, true)];
+        assert_eq!(
+            after(&conn, &Access::Every, &read),
+            [of(&conn, "Batgirl #13")],
+            "{cover}"
+        );
+    }
+
+    let s = issues_in(&[&[
+        "1 Batgirl #57 (Cover A)",
+        "1 Batgirl #57 (Cover B)",
+        "2 Prologue",
+        "2 Sketchbook",
+    ]]);
+    let conn = s.library.conn();
+    let read = [("1 Batgirl #57 (Cover A)", true)];
+    assert_eq!(
+        after(&conn, &Access::Every, &read),
+        [of(&conn, "2 Prologue")]
+    );
+    // Neither has a number, so neither is a cover of the other.
+    let read = [("2 Prologue", true)];
+    assert_eq!(
+        after(&conn, &Access::Every, &read),
+        [of(&conn, "2 Sketchbook")]
+    );
+}
+
+#[test]
+fn a_skipped_issue_stays_skipped() {
+    let s = issues_in(&[&["Batgirl #1", "Batgirl #2", "Batgirl #3", "Batgirl #10"]]);
+    let conn = s.library.conn();
+    let read = [("Batgirl #3", true), ("Batgirl #1", true)];
+    assert_eq!(
+        after(&conn, &Access::Every, &read),
+        [of(&conn, "Batgirl #10")]
+    );
+}
+
+/// Not the annuals that follow it on the page, nor the volume a reader of both was at.
+#[test]
+fn nothing_after_the_last() {
+    let s = issues_in(&[&[
+        "Batgirl #1",
+        "Batgirl #2",
+        "Batgirl Annual #1",
+        "Batgirl v01",
+        "Batgirl v02",
+    ]]);
+    let conn = s.library.conn();
+    let all = &Access::Every;
+
+    let last = [("Batgirl #2", true)];
+    assert_eq!(after(&conn, all, &last), Vec::<i64>::new());
+    let last = [("Batgirl v01", true), ("Batgirl #2", true)];
+    assert_eq!(after(&conn, all, &last), Vec::<i64>::new());
+    let last = [("Batgirl v01", true), ("Batgirl #1", true)];
+    assert_eq!(after(&conn, all, &last), [of(&conn, "Batgirl #2")]);
+}
+
+#[test]
+fn the_last_volume_offers_no_issue() {
+    let s = issues_in(&[&["Batgirl #1", "Batgirl #2", "Batgirl v01", "Batgirl v02"]]);
+    let conn = s.library.conn();
+    let all = &Access::Every;
+
+    let last = [("Batgirl v02", true)];
+    assert_eq!(after(&conn, all, &last), Vec::<i64>::new());
+    let both = [("Batgirl #1", true), ("Batgirl v01", true)];
+    assert_eq!(after(&conn, all, &both), [of(&conn, "Batgirl v02")]);
+}
+
+#[test]
+fn the_grant_hides_the_next_issue() {
+    let s = issues_in(&[
+        &["Batgirl #1", "Batgirl #3", "Batgirl Annual #1"],
+        &["Batgirl #2", "Batgirl #4", "Batgirl Annual #2"],
+    ]);
+    let conn = s.library.conn();
+    let first = &Access::roots(vec![s.roots[0]]);
+
+    let read = [("Batgirl #1", true)];
+    assert_eq!(
+        after(&conn, &Access::Every, &read),
+        [of(&conn, "Batgirl #2")]
+    );
+    assert_eq!(after(&conn, first, &read), [of(&conn, "Batgirl #3")]);
+    let read = [("Batgirl #3", true)];
+    assert_eq!(after(&conn, first, &read), Vec::<i64>::new());
+    // An issue they were at before the grant was cut is none they are at now.
+    let read = [("Batgirl #4", true), ("Batgirl #1", true)];
+    assert_eq!(after(&conn, first, &read), [of(&conn, "Batgirl #3")]);
+}
+
+/// A book with no number is neither a volume nor an issue, so it only dates the series.
+#[test]
+fn a_book_with_no_number_read_last_leaves_the_run_next() {
+    let s = issues_in(&[&["Batgirl #1", "Batgirl #2", "Batgirl Sketchbook"]]);
+    let conn = s.library.conn();
+    let all = &Access::Every;
+
+    let read = [("Batgirl #1", true), ("Batgirl Sketchbook", true)];
+    assert_eq!(after(&conn, all, &read), [of(&conn, "Batgirl #2")]);
+    assert_eq!(
+        nexts(&conn, all),
+        [next(of(&conn, "Batgirl #2"), "2026-08-02 11:00:00")]
+    );
+    let alone = [("Batgirl Sketchbook", true)];
+    assert_eq!(after(&conn, all, &alone), Vec::<i64>::new());
+}
+
+/// On Home as in the rule, beside the issue they are part-way through.
+#[test]
+fn home_offers_the_next_issue() {
+    let s = issues_in(&[&[
+        "Batgirl #1",
+        "Batgirl #2",
+        "Batgirl #3",
+        "Batgirl Annual #1",
+    ]]);
+    let conn = s.library.conn();
+    let read = [("Batgirl #1", true), ("Batgirl Annual #1", false)];
+    after(&conn, &Access::Every, &read);
+
+    let home = crate::browse::home(&conn, &Access::Every, 1, None).expect("reads home");
+    let titles: Vec<(&str, Option<&str>)> = (home.continuing.iter())
+        .map(|card| {
+            let issue = card.issue.as_ref().expect("an issue");
+            (card.title.as_str(), issue.tag.as_deref())
+        })
+        .collect();
+    assert_eq!(titles, [("Batgirl Annual #1", None), ("Batgirl #2", None)]);
 }

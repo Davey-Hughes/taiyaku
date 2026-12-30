@@ -1900,8 +1900,7 @@ fn migration_20_adds_missing_since_leaving_existing_works_present() {
 /// The version and the migration count are one fact, and this is the refusal
 /// that depends on it staying true.
 #[test]
-fn the_schema_version_is_fifty_eight() {
-    assert_eq!(SCHEMA_VERSION, 58);
+fn the_schema_version_is_the_migration_count() {
     assert_eq!(
         MIGRATIONS.len(),
         SCHEMA_VERSION as usize,
@@ -5281,8 +5280,8 @@ fn migration_44_seeds_it_at_the_largest_ordinal_beside_a_rule_there() {
     );
 }
 
-/// A store made today reads the layout with no setting up: the rule is its
-/// last, and a chapter whose name reads no number is a chapter of the title.
+/// A store made today reads the layout with no setting up: the rule is there,
+/// and a chapter whose name reads no number is a chapter of the title.
 #[test]
 fn a_fresh_store_reads_the_layout() {
     const DANDADAN: &str = "mangas/Mossyharbour (EN)/Dandadan/Mossyharbour_(1v0k).cbz";
@@ -5290,9 +5289,9 @@ fn a_fresh_store_reads_the_layout() {
     let conn = library.conn();
     let (rules, complaints) = crate::rules::read(&conn).expect("reads the rules");
     assert!(complaints.is_empty(), "{complaints:?}");
-    assert_eq!(
-        rules.last().map(|rule| rule.kind),
-        Some(crate::rules::RuleKind::BuiltinTitletree)
+    assert!(
+        (rules.iter()).any(|rule| rule.kind == crate::rules::RuleKind::BuiltinTitletree),
+        "{rules:?}"
     );
 
     let (engine, complaints) = crate::rules::Engine::load(&conn).expect("loads the rules");
@@ -7016,4 +7015,68 @@ fn a_decision_outlives_the_admin_who_made_it() {
             "{table}'s dismissal stands with no one named"
         );
     }
+}
+
+/// A store at the version before the comic issues migration whose rules
+/// `edit` changed first, migrated through it.
+fn migrated_through_comic_issues(edit: &str) -> Connection {
+    let conn = Connection::open_in_memory().expect("in-memory connection");
+    migrate_with(&conn, &MIGRATIONS[..58]).expect("migrates to 58");
+    conn.execute(
+        "INSERT INTO work (id, content_key, slug, title, reading, hub)
+         VALUES (7, 'k7', 's-vol-1', 'S Vol. 1', 'rtl', 'en')",
+        [],
+    )
+    .expect("seeds a work");
+    conn.execute_batch(edit).expect("edits the rules");
+    migrate(&conn).expect("migrates through comic issues");
+    assert_eq!(version(&conn), Ok(SCHEMA_VERSION));
+    conn
+}
+
+/// The rule for comic issues as its migration seeds it.
+fn issue_rule(id: i64, ordinal: i64) -> Vec<String> {
+    rule_row(
+        (id, ordinal, 1, None, "builtin-issue", "", "name"),
+        "Comic issues: a file such as Batman 236 is a book of its own, in its directory's \
+         series, and the v1 of a run is no volume",
+        0,
+    )
+}
+
+#[test]
+fn the_rule_for_comic_issues_is_seeded_after_every_rule() {
+    let rules = |edit| rows_of(&migrated_through_comic_issues(edit), RULE_ROWS);
+
+    let seeded = rules("");
+    assert_eq!(seeded.len(), 6, "{seeded:?}");
+    assert_eq!(seeded.last(), Some(&issue_rule(7, 6)));
+
+    let dragged = rules("UPDATE rule SET ordinal = 900 WHERE id = 2;");
+    assert_eq!(dragged.last(), Some(&issue_rule(7, 901)));
+
+    assert_eq!(rules("DELETE FROM rule;"), [issue_rule(1, 1)]);
+
+    let at_the_largest = format!("UPDATE rule SET ordinal = {} WHERE id = 4;", i64::MAX);
+    let conn = migrated_through_comic_issues(&at_the_largest);
+    let (read, complaints) = crate::rules::read(&conn).expect("the rules still read");
+    assert!(complaints.is_empty(), "{complaints:?}");
+    assert_eq!(
+        read.last().map(|rule| (rule.kind, rule.ordinal)),
+        Some((crate::rules::RuleKind::BuiltinIssue, i64::MAX))
+    );
+}
+
+#[test]
+fn a_work_from_before_comic_issues_is_none() {
+    let conn = migrated_through_comic_issues("");
+    assert_eq!(
+        rows_of(
+            &conn,
+            "SELECT issue_label, issue_title, issue_reading, issue_track, issue_order, issue_tag,
+                    issue_put_away
+               FROM work WHERE id = 7"
+        ),
+        [["Null"; 7]]
+    );
 }

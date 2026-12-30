@@ -456,6 +456,28 @@ pub(crate) fn mark_missing(state: &ServeState, slug: &str) {
         .expect("refreshes the registry");
 }
 
+/// Take every edition of `slug` away, as a derive leaves an issue whose file is in
+/// another book, then refresh the live registry.
+///
+/// # Panics
+///
+/// Panics if the work had none, or the registry cannot be refreshed.
+pub(crate) fn leave_no_edition(state: &ServeState, slug: &str) {
+    let taken = state
+        .library
+        .conn()
+        .execute(
+            "DELETE FROM edition WHERE work_id = (SELECT id FROM work WHERE slug = ?1)",
+            [slug],
+        )
+        .expect("takes the editions");
+    assert_ne!(taken, 0, "it had one: `{slug}`");
+    state
+        .works
+        .refresh_if_moved(&state.library)
+        .expect("refreshes the registry");
+}
+
 /// [`router_over_a_file_backed_library`], with the fixture account demoted to
 /// a reader — the same demotion [`router_over_a_single_scanned_work_as_a_reader`]
 /// applies, and for the same reason.
@@ -2677,6 +2699,45 @@ pub(crate) fn router_over_two_scanned_volumes_of_one_series()
         "one series, two volumes: two works, not {}",
         works.len()
     );
+    let state = std::sync::Arc::new(ServeState {
+        library,
+        works: crate::Works::fixed(works),
+        source: std::sync::Arc::new(crate::LocalLibrary),
+        cache_dir: fixture.join("covers"),
+        dictionaries: None,
+        log: None,
+        auth: crate::session::AuthConfig::default(),
+        scans: Default::default(),
+        jobs_ended: Default::default(),
+        library_job: Default::default(),
+        fingerprints: Default::default(),
+        matches: Default::default(),
+        dirs: Vec::new(),
+        custom_covers_dir: None,
+    });
+    let router = authenticating(crate::build_router(state.clone()), &state.library);
+    (router, state, fixture)
+}
+
+/// A library of at most six comic archives at `files` under one directory, scanned and
+/// derived: each holds two pages, unlike any other's.
+pub(crate) fn router_over_scanned_comics(
+    files: &[&str],
+) -> (axum::Router, std::sync::Arc<ServeState>, Fixture) {
+    let fixture = Fixture::new("scanned-comics");
+    for (at, file) in (0..).zip(files) {
+        write_coloured_cbz(&fixture.join("tree").join(file), at, 2);
+    }
+    let library = library();
+    {
+        let conn = library.conn();
+        let root =
+            taiyaku_library::scan::add_root(&conn, &fixture.join("tree")).expect("adds the root");
+        taiyaku_library::scan::scan_root(&conn, &root).expect("scans the tree");
+        taiyaku_library::derive::derive(&conn).expect("derives the library");
+    }
+    let works = crate::works::from_library(&library).expect("projects the scanned works");
+    assert_eq!(works.len(), files.len(), "a work of each file");
     let state = std::sync::Arc::new(ServeState {
         library,
         works: crate::Works::fixed(works),

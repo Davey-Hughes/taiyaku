@@ -2017,6 +2017,17 @@ fn derive_summary_prints_between_volumes_only_when_nonzero() {
 }
 
 #[test]
+fn derive_summary_prints_the_comic_issues_only_when_nonzero() {
+    let mut report = derive_report();
+    let quiet = derive_summary(&report, 0);
+    assert!(!quiet.contains("comic issues"), "{quiet}");
+
+    report.issues = 906;
+    let line = derive_summary(&report, 0);
+    assert!(line.contains(", 906 comic issues"), "{line}");
+}
+
+#[test]
 fn derive_summary_prints_the_titletree_thumbnails_only_when_nonzero() {
     let mut report = derive_report();
     let quiet = derive_summary(&report, 0);
@@ -4117,7 +4128,7 @@ fn proposals_accept_writes_a_rule_and_the_cli_surface_reaches_it() {
     let library = Library::open(&db).expect("reopens");
     let conn = library.conn();
     let rules: i64 = conn
-        .query_row("SELECT count(*) FROM rule WHERE ordinal > 5", [], |r| {
+        .query_row("SELECT count(*) FROM rule WHERE ordinal > 6", [], |r| {
             r.get(0)
         })
         .expect("count");

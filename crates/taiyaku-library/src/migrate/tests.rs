@@ -1066,6 +1066,42 @@ fn a_library_json_beside_the_sidecar_migrates_hand_fixed_metadata() {
     assert_eq!(recovered.tags, vec!["seinen".to_string()]);
 }
 
+/// The document files it in a run, whose order then has it after the issues, as the
+/// next scan would.
+#[test]
+fn a_library_json_that_files_a_work_in_a_run_gives_it_a_place() {
+    let root = scratch("library-files-in-a-run");
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let comics = root.join("comics");
+    for issue in ["Batgirl #1.cbz", "Batgirl #2.cbz"] {
+        crate::scan::tests::write_archive(&comics.join("Batgirl").join(issue), 2);
+    }
+    let scanned = crate::scan::add_root(&conn, &comics).expect("adds the directory");
+    crate::scan::scan_root(&conn, &scanned).expect("walks it");
+    crate::derive::derive(&conn).expect("derives");
+    let (work_id, path) = a_work(&conn, &root);
+    write_sibling(
+        &root,
+        "library.json",
+        r#"{"taiyaku_library":1,"updated":"2026-08-14T11:00:00Z",
+            "series":{"titles":[{"title":"Batgirl","kind":"romaji","primary":true}]}}"#,
+    );
+
+    let report = work(&conn, work_id, THE_READER, &path).expect("migrates");
+    assert_eq!(report.library, Some(LibraryOutcome::Applied));
+
+    let series: i64 = conn
+        .query_row("SELECT id FROM series", [], |row| row.get(0))
+        .expect("the run is the one series");
+    let access = crate::account::Access::Every;
+    let (_, page) = crate::browse::one_series(&conn, &access, 1, series, None)
+        .expect("reads the series")
+        .expect("shows a book");
+    let titles: Vec<&str> = page.iter().map(|book| book.title.as_str()).collect();
+    assert_eq!(titles, ["Batgirl #1", "Batgirl #2", "T"]);
+}
+
 #[test]
 fn library_metadata_already_held_is_not_overwritten_by_the_file() {
     let root = scratch("library-kept");

@@ -130,8 +130,9 @@ import { useRecordAcceptance } from './shell'
  *
  * The enum also holds the builtin kinds, which take no pattern: two read a
  * number out of a filename, `builtin-series` reads a series from the root's
- * shape, and `builtin-titletree` reads Titletree's directory layout from the
- * path. None answers "this directory is that series".
+ * shape, `builtin-titletree` reads Titletree's directory layout from the path,
+ * and `builtin-issue` reads comic issues. None answers "this directory is that
+ * series".
  */
 const MATCH_KINDS = ['prefix', 'regex']
 

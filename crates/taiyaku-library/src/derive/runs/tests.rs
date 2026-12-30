@@ -622,7 +622,7 @@ const X_FORCE: [(&str, &[&str]); 3] = [
 /// A store with nothing in it, for a test that opens several. The migrations take
 /// longer than what most of the tests here do with a store, so they run on one alone,
 /// which nothing writes to after, and the others are copies of it.
-fn store() -> Library {
+pub(in crate::derive) fn store() -> Library {
     static MIGRATED: LazyLock<Library> = LazyLock::new(|| Library::open_in_memory().expect("open"));
     let mut conn = Connection::open_in_memory().expect("open");
     let copied = Backup::new(&MIGRATED.conn(), &mut conn)
@@ -650,7 +650,7 @@ fn x_force(conn: &Connection, tree: &Path) -> [scan::Root; 3] {
     X_FORCE.map(|(name, files)| walked(conn, tree, name, files, None))
 }
 
-fn derived(conn: &Connection) -> derive::DeriveReport {
+pub(in crate::derive) fn derived(conn: &Connection) -> derive::DeriveReport {
     derive::derive(conn).expect("derives")
 }
 
@@ -735,7 +735,7 @@ fn a_rule_files_in_x_force(conn: &Connection, pattern: &str) {
 }
 
 /// A literal `set_series` of `series` for each file name `pattern` matches.
-fn a_rule_files(conn: &Connection, pattern: &str, series: &str) {
+pub(in crate::derive) fn a_rule_files(conn: &Connection, pattern: &str, series: &str) {
     conn.execute(
         "INSERT INTO rule (ordinal, kind, pattern, match_on, set_series)
          VALUES (100, 'regex', ?1, 'name', ?2)",
@@ -745,7 +745,7 @@ fn a_rule_files(conn: &Connection, pattern: &str, series: &str) {
 }
 
 /// The work showing the file `name` filed by hand in `series`.
-fn an_admin_files(conn: &Connection, name: &str, series: &str) {
+pub(in crate::derive) fn an_admin_files(conn: &Connection, name: &str, series: &str) {
     conn.execute(
         "INSERT INTO series (sort_title)
          SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM series WHERE sort_title = ?1)",
@@ -811,7 +811,7 @@ fn books(conn: &Connection) -> Vec<String> {
 
 /// [`books`] after a derive, which two more leave as they are, writing
 /// nothing.
-fn settled(conn: &mut Connection) -> Vec<String> {
+pub(in crate::derive) fn settled(conn: &mut Connection) -> Vec<String> {
     derived(conn);
     let settled = books(conn);
     for _ in 0..2 {
@@ -1487,13 +1487,13 @@ fn x_force_whole(conn: &Connection, tree: &Path) -> [scan::Root; 2] {
 const FIRST_OF_2014: &str = "X-Force/X-Force v01 (2014).cbz";
 
 /// `files` added to `root`'s directory, and the root walked.
-fn added(conn: &Connection, root: &scan::Root, files: &[&str]) {
+pub(in crate::derive) fn added(conn: &Connection, root: &scan::Root, files: &[&str]) {
     archives(&root.path, files, 2);
     scan::scan_root(conn, root).expect("walks it");
 }
 
 /// `files` taken out of `root`'s directory, and the root walked.
-fn taken(conn: &Connection, root: &scan::Root, files: &[&str]) {
+pub(in crate::derive) fn taken(conn: &Connection, root: &scan::Root, files: &[&str]) {
     for file in files {
         std::fs::remove_file(root.path.join(file)).expect("removes the file");
     }
@@ -1501,7 +1501,7 @@ fn taken(conn: &Connection, root: &scan::Root, files: &[&str]) {
 }
 
 /// Every series row, by id.
-fn rows(conn: &Connection) -> Vec<(i64, String)> {
+pub(in crate::derive) fn rows(conn: &Connection) -> Vec<(i64, String)> {
     conn.prepare("SELECT id, sort_title FROM series ORDER BY id")
         .and_then(|mut stmt| {
             stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -1511,7 +1511,7 @@ fn rows(conn: &Connection) -> Vec<(i64, String)> {
 }
 
 /// [`rows`]' answer, spelled out.
-fn named(expected: &[(i64, &str)]) -> Vec<(i64, String)> {
+pub(in crate::derive) fn named(expected: &[(i64, &str)]) -> Vec<(i64, String)> {
     expected
         .iter()
         .map(|&(id, name)| (id, name.to_owned()))
@@ -1529,7 +1529,7 @@ fn titles(conn: &Connection, id: i64) -> Vec<(String, bool)> {
 }
 
 /// What each hand placement names.
-fn placements(conn: &Connection) -> Vec<(String, f64)> {
+pub(in crate::derive) fn placements(conn: &Connection) -> Vec<(String, f64)> {
     conn.prepare("SELECT series_title, volume FROM chapter_placement ORDER BY 1, 2")
         .and_then(|mut stmt| {
             stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -1538,7 +1538,7 @@ fn placements(conn: &Connection) -> Vec<(String, f64)> {
         .expect("reads the placements")
 }
 
-fn sql(conn: &Connection, batch: &str) {
+pub(in crate::derive) fn sql(conn: &Connection, batch: &str) {
     conn.execute_batch(batch)
         .unwrap_or_else(|e| panic!("{batch}: {e}"));
 }
@@ -3040,7 +3040,7 @@ fn moved(conn: &Connection, (from, file): (&scan::Root, &str), (onto, now): (&sc
 }
 
 /// The title of `work` typed by hand and kept in its document.
-fn titled(conn: &Connection, work: i64, title: &str) {
+pub(in crate::derive) fn titled(conn: &Connection, work: i64, title: &str) {
     let mut doc = crate::librarydoc::of(conn, work).expect("projects");
     doc.title = Some(title.to_owned());
     crate::librarydoc::apply(conn, work, &doc).expect("types the title");
@@ -5852,7 +5852,7 @@ fn a_rewritten_volume_given_another_key_keeps_its_work_beside_a_translation() {
 
 /// A derive with an early pass after each group it hashes but the last.
 /// Answers the series rows after each pass that wrote a volume.
-fn filled(conn: &Connection) -> Vec<Vec<(i64, String)>> {
+pub(in crate::derive) fn filled(conn: &Connection) -> Vec<Vec<(i64, String)>> {
     let watch = RowsAtEachPass {
         conn,
         passes: RefCell::default(),
@@ -7180,7 +7180,7 @@ impl Shelf {
 }
 
 /// Every reader's place and note: whose, on which work, and the page it names.
-fn every_row(conn: &Connection) -> Vec<(i64, i64, i64, String)> {
+pub(in crate::derive) fn every_row(conn: &Connection) -> Vec<(i64, i64, i64, String)> {
     conn.prepare(
         "SELECT user_id, work_id, slot, ifnull(at_sha256, '') || ifnull(at_page, '') FROM progress
          UNION ALL

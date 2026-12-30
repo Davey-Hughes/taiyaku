@@ -13,9 +13,10 @@ import {
   VolumeBoundaryBanner,
   VolumeLoadingPill,
 } from '../src/VolumeBoundaryBanner'
-import type {
-  VolumeBoundaryBannerState,
-  VolumeBoundaryDirection,
+import {
+  bannerMessage,
+  type VolumeBoundaryBannerState,
+  type VolumeBoundaryDirection,
 } from '../src/volumeBoundary'
 import { deferred, flush } from './support/async'
 import { mount, rerender } from './support/mount'
@@ -136,6 +137,31 @@ describe('VolumeBoundaryBanner', () => {
     )
     expect(button?.firstElementChild?.textContent).toBe('‹')
     expect(button?.textContent).toBe('‹Start of Vol. 2 · Tap again for Vol. 1')
+  })
+
+  it.each([
+    ['armed-next', 'End of #236. Next issue: Batman #237. Activate to open.'],
+    [
+      'armed-previous',
+      'Start of #236. Previous issue: Batman #237. Activate to open.',
+    ],
+  ] as const)('calls an issue an issue on the %s pill', (kind, name) => {
+    const host = draw({
+      kind,
+      hint: {
+        slug: 'batman-237',
+        currentShortLabel: '#236',
+        targetShortLabel: '#237',
+        targetTitle: 'Batman #237',
+        targetIsIssue: true,
+      },
+      interaction: 'click',
+    })
+    expect(
+      host
+        .querySelector('button.volume-boundary-pill')
+        ?.getAttribute('aria-label'),
+    ).toBe(name)
   })
 
   it('truncates the current volume before the repeat prompt', () => {
@@ -391,6 +417,41 @@ describe('useVolumeBoundary', () => {
     expect(live().bannerState.kind).toBe('start-of-series')
     act(() => vi.advanceTimersByTime(1))
     expect(live().bannerState).toEqual({ kind: 'hidden' })
+  })
+
+  it('says the series ends or starts only at its own edges, not at those of a run', async () => {
+    const issue = (id: number, number: string, title: string, track: number) =>
+      work({
+        id,
+        slug: `issue-${id}`,
+        title: `${title} #${number}`,
+        volume: null,
+        issue: { number, title, track, tag: null },
+      })
+    const run = issue(3, '50', 'Batman', 0)
+    const annual = issue(4, '1', 'Batman Annual', 1)
+    const works = [run, annual]
+    const edge = async (
+      current: WorkCard,
+      direction: VolumeBoundaryDirection,
+    ) => {
+      vi.mocked(library.oneSeries).mockResolvedValue(answer(works))
+      mount(<Probe detail={detailOf(current)} onConfirm={vi.fn()} />)
+      await flush()
+      act(() => live().attempt(direction, 'keyboard'))
+      return bannerMessage(live().bannerState)
+    }
+    expect([
+      await edge(run, 'previous'),
+      await edge(run, 'next'),
+      await edge(annual, 'previous'),
+      await edge(annual, 'next'),
+    ]).toEqual([
+      'Start of Batman #50 · Start of series',
+      'End of Batman #50',
+      'Start of Batman Annual #1',
+      'End of Batman Annual #1 · End of series',
+    ])
   })
 
   it('disarms the moment the viewed edition changes', async () => {

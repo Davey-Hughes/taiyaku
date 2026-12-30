@@ -39,6 +39,9 @@
 //! copy is not. A number before a dash, `01 - Foo`, is none, since dropping it
 //! would leave the dash to open the series.
 //!
+//! What a shape knows of comic issues is in [`issues`], and an engine asks for
+//! it only where the rule for them is on.
+//!
 //! Like [`super::Engine`], a shape is read from the facts a scan already
 //! wrote and never from the disk, so a rule edit re-derives from the store
 //! alone.
@@ -52,6 +55,10 @@ use taiyaku_read::Format;
 use super::titletree::{MANGAS, dirs_holding};
 use super::{SEEDED_RULE_FOUR_PATTERN, captured_series};
 use crate::scan::Root;
+pub use issues::Issue;
+use issues::Issues;
+
+mod issues;
 
 /// The series directories of one root, by `rel_path`, the directories holding
 /// a `mangas` directory, and the books a reading order numbers.
@@ -68,6 +75,7 @@ pub struct Shape {
     /// Each book, by `rel_path`, whose name opens with a reading-order number,
     /// and how many bytes the number and its separator take.
     reading_order: BTreeMap<String, usize>,
+    issues: Issues,
 }
 
 impl Shape {
@@ -142,10 +150,12 @@ impl Shape {
             .filter(|(_, held)| held.books > 1 || held.numbered)
             .map(|(dir, _)| dir.to_owned())
             .collect();
+        let reading_order = reading_orders(books);
         Self {
+            issues: Issues::of(books, &reading_order, &series_dirs),
             series_dirs,
             mangas_holders: BTreeSet::new(),
-            reading_order: reading_orders(books),
+            reading_order,
         }
     }
 
@@ -203,6 +213,41 @@ impl Shape {
     pub fn reading_order(&self, rel_path: &str) -> Option<usize> {
         self.reading_order.get(rel_path).copied()
     }
+
+    /// The comic issue `rel_path` is.
+    #[must_use]
+    pub fn issue(&self, rel_path: &str) -> Option<&Issue> {
+        self.issues.books.get(rel_path)
+    }
+
+    /// Whether the `vN` in `rel_path`'s name is a run's number and no volume,
+    /// whether or not it reads as an issue: `Fantastic Four v3 Annual 1999`
+    /// beside issues of that run.
+    #[must_use]
+    pub fn volume_is_a_runs(&self, rel_path: &str) -> bool {
+        self.issues.runs.contains(rel_path)
+    }
+
+    /// The series of a book with no volume at `rel_path` where issues are read,
+    /// or `None` where that is [`Shape::series_of`]'s answer.
+    #[must_use]
+    pub fn issue_series(&self, rel_path: &str) -> Option<&str> {
+        let series = self.issues.series.get(parent(rel_path))?;
+        Some(series.as_str())
+    }
+
+    /// Where `rel_path` comes in its directory by the number its name opens
+    /// with, if the directory holds issues and more than half its books carry
+    /// one.
+    #[must_use]
+    pub fn reading_place(&self, rel_path: &str) -> Option<f64> {
+        self.issues.places.get(rel_path).copied()
+    }
+
+    /// Whether `rel_path` stands in a directory that holds an issue.
+    pub(super) fn is_beside_issues(&self, rel_path: &str) -> bool {
+        self.issues.dirs.contains(parent(rel_path))
+    }
 }
 
 /// The directory holding `rel_path`: its parent, then up past every directory
@@ -212,7 +257,11 @@ impl Shape {
 /// series of the volumes it holds. `""` at the root.
 #[must_use]
 pub fn holding_dir(rel_path: &str) -> &str {
-    let mut dir = parent(rel_path);
+    climb(parent(rel_path))
+}
+
+/// The directory the books in `dir` are held by, as [`holding_dir`] says.
+fn climb(mut dir: &str) -> &str {
     while !parent(dir).is_empty() && reads_a_volume(name(dir)) {
         dir = parent(dir);
     }
@@ -287,6 +336,8 @@ struct Leading<'a> {
     number: &'a str,
     /// The bytes the number and its separator take.
     len: usize,
+    /// Whether the separator is a dot and a space.
+    dotted: bool,
     /// The title after them, where [`RULE_FOUR`] reads one.
     title: Option<&'a str>,
 }
@@ -295,9 +346,11 @@ impl<'a> Leading<'a> {
     fn of(name: &'a str) -> Option<Self> {
         let caps = LEADING_NUMBER.captures(name)?;
         let len = caps.name("dropped")?.len();
+        let number = caps.name("number")?.as_str();
         Some(Self {
-            number: caps.name("number")?.as_str(),
+            number,
             len,
+            dotted: name[number.len()..].starts_with('.'),
             title: RULE_FOUR
                 .captures(&name[len..])
                 .as_ref()

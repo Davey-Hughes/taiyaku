@@ -2925,3 +2925,47 @@ fn a_paused_series_directory_is_previewed_as_its_derive_reads_it() {
         "the directory rule names each book's series"
     );
 }
+
+/// An issue's volume and its series from rule 4 are gone from the answer, so
+/// the list says which rule took each off and what stands in its place.
+#[test]
+fn the_rule_for_issues_is_shown_overriding_what_it_clears() {
+    let library = crate::Library::open_in_memory().expect("open");
+    let conn = library.conn();
+    crate::test_support::plant_root(&conn, 1, "/comics");
+    conn.execute(
+        "INSERT INTO scan_entry (root_id, rel_path, kind, format, size, mtime)
+         VALUES (1, 'X-Men (1993)/X-Men Unlimited v1 032.cbz', 'file', 'zip', 1, 0)",
+        [],
+    )
+    .expect("a scan entry");
+    let proposed = crate::rules::read(&conn).unwrap().0;
+
+    let mut found: Vec<_> = (overrides(&conn, &proposed).unwrap().into_iter())
+        .map(|row| {
+            let kind = |at: usize| proposed[at].kind.to_string();
+            (row.field, kind(row.wins), row.first_value, row.wins_value)
+        })
+        .collect();
+    found.sort_by_key(|row| row.0);
+
+    let text = |series: &str| FieldValue::Text(Some(series.to_owned()));
+    let issue = "builtin-issue".to_owned();
+    assert_eq!(
+        found,
+        [
+            (
+                crate::rules::Field::Series,
+                issue.clone(),
+                text("X-Men Unlimited"),
+                text("X-Men (1993)")
+            ),
+            (
+                crate::rules::Field::Volume,
+                issue,
+                FieldValue::Number(Some(1.0)),
+                FieldValue::Number(None)
+            ),
+        ]
+    );
+}

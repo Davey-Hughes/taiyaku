@@ -45,7 +45,7 @@ import {
 import { narrowedIn } from './arrangement'
 import { preloadBook } from './bookPreload'
 import { type BrowsePrefs, coverSizeOf, useBrowsePrefs } from './browseModule'
-import { continueCaption, placeWords } from './browseTerminology'
+import { continueCaption, issueCaption, placeWords } from './browseTerminology'
 import { useContinueRow } from './continueRow'
 import { Cover } from './Cover'
 import type { CoverKey } from './coverSelection'
@@ -152,14 +152,17 @@ function ContinueCard({ w, eager }: { w: WorkCard; eager: boolean }) {
   const words = progress
     ? placeWords(place, opened?.book === true, w.unread)
     : null
-  const caption = continueCaption(w.volume, w.volume_end ?? null, words)
+  const caption = w.issue
+    ? issueCaption(w.issue.tag, words)
+    : continueCaption(w.volume, w.volume_end ?? null, words)
   // The contract's caption, cut where the place's words begin: the volume's
   // part, joiner and all, is what wraps out of the line when both do not fit.
   const volumePart = words === null ? caption : caption.slice(0, -words.length)
   // Its number, "4" or "100–120", in a span of its own that never breaks: a
   // range split at its dash reads as two numbers, so a wrap falls after
   // "Vol.". Cut from the text as it is, which keeps the caption the contract's.
-  const start = volumePart.indexOf(' ') + 1
+  // An issue's tag has no word before its number.
+  const start = w.issue ? 0 : volumePart.indexOf(' ') + 1
   const end = volumePart.indexOf(' ', start)
   const number = volumePart.slice(start, end === -1 ? undefined : end)
   return (

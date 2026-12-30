@@ -1,5 +1,5 @@
 use crate::proposals::Offer;
-use crate::scan::tests::{fixture, write_pages};
+use crate::scan::tests::{fixture, write_archive, write_pages};
 use crate::{Library, derive, proposal_processing, proposals, rules, scan};
 
 /// What a write made, where the test needs it made: a refusal or a store
@@ -85,6 +85,11 @@ fn give_a_book(conn: &rusqlite::Connection, series: i64) {
         [series],
     )
     .expect("a work");
+    give_an_edition(conn);
+}
+
+/// Gives the work just inserted an edition: one with none is no book, and no volume.
+fn give_an_edition(conn: &rusqlite::Connection) {
     conn.execute(
         "INSERT INTO edition (work_id, key, label) VALUES (?1, 'raw', 'raw')",
         [conn.last_insert_rowid()],
@@ -126,6 +131,7 @@ fn score_for(series: &[(&str, i64)]) -> f64 {
                     ],
                 )
                 .expect("work");
+                give_an_edition(&conn);
             }
         }
     }
@@ -508,7 +514,7 @@ fn accept_with_refuses_a_proposal_preview_would_never_have_offered() {
         .expect("state");
     assert_eq!(state, "dismissed", "a refused accept_with decides nothing");
     let rules: i64 = conn
-        .query_row("SELECT count(*) FROM rule WHERE ordinal > 5", [], |r| {
+        .query_row("SELECT count(*) FROM rule WHERE ordinal > 6", [], |r| {
             r.get(0)
         })
         .expect("count");
@@ -620,7 +626,7 @@ fn the_vocabulary_ranks_and_never_decides() {
     assert_eq!(raised.len(), 1);
     assert_eq!(raised[0].state, "open", "proposed, never applied");
     let structure: i64 = conn
-        .query_row("SELECT count(*) FROM rule WHERE ordinal > 5", [], |r| {
+        .query_row("SELECT count(*) FROM rule WHERE ordinal > 6", [], |r| {
             r.get(0)
         })
         .expect("count");
@@ -937,7 +943,7 @@ fn accept_refuses_when_the_directory_also_holds_another_series() {
     assert!(err.contains("Chainsaw Man"), "{err}");
 
     let rules: i64 = conn
-        .query_row("SELECT count(*) FROM rule WHERE ordinal > 5", [], |r| {
+        .query_row("SELECT count(*) FROM rule WHERE ordinal > 6", [], |r| {
             r.get(0)
         })
         .expect("count");
@@ -1037,7 +1043,7 @@ fn accept_refuses_an_edition_of_proposal_whose_suffix_has_no_edition_key_to_give
     assert!(err.contains("no letters or digits"), "{err}");
 
     let rules: i64 = conn
-        .query_row("SELECT count(*) FROM rule WHERE ordinal > 5", [], |r| {
+        .query_row("SELECT count(*) FROM rule WHERE ordinal > 6", [], |r| {
             r.get(0)
         })
         .expect("count");
@@ -1066,7 +1072,7 @@ fn accept_refuses_an_edition_of_proposal_whose_target_no_longer_matches_its_pref
     assert!(err.contains("renamed"), "{err}");
 
     let rules: i64 = conn
-        .query_row("SELECT count(*) FROM rule WHERE ordinal > 5", [], |r| {
+        .query_row("SELECT count(*) FROM rule WHERE ordinal > 6", [], |r| {
             r.get(0)
         })
         .expect("count");
@@ -1108,7 +1114,7 @@ fn accept_refuses_when_the_subjects_files_sit_directly_in_the_root() {
     assert!(err.contains("sit directly in the root"), "{err}");
 
     let rules: i64 = conn
-        .query_row("SELECT count(*) FROM rule WHERE ordinal > 5", [], |r| {
+        .query_row("SELECT count(*) FROM rule WHERE ordinal > 6", [], |r| {
             r.get(0)
         })
         .expect("count");
@@ -1161,7 +1167,7 @@ fn accept_refuses_when_the_subjects_entries_span_more_than_one_directory() {
     assert!(err.contains("PublisherB"), "{err}");
 
     let rules: i64 = conn
-        .query_row("SELECT count(*) FROM rule WHERE ordinal > 5", [], |r| {
+        .query_row("SELECT count(*) FROM rule WHERE ordinal > 6", [], |r| {
             r.get(0)
         })
         .expect("count");
@@ -1184,7 +1190,7 @@ fn double_accept_is_refused_rather_than_orphaning_the_first_rule() {
     assert!(err.contains("not open"), "{err}");
 
     let rules: i64 = conn
-        .query_row("SELECT count(*) FROM rule WHERE ordinal > 5", [], |r| {
+        .query_row("SELECT count(*) FROM rule WHERE ordinal > 6", [], |r| {
             r.get(0)
         })
         .expect("count");
@@ -1423,6 +1429,7 @@ fn raise_refreshes_a_stale_open_proposals_score_and_reason() {
                 ],
             )
             .expect("work");
+            give_an_edition(&conn);
         }
     }
 
@@ -1537,7 +1544,7 @@ fn a_failure_between_the_insert_and_the_update_leaves_no_orphaned_rule() {
     assert!(err.contains("simulated failure"), "{err}");
 
     let rules: i64 = conn
-        .query_row("SELECT count(*) FROM rule WHERE ordinal > 5", [], |r| {
+        .query_row("SELECT count(*) FROM rule WHERE ordinal > 6", [], |r| {
             r.get(0)
         })
         .expect("count");
@@ -1688,7 +1695,7 @@ fn accept_refuses_when_the_subjects_own_directory_is_spelled_the_same_in_two_roo
     );
 
     let rules: i64 = conn
-        .query_row("SELECT count(*) FROM rule WHERE ordinal > 5", [], |r| {
+        .query_row("SELECT count(*) FROM rule WHERE ordinal > 6", [], |r| {
             r.get(0)
         })
         .expect("count");
@@ -2110,6 +2117,7 @@ fn a_rescan_does_not_rescore_a_proposal_someone_has_already_dismissed() {
                 ],
             )
             .expect("work");
+            give_an_edition(&conn);
         }
     }
     proposals::raise(&conn).expect("second raise");
@@ -2185,7 +2193,7 @@ fn accept_refuses_by_name_when_the_only_other_series_under_the_pattern_is_the_ta
     );
 
     let rules: i64 = conn
-        .query_row("SELECT count(*) FROM rule WHERE ordinal > 5", [], |r| {
+        .query_row("SELECT count(*) FROM rule WHERE ordinal > 6", [], |r| {
             r.get(0)
         })
         .expect("count");
@@ -2552,7 +2560,7 @@ fn a_container_only_rule_is_refused(pattern: &str) {
         .expect("state");
     assert_eq!(state, "open", "the question is still in the inbox");
     let rules: i64 = conn
-        .query_row("SELECT count(*) FROM rule WHERE ordinal > 5", [], |r| {
+        .query_row("SELECT count(*) FROM rule WHERE ordinal > 6", [], |r| {
             r.get(0)
         })
         .expect("count");
@@ -2877,7 +2885,7 @@ fn steal_a_proposal_when_the_rule_lands(conn: &rusqlite::Connection, id: i64) {
 }
 
 fn accepted_rules(conn: &rusqlite::Connection) -> i64 {
-    conn.query_row("SELECT count(*) FROM rule WHERE ordinal > 5", [], |r| {
+    conn.query_row("SELECT count(*) FROM rule WHERE ordinal > 6", [], |r| {
         r.get(0)
     })
     .expect("count")
@@ -3794,6 +3802,30 @@ fn evidence_carries_both_sides_and_degrades_rather_than_breaking() {
     );
 }
 
+/// The side shows the book its series' page opens with, whichever the store met first.
+#[test]
+fn evidence_shows_a_runs_first_issue() {
+    let tree = crate::tests::tempdir("evidence-run");
+    for issue in ["Batgirl #10.cbz", "Batgirl #2.cbz"] {
+        write_archive(&tree.path().join("Batgirl").join(issue), 2);
+    }
+    let (library, _) = derived_from(&[(&tree, APART)]);
+    let conn = library.conn();
+    let id = insert_targetless_align(&conn, series_in(&conn, "Batgirl"));
+
+    let ev = proposals::evidence(&conn, id).expect("evidence");
+
+    let first = ev.subject.first_volume.expect("an issue");
+    let title: String = conn
+        .query_row(
+            "SELECT title FROM work WHERE slug = ?1",
+            [first.work_slug],
+            |r| r.get(0),
+        )
+        .expect("reads the issue");
+    assert_eq!(title, "Batgirl #2");
+}
+
 #[test]
 fn evidence_for_a_targetless_proposal_can_show_a_chapter_entry() {
     // With no target, the preview cannot offer a rule. Evidence still
@@ -3887,6 +3919,13 @@ fn evidence_answers_for_a_target_whose_volumes_span_two_directories() {
         .into_iter()
         .find(|p| p.kind == "edition-of")
         .expect("an edition-of proposal");
+    // A work with no edition shows nowhere, so it is none of the volumes.
+    conn.execute(
+        "INSERT INTO work (content_key, slug, title, reading, hub, series_id)
+         VALUES ('hidden', 'hidden', 'Hidden', 'rtl', 'raw', ?1)",
+        [proposal.target_id],
+    )
+    .expect("a work with no edition");
     let ev = proposals::evidence(&conn, proposal.id).expect("evidence answers for both sides");
 
     let target = ev.target.expect("the base series is the target");
@@ -6611,6 +6650,294 @@ fn a_widened_rule_answers_an_open_proposal_nobody_is_asked() {
 
     assert_eq!(resolution.also_resolves, vec![open[1].id, open[2].id]);
     assert_eq!(resolution.collateral, Vec::<String>::new());
+}
+
+// --- a series that shows an issue ---------------------------------------------
+
+const RUN: &str = "Daredevil";
+const YELLOW: &str = "Daredevil - Yellow (2001-2002)";
+
+/// Two issues in `title`'s directory. With the rule for issues off their `v1` is a
+/// volume, which one of them shows and the other is a copy of.
+fn issues_of(tree: &crate::tests::TempDir, title: &str) {
+    for (pages, number) in [(2, "001"), (3, "002")] {
+        write_archive(&issue_at(tree, title, number), pages);
+    }
+}
+
+/// `title` as its files have it, without the years of its directory.
+fn run_of(title: &str) -> &str {
+    title.trim_end_matches(" (2001-2002)")
+}
+
+fn issue_at(tree: &crate::tests::TempDir, title: &str, number: &str) -> std::path::PathBuf {
+    tree.path()
+        .join(title)
+        .join(format!("{} v1 {number}.cbz", run_of(title)))
+}
+
+/// `title`'s volume 1, a collected book.
+fn volume_of(tree: &crate::tests::TempDir, title: &str) {
+    write_archive(
+        &tree
+            .path()
+            .join(title)
+            .join(format!("{} - v01.cbz", run_of(title))),
+        4,
+    );
+}
+
+/// [`RUN`] and [`YELLOW`] in one directory, `of_issues` as issues and the other as a
+/// volume.
+fn beside_a_run(of_issues: &str) -> crate::tests::TempDir {
+    let tree = crate::tests::tempdir("proposals-issues");
+    for title in [RUN, YELLOW] {
+        if title == of_issues {
+            issues_of(&tree, title);
+        } else {
+            volume_of(&tree, title);
+        }
+    }
+    tree
+}
+
+/// Turns the rule for issues on or off and derives, as an admin's edit of it does: what
+/// that raised.
+fn reads_issues(conn: &rusqlite::Connection, on: bool) -> usize {
+    let turned = conn
+        .execute(
+            "UPDATE rule SET enabled = ?1 WHERE kind = 'builtin-issue'",
+            [on],
+        )
+        .expect("turns the rule");
+    assert_eq!(turned, 1, "the fixture: the rule is seeded");
+    derive::derive(conn).expect("re-derive").raised
+}
+
+/// How many works of `title` are issues, the ones whose files are gone among them.
+fn labelled(conn: &rusqlite::Connection, title: &str) -> i64 {
+    conn.query_row(
+        "SELECT count(*) FROM work WHERE series_id = ?1 AND issue_label IS NOT NULL",
+        [series_in(conn, title)],
+        |r| r.get(0),
+    )
+    .expect("count")
+}
+
+fn proposal_rows(conn: &rusqlite::Connection) -> i64 {
+    conn.query_row("SELECT count(*) FROM proposal", [], |r| r.get(0))
+        .expect("count")
+}
+
+#[test]
+fn no_edition_question_where_either_side_holds_an_issue() {
+    for (of_issues, asked) in [(RUN, 0), (YELLOW, 0), ("neither", 1)] {
+        let tree = beside_a_run(of_issues);
+        let (library, _) = derived_from(&[(&tree, APART)]);
+        let conn = library.conn();
+        for title in [RUN, YELLOW] {
+            let expected = if title == of_issues { 2 } else { 0 };
+            assert_eq!(labelled(&conn, title), expected, "the fixture: {title}");
+        }
+
+        assert_eq!(proposal_rows(&conn), asked, "issues of {of_issues}");
+        derive::derive(&conn).expect("re-derive");
+        assert_eq!(proposal_rows(&conn), asked, "again: {of_issues}");
+    }
+}
+
+/// The issues are two books where the volume was one, so a derive that scored the row
+/// while nobody is asked would change it.
+#[test]
+fn an_open_one_leaves_the_list_and_the_count() {
+    for of_issues in [RUN, YELLOW] {
+        let tree = beside_a_run(of_issues);
+        let (library, _) = derived_from(&[(&tree, APART)]);
+        let conn = library.conn();
+        reads_issues(&conn, false);
+        let open = proposals::open(&conn, 0.0).expect("open");
+        assert_eq!(open.len(), 1, "the fixture: {of_issues}: {open:?}");
+        assert_eq!(open[0].kind, "edition-of");
+        assert_eq!(counted(&conn, "open"), 1, "the fixture: {of_issues}");
+
+        assert_eq!(reads_issues(&conn, true), 0, "{of_issues}");
+
+        assert_eq!(listed_ids(&conn, Some("open")), Vec::<i64>::new());
+        assert_eq!(listed_ids(&conn, None), Vec::<i64>::new(), "{of_issues}");
+        assert_eq!(proposals::open(&conn, 0.0).expect("open"), vec![]);
+        assert_eq!(counted(&conn, "open"), 0, "{of_issues}");
+        assert!(
+            proposals::states(&conn).expect("states").is_empty(),
+            "nor does a preview count it: {of_issues}"
+        );
+        assert_eq!(
+            proposals::lookup(&conn, open[0].id).expect("lookup"),
+            Some(open[0].clone()),
+            "its row is as it was: {of_issues}"
+        );
+    }
+}
+
+#[test]
+fn it_returns_when_the_rule_is_off() {
+    for of_issues in [RUN, YELLOW] {
+        for dismissed in [false, true] {
+            let case = format!("issues of {of_issues}, dismissed: {dismissed}");
+            let tree = beside_a_run(of_issues);
+            let (library, _) = derived_from(&[(&tree, APART)]);
+            let conn = library.conn();
+            assert_eq!(reads_issues(&conn, false), 1, "first asked: {case}");
+            let id = proposals::open(&conn, 0.0).expect("open")[0].id;
+            if dismissed {
+                made(proposals::dismiss(&conn, id));
+            }
+            let judged = proposals::lookup(&conn, id).expect("lookup");
+            let (asked, refused) = if dismissed {
+                (vec![], vec![id])
+            } else {
+                (vec![id], vec![])
+            };
+
+            assert_eq!(reads_issues(&conn, true), 0, "{case}");
+            assert_eq!(listed_ids(&conn, Some("open")), Vec::<i64>::new(), "{case}");
+            assert_eq!(listed_ids(&conn, Some("dismissed")), refused, "{case}");
+            assert_eq!(counted(&conn, "dismissed"), refused.len(), "{case}");
+
+            assert_eq!(reads_issues(&conn, false), 0, "nothing new: {case}");
+            assert_eq!(listed_ids(&conn, Some("open")), asked, "back: {case}");
+            assert_eq!(counted(&conn, "open"), asked.len(), "back: {case}");
+            assert_eq!(listed_ids(&conn, Some("dismissed")), refused, "{case}");
+            assert_eq!(
+                proposals::lookup(&conn, id).expect("lookup"),
+                judged,
+                "the same question: {case}"
+            );
+        }
+    }
+}
+
+/// A work whose file is gone is an issue still, but nobody sees it: what the series shows
+/// is a volume.
+#[test]
+fn it_is_asked_once_the_last_issue_shown_is_gone() {
+    let tree = beside_a_run(YELLOW);
+    volume_of(&tree, YELLOW);
+    let (library, roots) = derived_from(&[(&tree, APART)]);
+    let conn = library.conn();
+    assert_eq!(proposal_rows(&conn), 0, "the fixture");
+    for number in ["001", "002"] {
+        std::fs::remove_file(issue_at(&tree, YELLOW, number)).expect("removes it");
+    }
+
+    assert_eq!(rescanned(&conn, &roots[0]), 1);
+
+    assert_eq!(labelled(&conn, YELLOW), 2, "the fixture: both rows stand");
+    assert_eq!(
+        open_of_kind(&conn, "edition-of"),
+        vec![(series_in(&conn, YELLOW), Some(series_in(&conn, RUN)))]
+    );
+}
+
+/// A volume an admin gives takes a book from the issues: the question is back with the last
+/// one, before any scan.
+#[test]
+fn it_is_asked_once_the_last_issue_has_a_volume_by_hand() {
+    let tree = beside_a_run(YELLOW);
+    let (library, _) = derived_from(&[(&tree, APART)]);
+    let conn = library.conn();
+    reads_issues(&conn, false);
+    reads_issues(&conn, true);
+    let numbered = |file: &str, volume: f64| {
+        let work: i64 = conn
+            .query_row(
+                "SELECT e.work_id FROM member m JOIN edition e ON e.id = m.edition_id
+                  WHERE m.path LIKE '%' || ?1",
+                [file],
+                |r| r.get(0),
+            )
+            .expect(file);
+        let mut doc = crate::librarydoc::of(&conn, work).expect("reads its document");
+        doc.volume = Some(volume);
+        derive::issues::settling(&conn, work, |conn| {
+            crate::librarydoc::apply(conn, work, &doc)
+        })
+        .expect("numbers it");
+    };
+    let question = vec![(series_in(&conn, YELLOW), Some(series_in(&conn, RUN)))];
+
+    numbered("v1 001.cbz", 1.0);
+    assert_eq!(open_of_kind(&conn, "edition-of"), vec![], "one issue left");
+    numbered("v1 002.cbz", 2.0);
+    assert_eq!(open_of_kind(&conn, "edition-of"), question);
+
+    derive::derive(&conn).expect("re-derive");
+    assert_eq!(open_of_kind(&conn, "edition-of"), question, "after a scan");
+}
+
+/// A question about a series that shows an issue is no reason to file the series by a rule
+/// for another: the rule is refused for it, whether or not it was asked before.
+#[test]
+fn a_widened_rule_does_not_answer_the_question_about_a_run() {
+    const OTHER: &str = "Elektra";
+    const OTHER_YELLOW: &str = "Elektra - Yellow (2001-2002)";
+    for of_issues in [RUN, YELLOW] {
+        for was_asked in [false, true] {
+            let case = format!("issues of {of_issues}, asked before: {was_asked}");
+            let tree = beside_a_run(of_issues);
+            for title in [OTHER, OTHER_YELLOW] {
+                volume_of(&tree, title);
+            }
+            let (library, _) = derived_from(&[(&tree, APART)]);
+            let conn = library.conn();
+            if was_asked {
+                assert_eq!(reads_issues(&conn, false), 1, "the fixture: {case}");
+                reads_issues(&conn, true);
+            }
+            assert_eq!(proposal_rows(&conn), 1 + i64::from(was_asked), "{case}");
+            let open = proposals::open(&conn, 0.0).expect("open");
+            assert_eq!(open.len(), 1, "the fixture: {case}");
+            assert_eq!(open[0].subject_id, series_in(&conn, OTHER_YELLOW));
+            let mut rule = proposals::preview(&conn, open[0].id).expect("preview");
+            rule.kind = "regex".to_string();
+            rule.pattern = r"^(?<series>.+) - Yellow \(2001-2002\)/".to_string();
+            rule.root_id = None;
+
+            let resolution = proposals::resolves(&conn, open[0].id, &rule).expect("resolves");
+
+            assert_eq!(resolution.also_resolves, Vec::<i64>::new(), "{case}");
+            assert_eq!(resolution.collateral, [YELLOW], "{case}");
+        }
+    }
+}
+
+/// The same pair, whose titles would raise the other kind too.
+#[test]
+fn a_same_series_question_is_still_asked() {
+    for of_issues in [RUN, YELLOW] {
+        let tree = beside_a_run(of_issues);
+        let (library, _) = derived_from(&[(&tree, APART)]);
+        let conn = library.conn();
+        let (run, yellow) = (series_in(&conn, RUN), series_in(&conn, YELLOW));
+        conn.execute(
+            "INSERT INTO series_title (series_id, title) VALUES (?1, ?2)",
+            rusqlite::params![run, YELLOW],
+        )
+        .expect("a known title");
+        let align = insert_targetless_align(&conn, series_in(&conn, of_issues));
+
+        assert_eq!(proposals::raise(&conn).expect("raise"), 1, "{of_issues}");
+
+        assert_eq!(
+            open_pairs(&conn),
+            vec![
+                ("align".to_owned(), series_in(&conn, of_issues), None),
+                ("same-series".to_owned(), yellow, Some(run)),
+            ],
+            "{of_issues}"
+        );
+        assert!(listed_ids(&conn, Some("open")).contains(&align));
+        assert_eq!(counted(&conn, "open"), 2, "{of_issues}");
+    }
 }
 
 /// `raise` proposes each series whose title is another's, `" - "` and a

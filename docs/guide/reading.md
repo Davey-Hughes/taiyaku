@@ -102,6 +102,11 @@ Half-width and full-width Japanese text match (`ｶﾞﾗｽ` finds `ガラス`)
 characters. To find a Japanese title by its romanization, the library needs
 that spelling as a title or alias.
 
+A comic issue is found by its number with or without the `#`, and with the
+zeros its file's name has: `Aquaman 12`, `Aquaman #12` and `Aquaman 012` all
+find `Aquaman #12`. A number typed with the `#`, as in `#236`, finds only
+titles that have the `#` too.
+
 The sidebar lists the libraries under a **Libraries** heading that leads to
 all of them, as the wordmark above it does too, and keeps at its foot the
 build's label, then **More** (Proposals, Configuration and Account for an
@@ -155,15 +160,17 @@ text. A book scanned before this was added shows no line until its next scan.
 
 Continue's caption says where you are: "Vol. 4 · 62%" for a book, "Vol. 3 ·
 page 19" for a comic, and "Vol. 2 · Up next" for a volume suggested because
-the one before it is finished. A work with no volume number drops the "Vol. N
-· " part ("45%"). On a very small cover the volume part is dropped first. Two
-settings in **View** control this. **Continue strip** is Off, Covers (the strip
-without the line and the place words) or Progress (the default). **Reading
-progress** is a checkbox, on by default, on the Library's and the series
-page's View; it turns the grid's and the series page's lines, and the series
-tiles' count of finished volumes, on and off. It also gates the lines on search
-results, and it does not touch Continue, which follows its own Continue strip
-setting. On a series page's "All editions" view a cover draws a line only when
+the one before it is finished. A comic issue has its number there instead
+("#236 · page 3"), unless its series holds issues of several titles, where the
+title above the caption says which it is. Any other work with no volume number
+drops the "Vol. N · " part ("45%"). On a very small cover the volume or issue
+part is dropped first. Two settings in **View** control this. **Continue strip**
+is Off, Covers (the strip without the line and the place words) or Progress (the
+default). **Reading progress** is a checkbox, on by default, on the Library's and
+the series page's View; it turns the grid's and the series page's lines, and the
+series tiles' count of finished volumes, on and off. It also gates the lines on
+search results, and it does not touch Continue, which follows its own Continue
+strip setting. On a series page's "All editions" view a cover draws a line only when
 the edition it shows is the one that opens. For an account limited to some
 libraries, the percent counts only the pages that account can see.
 
@@ -330,7 +337,9 @@ is a next volume, the reader shows a pill naming it. Repeat the same action
 after a short pause, or activate the pill directly, to open that volume.
 At the start, turn backward the same way to open a previous volume at its
 end, if there is one. Going forward uses a saved place in the next volume
-if the reader can match it.
+if the reader can match it. A [comic issue](libraries.md#comic-issues) leads to
+the next or previous issue of its title in the same way, or to its neighbour in
+its directory's reading order.
 
 The reader carries the edition you are viewing when that volume has it.
 Otherwise it uses the saved edition or a default edition the current reader

@@ -2045,7 +2045,7 @@ fn library_proposals_lists_and_accepts_over_real_stdout() {
     // actually invoking `accept` through this command.
     let conn = rusqlite::Connection::open(&db).expect("open the same database taiyaku wrote");
     let rules: i64 = conn
-        .query_row("SELECT count(*) FROM rule WHERE ordinal > 5", [], |row| {
+        .query_row("SELECT count(*) FROM rule WHERE ordinal > 6", [], |row| {
             row.get(0)
         })
         .expect("count");
@@ -3488,7 +3488,7 @@ const LISTED_AFTER_A_SCAN: &str =
 ///
 /// Builds the same one-proposal fixture
 /// `library_proposals_lists_and_accepts_over_real_stdout` does, accepts it —
-/// which writes a rule after the five seeded defaults — then re-imports a
+/// which writes a rule after the six seeded defaults — then re-imports a
 /// rule document with that rule stripped back out, exactly as replacing the
 /// whole set with something that no longer mentions it would leave behind.
 /// `import_json`'s own `reopen_orphaned_accepts` must then find the accepted

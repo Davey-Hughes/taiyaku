@@ -611,6 +611,7 @@ fn field_key(field: rules::Field) -> &'static str {
         rules::Field::Volume => "volume",
         rules::Field::Chapter => "chapter",
         rules::Field::Title => "title",
+        rules::Field::Issue => "issue",
     }
 }
 
@@ -1600,6 +1601,7 @@ pub(crate) fn derive_report_json(report: &derive::DeriveReport) -> serde_json::V
         joined,
         followed,
         ranged,
+        issues,
         unwritten_alignments,
         moved_editions,
         unmoved_editions,
@@ -1672,6 +1674,7 @@ pub(crate) fn derive_report_json(report: &derive::DeriveReport) -> serde_json::V
     json["folded_series"] = serde_json::json!(folded_series);
     json["split_series"] = serde_json::json!(split_series);
     json["titletree_thumbnails"] = serde_json::json!(titletree_thumbnails);
+    json["issues"] = serde_json::json!(issues);
     json["waiting_rows"] = serde_json::json!(waiting_rows);
     json["read_through"] = serde_json::json!(read_through);
     json["kept_seed_rule"] = kept_seed_rule

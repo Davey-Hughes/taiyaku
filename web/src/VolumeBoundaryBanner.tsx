@@ -90,7 +90,8 @@ export function VolumeBoundaryBanner({
   if (state.kind === 'armed-next' || state.kind === 'armed-previous') {
     const next = state.kind === 'armed-next'
     const current = `${next ? 'End' : 'Start'} of ${state.hint.currentShortLabel}`
-    const target = `${next ? 'Next' : 'Previous'} volume: ${state.hint.targetTitle}`
+    const kind = state.hint.targetIsIssue ? 'issue' : 'volume'
+    const target = `${next ? 'Next' : 'Previous'} ${kind}: ${state.hint.targetTitle}`
     pill = (
       <button
         type="button"

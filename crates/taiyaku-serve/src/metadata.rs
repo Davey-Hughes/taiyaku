@@ -110,6 +110,7 @@ use axum::{
 use rusqlite::OptionalExtension;
 use taiyaku_library::{
     account::Access,
+    derive::issues::settling,
     hand,
     librarydoc::{self, LibraryDoc},
 };
@@ -204,6 +205,9 @@ fn edit_work_raw_applying(
 /// [`edit_work_raw_applying`]'s first two steps, without the third: for a
 /// work whose document is saved and is not what the client is answered with,
 /// as every work of [`patch_series`]'s loop but its last is.
+///
+/// Within [`settling`], as an edit can file a comic issue in another series or
+/// give it a volume, and no scan follows to put either series in order.
 fn apply_and_save(
     conn: &rusqlite::Connection,
     work_id: i64,
@@ -212,7 +216,7 @@ fn apply_and_save(
 ) -> Result<hand::Saved, NoAnswer> {
     let mut doc = librarydoc::of(conn, work_id).map_err(NoAnswer::Refused)?;
     edit(&mut doc);
-    apply(conn, work_id, &doc).map_err(NoAnswer::Refused)?;
+    settling(conn, work_id, |conn| apply(conn, work_id, &doc)).map_err(NoAnswer::Refused)?;
     hand::save(conn, work_id).map_err(NoAnswer::Refused)
 }
 

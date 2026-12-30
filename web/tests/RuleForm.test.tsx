@@ -152,6 +152,7 @@ describe('RuleForm', () => {
       'builtin-chapter',
       'builtin-series',
       'builtin-titletree',
+      'builtin-issue',
     ])
     const matches = [
       ...host.querySelectorAll<HTMLOptionElement>(

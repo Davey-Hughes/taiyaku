@@ -382,8 +382,8 @@ pub fn books(conn: &Connection, id: i64) -> Result<usize, String> {
     .map_err(|e| format!("counting the books of library {id}: {e}"))
 }
 
-/// How many works are in no library: those no member of which is under a
-/// directory, as every member of an imported work is.
+/// How many works are in no library: those with an edition, no member of which is
+/// under a directory, as every member of an imported work is.
 ///
 /// # Errors
 ///
@@ -391,7 +391,8 @@ pub fn books(conn: &Connection, id: i64) -> Result<usize, String> {
 pub fn unfiled_works(conn: &Connection) -> Result<usize, String> {
     conn.query_row(
         "SELECT count(*) FROM work w
-          WHERE NOT EXISTS (SELECT 1 FROM edition e JOIN member m ON m.edition_id = e.id
+          WHERE EXISTS (SELECT 1 FROM edition e WHERE e.work_id = w.id)
+            AND NOT EXISTS (SELECT 1 FROM edition e JOIN member m ON m.edition_id = e.id
                              JOIN member_root mr ON mr.member_id = m.id
                              WHERE e.work_id = w.id)",
         [],

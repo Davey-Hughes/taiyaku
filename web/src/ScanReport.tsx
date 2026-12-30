@@ -569,6 +569,7 @@ export function DeriveSection({
           label="Books named by a range of volumes"
           n={derive.ranged}
         />
+        <Count field="issues" label="Comic issues" n={derive.issues} />
         <Count
           field="retired_editions"
           label="Editions retired, each file a spare, shown elsewhere or gone"

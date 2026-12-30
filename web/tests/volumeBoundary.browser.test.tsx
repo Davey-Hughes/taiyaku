@@ -77,6 +77,7 @@ async function open({
   mixed = false,
   savedNeighbor,
   peek = false,
+  issues = false,
 }: {
   kind?: 'book' | 'read'
   volume?: 1 | 2
@@ -91,6 +92,8 @@ async function open({
   mixed?: boolean
   savedNeighbor?: string
   peek?: boolean
+  /** Two issues of a run and an annual, in place of the two volumes. */
+  issues?: boolean
 } = {}) {
   const previousAddress = location.href
   onTestFinished(() => {
@@ -115,12 +118,23 @@ async function open({
     JSON.stringify({ mode: twoPages ? 'two' : 'single' }),
   )
   const pages = twoPages ? 4 : 3
-  const works = [1, 2].map(
+  const issue = (number: number) => {
+    const annual = number === 3
+    const title = annual ? 'Batman Annual' : 'Batman'
+    const label = annual ? '1' : String(48 + number)
+    return {
+      title: `${title} #${label}`,
+      volume: null,
+      issue: { number: label, title, track: annual ? 1 : 0, tag: null },
+    }
+  }
+  const works = (issues ? [1, 2, 3] : [1, 2]).map(
     (number): WorkDetail => ({
       id: number,
       slug: `${stem}-${number}`,
-      title: `Boundary ${number}`,
-      volume: number,
+      ...(issues
+        ? issue(number)
+        : { title: `Boundary ${number}`, volume: number }),
       aligned: false,
       pages,
       editions: [
@@ -473,6 +487,42 @@ it('flips a top-anchored offer and clamps offers inside both horizontal margins 
   expect(notice.textContent).toContain('End of Vol. 2 · End of series')
   const rightOffer = await pillBounds(notice)
   expect(rightOffer.right).toBeLessThanOrEqual(innerWidth - 16)
+})
+
+it('leads from an issue to the next, and at the last of a run says nothing of the series, as an annual follows', async () => {
+  await artwork('*/issues-*/*/pages/*', () => 200)
+  const view = await open({
+    kind: 'read',
+    stem: 'issues',
+    slot: 2,
+    issues: true,
+  })
+  const pill = () =>
+    view.host.querySelector<HTMLElement>('.volume-boundary-pill')
+  const said = () =>
+    view.host.querySelector('.volume-boundary-overlay [role="status"]')
+      ?.textContent
+  await press('ArrowRight')
+  expect(view.armed()?.textContent).toContain(
+    'End of Batman #49 · Press again for Batman #50',
+  )
+  expect(view.armed()?.getAttribute('aria-label')).toBe(
+    'End of Batman #49. Next issue: Batman #50. Activate to open.',
+  )
+  await click(view.armed()!)
+  await settleUntil(
+    'next issue promoted',
+    () => view.url() === view.address(2) && !view.stage(),
+    4000,
+  )
+  await frames()
+  await press('ArrowRight')
+  await press('ArrowRight')
+  expect(pill()).toBeNull()
+  await press('ArrowRight')
+  expect(view.armed()).toBeNull()
+  expect(pill()?.textContent).toBe('End of Batman #50')
+  expect(said()).toBe('End of Batman #50')
 })
 
 it.each(['Escape', 'Back'] as const)(

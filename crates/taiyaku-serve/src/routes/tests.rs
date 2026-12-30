@@ -7274,6 +7274,23 @@ async fn the_work_list_leaves_a_missing_work_out_for_an_account_that_sees_every_
     );
 }
 
+/// Nor a work with no edition, to an account that sees every library: a comic's issue
+/// whose file is in another book opens nothing.
+#[tokio::test]
+async fn the_work_list_leaves_out_a_work_with_no_edition() {
+    let (router, state, _fixture, [present, empty, _]) =
+        crate::test_support::router_over_a_live_library_of_two_directories();
+    crate::test_support::leave_no_edition(&state, &empty);
+
+    let listed = listed_slugs(&router).await;
+    assert!(listed.contains(&present), "the other work: {listed:?}");
+    assert!(!listed.contains(&empty), "an empty work: {listed:?}");
+    assert!(
+        state.works.get(&empty).is_some(),
+        "the fixture: it stands for its readers"
+    );
+}
+
 /// A reader granted the directory a missing work is under is not listed it
 /// either.
 #[tokio::test]

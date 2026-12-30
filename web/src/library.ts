@@ -61,6 +61,21 @@ export interface WorkPlace {
   percent: number
 }
 
+/** The comic issue a work is: `browse.rs`'s `IssueCard`. */
+export interface WorkIssue {
+  /** Its number as shown: `236`, `23.1`, `24A` or `-1`. */
+  number: string
+  /** The title in its file's name, without the number. */
+  title: string
+  /** Which of its series' issues it runs on with, `null` in no series. */
+  track: number | null
+  /**
+   * `#236`, which stands for it as `Vol. 4` does for a volume; `null` where
+   * its series' issues have several titles, which only its title tells apart.
+   */
+  tag: string | null
+}
+
 export interface WorkCard {
   id: number
   slug: string
@@ -98,6 +113,13 @@ export interface WorkCard {
    * Absent, never null, when the work is not part-read or has no place.
    */
   place?: WorkPlace
+  /** Absent, never null, for a work that is no comic issue. */
+  issue?: WorkIssue
+  /**
+   * `WorkIssue.track` for a book with no number that its directory's reading
+   * order places among the issues. Absent for any other work and for an issue.
+   */
+  issue_track?: number
   /** The volume's mark-as-unread clear id, when one exists. */
   cleared?: string
   /**

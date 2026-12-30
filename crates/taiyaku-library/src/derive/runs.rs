@@ -18,7 +18,9 @@
 //!
 //! **A series' row goes with its books** ([`carry`]). What a person gave a
 //! series hangs on the row, and a derive finds a row by its name alone, so one
-//! whose books read another name would be left with the edits and no books.
+//! whose books read another name would be left with the edits and no books. A
+//! comic's issues change series as they start or stop being read as issues, and
+//! [`of_issues`] says where the row of theirs goes.
 //!
 //! **A title can lose its reading-order number and get it back** by what else
 //! is in its directory, a split or none ([`Respelled`]). Its row and its books
@@ -33,10 +35,14 @@ use std::path::Path;
 
 use rusqlite::Connection;
 
-use super::parent_of;
+use super::{Seen, holds_no_pages, parent_of};
 use crate::rules::Engine;
 use crate::rules::shape::{Shape, holding_dir, numbered_title};
 use crate::scan::Root;
+
+mod of_issues;
+
+pub(super) use of_issues::forget_names;
 
 /// What a file's name and the rules say of it, as far as runs go.
 pub(super) struct File<'a> {
@@ -111,9 +117,9 @@ pub(crate) struct Runs {
     /// By title, then by [`Directory`].
     held: HashMap<String, HashMap<(i64, String), RunOfKey>>,
     titles_read: BTreeSet<String>,
-    /// The series each kept entry reads once it is its run's, by its root and
+    /// What each kept entry reads once its series is its run's, by its root and
     /// path.
-    read: HashMap<(i64, String), String>,
+    read: HashMap<(i64, String), Reads>,
     /// The spellings of each entry whose title has two, by its root and path.
     spelled: HashMap<(i64, String), Spelling>,
     /// The same by root, directory and the title with its number. Every file of
@@ -121,6 +127,18 @@ pub(crate) struct Runs {
     spelled_in: HashMap<(i64, String, String), Spelling>,
     /// Set by [`carry`], from the rows as it finds them.
     respelled: Respelled,
+}
+
+/// What a kept entry in a series reads.
+struct Reads {
+    series: String,
+    /// It is a comic's issue.
+    is_issue: bool,
+    /// The rule for issues took its volume away
+    /// ([`crate::rules::Resolved::has_no_volume`]).
+    has_no_volume: bool,
+    /// It holds no pages, as a directory of files does not, so it is no book.
+    is_empty: bool,
 }
 
 impl Runs {
@@ -220,17 +238,22 @@ impl Runs {
         &self.split
     }
 
-    /// Record what every kept entry reads once each is its run's: its root, its
-    /// path and its series.
-    pub(super) fn record_read<'t>(
-        &mut self,
-        entries: impl Iterator<Item = (i64, &'t str, &'t str)>,
-    ) {
+    /// Record what every kept entry reads once each is its run's, under its root.
+    pub(super) fn record_read<'s>(&mut self, kept: impl Iterator<Item = (&'s Root, &'s Seen)>) {
         let mut titles: BTreeSet<&str> = BTreeSet::new();
-        for (root_id, rel_path, series) in entries {
+        for (root, seen) in kept {
+            let Some(series) = seen.series.as_deref() else {
+                continue;
+            };
             titles.insert(series);
+            let reads = Reads {
+                series: series.to_owned(),
+                is_issue: seen.resolved.issue().is_some(),
+                has_no_volume: seen.resolved.has_no_volume(),
+                is_empty: holds_no_pages(&seen.entry),
+            };
             self.read
-                .insert((root_id, rel_path.to_owned()), series.to_owned());
+                .insert((root.id, seen.entry.rel_path.clone()), reads);
         }
         self.titles_read = titles.into_iter().map(str::to_owned).collect();
     }
@@ -258,9 +281,24 @@ impl Runs {
     }
 
     fn reads(&self, file: &HeldFile) -> Option<&str> {
-        self.read
-            .get(&(file.root_id, file.rel_path.clone()))
-            .map(String::as_str)
+        self.entry(file).map(|reads| reads.series.as_str())
+    }
+
+    /// Whether any kept entry is a comic's issue, as none is with the rule for them off.
+    fn reads_issues(&self) -> bool {
+        self.read.values().any(|reads| reads.is_issue)
+    }
+
+    fn entry(&self, file: &HeldFile) -> Option<&Reads> {
+        self.read.get(&(file.root_id, file.rel_path.clone()))
+    }
+
+    /// Whether `book` stands at a volume no more, its file read as an issue or as
+    /// another book of a run.
+    fn lost_its_volume(&self, book: &Book) -> bool {
+        let mut hub = book.files.iter().filter(|file| file.hub);
+        hub.find_map(|file| self.entry(file))
+            .is_some_and(|reads| reads.has_no_volume)
     }
 
     /// The spellings of the file at `rel_path`, if its title has two. One that is
@@ -352,7 +390,7 @@ impl<'r> Lost<'r> {
             return Some(now);
         }
         let title = self.split_title(series)?;
-        let read = self.runs.read.get(&at).map(String::as_str);
+        let read = self.runs.read.get(&at).map(|reads| reads.series.as_str());
         read.or_else(|| self.runs.name_of(root_id, &at.1, title, key))
     }
 
@@ -855,12 +893,14 @@ fn is_edited(conn: &Connection, id: i64) -> Result<bool, String> {
 }
 
 /// The series rows as [`carry`] finds them.
+#[derive(Clone)]
 struct Rows {
     /// The oldest of each name, the one [`super::series_id_of`] answers.
     by_name: BTreeMap<String, i64>,
     /// Those an admin filed a book in. Renamed, the book would be in a series
-    /// nobody chose.
-    filed_in: HashSet<i64>,
+    /// nobody chose. And once [`of_issues`] has decided, those holding an issue,
+    /// which go where it says.
+    settled: HashSet<i64>,
 }
 
 impl Rows {
@@ -869,11 +909,23 @@ impl Rows {
         for (id, name) in series_rows(conn)? {
             by_name.entry(name).or_insert(id);
         }
-        let filed_in = conn
+        let settled = conn
             .prepare("SELECT DISTINCT series_id_hand FROM work WHERE series_id_hand IS NOT NULL")
             .and_then(|mut stmt| stmt.query_map([], |r| r.get(0))?.collect())
             .map_err(|e| format!("reading the series an admin filed books in: {e}"))?;
-        Ok(Self { by_name, filed_in })
+        Ok(Self { by_name, settled })
+    }
+
+    /// Each renamed, by its id, its name and the new one, all at once: one can take the
+    /// name another leaves.
+    fn rename<'r>(&mut self, renames: impl Iterator<Item = (i64, &'r str, &'r str)>) {
+        let renames: Vec<_> = renames.collect();
+        for (_, from, _) in &renames {
+            self.by_name.remove(*from);
+        }
+        for (id, _, to) in renames {
+            self.by_name.insert(to.to_owned(), id);
+        }
     }
 }
 
@@ -958,18 +1010,26 @@ fn respelled(conn: &Connection, roots: &[Root], runs: &Runs) -> Result<Respelled
 /// If the store refuses a read or a write.
 pub(super) fn carry(conn: &Connection, roots: &[Root], runs: &mut Runs) -> Result<(), String> {
     runs.respelled = respelled(conn, roots, runs)?;
-    let rows = Rows::read(conn)?;
-    let (renames, placed) = to_carry(conn, roots, runs, &rows)?;
-    if renames.is_empty() && placed.is_empty() {
+    let to_carry = to_carry(conn, roots, runs)?;
+    if to_carry.is_empty() {
         return Ok(());
     }
 
     let failed = |e: rusqlite::Error| format!("renaming the series whose books moved: {e}");
     let tx = crate::Nested::open(conn, "carry_series").map_err(failed)?;
-    for Rename { id, from, to } in renames {
-        rename(&tx, id, from, to).map_err(failed)?;
+    for id in to_carry.remembering {
+        tx.execute(
+            "UPDATE series SET issue_name = sort_title WHERE id = ?1",
+            [id],
+        )
+        .map_err(failed)?;
     }
-    for (sha256, series) in placed {
+    // No order of theirs matters, though one can take the name another leaves: nothing
+    // looks a row up by its name before they are all renamed.
+    for (id, from, to) in to_carry.renames {
+        rename(&tx, id, &from, &to).map_err(failed)?;
+    }
+    for (sha256, series) in to_carry.placed {
         crate::chapter_placements::move_to(&tx, &sha256, &series)?;
     }
     tx.commit().map_err(failed)
@@ -987,23 +1047,33 @@ pub(super) fn waits_to_carry(
     runs: &mut Runs,
 ) -> Result<bool, String> {
     runs.respelled = respelled(conn, roots, runs)?;
-    let rows = Rows::read(conn)?;
-    let (renames, placed) = to_carry(conn, roots, runs, &rows)?;
-    Ok(!(renames.is_empty() && placed.is_empty()))
+    Ok(!to_carry(conn, roots, runs)?.is_empty())
 }
 
-/// The rows to rename, and each hand placement to move with the series it is to
-/// name.
-type ToCarry<'r> = (Vec<Rename<'r>>, Vec<(String, String)>);
-
 /// What [`carry`] writes.
-fn to_carry<'r>(
-    conn: &Connection,
-    roots: &[Root],
-    runs: &'r Runs,
-    rows: &'r Rows,
-) -> Result<ToCarry<'r>, String> {
-    let mut spelled = respelled_rows(conn, roots, runs, rows)?;
+struct ToCarry {
+    /// The rows to keep the name of ([`of_issues::to_remember`]).
+    remembering: Vec<i64>,
+    /// The rows to rename, by id, from one name to another.
+    renames: Vec<(i64, String, String)>,
+    /// Each hand placement to move, with the series it is to name.
+    placed: Vec<(String, String)>,
+}
+
+impl ToCarry {
+    fn is_empty(&self) -> bool {
+        self.remembering.is_empty() && self.renames.is_empty() && self.placed.is_empty()
+    }
+}
+
+fn to_carry(conn: &Connection, roots: &[Root], runs: &Runs) -> Result<ToCarry, String> {
+    let read = Rows::read(conn)?;
+    // First, for it alone says where a row holding an issue goes.
+    let of_issues::Decided { holding, named } = of_issues::decide(conn, roots, runs, &read)?;
+    let mut rows = read.clone();
+    rows.rename(named.iter().map(|(id, from, to)| (*id, &**from, &**to)));
+    rows.settled.extend(&holding);
+    let mut spelled = respelled_rows(conn, roots, runs, &rows)?;
     // The rows named as runs that no file reads, by title.
     let mut unread: BTreeMap<&str, Vec<(&str, i64)>> = BTreeMap::new();
     for (name, &id) in &rows.by_name {
@@ -1018,7 +1088,7 @@ fn to_carry<'r>(
         let mut offered = unread.get(title.as_str()).cloned().unwrap_or_default();
         let of_title = spelled.remove(title.as_str()).unwrap_or_default();
         offered.extend(of_title.iter().map(|row| (row.name, row.id)));
-        renames.extend(to_runs(conn, roots, runs, rows, title, names, &offered)?);
+        renames.extend(to_runs(conn, roots, runs, &rows, title, names, &offered)?);
     }
     for (&title, unread) in &unread {
         // A title that splits can still be read, by a directory with no year.
@@ -1026,7 +1096,7 @@ fn to_carry<'r>(
             && !runs.split().contains_key(title)
             && !rows.by_name.contains_key(title)
         {
-            renames.extend(to_the_title(conn, roots, runs, rows, title, unread)?);
+            renames.extend(to_the_title(conn, roots, runs, &rows, title, unread)?);
         }
     }
     for (title, of_title) in spelled {
@@ -1045,8 +1115,35 @@ fn to_carry<'r>(
             });
         }
     }
-    let placed = placed_after(conn, roots, runs, rows, &renames)?;
-    Ok((renames, placed))
+    // Not those of issues, which have no volume for a chapter to be in: a placement
+    // names the series they were volumes of, and holds once they are again. By the names
+    // as `read`, for a placement names a series as the last derive left it.
+    let placed = placed_after(conn, roots, runs, &read, &renames)?;
+    // Again after any rename, as a row can want a name that one has just left. And one that
+    // was to go to a run can have been left without it, if another row took the name: only
+    // the name it had can bring its edits back, and that is forgotten as this derive ends.
+    let mut of_issues: BTreeMap<i64, (String, String)> = (named.into_iter())
+        .map(|(id, from, to)| (id, (from, to)))
+        .collect();
+    if !(renames.is_empty() && of_issues.is_empty()) {
+        let mut after = Rows {
+            settled: read.settled.clone(),
+            ..rows.clone()
+        };
+        after.rename(renames.iter().map(|r| (r.id, r.from, r.to)));
+        for (id, from, to) in of_issues::decide(conn, roots, runs, &after)?.named {
+            of_issues.entry(id).or_insert((from, String::new())).1 = to;
+        }
+    }
+    let of_runs = (renames.iter()).map(|r| (r.id, r.from.to_owned(), r.to.to_owned()));
+    let of_issues = (of_issues.into_iter())
+        .filter(|(_, (from, to))| from != to)
+        .map(|(id, (from, to))| (id, from, to));
+    Ok(ToCarry {
+        remembering: of_issues::to_remember(conn, runs)?,
+        renames: of_runs.chain(of_issues).collect(),
+        placed,
+    })
 }
 
 /// A series row every book of which reads the other spelling of its name now.
@@ -1058,7 +1155,7 @@ struct SpelledRow<'r> {
 
 /// The rows to go to the other spelling of their name, by the title their books
 /// read now. None that shows a book of any other title, whose edits would go with
-/// it, and none an admin filed a book in.
+/// it, and none that is settled ([`Rows::settled`]).
 fn respelled_rows<'r>(
     conn: &Connection,
     roots: &[Root],
@@ -1070,7 +1167,7 @@ fn respelled_rows<'r>(
         .map(|(_, other)| other.as_str())
         .collect();
     for (name, &id) in &rows.by_name {
-        if rows.filed_in.contains(&id) || !others.iter().any(|other| is_named(name, other)) {
+        if rows.settled.contains(&id) || !others.iter().any(|other| is_named(name, other)) {
             continue;
         }
         let mut titles = BTreeSet::new();
@@ -1121,7 +1218,7 @@ fn to_runs<'r>(
     }
     let mut offered: Vec<(&str, usize, &str, i64)> = Vec::new();
     for &(name, id) in unread {
-        if rows.filed_in.contains(&id) {
+        if rows.settled.contains(&id) {
             continue;
         }
         let books = books_of(conn, roots, id)?;
@@ -1131,7 +1228,7 @@ fn to_runs<'r>(
         }
     }
     if let Some(&id) = rows.by_name.get(title)
-        && !rows.filed_in.contains(&id)
+        && !rows.settled.contains(&id)
     {
         let books = books_of(conn, roots, id)?;
         let stays = |book: &&Book| runs.series_of(book, title) == Some(title);
@@ -1178,7 +1275,7 @@ fn to_the_title<'r>(
 ) -> Result<Option<Rename<'r>>, String> {
     let mut offered = Vec::new();
     for &(name, id) in unread {
-        if rows.filed_in.contains(&id) {
+        if rows.settled.contains(&id) {
             continue;
         }
         let books = books_of(conn, roots, id)?;
@@ -1197,8 +1294,9 @@ fn to_the_title<'r>(
 
 /// Each hand placement to move, as its chapter's digest and the series it is
 /// to name: that of the book standing at its volume, read before the
-/// `renames`. One whose volume no book has, or whose book says nothing, as a
-/// missing one whose files are not back, goes where its row does.
+/// `renames`. One whose volume no book has, as where that is an issue now, or
+/// whose book says nothing, as a missing one whose files are not back, goes where
+/// its row does.
 fn placed_after(
     conn: &Connection,
     roots: &[Root],
@@ -1240,7 +1338,9 @@ fn placed_after(
             let mut books = books.iter().filter(|book| book.missing == missing);
             books.find(|book| book.volume == Some(placement.volume))
         };
-        let book = at_volume(false).or_else(|| at_volume(true));
+        let book = at_volume(false)
+            .or_else(|| at_volume(true))
+            .filter(|book| !runs.lost_its_volume(book));
         let to = if book.is_some_and(|book| book.filed) {
             series.as_str()
         } else {
@@ -1281,4 +1381,4 @@ fn rename(conn: &Connection, id: i64, from: &str, to: &str) -> rusqlite::Result<
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::derive) mod tests;

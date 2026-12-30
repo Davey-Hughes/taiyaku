@@ -2933,6 +2933,58 @@ describe('the library screen', () => {
   })
 
   /**
+   * O961: an issue's number where a volume's stands, whole in the span that
+   * never breaks, and nothing where its series holds several titles, as the
+   * card's own title says which it is.
+   */
+  it.each([
+    [
+      'progress',
+      [
+        '<span class="meta-volume"><span class="meta-number">#236</span> · </span><span class="meta-place">page 3</span>',
+        '<span class="meta-volume"><span class="meta-number">#237</span> · </span><span class="meta-place">Up next</span>',
+        '<span class="meta-place">page 3</span>',
+      ],
+    ],
+    [
+      'covers',
+      [
+        '<span class="meta-volume"><span class="meta-number">#236</span></span>',
+        '<span class="meta-volume"><span class="meta-number">#237</span></span>',
+        '',
+      ],
+    ],
+  ] as const)(
+    'says which issue a continue card is, under %s',
+    async (continueStrip, expected) => {
+      const issue = (number: string, title: string, tag: string | null) => ({
+        slug: `${title}-${number}`,
+        title: `${title} #${number}`,
+        volume: null,
+        issue: { number, title, track: 0, tag },
+      })
+      const place = { page: 3, percent: 10 }
+      vi.mocked(library.home).mockResolvedValue({
+        continuing: [
+          work({ ...issue('236', 'Batman', '#236'), unread: false, place }),
+          work({ ...issue('237', 'Batman', '#237'), unread: true }),
+          work({ ...issue('57', 'Batgirl', null), unread: false, place }),
+        ],
+        added: [],
+        read: [],
+      })
+      const host = await showAt('/', defaultStatus, undefined, {
+        continueStrip,
+      })
+      expect(
+        [...host.querySelectorAll('[data-testid="continue"] li .meta')].map(
+          (meta) => meta.innerHTML,
+        ),
+      ).toEqual(expected)
+    },
+  )
+
+  /**
    * O132: a book's share, a comic's page and a suggestion's "Up next" after
    * the volume, and a line on each part-read cover, under Progress; the
    * volume alone, and no line, under Covers; no strip at all under Off.

@@ -276,6 +276,10 @@ pub(super) struct InARun {
     /// Whether an admin filed the work and its title does not split. It is in its
     /// series by hand then, not by a split, for as long as it has a file.
     filed: bool,
+    /// Whether its file can start or stop being an issue
+    /// ([`super::issues::read_by_someone`]), and so have a work of its own, of any
+    /// series, or be behind another issue.
+    issue: bool,
     row: Row,
     /// The page its own anchor names.
     at: Option<MemberPage>,
@@ -317,7 +321,7 @@ struct Read {
 ///
 /// Read as the derive begins, since a row whose file has changed names a page no
 /// edition holds, and what it reads is known by its slot alone. Nothing is read
-/// further where no title stands under two names.
+/// further where no title stands under two names and no issue is read.
 ///
 /// # Errors
 ///
@@ -327,15 +331,20 @@ pub(super) fn in_runs(
     engine: &Engine,
     runs: runs::Lost,
     held: &HashSet<String>,
+    issues: (&super::issues::NoVolume, &BTreeSet<String>),
 ) -> Result<Vec<InARun>, String> {
+    type OnEdition = (i64, String, Option<String>, bool, bool, Option<String>);
+
     let mut rows = Vec::new();
     let of_two_names = runs::Families::read(conn, Some(runs.runs))?.of_two_names();
-    if of_two_names.is_empty() {
+    let of_issues = super::issues::read_by_someone(conn, issues)?;
+    if of_two_names.is_empty() && of_issues.is_empty() {
         return Ok(rows);
     }
     let failed = |e: String| format!("reading the editions of titles in runs readers are in: {e}");
     let series = serde_json::to_string(&of_two_names).map_err(|e| failed(e.to_string()))?;
-    let editions: Vec<(i64, String, String, bool, bool, Option<String>)> = conn
+    let works = serde_json::to_string(&of_issues).map_err(|e| failed(e.to_string()))?;
+    let editions: Vec<OnEdition> = conn
         .prepare(
             "SELECT w.id, r.edition, s.sort_title, w.series_id_hand IS NOT NULL,
                     EXISTS (SELECT 1 FROM member c JOIN edition e ON e.id = c.edition_id
@@ -346,13 +355,14 @@ pub(super) fn in_runs(
                FROM (SELECT work_id, edition FROM progress
                      UNION SELECT work_id, edition FROM note) r
                JOIN work w ON w.id = r.work_id
-               JOIN series s ON s.id = w.series_id
+               LEFT JOIN series s ON s.id = w.series_id
               WHERE s.id IN (SELECT value FROM json_each(?1))
+                 OR w.id IN (SELECT value FROM json_each(?2))
               ORDER BY w.id, r.edition",
         )
         .and_then(|mut statement| {
             statement
-                .query_map([series], |r| {
+                .query_map([series, works], |r| {
                     Ok((
                         r.get(0)?,
                         r.get(1)?,
@@ -367,7 +377,8 @@ pub(super) fn in_runs(
         .map_err(|e| failed(e.to_string()))?;
     let mut readings = runs::Readings::new(conn, engine, runs.roots);
     for (work_id, key, series, by_hand, chapter, hub) in editions {
-        let splits = runs.parts(&series);
+        let issue = of_issues.contains(&work_id);
+        let splits = series.as_deref().is_some_and(|series| runs.parts(series));
         let is_apart = is_copys_own(conn, work_id, &key)?;
         let kind = Kind {
             chapter,
@@ -421,16 +432,19 @@ pub(super) fn in_runs(
                 Some(path) => vec![path],
                 None => (reads.iter().filter_map(|read| read.path.as_deref())).collect(),
             };
-            let mut parted = splits;
-            for path in paths {
-                parted = parted || readings.split_into(path, &series)?;
+            let mut parted = splits || issue;
+            if let Some(series) = &series {
+                for path in paths {
+                    parted = parted || readings.split_into(path, series)?;
+                }
+                parted = parted || readings.did_split(series)?;
             }
-            parted = parted || readings.did_split(&series)?;
             rows.push(InARun {
                 from: (work_id, key.clone()),
                 kind,
                 parted,
-                filed: by_hand && !splits,
+                filed: by_hand && !splits && !issue,
+                issue,
                 row,
                 at: named,
                 stored,
@@ -831,6 +845,12 @@ fn taking(
     parted: bool,
     held: Vec<Holding>,
 ) -> Result<Vec<Onto>, String> {
+    // Of whichever series, and none that has it behind another, as an issue is no
+    // copy of another.
+    if in_a_run.issue {
+        let shown = held.into_iter().filter(|held| held.shown);
+        return Ok(shown.map(|held| held.on).collect());
+    }
     let Some((of, from_entry)) = series_of(conn, work_id)? else {
         return Ok(Vec::new());
     };

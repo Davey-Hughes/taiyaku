@@ -869,7 +869,7 @@ pub enum FieldValue {
 }
 
 /// The value [`FieldValue`] holds for `field` in `resolved` — the one place
-/// this module reaches into each of [`crate::rules::Resolved`]'s seven typed
+/// this module reaches into each of [`crate::rules::Resolved`]'s eight typed
 /// fields by name, so every other function here can compare two values
 /// generically instead of matching on [`crate::rules::Field`] itself.
 fn field_value(resolved: &crate::rules::Resolved, field: crate::rules::Field) -> FieldValue {
@@ -881,6 +881,7 @@ fn field_value(resolved: &crate::rules::Resolved, field: crate::rules::Field) ->
         crate::rules::Field::Title => FieldValue::Text(resolved.title.clone()),
         crate::rules::Field::Volume => FieldValue::Number(resolved.volume),
         crate::rules::Field::Chapter => FieldValue::Number(resolved.chapter),
+        crate::rules::Field::Issue => FieldValue::Text(resolved.issue().map(ToString::to_string)),
     }
 }
 

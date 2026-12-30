@@ -14150,6 +14150,7 @@ fn numbered_report(from: usize) -> crate::derive::DeriveReport {
         joined: n(),
         followed: n(),
         ranged: n(),
+        issues: n(),
         unwritten_alignments: n(),
         moved_editions: n(),
         unmoved_editions: n(),

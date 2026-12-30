@@ -144,7 +144,8 @@ export function useVolumeBoundary({
     return (
       fromSeries ?? {
         currentShortLabel: volumeShortLabel(current),
-        inSeries: false,
+        startsSeries: false,
+        endsSeries: false,
       }
     )
   }, [current, seriesStatus, resolved, work, kind, activeEditionKey])
@@ -191,7 +192,8 @@ export function useVolumeBoundary({
         direction,
         target: adjacent[direction],
         currentShortLabel: adjacent.currentShortLabel,
-        inSeries: adjacent.inSeries,
+        inSeries:
+          direction === 'next' ? adjacent.endsSeries : adjacent.startsSeries,
         interaction,
         now: Date.now(),
       })

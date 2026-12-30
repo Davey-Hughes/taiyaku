@@ -23,6 +23,7 @@ import {
 import {
   continueCaption,
   editionCount,
+  issueCaption,
   placeWords,
   SIDEBAR_HEADING,
   seriesCaption,
@@ -105,6 +106,11 @@ interface BrowseTerminologyContract {
   continueCaptions: Array<{
     volume: number | null
     end?: number | null
+    words: string | null
+    expected: string
+  }>
+  issueCaptions: Array<{
+    tag: string | null
     words: string | null
     expected: string
   }>
@@ -662,6 +668,10 @@ describe('cross-client parity contracts', () => {
     }
     for (const { volume, end, words, expected } of contract.continueCaptions) {
       expect(continueCaption(volume, end ?? null, words)).toBe(expected)
+    }
+    expect(contract.issueCaptions).not.toHaveLength(0)
+    for (const { tag, words, expected } of contract.issueCaptions) {
+      expect(issueCaption(tag, words)).toBe(expected)
     }
     for (const {
       count,

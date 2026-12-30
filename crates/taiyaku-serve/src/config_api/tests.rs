@@ -3068,6 +3068,21 @@ fn the_derive_report_renders_ranged_under_its_own_key() {
     assert_eq!(json["ranged"], serde_json::json!(12), "{json}");
 }
 
+/// A comic's issues likewise.
+#[test]
+fn the_derive_report_renders_issues_under_its_own_key() {
+    let report = taiyaku_library::derive::DeriveReport {
+        issues: 13,
+        ranged: 12,
+        works: 2,
+        ..Default::default()
+    };
+
+    let json = crate::config_api::derive_report_json(&report);
+
+    assert_eq!(json["issues"], serde_json::json!(13), "{json}");
+}
+
 /// The two counts of pages a removal takes, each under its own key and each a
 /// different number, so a key given the other's value fails (O244). Every
 /// route fixture's removal takes no page from a kept work, so only this does.

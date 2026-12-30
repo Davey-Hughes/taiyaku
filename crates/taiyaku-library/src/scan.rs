@@ -2304,6 +2304,7 @@ fn with_changes_of(
         joined: _,
         followed: _,
         ranged: _,
+        issues: _,
         unwritten_alignments: _,
         unretired_editions: _,
         kept_seed_rule: _,

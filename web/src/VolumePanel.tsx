@@ -49,7 +49,7 @@ function AlignmentPanel({
 }: {
   editionCount: number
   state:
-    | { alignments: AlignmentCard[]; book: boolean }
+    | { alignments: AlignmentCard[]; book: boolean; issue?: boolean }
     | { error: string }
     | undefined
 }) {
@@ -65,12 +65,13 @@ function AlignmentPanel({
         <p role="alert">{state.error}</p>
       </div>
     )
+  const noun = state.issue ? 'issue' : state.book ? 'book' : 'volume'
   if (state.alignments.length === 0)
     return (
       <div className="alignment-panel">
         <p>
           {editionCount < 2
-            ? `This ${state.book ? 'book' : 'volume'} has one edition, so there is nothing to pair it with.`
+            ? `This ${noun} has one edition, so there is nothing to pair it with.`
             : 'No alignment recorded.'}
         </p>
       </div>

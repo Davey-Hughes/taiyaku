@@ -245,6 +245,14 @@ fn gc_if_unreferenced_keeps_shared_file_until_last_reference_is_cleared() {
     assert!(read_bytes(&dir, &sha).expect("reads").is_some());
 
     set_edition_cover(&conn, "alpha-1", "raw", None).expect("clears edition");
+    let put_away = |held: &str| {
+        conn.execute("UPDATE work SET issue_put_away = nullif(?1, '')", [held])
+            .expect("writes the work");
+    };
+    put_away(&format!(r#"[{{"key": "raw", "cover": "{sha}"}}]"#));
+    assert_eq!(is_referenced(&conn, &sha), Ok(true), "an issue put away");
+
+    put_away("");
     assert_eq!(is_referenced(&conn, &sha), Ok(false));
     assert_eq!(gc_if_unreferenced(&conn, &dir, &sha), Ok(true));
     assert_eq!(read_bytes(&dir, &sha), Ok(None));

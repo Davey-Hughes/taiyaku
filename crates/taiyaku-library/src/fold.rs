@@ -1846,13 +1846,13 @@ fn carry_alignments(
 /// One work's work-level hand values: `title_hand`, `volume_hand` and
 /// `series_id_hand`, the three `librarydoc::apply` writes for the work itself
 /// rather than for one of its editions.
-struct HandValues {
-    title: Option<String>,
-    volume: Option<f64>,
-    series: Option<i64>,
+pub(crate) struct HandValues {
+    pub(crate) title: Option<String>,
+    pub(crate) volume: Option<f64>,
+    pub(crate) series: Option<i64>,
 }
 
-fn hand_values(conn: &Connection, work_id: i64) -> Result<HandValues, String> {
+pub(crate) fn hand_values(conn: &Connection, work_id: i64) -> Result<HandValues, String> {
     conn.query_row(
         "SELECT title_hand, volume_hand, series_id_hand FROM work WHERE id = ?1",
         [work_id],
@@ -1935,7 +1935,7 @@ fn series_named(conn: &Connection, series_id: i64) -> Result<String, String> {
 /// `volume` and `series_id` take the hand value. Every reader displays the
 /// effective column, and the target must read right from the moment the fold
 /// commits, not from its next derive.
-fn carry_hand_values(
+pub(crate) fn carry_hand_values(
     conn: &Connection,
     into_work: i64,
     from: &HandValues,

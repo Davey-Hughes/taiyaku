@@ -633,8 +633,8 @@ async fn list_works(
         let list = held
             .iter()
             // Before the grant, because `Access::Every` asks no grant and
-            // only the registry's mark leaves a missing work out for it.
-            .filter(|w| !w.is_missing())
+            // only the registry leaves a missing or empty work out for it.
+            .filter(|w| w.is_listed())
             // A work absent from `visible`'s keys has no edition inside the
             // grant at all — `browse::visible_editions` never mints an entry
             // for one — so it is dropped here, and a work present in it always

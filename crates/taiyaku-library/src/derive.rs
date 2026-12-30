@@ -345,10 +345,9 @@ pub struct DeriveReport {
     /// **Counted for the reason [`Self::kept_editions`] is, and more so.** A
     /// store that silently deleted a work would be worse than the duplication
     /// (O73) it fixes, and a number nobody prints is a change nobody can see.
-    /// This is the only `DELETE FROM work` `derive` itself reaches — a
-    /// second exists in `scan::apply_removal`, deleting the works a removed
-    /// root alone accounted for, before that function calls into
-    /// `derive_with` in turn — so it is the last thing that should do its
+    /// `derive` itself reaches one other `DELETE FROM work`, of an issue whose
+    /// file is in another book and which holds nothing of a person's
+    /// ([`issues::forget_unheld`]), counted here too; so this must not do its
     /// job quietly — which is why the counters below travel with it rather
     /// than leaving "1 work folded away" to stand for whatever happened inside.
     pub emptied_works: usize,
@@ -703,6 +702,9 @@ pub struct DeriveReport {
     ///
     /// Counted on every derive, for [`Self::joined`]'s reason.
     pub ranged: usize,
+    /// Works shown as a comic's issues, each a book with a number of its own
+    /// (`work.issue_label`), counted on every derive.
+    pub issues: usize,
     /// Pairs whose files share a work by content and whose alignment this pass
     /// did not write: the match pass numbers a file's pages from its prints
     /// and the edition from the scan, which can differ for good
@@ -1020,6 +1022,7 @@ fn derive_in(
         mut named_series,
         waiting,
         runs,
+        numbered,
     } = match grouped(conn, setup, watch, mode, &mut report)? {
         Outcome::Done(grouped) => grouped,
         Outcome::Cancelled(step) => return Ok(Outcome::Cancelled(step)),
@@ -1120,11 +1123,17 @@ fn derive_in(
     let chapters_read = if mode == Mode::Full {
         wrote.stood = stored_editions(conn)?;
         let before = reading::before(conn)?;
-        let in_runs =
-            reading::in_runs(conn, engine, runs::Lost { runs: &runs, roots }, &setup.held)?;
+        let lost = runs::Lost { runs: &runs, roots };
+        let issues = (&issues::NoVolume::of(&groups), &numbered);
+        let in_runs = reading::in_runs(conn, engine, lost, &setup.held, issues)?;
         Some((before, in_runs))
     } else {
         None
+    };
+    let of_issues = issues::series_of_issues(conn)?;
+    let stopped = issues::Stopped {
+        numbered: &numbered,
+        series: &of_issues,
     };
     // A group waiting for another ([`waits_for`]) is written in a later
     // round. After a round that writes nothing, the next writes every group
@@ -1137,8 +1146,13 @@ fn derive_in(
         for (key, mut group) in pending {
             watch.at(Step::Writing, works_written, Some(to_write));
             // Between works, each written in a transaction of its own, so a
-            // cancel leaves none half-written.
+            // cancel leaves none half-written. The issues among them get their
+            // order: with none, the series page lists them wrong, Continue
+            // offers none of them, and the inbox asks about their series. Best
+            // effort, or a store another connection holds would make the cancel a
+            // failure: the next derive orders them too.
             if watch.cancelled() {
+                let _ = issues::settle(conn, None);
                 return Ok(Outcome::Cancelled(Step::Writing));
             }
             let series_id = match &group.series {
@@ -1179,14 +1193,17 @@ fn derive_in(
     }
     watch.at(Step::Writing, works_written, Some(to_write));
     if mode == Mode::Early {
+        issues::settle(conn, None)?;
         return Ok(Outcome::Done(report));
     }
     // Ahead of the cancel below: the writes took the join marks that say which
     // rows follow, so the next derive could not tell.
     joins::follow_files(conn, &written_editions, &guests, &joined.moved, &mut report)?;
     // The rest of the tail reads and writes the whole store, so a cancelled
-    // derive leaves all of it to the next one, as a stop does.
+    // derive leaves all of it to the next one, as a stop does, but for the
+    // order of the issues it wrote, as above.
     if watch.cancelled() {
+        let _ = issues::settle(conn, None);
         return Ok(Outcome::Cancelled(Step::Writing));
     }
     watch.at(Step::Finishing, 0, None);
@@ -1210,10 +1227,10 @@ fn derive_in(
     let spares_held = spares_held(conn)?;
     clear_unwritten_spares(conn, &written, &written_editions, frozen)?;
 
-    // **The only place `derive` itself reaches a `DELETE FROM work`** — the
-    // other is `scan::apply_removal`'s, which deletes the works a removed
-    // root alone accounted for before it calls back into this same
-    // `derive_with`. `superseded` decides *which* work the fold takes and
+    // **The one place `derive` itself deletes a work holding a person's rows** —
+    // `scan::apply_removal` deletes the works a removed root alone accounted
+    // for before it calls back into this same `derive_with`.
+    // `superseded` decides *which* work the fold takes and
     // `fold::absorb` decides whether it can be taken safely — the reader's
     // rows moving onto the target first, in one transaction, with the delete
     // last. A pair it refuses is counted (`DeriveReport::unfolded_works`) and
@@ -1249,7 +1266,16 @@ fn derive_in(
     // `unfoldable`, which [`retired_after`] corrects where [`retire`] then
     // deletes one of its editions.
     let mut refused_folds: BTreeMap<i64, usize> = BTreeMap::new();
-    let mut entries_with_competing_progress = BTreeSet::new();
+    // Before the folds and the retirement, which count what a person set on an edition
+    // as gone with it.
+    let mut to_empty = issues::carry_by_hand(
+        conn,
+        (&written, &written_editions),
+        &wrote,
+        &unread,
+        documents,
+        &mut report,
+    )?;
     let mut folded: BTreeMap<i64, i64> = BTreeMap::new();
     for (from_work, into_work) in superseded(conn, &written, &written_editions, &wrote.copies)? {
         // **Refused while the target's document did not read this pass.** The
@@ -1267,10 +1293,35 @@ fn derive_in(
             ));
             continue;
         }
+        // Its reader's rows go each to the issue its file is, which a fold into one
+        // of them would lose a place to.
+        if issues::left_its_key(conn, from_work)? {
+            to_empty.works.insert(from_work, false);
+            continue;
+        }
+        let stops_being_an_issue = issues::stops_being_one(conn, from_work, into_work, &stopped)?;
+        // What a person put on an issue is of that book alone, and the other work
+        // can show another. Its own stands with no edition, for its file to have
+        // again.
+        if stops_being_an_issue && issues::holds_a_persons(conn, from_work)? {
+            to_empty.works.insert(from_work, true);
+            report.unfolded_works += 1;
+            refused_folds.insert(from_work, report.unfoldable.len());
+            report.unfoldable.push(format!(
+                "work {from_work} was not folded into work {into_work}, which has its file and is \
+                 no issue, as a reader's place, a note or a hand-set value is on it; nothing was \
+                 moved and nothing was deleted"
+            ));
+            continue;
+        }
         let document_path = crate::hand::path_for(conn, from_work)?;
         let outcome = crate::fold::absorb(conn, from_work, into_work)?;
-        if matches!(outcome, crate::fold::Outcome::EntryProgressConflict(_)) {
-            entries_with_competing_progress.insert(from_work);
+        // An issue's edition goes with a refused fold too, as an entry it is read as
+        // a chapter of has its file now, and it would show on both.
+        if matches!(outcome, crate::fold::Outcome::EntryProgressConflict(_))
+            || (stops_being_an_issue && matches!(outcome, crate::fold::Outcome::Refused(_)))
+        {
+            to_empty.works.insert(from_work, stops_being_an_issue);
         }
         match outcome {
             crate::fold::Outcome::Folded(moved) => {
@@ -1319,6 +1370,11 @@ fn derive_in(
         }
     }
 
+    // After the folds, each of which takes the one work holding every file of another
+    // as it was: a file rewritten, or renamed and aside, leaves its issue to this.
+    let editions = (&written, &written_editions);
+    issues::filed_elsewhere(conn, editions, &wrote, &stopped, &mut to_empty, &mut report)?;
+
     // After the folds, which place a folded work's readers by its own spares.
     clear_stale_spares(conn, &written, &wrote, frozen)?;
 
@@ -1329,7 +1385,7 @@ fn derive_in(
         &written_editions,
         &wrote,
         &hubs,
-        &entries_with_competing_progress,
+        &to_empty,
         &spares_held,
         documents,
         &mut report,
@@ -1364,6 +1420,14 @@ fn derive_in(
         reading::follow_chapters(conn, chapters_read, &written_editions, &mut report)?;
         reading::read_through_volumes(conn, chapters_read, &wrote, &mut report)?;
     }
+    // After the readers' rows followed their pages, which can leave none on a work.
+    report.emptied_works += issues::forget_unheld(conn, &to_empty)?;
+    // After the retirement, as a document names every edition its work has.
+    if documents == Documents::Reconcile {
+        for work in &to_empty.owe_documents {
+            crate::hand::save(conn, *work)?;
+        }
+    }
 
     let owned: BTreeSet<(i64, String)> = anchored
         .iter()
@@ -1385,6 +1449,8 @@ fn derive_in(
     // rolled-back preview predicts the mark as it predicts everything else.
     digest_held_members(conn, roots, frozen, watch, &mut report.unreadable)?;
     (report.marked_missing, report.found_again) = mark_missing(conn)?;
+    // After every work has its series and its files, and those of none are marked.
+    issues::settle(conn, None)?;
     refresh_block_starts(conn)?;
 
     // After the folds, because a fold is what empties a series — but over the
@@ -1423,8 +1489,8 @@ fn derive_in(
     // **The second is the fold above, and it is not about addressing at
     // all.** `migrated_document.work_id` is `ON DELETE CASCADE`, and
     // `fold::absorb`'s `DELETE FROM work` — reached through `superseded` just
-    // above — is one of two places this project ever takes that cascade; the
-    // other is `scan::apply_removal`'s own `DELETE FROM work`, which fires it
+    // above — is a place this project takes that cascade; another
+    // is `scan::apply_removal`'s own `DELETE FROM work`, which fires it
     // just the same whenever a doomed work carries a `migrated_document` row.
     // Either way — folded away here, or deleted with its root there — the
     // instant the work's row goes, its `migrated_document` row goes with it,
@@ -1463,6 +1529,8 @@ fn derive_in(
             orphan.absorbed_into = Some(absorbed.clone());
         }
     }
+
+    runs::forget_names(conn, &runs)?;
 
     // Last, once every work holds its range end: the match pass lists again
     // as soon as the row goes.
@@ -1536,6 +1604,7 @@ fn grouped_from(
         reaching,
         ..
     } = setup;
+    let numbered = issues::numbered(&to_classify);
     let mut staged: Vec<Staged> = Vec::new();
     let mut named_series: BTreeSet<String> = BTreeSet::new();
     let mut waiting = Waiting::default();
@@ -1634,6 +1703,7 @@ fn grouped_from(
         named_series,
         waiting,
         runs,
+        numbered,
     }))
 }
 
@@ -1648,6 +1718,8 @@ struct Grouped {
     waiting: Waiting,
     /// The runs that named the series.
     runs: runs::Runs,
+    /// [`issues::numbered`]'s answer.
+    numbered: BTreeSet<String>,
 }
 
 /// The entries an early pass finds still to hash and the groups that depend
@@ -1759,12 +1831,22 @@ fn read_input<'r>(
             name_by_run(&runs, root, seen);
         }
     }
-    runs.record_read(to_classify.iter().flat_map(|(root, kept)| {
-        kept.iter().filter_map(|(seen, _)| {
-            let series = seen.series.as_deref()?;
-            Some((root.id, seen.entry.rel_path.as_str(), series))
-        })
-    }));
+    // By the series each book is filed under, which its run can have named.
+    let mut titles = issues::shown_titles(
+        to_classify
+            .iter()
+            .flat_map(|(root, kept)| kept.iter().map(move |(seen, _)| (*root, seen))),
+    );
+    for (root, kept) in &mut to_classify {
+        for (seen, _) in kept {
+            seen.issue_title = titles.remove(&(root.id, seen.entry.rel_path.clone()));
+        }
+    }
+    runs.record_read(
+        to_classify
+            .iter()
+            .flat_map(|(root, kept)| kept.iter().map(move |(seen, _)| (*root, seen))),
+    );
     report.split_series = runs
         .split()
         .iter()
@@ -1938,7 +2020,8 @@ fn name_by_run(runs: &Runs, root: &Root, seen: &mut Seen) {
 
 /// The run of the entry `resolved` read at `rel_path`, whose series reads as
 /// `read`. `None` where it keeps that name, as one a rule's literal
-/// `set_series` gives always does: a person decided it.
+/// `set_series` gives always does: a person decided it. So does an issue, whose
+/// series is its directory's: it has no volume to be in a run by.
 fn run_of<'n>(
     runs: &'n Runs,
     root: &Root,
@@ -1947,7 +2030,7 @@ fn run_of<'n>(
     resolved: &crate::rules::Resolved,
 ) -> Option<&'n str> {
     runs.name_of(root.id, rel_path, read, edition_key_of(resolved))
-        .filter(|_| resolved.series_was_captured)
+        .filter(|_| resolved.series_was_captured && resolved.issue().is_none())
 }
 
 /// The series a derive files an entry under, `resolved` being what the rules
@@ -2291,6 +2374,8 @@ struct Entry {
 enum CandidateTitle {
     Rule(String),
     File(String),
+    /// An issue's ([`issues::shown_titles`]).
+    Issue(String),
 }
 
 /// A resolved entry that will become one member.
@@ -2335,7 +2420,8 @@ struct Candidate {
     /// ([`taiyaku_read::part_number`]): a piece of the volume, merged in
     /// order like a chapter rather than kept as a copy ([`copy_sets`]).
     part: Option<f64>,
-    /// A rule's `title` capture, or else the title the file declares.
+    /// A rule's `title` capture, else the title the file declares, else an
+    /// issue's.
     title: Option<CandidateTitle>,
     /// What the rules resolved for `edition.kind` on **this entry's own**
     /// path, unvalidated: `rule.set_kind` is a bare `TEXT` column while
@@ -2434,6 +2520,16 @@ struct Group {
     volume: Option<f64>,
     /// A range's last volume, `work.volume_end` ([`crate::rules::Resolved::through`]).
     through: Option<f64>,
+    /// The comic issue it is, written to `work.issue_label` and `issue_title`.
+    /// Its number is no part of its key: two books can have one number.
+    issue: Option<crate::rules::shape::Issue>,
+    /// Its place in a directory in reading order, `work.issue_reading`
+    /// ([`crate::rules::Resolved::reading_place`]).
+    reading_place: Option<f64>,
+    /// Whether the rule for issues took its volume away
+    /// ([`crate::rules::Resolved::has_no_volume`]), so that its book can stand
+    /// at one still, or behind another copy of one.
+    no_volume: bool,
     /// Whether it is its series' chapter entry ([`is_entry`] of its key),
     /// which [`held_work`] finds by its series and address and [`title_of`]
     /// titles by the chapters it holds.
@@ -2547,6 +2643,8 @@ struct Placed<'r> {
     /// Which run a book with no file left is of. `None` asks only for its
     /// address.
     lost: Option<runs::Lost<'r>>,
+    /// The works a file can have left to be an issue, or to stop being one.
+    left: issues::Left,
 }
 
 type BetweenAddress = (String, u64, bool, Option<u64>, Option<String>);
@@ -2618,6 +2716,7 @@ impl<'r> Placed<'r> {
                 .collect(),
             families: runs::Families::read(conn, lost.map(|lost| lost.runs))?,
             lost,
+            left: issues::Left::read(conn, groups)?,
         })
     }
 
@@ -2935,6 +3034,12 @@ struct Seen {
     /// Whether another root's directory is at or beneath this entry
     /// ([`roots_within`]).
     holds_a_root: bool,
+    /// Whether it is an issue, or another book of a run, but for the rule for
+    /// issues being off or an admin's rule numbering it.
+    could_be_an_issue: bool,
+    /// The title it has as an issue ([`issues::shown_titles`]), once every root
+    /// is read.
+    issue_title: Option<String>,
 }
 
 /// What one admitted entry makes of itself, once what is beneath it is known.
@@ -3096,11 +3201,15 @@ fn admit(
     }
     let series = resolved.series.take();
     let holds_a_root = holds_a_root(within, &entry.rel_path);
+    let could_be_an_issue =
+        !resolved.has_no_volume() && crate::rules::has_no_volume(shape, &entry.rel_path);
     Some(Seen {
         entry,
         series,
         resolved,
         holds_a_root,
+        could_be_an_issue,
+        issue_title: None,
     })
 }
 
@@ -3233,6 +3342,7 @@ fn classify(
         entry,
         series,
         resolved,
+        issue_title,
         ..
     } = seen;
 
@@ -3344,6 +3454,9 @@ fn classify(
     // A series no capture decided came from a rule's literal `set_series`;
     // an entry in no series has no series to hold it in.
     let held_by_rule = series.is_some() && !resolved.series_was_captured;
+    let issue = resolved.issue().cloned();
+    let reading_place = resolved.reading_place();
+    let no_volume = resolved.has_no_volume();
     into.staged.push(Staged {
         candidate: Candidate {
             path,
@@ -3364,7 +3477,8 @@ fn classify(
             title: resolved
                 .title
                 .map(CandidateTitle::Rule)
-                .or_else(|| entry.title.map(CandidateTitle::File)),
+                .or_else(|| entry.title.map(CandidateTitle::File))
+                .or_else(|| issue_title.map(CandidateTitle::Issue)),
             kind: resolved.kind,
             language: resolved.language,
             copies: Vec::new(),
@@ -3389,6 +3503,9 @@ fn classify(
         titled,
         unless_held,
         by_name: false,
+        issue,
+        reading_place,
+        no_volume,
     });
     Ok(())
 }
@@ -3411,6 +3528,10 @@ struct Staged {
     unless_held: Option<Place>,
     /// Whether [`join_by_name`] left it in its volume's group, by its name.
     by_name: bool,
+    /// As [`Group`] holds them.
+    issue: Option<crate::rules::shape::Issue>,
+    reading_place: Option<f64>,
+    no_volume: bool,
 }
 
 /// Eligible chapters join a volume by name only when a chapter-free primary
@@ -3570,6 +3691,9 @@ fn place(
             edition_key,
             titled,
             by_name,
+            issue,
+            reading_place,
+            no_volume,
             ..
         }) = slots[at].take()
         else {
@@ -3631,6 +3755,9 @@ fn place(
             series,
             volume,
             through,
+            issue,
+            reading_place,
+            no_volume,
             entry,
             between: None,
             entry_address,
@@ -4071,7 +4198,8 @@ fn unchanged(
         .prepare_cached(
             "SELECT series_id, series_id_hand, volume, volume_hand, volume_end,
                     chapter_entry, entry_libraries, title_derived,
-                    between_volume, between_side, between_order, between_extra, between_end
+                    between_volume, between_side, between_order, between_extra, between_end,
+                    issue_label, issue_title, issue_reading, sidecar_path IS NOT NULL
                FROM work WHERE id = ?1",
         )
         .and_then(|mut q| {
@@ -4090,6 +4218,10 @@ fn unchanged(
                     between_order: r.get(10)?,
                     between_extra: r.get(11)?,
                     between_end: r.get(12)?,
+                    issue_label: r.get(13)?,
+                    issue_title: r.get(14)?,
+                    issue_reading: r.get(15)?,
+                    documented: r.get(16)?,
                 })
             })
         })
@@ -4097,7 +4229,8 @@ fn unchanged(
     let (between_volume, between_side, between_order, between_extra, between_end) =
         between_columns(group.between);
     // An entry's or between-volume work's title moves with the chapters it
-    // holds, a hand number included, where nothing else here need change.
+    // holds, a hand number included, where nothing else here need change, and
+    // an issue's with whether another file would have the same.
     if address.series != address.series_hand.or(series_id)
         || address.volume != address.volume_hand.or(group.volume)
         || address.volume_end != end_after(address.volume_hand, group.through)
@@ -4108,7 +4241,12 @@ fn unchanged(
         || address.between_order != between_order
         || address.between_extra != between_extra
         || address.between_end != between_end
-        || ((group.entry || group.between.is_some())
+        || address.issue_label.as_deref() != group.issue.as_ref().map(|i| i.number.as_str())
+        || address.issue_title.as_ref() != group.issue.as_ref().map(|i| &i.title)
+        || address.issue_reading != group.reading_place
+        || ((group.entry
+            || group.between.is_some()
+            || (group.issue.is_some() && !address.documented))
             && address.title.as_deref() != Some(doc.work.title.as_str()))
         || stale_epub_title(conn, work_id, group, &doc.hub)?.is_some()
     {
@@ -4213,6 +4351,11 @@ struct HeldAddress {
     between_order: Option<f64>,
     between_extra: bool,
     between_end: Option<f64>,
+    issue_label: Option<String>,
+    issue_title: Option<String>,
+    issue_reading: Option<f64>,
+    /// Whether a `taiyaku.json` titles it (`work.sidecar_path`).
+    documented: bool,
 }
 
 /// The paths of `work_id`'s members that a range's group holds this derive.
@@ -4507,6 +4650,7 @@ fn write_work(
     report.editions += group.editions.len();
     report.members += group.editions.values().map(Vec::len).sum::<usize>();
     report.ranged += usize::from(group.through.is_some());
+    report.issues += usize::from(group.issue.is_some());
     // **A work with nothing to write takes no write lock — O272.** Every pass
     // below would rewrite a held work's rows, and the `BEGIN IMMEDIATE` holds
     // the lock a page turn's save waits for, so a scan where no file changed
@@ -4534,6 +4678,11 @@ fn write_work(
     let mut tx = crate::Nested::open(conn, "write_work")
         .map_err(|e| format!("starting to write a work of `{}`: {e}", group.named()))?;
     let held = held_work(conn, series_id, group, placed)?;
+    // After that read, which finds the issue by what was put away.
+    if let Some(((issue, ..), Some(other))) = placed.left.taking_back(conn, group)? {
+        issues::put_back(conn, issue)?;
+        issues::leave_its_key(conn, other, issue, documents)?;
+    }
     let mut doc = document(group, held_hub(conn, group, held.as_ref())?.as_deref());
     // **Counted before the import, because afterwards the row already holds
     // the new key and the move is unobservable.** `content_key` is recomputed
@@ -4555,6 +4704,12 @@ fn write_work(
         report.rekeyed += 1;
         rekeyed_from = Some((held_key.clone(), crate::hand::path_for(conn, *held_id)?));
     }
+    if let Some((held_id, ..)) = held
+        && let Some(issue) = crate::import::find_by_key(conn, &content_key)?
+        && issues::waits_behind(conn, issue, held_id, group)?
+    {
+        issues::leave_its_key(conn, issue, held_id, documents)?;
+    }
     // Before the import, which restores each held page flag by edition key and
     // page, onto the work it will resolve: by content, else at the address.
     let writes_onto = match crate::import::find_by_key(conn, &content_key)? {
@@ -4562,7 +4717,15 @@ fn write_work(
         None => held.as_ref().map(|(id, _, _)| *id),
     };
     let (mut changed, mut to_cut) = (Vec::new(), Vec::new());
+    // The document of an issue at this address names that book alone, and the group goes
+    // onto another by its bytes.
+    if let Some((at, _, _)) = held.as_ref().filter(|(at, _, _)| Some(*at) != writes_onto)
+        && issues::was_one(conn, *at)?
+    {
+        rekeyed_from = None;
+    }
     if let Some(at) = writes_onto {
+        issues::put_back(conn, at)?;
         let (dropped, keys) = drop_flags_off_old_copies(conn, at, group)?;
         // After the drop, which reads each flag by the files held, and before
         // the import, which restores each by its page number.
@@ -4784,10 +4947,10 @@ fn write_work(
         // A work whose range changes is titled by what it is now (copies spec
         // §2): by its range where it gains an end or its end or first volume
         // moves, by its file where the end goes; so is a row that stops being
-        // an entry or a between-volume work, numbered by hand or not. A hand
-        // title stands over the derived one, written under it as [`retitled`]
-        // writes it, and the slug stays. Each `CASE` reads the row as it was
-        // before this `UPDATE`, so only that derive retitles.
+        // an entry or a between-volume work or an issue. An issue's neighbours
+        // decide its title too. A hand title stands over the derived one, written
+        // under it as [`retitled`] writes it, and the slug stays. Each `CASE`
+        // reads the row as before this `UPDATE`, so only that derive retitles.
         "UPDATE work
             SET series_id  = COALESCE(series_id_hand, ?1),
                 volume     = COALESCE(volume_hand, ?2),
@@ -4799,17 +4962,24 @@ fn write_work(
                 between_order = ?10,
                 between_extra = ?11,
                 between_end = ?12,
+                issue_label = ?13,
+                issue_title = ?14,
+                issue_reading = ?15,
                 title_derived = CASE WHEN (volume_hand IS NULL
                                            AND (volume_end IS NOT ?3
                                                 OR (?3 IS NOT NULL AND volume IS NOT ?2)))
                                           OR (chapter_entry = 1 AND NOT ?6)
                                           OR (between_volume IS NOT NULL AND ?8 IS NULL)
+                                          OR (sidecar_path IS NULL
+                                              AND (?13 IS NOT NULL OR issue_label IS NOT NULL))
                                      THEN ?5 ELSE title_derived END,
                 title = CASE WHEN (volume_hand IS NULL
                                    AND (volume_end IS NOT ?3
                                         OR (?3 IS NOT NULL AND volume IS NOT ?2)))
                                   OR (chapter_entry = 1 AND NOT ?6)
                                   OR (between_volume IS NOT NULL AND ?8 IS NULL)
+                                  OR (sidecar_path IS NULL
+                                      AND (?13 IS NOT NULL OR issue_label IS NOT NULL))
                              THEN COALESCE(title_hand, ?5) ELSE title END
           WHERE id = ?4",
         // `volume_end` is [`end_after`] in SQL.
@@ -4826,6 +4996,9 @@ fn write_work(
             between_order,
             between_extra,
             between_end,
+            group.issue.as_ref().map(|issue| issue.number.as_str()),
+            group.issue.as_ref().map(|issue| issue.title.as_str()),
+            group.reading_place,
         ],
     )
     .map_err(|e| format!("attaching work {work_id} to `{}`: {e}", group.named()))?;
@@ -5170,6 +5343,15 @@ struct Wrote {
     /// Each chapter's set of copies by number ([`placement::Placement`]).
     by_number: HashMap<String, usize>,
     copies: BTreeMap<i64, Vec<HeldDigest>>,
+    /// The bytes of each file, shown or a spare, in a book that is no issue, with its
+    /// work.
+    no_issues: HashMap<String, i64>,
+    /// Each work with no volume by the rule for issues.
+    issues: BTreeSet<i64>,
+    /// The path of each file in a group with no volume by the rule for issues, with
+    /// its work, and its bytes.
+    issue_paths: HashMap<String, i64>,
+    issue_files: HashMap<String, i64>,
 }
 
 impl Wrote {
@@ -5188,6 +5370,17 @@ impl Wrote {
         {
             self.members.insert(candidate.sha256.clone());
             let spares = candidate.spares.iter().map(|spare| &spare.candidate);
+            if group.no_volume {
+                self.issues.insert(work_id);
+                let paths = candidate.paths().cloned();
+                self.issue_paths.extend(paths.map(|path| (path, work_id)));
+                self.issue_files.insert(candidate.sha256.clone(), work_id);
+            }
+            if group.issue.is_none() {
+                let files = spares.clone().chain([candidate]);
+                self.no_issues
+                    .extend(files.map(|file| (file.sha256.clone(), work_id)));
+            }
             self.roots
                 .entry((work_id, key.clone()))
                 .or_default()
@@ -5251,7 +5444,7 @@ fn retire(
     written_editions: &BTreeSet<(i64, String)>,
     wrote: &Wrote,
     hubs: &BTreeMap<i64, String>,
-    entries_with_competing_progress: &BTreeSet<i64>,
+    to_empty: &issues::Emptied,
     spares_held: &HashMap<i64, Vec<(String, String)>>,
     documents: Documents,
     report: &mut DeriveReport,
@@ -5416,9 +5609,10 @@ fn retire(
             || chapters_left
             || set_left
             || scattered.contains(&work)
-            // The fold found one volume holding every chapter, but the
-            // entry's work must stay to hold its original progress.
-            || entries_with_competing_progress.contains(&work)
+            // The fold found one work holding every file, but this one must
+            // stand to hold what the fold would have lost.
+            || to_empty.works.contains_key(&work)
+            || to_empty.editions.contains_key(&id)
             || spared;
         // One key change can part an entry's chapters between the entry and
         // the volumes they joined, so a chapter edition's files count on any
@@ -5458,7 +5652,12 @@ fn retire(
                 Some(taker) if onto.len() == 1 => holds_another_file(conn, taker, id)?,
                 _ => true,
             };
-        let rekeyed = rekeyed && !holds_hand_work(conn, id, work, &key, parted_hub)?;
+        let rekeyed = rekeyed && !holds_hand_work(conn, work, Some((id, &key)), parted_hub)?;
+        if let Some(why) = to_empty.standing.get(&id) {
+            report.unmoved_editions += 1;
+            report.unfoldable.push(why.clone());
+            continue;
+        }
         if !another_case && !rekeyed {
             continue;
         }
@@ -5540,6 +5739,8 @@ fn retire(
         // derive hashed its `content_key` over, and its hand document follows,
         // as `joins::move_left_behind` moves one for a hub that moved.
         let given = hubs.get(&work).filter(|_| is_hub);
+        let kept_aside = to_empty.works.get(&work) == Some(&true)
+            || to_empty.editions.get(&id).is_some_and(|(_, kept)| *kept);
         let tx = crate::Nested::open(conn, "derive_retire")
             .map_err(|e| format!("starting to retire edition `{key}` of work {work}: {e}"))?;
         // Before the delete, while the hub edition that addresses the document
@@ -5552,8 +5753,10 @@ fn retire(
         // go with it, counted as a fold counts what its delete takes; its
         // spread flags too, which no fold carries from here. One retired only
         // for its key holds nothing a person set, and the edition its files
-        // went to has its own spreads.
-        if another_case {
+        // went to has its own spreads. An issue's are kept with its work.
+        if kept_aside {
+            issues::put_away(&tx, work, id)?;
+        } else if another_case {
             let spreads: i64 = tx
                 .query_row(
                     "SELECT count(*) FROM page_flag WHERE edition_id = ?1 AND kind = 'spread'",
@@ -5781,45 +5984,70 @@ fn stored_editions(conn: &Connection) -> Result<BTreeSet<(i64, String)>, String>
         .map_err(|e| format!("reading which editions the store holds: {e}"))
 }
 
-/// Whether edition `edition`, work `work`'s `key`, holds what no derive could
-/// bring back: anything a person set on it, or credit pages, a labelled page
-/// or a book pin under its key. So does one whose work has a `taiyaku.json`,
-/// which would bring the edition back on its next import, and a `parted_hub`,
-/// a hub whose files went to several keys or to one that [`holds_another_file`],
-/// while any edition of its work is pinned, since a pin names the other edition
-/// and counts the hub's blocks. [`retire`] leaves it standing after a key
-/// change.
+/// Whether edition `e` holds what a person set on it: SQL, for [`holds_hand_work`] and
+/// for an issue's edition put away, so the two cannot differ on what is one's.
+const HAND_ON_EDITION: &str = "(e.label_hand IS NOT NULL
+      OR e.language_hand IS NOT NULL
+      OR e.kind_hand IS NOT NULL
+      OR e.custom_cover_sha256 IS NOT NULL
+      OR EXISTS (SELECT 1 FROM credit WHERE edition_id = e.id)
+      OR EXISTS (SELECT 1 FROM page_flag WHERE edition_id = e.id AND kind = 'credit')
+      OR EXISTS (SELECT 1 FROM member
+                  WHERE edition_id = e.id AND chapter_declared IS NOT NULL
+                    AND chapter_source IS NOT 'filename'))";
+
+/// Whether `edition` of work `work`, its id and key, or any where `None`, holds what
+/// no derive could bring back: anything a person set on it, or credit pages, a
+/// labelled page or a book pin under its key. So does one whose work has a
+/// `taiyaku.json`, which would bring the edition back on its next import, and a
+/// `parted_hub`, a hub whose files went to several keys or to one that
+/// [`holds_another_file`], while any edition of its work is pinned, since a pin names
+/// the other edition and counts the hub's blocks. [`retire`] leaves it standing after
+/// a key change.
 fn holds_hand_work(
     conn: &Connection,
-    edition: i64,
     work: i64,
-    key: &str,
+    edition: Option<(i64, &str)>,
+    parted_hub: bool,
+) -> Result<bool, String> {
+    let set = conn
+        .query_row(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM edition e
+                                 WHERE e.work_id = ?2 AND (?1 IS NULL OR e.id = ?1)
+                                   AND {HAND_ON_EDITION})"
+            ),
+            rusqlite::params![edition.map(|(id, _)| id), work],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("reading whether a person set anything on work {work}: {e}"))?;
+    Ok(set || tied_to_its_key(conn, work, edition.map(|(_, key)| key), parted_hub)?)
+}
+
+/// Whether edition `key` of work `work`, or any where `None`, holds what names it by its
+/// work and key, so that no other edition can have it: [`holds_hand_work`]'s answer but
+/// for [`HAND_ON_EDITION`].
+fn tied_to_its_key(
+    conn: &Connection,
+    work: i64,
+    key: Option<&str>,
     parted_hub: bool,
 ) -> Result<bool, String> {
     conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM work WHERE id = ?2 AND sidecar_path IS NOT NULL)
-             OR EXISTS (SELECT 1 FROM edition
-                         WHERE id = ?1
-                           AND (label_hand IS NOT NULL
-                                OR language_hand IS NOT NULL
-                                OR kind_hand IS NOT NULL
-                                OR custom_cover_sha256 IS NOT NULL))
-             OR EXISTS (SELECT 1 FROM credit WHERE edition_id = ?1)
-             OR EXISTS (SELECT 1 FROM page_flag WHERE edition_id = ?1 AND kind = 'credit')
-             OR EXISTS (SELECT 1 FROM member
-                         WHERE edition_id = ?1 AND chapter_declared IS NOT NULL
-                           AND chapter_source IS NOT 'filename')
-             OR EXISTS (SELECT 1 FROM truth_page WHERE work_id = ?2 AND edition = ?3)
-             OR EXISTS (SELECT 1 FROM book_pin WHERE work_id = ?2 AND (edition = ?3 OR ?4))
+        "SELECT EXISTS (SELECT 1 FROM work WHERE id = ?1 AND sidecar_path IS NOT NULL)
+             OR EXISTS (SELECT 1 FROM truth_page
+                         WHERE work_id = ?1 AND (?2 IS NULL OR edition = ?2))
+             OR EXISTS (SELECT 1 FROM book_pin
+                         WHERE work_id = ?1 AND (?2 IS NULL OR edition = ?2 OR ?3))
              OR EXISTS (SELECT 1 FROM alignment a
-                         WHERE a.work_id = ?2 AND ?3 IN (a.from_key, a.to_key)
+                         WHERE a.work_id = ?1 AND (?2 IS NULL OR ?2 IN (a.from_key, a.to_key))
                            AND (a.by IS NOT 'solver'
                                 OR EXISTS (SELECT 1 FROM run r
                                             WHERE r.alignment_id = a.id AND r.by = 'hand')))",
-        rusqlite::params![edition, work, key, parted_hub],
+        rusqlite::params![work, key, parted_hub],
         |r| r.get(0),
     )
-    .map_err(|e| format!("reading whether `{key}` of work {work} holds hand work: {e}"))
+    .map_err(|e| format!("reading what names an edition of work {work}: {e}"))
 }
 
 /// Whether the edition `key` of `work` holds a file, shown or a spare, that
@@ -6001,6 +6229,9 @@ fn held_work(
 ) -> Result<Option<(i64, String, String)>, String> {
     #[cfg(test)]
     HELD_WORK_CALLS.with(|calls| calls.set(calls.get() + 1));
+    if let Some((row, _)) = placed.left.taking_back(conn, group)? {
+        return Ok(Some(row));
+    }
     let Some(row) = probed_work(conn, series_id, group, placed)? else {
         return Ok(None);
     };
@@ -6012,7 +6243,9 @@ fn held_work(
     let doc = document(group, held_hub(conn, group, Some(&row))?.as_deref());
     let key = crate::identity::content_key(&doc)?;
     Ok(Some(match crate::import::find_by_key(conn, &key)? {
-        Some(id) if id != row.0 => (id, doc.hub, key),
+        Some(id) if id != row.0 && !issues::waits_behind(conn, id, row.0, group)? => {
+            (id, doc.hub, key)
+        }
         _ => row,
     }))
 }
@@ -6324,6 +6557,12 @@ fn probed_work(
                 return Ok(Some(row));
             }
         }
+        // One becoming an issue left its volume, and can have left its series.
+        for row in placed.left.holding(conn, group, path, true)? {
+            if !claimed_elsewhere(placed, group, &row.2)? {
+                return Ok(Some(row));
+            }
+        }
     }
 
     // Else a path in any edition of a row whose files this derive holds
@@ -6358,11 +6597,19 @@ fn probed_work(
             .map_err(failed)?
             .collect::<Result<Vec<_>, _>>()
             .map_err(failed)?;
+        let mut own_rows = Vec::new();
         for (row, addressed, between_addr) in rows {
-            if !asked.insert(row.0)
-                || foreign(&row)?
-                || addressed_elsewhere(addressed, between_addr)
-            {
+            if !foreign(&row)? && !addressed_elsewhere(addressed, between_addr) {
+                own_rows.push(row);
+            }
+        }
+        for row in placed.left.holding(conn, group, path, false)? {
+            if !claimed_elsewhere(placed, group, &row.2)? {
+                own_rows.push(row);
+            }
+        }
+        for row in own_rows {
+            if !asked.insert(row.0) {
                 continue;
             }
             let held: Vec<String> = files
@@ -7134,10 +7381,10 @@ fn first_hub_member<'a>(group: &'a Group, hub_key: &str) -> &'a Candidate {
 
 /// What to call this work.
 ///
-/// A rule's `title` capture, the file's own (a book's `dc:title`), or the name
-/// of the thing the **hub** edition holds — the hub rather than whichever
-/// edition sorts first, so a second edition arriving in another root cannot
-/// rename a work someone has already bookmarked.
+/// A rule's `title` capture, the file's own (a book's `dc:title`), an issue's,
+/// or the name of the thing the **hub** edition holds — the hub rather than
+/// whichever edition sorts first, so a second edition arriving in another root
+/// cannot rename a work someone has already bookmarked.
 ///
 /// There is no formatting of the series and volume into a title here: what is
 /// on disk is a name a person chose, and `Go-Toubun no Hanayome - v01 (2019)`
@@ -7190,7 +7437,10 @@ fn title_of(group: &Group, hub_key: &str) -> String {
         return format!("Volumes {volume}–{through}");
     }
     let first = first_hub_member(group, hub_key);
-    if let Some(CandidateTitle::Rule(title) | CandidateTitle::File(title)) = &first.title {
+    if let Some(
+        CandidateTitle::Rule(title) | CandidateTitle::File(title) | CandidateTitle::Issue(title),
+    ) = &first.title
+    {
         return title.clone();
     }
     let name = if first.rel_path.is_empty() {
@@ -8501,6 +8751,7 @@ pub(crate) mod copy_sets;
 #[cfg(test)]
 pub(crate) use copy_sets::WORKS_HOLDING_FILES;
 mod fill;
+pub mod issues;
 pub(crate) mod joins;
 mod placement;
 mod reading;
