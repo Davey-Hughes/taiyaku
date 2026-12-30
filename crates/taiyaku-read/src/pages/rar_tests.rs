@@ -1477,20 +1477,19 @@ fn a_header_declaring_more_than_the_file_holds_is_refused() {
     });
 }
 
-/// A RAR5 extra area the walk and libarchive read differently. It opens with a
-/// time record declaring 2 bytes, its type and flags naming three times of 8
-/// bytes each: the walk steps by that size and finds one record of an unknown
-/// type filling the rest, while libarchive reads the three times whatever the
-/// record declares, and so lands on a file-copy redirection to `target` inside
-/// what the walk passed over. Not a hash record, which the walk reads too, and
-/// refuses where its hash runs past it.
+/// A RAR5 extra area the walk and libarchive read differently: one time record
+/// whose flags name no time, with a file-copy redirection to `target` in the
+/// bytes left of it. The walk steps over the record by its size, while
+/// libarchive reads on right after its flags, and so meets the redirection as a
+/// record of its own. The record is larger than its fields need, as libarchive
+/// 3.8.12 refuses one that is smaller. Not a hash record, whose left-over bytes
+/// the walk refuses.
 fn rar5_extra_read_two_ways(target: &str) -> Vec<u8> {
-    const TIMES_END: usize = 3 + 3 * 8;
+    const TIME: u8 = 3;
+    const NO_TIMES: u8 = 0;
     let redirection = rar5_redirection(5, target);
-    let mut area = vec![2, 3, 0x0e];
-    area.resize(TIMES_END, 0);
-    area[3] = u8::try_from(TIMES_END - 4 + redirection.len()).expect("a small record");
-    area[4] = 0x7f;
+    let size = u8::try_from(2 + redirection.len()).expect("a small record");
+    let mut area = vec![size, TIME, NO_TIMES];
     area.extend(redirection);
     area
 }
