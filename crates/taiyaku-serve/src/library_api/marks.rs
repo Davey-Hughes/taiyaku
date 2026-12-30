@@ -22,6 +22,16 @@ pub(crate) struct Body {
     action: MarkAction,
     works: Vec<i64>,
     series: Vec<i64>,
+    #[serde(default, deserialize_with = "expectations")]
+    expected: Option<Vec<marks::Expected>>,
+}
+
+// Only omission selects the unconditional protocol. An explicit null must
+// fail to decode so a malformed offline request cannot erase progress.
+fn expectations<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Option<Vec<marks::Expected>>, D::Error> {
+    Vec::deserialize(de).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -41,6 +51,7 @@ pub(crate) async fn mark(
         Ok(scope) => scope,
         Err(refused) => return refused,
     };
+    let checked = body.expected.is_some();
     let arrival = Arrival::next();
     let result = tokio::task::spawn_blocking(move || {
         let selection = Selection {
@@ -51,13 +62,20 @@ pub(crate) async fn mark(
             MarkAction::Read => Action::Read,
             MarkAction::Unread => Action::Unread,
         };
-        let prepared = marks::prepare(
-            &state.library.read(),
-            principal.user_id,
-            scope,
-            &selection,
-            action,
-        )?;
+        let prepared = {
+            let conn = state.library.read();
+            match body.expected {
+                Some(expected) => marks::prepare_checked(
+                    &conn,
+                    principal.user_id,
+                    scope,
+                    &selection,
+                    action,
+                    expected,
+                ),
+                None => marks::prepare(&conn, principal.user_id, scope, &selection, action),
+            }
+        }?;
         // A newer arrival can supersede a work while files are checked. Let
         // apply decide which works still need evidence before refusing any.
         let books = state.book_cache_dir();
@@ -80,7 +98,7 @@ pub(crate) async fn mark(
     })
     .await;
 
-    match result {
+    let mut response = match result {
         Ok(Ok(None)) => StatusCode::NO_CONTENT.into_response(),
         Ok(Ok(Some(clear_id))) => match HeaderValue::from_str(&clear_id) {
             Ok(value) => (
@@ -97,16 +115,26 @@ pub(crate) async fn mark(
         Ok(Err(MarkError::Invalid)) => {
             (StatusCode::BAD_REQUEST, "Invalid selection.").into_response()
         }
-        Ok(Err(MarkError::Changed)) => (
-            StatusCode::CONFLICT,
-            "The selection has changed or is unavailable. Refresh and try again.",
-        )
-            .into_response(),
+        Ok(Err(MarkError::Changed)) => {
+            let message = if checked {
+                "The mark was not applied. Review your reading progress before trying again."
+            } else {
+                "The selection has changed or is unavailable. Refresh and try again."
+            };
+            (StatusCode::CONFLICT, message).into_response()
+        }
         Ok(Err(MarkError::Store(why))) => crate::routes::answered_and_logged(
             StatusCode::INTERNAL_SERVER_ERROR,
             "marking library progress failed",
             &why,
         ),
         Err(why) => crate::routes::panicked("marking library progress", &why),
+    };
+    if checked && response.status() == StatusCode::NO_CONTENT {
+        response.headers_mut().insert(
+            HeaderName::from_static("taiyaku-checked"),
+            HeaderValue::from_static("1"),
+        );
     }
+    response
 }

@@ -1100,3 +1100,88 @@ fn unread_skips_superseded_works_without_writing_progress_clear() {
     assert_eq!(skipped, None);
     assert_eq!(state::progress_clear_in(&conn, first, 1).unwrap(), None);
 }
+
+#[test]
+fn checked_marks_compare_inside_the_write_and_refuse_superseded_batches() {
+    let (library, ..) = browse::tests::two_root_library();
+    let conn = library.conn();
+    let [first, second] = add_second_work(&conn);
+    let order = library.progress_order();
+    let early = Arrival::next();
+    assert_eq!(
+        save(&conn, &library, Arrival::next(), first, 1, "en", 0),
+        Landed::Written
+    );
+
+    let slug = |id| {
+        conn.query_row("SELECT slug FROM work WHERE id = ?1", [id], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    };
+    let expect = |saves| {
+        prepare_checked(
+            &conn,
+            1,
+            None,
+            &Selection {
+                works: vec![first, second],
+                series: vec![],
+            },
+            Action::Unread,
+            vec![
+                Expected {
+                    work: first,
+                    slug: slug(first),
+                    cleared: None,
+                    saves,
+                },
+                Expected {
+                    work: second,
+                    slug: slug(second),
+                    cleared: None,
+                    saves: BTreeMap::new(),
+                },
+            ],
+        )
+        .unwrap()
+    };
+    let prepare_mark = || {
+        let saved: String = conn.query_row("SELECT save_id FROM progress WHERE work_id = ?1 AND user_id = 1 AND edition = 'en'", [first], |row| row.get(0)).unwrap();
+        expect(BTreeMap::from([(
+            "en".into(),
+            SaveId::try_from(saved).unwrap(),
+        )]))
+    };
+    let refuse = |arrival, batch: &Prepared| {
+        assert_eq!(
+            apply(&conn, order, arrival, batch, |_| unreachable!()),
+            Err(MarkError::Changed)
+        );
+        assert_eq!(state::progress_clear_in(&conn, second, 1).unwrap(), None);
+        assert_eq!(state::progress_clear_in(&conn, first, 1).unwrap(), None);
+        assert_eq!(state::progress(&conn, first, 1).unwrap().len(), 1);
+    };
+
+    // Even a matching snapshot cannot acknowledge the skipped half of an older batch.
+    let prepared = prepare_mark();
+    refuse(early, &prepared);
+    // This write does not participate in arrival ordering. Only the comparison catches it.
+    state::put_progress(
+        &conn,
+        first,
+        1,
+        &Progress {
+            edition: "en".into(),
+            slot: 1,
+        },
+    )
+    .unwrap();
+    refuse(Arrival::next(), &prepared);
+    conn.execute(
+        "UPDATE progress SET save_id = NULL WHERE work_id = ?1 AND user_id = 1",
+        [first],
+    )
+    .unwrap();
+    refuse(Arrival::next(), &expect(BTreeMap::new()));
+}

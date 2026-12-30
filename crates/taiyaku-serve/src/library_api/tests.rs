@@ -8,6 +8,8 @@ use taiyaku_library::account::Access;
 use crate::test_support::{get, get_json};
 use tower::ServiceExt as _;
 
+mod checked_marks;
+
 /// The same request with no credentials at all.
 ///
 /// **Takes a bare router deliberately.** `test_support::router_over_a_library`
@@ -1517,6 +1519,25 @@ async fn a_replaced_epub_on_disk_rejects_the_whole_batch() {
     assert_eq!(
         body,
         "The selection has changed or is unavailable. Refresh and try again."
+    );
+
+    let (book_id, _) = mark_work(&state, &book);
+    let (status, body) = post_marks(
+        &reader,
+        "",
+        json!({
+            "action":"read","works":[comic_id,book_id],"series":[],
+            "expected":[
+                {"work":comic_id,"slug":comic,"cleared":null,"saves":{}},
+                {"work":book_id,"slug":book,"cleared":null,"saves":{}}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(
+        body,
+        "The mark was not applied. Review your reading progress before trying again."
     );
     for slug in [&comic, &book] {
         assert_eq!(
@@ -7170,4 +7191,93 @@ async fn unread_mark_returns_204_with_taiyaku_clear_header_and_populates_work_ca
         progress_body,
         json!({ "positions": [], "cleared": clear_id })
     );
+}
+
+#[tokio::test]
+async fn checked_marks_require_exact_snapshots_and_never_fall_back_to_unconditional_writes() {
+    use axum::http::{Method, StatusCode};
+    use serde_json::json;
+
+    let (_, state, _fixture, [first, next]) = two_volumes_with_book(Some("One block."));
+    let reader = marks_reader(&state, "queued marks", None);
+    let (a, series) = mark_work(&state, &first);
+    let (b, _) = mark_work(&state, &next);
+    let path = "/api/library/marks";
+    let progress = format!("/api/works/{first}/progress");
+    put_progress_body(
+        &reader,
+        &first,
+        json!({"edition":"en","slot":0,"save":"tap"}),
+    )
+    .await;
+    let before = get_json(&reader, &progress).await;
+    let one = json!({"work": a, "slug": first, "saves":{"en":"tap"}, "cleared":null});
+    let two = json!({"work": b, "slug": next, "saves":{}, "cleared":null});
+    let batch = |expected| json!({"action":"unread","series":[],"works":[a,b],"expected":expected});
+    for bad in [
+        batch(json!(null)),
+        batch(json!([{"work":a,"slug":first,"saves":{}},two])),
+        batch(json!([{"work":a,"slug":first,"saves":{"en":null},"cleared":null},two])),
+        batch(json!([{"work":a,"slug":first,"saves":{"en":"bad id"},"cleared":null},two])),
+    ] {
+        assert_eq!(
+            post_marks(&reader, "", bad).await.0,
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    for bad in [
+        batch(json!([one])),
+        batch(json!([one, one])),
+        json!({"action":"read","works":[a],"series":[series],"expected":[one]}),
+        json!({"action":"read","works":[a,a],"series":[],"expected":[one,two]}),
+    ] {
+        assert_eq!(
+            post_marks(&reader, "", bad).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    for bad in [
+        json!({"work":a,"slug":"moved","saves":{"en":"tap"},"cleared":null}),
+        json!({"work":a,"slug":first,"saves":{},"cleared":null}),
+        json!({"work":a,"slug":first,"saves":{"en":"another"},"cleared":null}),
+        json!({"work":a,"slug":first,"saves":{"en":"tap","raw":"old"},"cleared":null}),
+        json!({"work":a,"slug":first,"saves":{"en":"tap"},"cleared":"unknown"}),
+    ] {
+        let response =
+            test_support::send_json(&reader, Method::POST, path, &batch(json!([two, bad]))).await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert!(!response.headers().contains_key("taiyaku-checked"));
+    }
+    assert_eq!(get_json(&reader, &progress).await, before);
+    assert_eq!(
+        get(&reader, &format!("/api/works/{next}/progress"))
+            .await
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+
+    let response =
+        test_support::send_json(&reader, Method::POST, path, &batch(json!([two, one]))).await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(response.headers()["taiyaku-checked"], "1");
+    let clear = response.headers()["taiyaku-clear"].to_str().unwrap();
+    let read = |clear| {
+        json!({"action":"read","works":[a],"series":[],
+        "expected":[{"work":a,"slug":first,"saves":{},"cleared":clear}]})
+    };
+    assert_eq!(
+        post_marks(&reader, "", read(json!(null))).await.0,
+        StatusCode::CONFLICT
+    );
+    let response = test_support::send_json(&reader, Method::POST, path, &read(json!(clear))).await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(response.headers()["taiyaku-checked"], "1");
+    assert!(!response.headers().contains_key("taiyaku-clear"));
+    let marked = get_json(&reader, &progress).await;
+    assert_eq!(marked["cleared"], clear);
+    assert_eq!(marked["positions"][0]["end"]["kind"], "comic");
+    let legacy = json!({"action":"unread","series":[],"works":[a]});
+    let response = test_support::send_json(&reader, Method::POST, path, &legacy).await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert!(!response.headers().contains_key("taiyaku-checked"));
 }

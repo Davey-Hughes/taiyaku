@@ -375,6 +375,50 @@ series the group does not hold, the static app entry is served instead. See
 the [shared JSON examples](../contracts/library-arrangement.json) for the
 reads, saves and refusals.
 
+## Checking queued read and unread marks
+
+A client replaying marks saved offline can include `expected` in
+`POST /api/library/marks` to protect changes made on another device.
+
+```json
+{
+  "action": "unread",
+  "works": [42],
+  "series": [],
+  "expected": [
+    { "work": 42, "slug": "moon", "cleared": null, "saves": { "en": "save1" } }
+  ]
+}
+```
+
+Supply each work once, with exactly one matching expectation. Use an
+empty `series` list. Keep the state the reader knew when choosing the
+mark: the work's slug from the catalog, and each edition's save ID and
+the prior clear ID from `GET /api/works/{slug}/progress`. Send an empty
+`saves` object when no positions were returned and `cleared: null` when
+there was no prior clear. If a saved position has no ID, the client
+cannot safely replay it.
+
+The server compares each slug, save set and clear ID in the write
+transaction. A changed or unavailable work, even one superseded by a
+newer save during the request, refuses the whole selection with `409`.
+For `read`, the server also returns `409` if it cannot verify the ending.
+Ask the reader to review the change before sending a different snapshot.
+If a position is outside the reader's current view or its edition is gone,
+the progress response can omit it while it still exists in the store.
+Refreshing alone cannot make that snapshot complete.
+Invalid selections return `400`. Malformed expectations, including repeated
+edition names in `saves`, return `422` without changing progress.
+
+Treat a queued mark as acknowledged only if the server returns `204` with
+`Taiyaku-Checked: 1` and, for `unread`, the shared `Taiyaku-Clear` ID.
+If the reply was lost, read the current progress again. Even if it matches
+the requested mark, the read cannot tell you which request changed it.
+A repeated POST can return `409` if the first request changed the snapshot
+or another device did.
+Omitting `expected` preserves the ordinary mark behavior. Never retry a
+queued mark without its checks when an older server rejects the field.
+
 ## Behind a reverse proxy
 
 Any reverse proxy will do, set up in two steps:

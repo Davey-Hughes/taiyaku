@@ -1,12 +1,17 @@
 //! Resolve and write a manual mark in the same listing and reader scope as its selection.
 
-use std::collections::HashSet;
+use std::{
+    collections::{BTreeMap, HashSet},
+    fmt,
+};
 
 use rusqlite::{Connection, Transaction, params};
+use serde::{Deserialize, de};
 
 use crate::account::{self, Access};
 use crate::browse::{self, MARK_BATCH, OpeningEdition, Scope, WorkIdentity};
 use crate::finished::{self, ManualEnd, ManualProof};
+use crate::saves::SaveId;
 use crate::state::{self, Arrival, Numbering, ProgressOrder};
 use crate::{EndObservation, Progress};
 
@@ -29,6 +34,45 @@ pub enum MarkError {
     Store(String),
 }
 
+/// One work as last observed by a client making a checked mark. An explicit
+/// null clear id means the client saw no prior mark-as-unread clear.
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Expected {
+    pub work: i64,
+    pub slug: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub cleared: Option<SaveId>,
+    #[serde(deserialize_with = "unique_saves")]
+    pub saves: BTreeMap<String, SaveId>,
+}
+
+fn unique_saves<'de, D: de::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, SaveId>, D::Error> {
+    struct UniqueSaves;
+
+    impl<'de> de::Visitor<'de> for UniqueSaves {
+        type Value = BTreeMap<String, SaveId>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a map of edition names to save IDs with no repeated names")
+        }
+
+        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut saves = BTreeMap::new();
+            while let Some((edition, save)) = map.next_entry()? {
+                if saves.insert(edition, save).is_some() {
+                    return Err(de::Error::custom("duplicate edition name in saves"));
+                }
+            }
+            Ok(saves)
+        }
+    }
+
+    deserializer.deserialize_map(UniqueSaves)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Prepared {
     user: i64,
@@ -37,6 +81,7 @@ pub struct Prepared {
     action: Action,
     targets: Vec<Target>,
     books: Vec<BookInput>,
+    expected: Option<Vec<Expected>>,
 }
 
 /// Scan facts needed to verify one EPUB ending against the file itself.
@@ -89,8 +134,75 @@ pub fn prepare(
     resolve(conn, user, scope.into(), selection, action, None)
 }
 
-/// Apply the prepared mark in one transaction, skipping works with a newer
-/// committed arrival. `verify` checks already prepared EPUB evidence against
+/// Prepare a mark conditional on a complete progress snapshot for each work.
+/// The comparison happens inside [`apply`], after any time spent checking files.
+///
+/// # Errors
+///
+/// As [`prepare`]. Also returns [`MarkError::Invalid`] for series, duplicates,
+/// or a missing or extra expectation.
+pub fn prepare_checked(
+    conn: &Connection,
+    user: i64,
+    scope: impl Into<Scope>,
+    selection: &Selection,
+    action: Action,
+    expected: Vec<Expected>,
+) -> Result<Prepared, MarkError> {
+    let mut works: HashSet<_> = selection.works.iter().copied().collect();
+    if !selection.series.is_empty()
+        || selection.works.len() != works.len()
+        || expected.len() != works.len()
+        || expected.iter().any(|e| !works.remove(&e.work))
+    {
+        return Err(MarkError::Invalid);
+    }
+    let mut prepared = prepare(conn, user, scope, selection, action)?;
+    prepared.expected = Some(expected);
+    Ok(prepared)
+}
+
+/// Check every saved edition, including any the reader might no longer see.
+/// A missing id has no safe value to compare. The join distinguishes an
+/// empty work from a changed slug or clear, in one indexed query per work.
+fn matches_snapshot(
+    tx: &Transaction<'_>,
+    user: i64,
+    expected: &[Expected],
+) -> rusqlite::Result<bool> {
+    let mut query = tx.prepare(
+        "SELECT p.edition, p.save_id FROM work w
+           LEFT JOIN progress_clear c ON c.user_id = ?1 AND c.work_id = w.id
+           LEFT JOIN progress p ON p.user_id = ?1 AND p.work_id = w.id
+          WHERE w.id = ?2 AND w.slug = ?3 AND c.clear_id IS ?4",
+    )?;
+    for item in expected {
+        let clear = item.cleared.as_ref().map(SaveId::as_str);
+        let mut rows = query.query(params![user, item.work, item.slug, clear])?;
+        let mut found = false;
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            found = true;
+            if let Some(edition) = row.get::<_, Option<String>>(0)? {
+                let Some(save) = row.get::<_, Option<String>>(1)? else {
+                    return Ok(false);
+                };
+                if item.saves.get(&edition).map(SaveId::as_str) != Some(save.as_str()) {
+                    return Ok(false);
+                }
+                count += 1;
+            }
+        }
+        if !found || count != item.saves.len() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Apply the prepared mark in one transaction. A newer committed arrival
+/// skips a work for ordinary marks and refuses the entire batch for checked
+/// marks. `verify` checks already prepared EPUB evidence against
 /// the given scan facts; it must not open or decode files under the write lock.
 /// Returns the shared clear id written to `progress_clear` when
 /// [`Action::Unread`] updates at least one target work, or `None` otherwise.
@@ -116,6 +228,9 @@ pub fn apply(
         .map(|target| target.work)
         .filter(|&work| held.superseded(user, work, arrival))
         .collect();
+    if prepared.expected.is_some() && !skip.is_empty() {
+        return Err(MarkError::Changed);
+    }
     if skip.len() == prepared.targets.len() {
         return Ok(None);
     }
@@ -138,6 +253,14 @@ pub fn apply(
             .iter()
             .filter(|book| !skip.contains(&book.work))
             .all(verify)
+    {
+        return Err(MarkError::Changed);
+    }
+
+    if let Some(snapshot) = &prepared.expected
+        && !matches_snapshot(&held.tx, user, snapshot).map_err(|e| {
+            MarkError::Store(format!("checking saved positions for user {user}: {e}"))
+        })?
     {
         return Err(MarkError::Changed);
     }
@@ -320,6 +443,7 @@ fn resolve(
         action,
         targets,
         books,
+        expected: None,
     })
 }
 
