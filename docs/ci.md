@@ -12,7 +12,7 @@ repository's mirror there, and publishes the public image: see "The public image
 | --- | ---- |
 | `changes` | picks the jobs below that a pull request's changes need, with `scripts/ci-changes.mjs` after that script's own tests, then runs the comment guard, `scripts/check-comments.mjs`, and the tests of the release workflow's parts, `scripts/release-tags.test.mjs` — see "What a pull request runs", "The comment guard" and "The public image" |
 | `lint` | `cargo fmt --check`, then installs `libarchive-dev` and `libdav1d-dev` by apt for `cargo clippy -D warnings` and `cargo doc --document-private-items -D rustdoc::broken_intra_doc_links`, both `--all-features`, then `cargo check --workspace --all-targets --all-features --locked` at the `rust-version` the root `Cargo.toml` declares — see "Toolchain note" — and last `cargo clippy --lib --bins` with `-W clippy::pedantic -A clippy::too_many_lines -D warnings` — see "The pedantic lints, and why they block" |
-| `test` | installs `strace`, `libarchive-dev` and `libdav1d-dev` by apt, then `cargo llvm-cov nextest --workspace --all-features` — runs the tests under nextest's per-test timeout *and* gates their aggregate coverage — then installs node and runs `scripts/coverage-floor.mjs` over a re-rendered JSON report for the per-file half, `scripts/status-test-count.mjs`, and last the tests of the commit-message script and of the try server, its proxy and the try apps |
+| `test` | installs `strace`, `libarchive-dev` and `libdav1d-dev` by apt, then `cargo llvm-cov nextest --workspace --all-features` — runs the tests under nextest's per-test timeout *and* gates their aggregate coverage — then installs node and runs `scripts/coverage-floor.mjs` over a re-rendered JSON report for the per-file half, `scripts/status-test-count.mjs`, and last the tests of the coverage script, of the commit-message script and of the try server, its proxy and the try apps |
 | `default-features` | the build a plain `cargo build` makes, with no libarchive or libdav1d installed: fails if the default dependency graph reaches `compress-tools`, any `hayro` crate or any `dav1d` crate, then `cargo clippy -D warnings`, `cargo clippy --lib --bins` with `-W clippy::pedantic -A clippy::too_many_lines -D warnings`, the doc-link check and `cargo nextest run --workspace`, all without features — see "The default-features job, and why RAR and PDF are features" and "The pedantic lints, and why they block" |
 | `wasm` | builds `taiyaku-core` and `taiyaku-wasm` for `wasm32-unknown-unknown`, builds the browser package with `wasm-pack`, and runs `scripts/smoke-wasm.mjs` against the compiled module |
 | `web` | `pnpm install --frozen-lockfile`, `biome check` (formatting **and** lint), `tsc -b` typecheck, `vitest run --coverage` in `web/`, then `scripts/coverage-floor.mjs` for the per-file half |
@@ -26,10 +26,10 @@ exported before the script runs, both sides are what `taiyaku-serve`'s build
 script read from git: HEAD, with `dirty` true when tracked files differed from
 it, or `null` and `false` where it read no commit.
 
-The `test` job installs node for its four node steps: the per-file floor, the
-test count, the commit-message script's tests and the tests of the try server, its
-proxy and the try apps. `rust:1-trixie` carries none, and the per-file floor is a node script
-because it is the *same* script the `web` job runs — see "The other half" below
+The `test` job installs node for its five node steps: the per-file floor, the
+test count, and the tests of the coverage script, of the commit-message script
+and of the try server, its proxy and the try apps. `rust:1-trixie` carries none,
+and the per-file floor is a node script because it is the *same* script the `web` job runs — see "The other half" below
 for why one file rather than two.
 
 The `wasm` job is the one worth keeping even when it feels redundant. The design
@@ -247,17 +247,20 @@ manifests or its own configuration. Nothing in `ci.yml` waits on it, so a newly
 published advisory cannot hold up the image. See "The advisory check" below.
 
 `ios.yml` runs on the optional `macos` host runner on every push to `main` and on pull
-requests that touch `clients/ios/**`, `docs/contracts/**`, `LICENSE` or itself,
-plus `workflow_dispatch`. Its single `test` job runs the `TaiyakuKit` SwiftPM
-unit tests on macOS (`swift test --no-parallel --package-path clients/ios/Packages/TaiyakuKit`)
-and `xcodegen` plus a generic iOS Simulator app build (`clients/ios/README.md`).
+requests that touch `clients/ios/**`, `docs/contracts/**`, `LICENSE`,
+`scripts/coverage-floor.mjs` or itself, plus `workflow_dispatch`. Its single
+`test` job runs the `TaiyakuKit` SwiftPM unit tests on macOS
+(`swift test --no-parallel --enable-code-coverage --package-path clients/ios/Packages/TaiyakuKit`),
+holds their coverage to its floors ("The iOS gate" below), and runs `xcodegen`
+plus a generic iOS Simulator app build (`clients/ios/README.md`).
 It sets `TAIYAKU_SKIP_LOOPBACK_TESTS=1` to skip the tests that connect to a
 server they start themselves, because the runner's sandbox blocks `127.0.0.1`
-TCP connections: the suites `CredentialScopeTests` and `SourceEditTests`, and
-`testOPDSAdapterReplaysEphemeralCookieOnlyWithinMatchingCredentialSession`. Such
-a test carries the `.needsLoopback` trait from the package's `TestSupport`
-target. Run `swift test --no-parallel` locally without that variable when sign-ins, redirects,
-cookies (`AuthenticatedSessionPool`) or downloads change. Default `swift test`
+TCP connections. Each of them, or its suite, carries the `.needsLoopback` trait
+from the package's `TestSupport` target, and
+`grep -rn needsLoopback clients/ios/Packages/TaiyakuKit/Tests` finds them all. Run
+`swift test --no-parallel` locally without that variable when sign-ins, redirects,
+cookies (`AuthenticatedSessionPool`), downloads or the timeouts for a server that
+does not answer change. Default `swift test`
 and `ios.yml` always run `ProgressServerStubContractTests` (every `"server"`
 verdict in `docs/contracts/position-saves.json`) and
 `CheckedPositionSaveProbeTests`, while the longer randomized suites
@@ -689,26 +692,29 @@ than leaving a silent skip to speak for itself.
 
 ## The coverage gates
 
-Two gates, one per language, and **four CI steps** — each language runs an
-aggregate check and then a per-file one. This section said "two of them, one per
-language" until 2026-08-10, which was true when the Rust half had no per-file
-check and the web half's had just been added. They are gates rather than reports:
-each fails its job rather than filing a number somewhere. Every one was **proven
+Three gates, for web, Rust and the iOS package, and **five CI steps** — web and
+Rust each run an aggregate check and then a per-file one, and iOS runs both in
+one step. They are gates rather than reports: each fails its job rather than
+filing a number somewhere, though a red `ios` job does not hold a merge ("The
+iOS gate" below). Every one was **proven
 by regression** before being written up — see "Proving the gate gates" below —
-because an unproven gate is indistinguishable from no gate.
+because an unproven gate is indistinguishable from no gate. For iOS that holds
+for the floor of one file; its total, its file count and its module check were
+proven on made-up reports, in `scripts/coverage-floor.test.mjs`.
 
 | | aggregate step | per-file step | set in |
 | --- | -------------- | ------------- | ------ |
 | web | four thresholds — `statements`/`branches`/`functions`/`lines` | four floors, and ≥161 files in the report | `web/vite.config.ts`; `scripts/coverage-floor.mjs` |
 | Rust | `--fail-under-lines 91` | one floor, on lines, ≥72 files in the report, and a file for every workspace crate | `ci.yml` and `check-all.sh`; `scripts/coverage-floor.mjs` |
+| iOS | 94, on lines | one floor, 65, on lines, ≥121 files in the report, and a file for every module of the package | `scripts/coverage-floor.mjs`, for both |
 
-Four steps, but **three kinds of failure**, and it is worth being plain about
+Five steps, but **three kinds of failure**, and it is worth being plain about
 which catches what, because each is invisible to the others:
 
 - **the tree regressing overall** — what the aggregate thresholds see;
 - **one file that is *in* the report and has stopped being tested** — which no
   aggregate can see, because a 400-line module going dark moves a workspace total
-  by half a point. Proven below, on both languages;
+  by half a point. Proven below, for web and Rust;
 - **files that have left the report entirely** — which no *per-file* check can
   see either, because a file that is absent is a file nothing visits. Only the
   count sees a collapse, and only the count catches a one-character edit to a
@@ -717,7 +723,7 @@ which catches what, because each is invisible to the others:
   until 2026-08-14 at `minFiles: 50`, again until 2026-09-11 at 59, again
   until 2026-09-19 at 101, and again until 2026-10-28 at 108.
 
-Neither gate is a separate job. `cargo llvm-cov nextest` *runs* the tests, so it
+No gate is a separate job. `cargo llvm-cov nextest` *runs* the tests, so it
 replaced the `test` job's `cargo test`; `vitest --coverage` runs the same two
 projects the `web` job already ran, so `pnpm -C web run test:coverage` replaced
 the separate `test` and `test:jsdom` steps. The cost is instrumentation on a
@@ -816,7 +822,7 @@ The four web per-file floors have their own table under "The other half" below,
 beside the lowest file each was derived from **and the lowest file today**,
 which are not the same and stopped being the same without a run saying so.
 
-**The two minimums do not follow the two-points rule, and are not meant to.**
+**The minimum file counts do not follow the two-points rule, and are not meant to.**
 They are counts, not percentages, and the failure they exist to catch is not a
 slide — it is a collapse. Web carries eight of margin (161 against 169) because a
 looser number is too loose to catch the near miss recorded below, where a
@@ -869,6 +875,68 @@ unrelated change to which files a test imports moves the web figures by
 fractions; one point would make the gate flap. Five would let a whole module
 regress in silence. The margin is a compromise and the regression proofs below
 record exactly what it does and does not catch.
+
+### The iOS gate
+
+`swift test` has no threshold of its own, so `scripts/coverage-floor.mjs` holds
+the total as well as the floor for one file. It counts the sources of
+`TaiyakuKit` alone; SwiftPM's report lists the package's tests and its
+dependencies too.
+
+Measured on 2026-12-29 with the loopback tests skipped, as CI skips them:
+96.46% of lines, 61,062 of 63,301, in 129 files. The lowest is
+`DownloadManager.swift`, 71.58%. The floor for the total is two points under
+the 96.46%, rounded down. The one for a file is loose, as Rust's is: it only has
+to notice a file that is no longer tested. The file count is eight under the 129,
+and a module that leaves the report whole is caught by name.
+
+**The gate is weaker than the other two in two ways.**
+
+- **It does not hold a merge.** The `ios` run is no required check, so a red one
+  stops nothing, and with the Mac offline there is no run. `check-all.sh` does
+  not run it either; `clients/ios/README.md` has the commands.
+- **Its figure leaves code out.** `swift test` makes a macOS build, so code for
+  iOS alone is not compiled and is in no figure (O1055). What only the loopback
+  tests reach counts as not covered: with them, `DownloadManager.swift` was at
+  93.08% on 2026-12-28, before #636 changed that file.
+
+The floor is a step of its own, after the tests, so that a red run says which of
+the two failed, and the app build still runs after a red floor. A missing report,
+or a runner without node, fails the step.
+
+The job's bound is 35 minutes. Green runs took 10 to 20 on 2026-12-29, before
+coverage was on, and one on `main` (3420) with every test green was stopped at 25
+in the app build, because the Mac it shares with other builds was loaded.
+
+Proven by regression on 2026-12-29: without `LibraryRefreshButtonViewTests` the
+total stayed at 96.04%, over its floor, and the script exited 1 with
+
+    coverage-floor: 1 file/metric pair(s) below the per-file floor:
+      TaiyakuKit/Sources/AppUI/LibraryRefreshButton.swift  lines 8.51% < 65%
+
+**When the floor is red.** Get CI's figure with the command in
+`clients/ios/README.md`, then list the lines of a file that no test reached:
+
+```bash
+CODECOV="$(dirname "$(swift test --show-codecov-path --package-path clients/ios/Packages/TaiyakuKit)")"
+xcrun llvm-cov show -instr-profile "$CODECOV/default.profdata" \
+  "$CODECOV/../DownloadEngineTests.xctest/Contents/MacOS/DownloadEngineTests" \
+  clients/ios/Packages/TaiyakuKit/Sources/DownloadEngine/DownloadManager.swift | grep -E '\| +0\|'
+```
+
+The binary is that of a test target which uses the file's module. No file can be
+exempted: the 65 is one number for all. CI does not count what only loopback
+tests reach, so test that against a stubbed `URLProtocol` too (`StubServer` in
+`TestSupport`). Code that needs a window can have one:
+`LibraryRefreshButton.swift`, `TapGuard.swift` and `SteadyTextFieldHeight.swift`
+stay over 65% only through tests with an AppKit window or a renderer. The 94 and
+the 121 go up once full runs in CI stay three points, or more than eight files,
+above them, in a pull request that says so. They never go down to let one pass.
+
+Three tests also depend on the Mac that runs them: on its fonts
+(`BookReaderPreferencesEdgeTests`), its SF Symbols (`MangaReaderViewEdgeTests`)
+and the height of a line of text (`SteadyTextFieldHeightTests`). A macOS update on
+the runner can turn them red with no change in the repository.
 
 ### Why the branches margin narrowed, and what was actually under it
 
@@ -1079,11 +1147,11 @@ per-file figures from `web/coverage/coverage-summary.json`.
 
 ### Proving the gate gates
 
-Both gates were regressed on purpose, and every output is recorded because the
-result was repeatedly not what the plan expected. Four proofs follow, one per
-check: the two aggregates fire (and one of them says nothing useful when it
-does), and the two per-file steps exist because of what the aggregates were
-measured *failing* to notice.
+The web and Rust gates were regressed on purpose, and every output is recorded
+because the result was repeatedly not what the plan expected; "The iOS gate"
+has its own proof. Four proofs follow, one per check: the two aggregates fire
+(and one of them says nothing useful when it does), and the two per-file steps
+exist because of what the aggregates were measured *failing* to notice.
 
 **Rust — fires, and says nothing.** Re-measured 2026-08-14 on the tree where
 the test module lives in `taiyaku-cli/src/tests.rs`: `#[ignore]` on all **100**
@@ -1436,16 +1504,17 @@ what a run keeps").
 
 ## The other half: `scripts/coverage-floor.mjs`
 
-**One script, and it runs in both gates.** It is the per-file half of the web
-gate *and* the per-file half of the Rust gate — the same file, invoked twice with
-different arguments, once by the `web` job over
-`web/coverage/coverage-summary.json` and once by the `test` job over
-`target/rust-coverage.json`.
+**One script, and it runs in all three gates.** It is the per-file half of the web
+gate *and* the per-file half of the Rust gate, and the whole of the iOS one — the
+same file, invoked with different arguments: by `ci.yml`'s `web` job over
+`web/coverage/coverage-summary.json`, by its `test` job over
+`target/rust-coverage.json`, and by `ios.yml` over SwiftPM's report. The iOS
+floors are under "The iOS gate" above.
 
 An earlier draft of the section above rejected a per-file threshold "at the cost
 of 57 numbers to maintain". That objection is right about per-file *values* and
 wrong about per-file *floors*: **one floor per metric, applied to every file, is
-one number per metric.** Five in total across both languages, each two points
+one number per metric.** Five in total across web and Rust, each two points
 below its metric's lowest honest figure on a clean tree, plus two file-count
 minimums:
 
@@ -1475,15 +1544,18 @@ the aggregate rows above have had twice. O103's guard tests moved it to 3.25.
 collapsed then every per-file finding under it is noise and the count is the real
 story, so that failure is reported on its own and names the config to open first
 — the `include`/`exclude` lists for the web format, the `--ignore-filename-regex`
-for the Rust one.
+for the Rust one, the package's `Package.swift` for SwiftPM's.
 
-**Two report formats, detected by shape rather than by filename**, since the path
+**Three report formats, detected by content rather than by filename**, since the path
 is an argument and could be anything. istanbul is recognised on
-`total.lines.total` and llvm-cov on `data[0].files` being an array; a report
-matching neither exits **2** rather than passing, because a gate that cannot read
-its own input must not report green. The two adapters differ in exactly three
-places, and each difference is a measured property of the tool rather than a
-style choice:
+`total.lines.total` and the other two on `data[0].files` being an array. LLVM
+writes both of those, so their paths tell them apart: a file under
+`Packages/TaiyakuKit/Sources/` makes a report SwiftPM's, and any other with a
+`.swift` file in it is neither. A report matching none exits **2** rather than
+passing, because a gate that cannot read its own input must not report green.
+SwiftPM's adapter reads a file as the Rust one does. The web and Rust adapters
+differ in exactly three places, and each difference is a measured property of the
+tool rather than a style choice:
 
 - **How to enumerate files** — istanbul keys the object by path with a `total`
   entry mixed in; llvm-cov nests them under `data[0].files`.
@@ -1496,8 +1568,8 @@ style choice:
 - **Which config a reader should open first** when the count check fires.
 
 **One file rather than two, and the alternative it beat.** A sibling script was
-the obvious other shape. This is one file because the two checks are the same
-idea twice — same floor comparison, same minimum, same thing to say on failure —
+the obvious other shape. This is one file because the checks are the same
+idea each time — same floor comparison, same minimum, same thing to say on failure —
 and only the adapter differs. Two files would have meant maintaining that
 reasoning twice and leaving two chances to fix a hole in only one of them. The
 cost is a `FORMATS` table a reader has to scan past to find the half they care
@@ -1530,7 +1602,7 @@ equivalent flag *does* exist — `--fail-under-file-lines` — and was rejected 
 saying nothing when it fires; see "Proving the gate gates" above for that
 measurement.
 
-**What none of the four checks can do.** Coverage counts execution, not
+**What none of these checks can do.** Coverage counts execution, not
 verification. Measured on this branch: adding a test that genuinely pinned new
 behaviour — proven by deleting the code and watching the test fail — moved
 statement coverage by **zero**, because a pre-existing test already executed the
@@ -2460,8 +2532,8 @@ that no runner exists.
 
 An optional macOS host runner (`labels: ["macos:host"]`) takes `ios.yml`'s
 `test` job (`runs-on: macos`). It needs Xcode with an iOS Simulator SDK,
-`xcodegen`, and an SVG renderer (`rsvg-convert` from `librsvg`, for
-`clients/ios/scripts/render-app-icon.sh`). Because `ios.yml` is outside `ci.yml`
+`xcodegen`, node for the coverage floor, and an SVG renderer (`rsvg-convert` from
+`librsvg`, for `clients/ios/scripts/render-app-icon.sh`). Because `ios.yml` is outside `ci.yml`
 and not in `main`'s required status checks, nothing blocks when that runner is
 unavailable.
 

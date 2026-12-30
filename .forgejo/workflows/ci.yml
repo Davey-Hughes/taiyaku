@@ -447,6 +447,10 @@ jobs:
       # wrong one.
       - name: Check the test count in docs/status.md
         run: node scripts/status-test-count.mjs target/nextest/default/junit.xml docs/status.md
+      # The script the per-file step above, the web job and `ios.yml` run. Node
+      # alone, on reports the tests make. Mirrored in scripts/check-all.sh.
+      - name: Test the coverage script
+        run: node --test scripts/coverage-floor.test.mjs
       # The script `pr-title.yml` and `merge-message.yml` run. Neither of those
       # runs a test, so without this step the script's tests would run nowhere.
       # Node and git alone: the tests stand a forge up on localhost and reach no

@@ -37,7 +37,8 @@ comes next. This file adds the conventions and traps they leave out.
   an absolute path.
 - `.forgejo/workflows/ios.yml` runs the `TaiyakuKit` SwiftPM unit tests (with
   `TAIYAKU_SKIP_LOOPBACK_TESTS=1` skipping those that start a server on
-  `127.0.0.1`) and an XcodeGen iOS Simulator app build on an optional macOS
+  `127.0.0.1`), holds their coverage to its floors (docs/ci.md, "The iOS
+  gate") and makes an XcodeGen iOS Simulator app build, on an optional macOS
   runner; it does not gate merges or `ci.yml`. Simulator tests
   (`clients/ios/README.md`) and the loopback tests (docs/ci.md) stay local.
 - A pull request runs only the CI jobs that read what it changed

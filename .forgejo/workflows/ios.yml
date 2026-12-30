@@ -1,8 +1,9 @@
 name: ios
 
-# Runs TaiyakuKit SwiftPM unit tests and an XcodeGen iOS Simulator app build on
-# the optional macOS host runner. Kept outside `ci.yml` and off `main`'s
-# required checks so an offline Mac never blocks pull requests or `docker`.
+# Runs TaiyakuKit SwiftPM unit tests, holds their coverage to its floors, and
+# makes an XcodeGen iOS Simulator app build, on the optional macOS host runner.
+# Kept outside `ci.yml` and off `main`'s required checks so an offline Mac never
+# blocks pull requests or `docker`.
 # Simulator tests and the tests that start a server on 127.0.0.1 stay local,
 # because the runner's sandbox blocks CoreSimulatorService and that address
 # (docs/ci.md).
@@ -15,6 +16,7 @@ on:
       - "clients/ios/**"
       - "docs/contracts/**"
       - "LICENSE"
+      - "scripts/coverage-floor.mjs"
       - ".forgejo/workflows/ios.yml"
   workflow_dispatch:
 
@@ -29,7 +31,10 @@ jobs:
     # Single sequential job so SwiftPM and xcodebuild do not contend for host
     # resources or caches on the same macOS runner.
     runs-on: macos
-    timeout-minutes: 25
+    # Longer than `ci.yml`'s 30: this job shares its Mac with other builds, and
+    # under heavy load a run with green tests can need more than 25 minutes. One
+    # that is cut off gives no floor result.
+    timeout-minutes: 35
     steps:
       - name: Checkout
         env:
@@ -58,8 +63,8 @@ jobs:
       - name: SwiftPM unit tests
         env:
           # The macOS runner's sandbox blocks 127.0.0.1 connections, so skip only
-          # the tests that start a server there. docs/ci.md names them and says
-          # when to run them locally.
+          # the tests that start a server there. docs/ci.md says how to find them
+          # and when to run them locally.
           TAIYAKU_SKIP_LOOPBACK_TESTS: "1"
         run: |
           set -euo pipefail
@@ -75,11 +80,36 @@ jobs:
           swift test \
             --package-path clients/ios/Packages/TaiyakuKit \
             --no-parallel \
+            --enable-code-coverage \
             --disable-sandbox \
             --cache-path "${SPM_DIR}/cache" \
             --config-path "${SPM_DIR}/config" \
             --security-path "${SPM_DIR}/security"
+      # Its own step, so that a red run says whether a test failed or a floor
+      # did; it runs only after green tests. A missing report, or no node, fails
+      # it (docs/ci.md, "The iOS gate").
+      - name: Coverage floor
+        id: coverage_floor
+        run: |
+          set -euo pipefail
+          # As in the app build below, for `node`.
+          export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+          # The step above has removed its SwiftPM directories, and asking for
+          # the path needs the same options, so this step makes its own.
+          SPM_DIR="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/taiyaku-spm.XXXXXX")"
+          trap 'rm -rf "${SPM_DIR:?}"' EXIT
+          REPORT="$(swift test --show-codecov-path \
+            --package-path clients/ios/Packages/TaiyakuKit \
+            --disable-sandbox \
+            --cache-path "${SPM_DIR}/cache" \
+            --config-path "${SPM_DIR}/config" \
+            --security-path "${SPM_DIR}/security")"
+          node scripts/coverage-floor.mjs "${REPORT}"
+      # Runs after a red floor too: no other step of CI compiles the code for iOS
+      # alone. `success()` is named: an `if:` that names a status function drops
+      # it.
       - name: XcodeGen and iOS Simulator app build
+        if: success() || steps.coverage_floor.outcome == 'failure'
         env:
           TAIYAKU_COMMIT: ${{ github.sha }}
         run: |

@@ -476,6 +476,14 @@ else
   run node scripts/status-test-count.mjs target/nextest/default/junit.xml docs/status.md
 fi
 
+# --- the coverage script's tests ---
+# A step of CI's `test` job, mirrored here. Node alone, on reports the tests make.
+if ! command -v node >/dev/null 2>&1; then
+  note_skip "the coverage script's tests (node not on PATH)"
+else
+  run node --test scripts/coverage-floor.test.mjs
+fi
+
 # --- the commit-message script's tests ---
 # A step of CI's `test` job, mirrored here. Node and git alone, a stand-in forge on localhost, so it
 # needs none of the coverage tools and reaches no network.

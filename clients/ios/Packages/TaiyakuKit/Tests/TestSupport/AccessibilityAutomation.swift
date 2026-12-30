@@ -40,4 +40,35 @@ public struct AccessibilityAutomation {
         return children.compactMap { $0 as? NSObject }.flatMap(elements)
     }
 }
+#elseif canImport(AppKit)
+import AppKit
+
+/// Has SwiftUI build its accessibility tree, as VoiceOver asks an app to. No public call asks for it.
+@MainActor
+public struct AccessibilityAutomation {
+    /// Tests of several suites can need the tree at once. The first turns it on, and the last turns it off.
+    private static var users = 0
+
+    public init() {
+        if Self.users == 0 {
+            Self.buildTree(true)
+        }
+        Self.users += 1
+    }
+
+    /// The switch belongs to the process, and outlives the test.
+    public func end() {
+        Self.users -= 1
+        if Self.users == 0 {
+            Self.buildTree(false)
+        }
+    }
+
+    private static func buildTree(_ isOn: Bool) {
+        NSApplication.shared.perform(
+            NSSelectorFromString("accessibilitySetValue:forAttribute:"),
+            with: NSNumber(value: isOn), with: "AXEnhancedUserInterface" as NSString
+        )
+    }
+}
 #endif

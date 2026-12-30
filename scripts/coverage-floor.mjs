@@ -1,6 +1,8 @@
 #!/usr/bin/env node
-// The half of both coverage gates that neither tool's own thresholds can
-// express: a floor **per file**, and a minimum **number** of files.
+// The half of the web and Rust coverage gates that neither tool's own
+// thresholds can express: a floor **per file**, and a minimum **number** of
+// files. For TaiyakuKit, the iOS package, it is the whole gate: `swift test` has
+// no threshold of its own, so the floor for the total is here too.
 //
 // --- why a per-file floor at all (the web side) -------------------------------
 //
@@ -53,20 +55,20 @@
 // a table with no indication which row is the reason. Checked here instead,
 // where the failure can name the file and say what to open first.
 //
-// --- one script, two report formats ------------------------------------------
+// --- one script, three report formats ----------------------------------------
 //
-// A sibling script was the alternative. This is one file because the two checks
-// are the same idea twice — same floor comparison, same minimum-file-count, same
+// A sibling script was the alternative. This is one file because the checks are
+// the same idea each time — same floor comparison, same minimum-file-count, same
 // thing to say when they fail — and only the adapter differs: how to enumerate
 // files, which metrics are trustworthy, and which config a reader should open
-// first. Two files would have meant that prose twice and two chances to fix a
-// hole in only one of them.
+// first. A file for each would have meant that prose each time, and a chance
+// each time to fix a hole in only one of them.
 //
 // --- the minimum file count --------------------------------------------------
 //
-// Without a minimum count, a report containing no files at all would pass both
-// gates: this script would find nothing below the floor and exit 0, and the
-// aggregate half passes too. With `coverage.include` pointed at a directory
+// Without a minimum count, a report containing no files at all would pass the
+// web and Rust gates: this script would find nothing below the floor and exit 0,
+// and the aggregate half passes too. With `coverage.include` pointed at a directory
 // that does not exist, vitest prints `Unknown% ( 0/0 )` for all four metrics
 // and **exits 0**. So a typo in one glob would leave both halves green while
 // measuring nothing. Hence `minFiles` below, per format, with its arithmetic
@@ -79,9 +81,13 @@
 // a collapse, because a file that is absent is a file no per-file check visits.
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 
+const SWIFT_PACKAGE = 'clients/ios/Packages/TaiyakuKit'
+const SWIFT_SOURCES = '/Packages/TaiyakuKit/Sources/'
+const isSwiftSource = ({ filename }) => filename.includes(SWIFT_SOURCES)
+
 /**
- * The two report formats, detected by shape rather than by filename — the path
- * is an argument and could be anything.
+ * The report formats, detected by what is in them rather than by filename — the
+ * path is an argument and could be anything.
  */
 const FORMATS = [
   {
@@ -171,21 +177,66 @@ const FORMATS = [
     },
   },
   {
+    // LLVM writes this report as it writes the Rust one, so the two have one
+    // shape and only the paths tell them apart.
+    name: 'swiftpm coverage json',
+    tree: 'TaiyakuKit',
+    detect: (report) => Array.isArray(report?.data?.[0]?.files) && report.data[0].files.some(isSwiftSource),
+    // Eight under the clean report's count. A module that leaves whole is
+    // `members`' to catch; this catches files that leave from several.
+    minFiles: 121,
+    members: {
+      what: 'module',
+      list: swiftModules,
+      why:
+        'A module with no file in the report is a module no floor is applied to: the total can\n' +
+        'still pass, and no per-file check visits a file that is absent.',
+    },
+    // The floor for one file only has to notice a file that is no longer
+    // tested. The total is held here because `swift test` cannot hold it.
+    // docs/ci.md, "The coverage gates", has what both were set from.
+    floors: { lines: 65 },
+    totalFloor: 94,
+    check: `the targets and the \`exclude\` lists in ${SWIFT_PACKAGE}/Package.swift`,
+    // SwiftPM reports every file it built: the dependencies and the tests too.
+    *entries(report) {
+      for (const entry of report.data[0].files.filter(isSwiftSource)) {
+        const { count, covered, percent } = entry.summary.lines
+        yield {
+          file: entry.filename.replace(/^.*\/Packages\//, ''),
+          // As in the Rust report, a file with no line in it reads 0%.
+          pcts: count > 0 ? { lines: percent } : {},
+          lines: { count, covered },
+        }
+      }
+    },
+  },
+  {
     name: 'cargo llvm-cov json export',
     tree: 'the Rust workspace',
-    detect: (report) => Array.isArray(report?.data?.[0]?.files),
+    // A Swift report with nothing of TaiyakuKit in it must not be read as Rust,
+    // whose messages would send the reader to the wrong gate.
+    detect: (report) =>
+      Array.isArray(report?.data?.[0]?.files) &&
+      !report.data[0].files.some(({ filename }) => filename.endsWith('.swift')),
     // The file count can only fall three ways: the `--ignore-filename-regex`
     // widens, a crate leaves the workspace, or files are merged. This number
     // catches a collapse or a regex that swallows far more than it should, and
     // sits well below the clean count so that ordinary growth and a deliberate
     // exclusion do not trip it. It is not what catches a single small crate
     // leaving: that needs a floor within a file or two of the clean count,
-    // which one new file anywhere would loosen. `requireCrates` below holds
+    // which one new file anywhere would loosen. `members` below holds
     // that case instead. `docs/ci.md` has the counts and the arithmetic.
     minFiles: 72,
     // Every workspace member must have at least one file in the report, read
     // from the root `Cargo.toml` so a new crate is covered without an edit here.
-    requireCrates: true,
+    members: {
+      what: 'workspace crate',
+      list: workspaceMembers,
+      why:
+        'A crate with no file in the report is a crate neither coverage gate measures:\n' +
+        'the aggregate still passes, and no per-file check visits a file that is absent.',
+    },
     // The **aggregate** line threshold, which this script does not enforce —
     // `cargo llvm-cov --fail-under-lines` does, one command earlier. It is here
     // only to derive the slack printed at the end of a run: `covered - ceil(91%
@@ -255,7 +306,8 @@ try {
 const format = FORMATS.find((candidate) => candidate.detect(report))
 if (format === undefined) {
   console.error(`coverage-floor: ${path} is neither an istanbul json-summary nor a cargo`)
-  console.error('llvm-cov json export. Nothing was checked, so this is a failure rather than a')
+  console.error('llvm-cov json export, and has no file under Packages/TaiyakuKit/Sources, as SwiftPM\'s')
+  console.error('report on TaiyakuKit would. Nothing was checked, so this is a failure rather than a')
   console.error('pass: a gate that cannot read its own input must not report green.')
   process.exit(2)
 }
@@ -270,25 +322,26 @@ if (files.length < format.minFiles) {
   )
   console.error(`\nCheck ${format.check} first.`)
   console.error('That is what decides which files are measured at all, and a file missing from')
-  console.error('the report is a file this gate and the aggregate one both silently pass over.')
-  console.error('The check exists because a report with no files in it used to take both halves')
-  console.error('green while measuring nothing.')
+  if (format.totalFloor === undefined) {
+    console.error('the report is a file this gate and the aggregate one both silently pass over.')
+    console.error('The check exists because a report with no files in it used to take both halves')
+    console.error('green while measuring nothing.')
+  } else {
+    console.error('the report is a file no floor is applied to.')
+  }
   process.exit(1)
 }
 
-if (format.requireCrates) {
-  const missing = workspaceMembers().filter(
-    (member) => !files.some(({ file }) => file.startsWith(`${member}/`)),
+const missing = (format.members?.list() ?? []).filter(
+  (member) => !files.some(({ file }) => file.startsWith(`${member}/`)),
+)
+if (missing.length > 0) {
+  console.error(
+    `coverage-floor: ${format.name} has no file for ${missing.length} ${format.members.what}(s): ${missing.map((m) => m.replace(/^.*\//, '')).join(', ')}.`,
   )
-  if (missing.length > 0) {
-    console.error(
-      `coverage-floor: ${format.name} has no file for ${missing.length} workspace crate(s): ${missing.map((m) => m.replace(/^.*\//, '')).join(', ')}.`,
-    )
-    console.error(`\nCheck ${format.check} first.`)
-    console.error('A crate with no file in the report is a crate neither coverage gate measures:')
-    console.error('the aggregate still passes, and no per-file check visits a file that is absent.')
-    process.exit(1)
-  }
+  console.error(`\nCheck ${format.check} first.`)
+  console.error(format.members.why)
+  process.exit(1)
 }
 
 const failures = []
@@ -296,7 +349,7 @@ for (const { file, pcts } of files) {
   for (const [metric, floor] of Object.entries(format.floors)) {
     const pct = pcts[metric]
     if (typeof pct !== 'number') continue
-    if (pct < floor) failures.push(`  ${file}  ${metric} ${pct.toFixed(2)}% < ${floor}%`)
+    if (pct < floor) failures.push(`  ${file}  ${metric} ${shown(pct)}% < ${floor}%`)
   }
 }
 
@@ -306,13 +359,45 @@ if (failures.length > 0) {
   console.error('\nThe aggregate thresholds can pass while one module goes untested — that is')
   console.error('what this check is for. Raise the coverage, or — if the drop is deliberate')
   console.error('and defensible — move the floor and say why.')
-  process.exit(1)
 }
+const totalHolds = checkTotal(format, files)
+if (failures.length > 0 || !totalHolds) process.exit(1)
 
 console.log(
   `coverage-floor: ${files.length} files (floor requires ${format.minFiles}), all above the per-file floor — ${format.name}`,
 )
 reportAggregate(format, files)
+
+/**
+ * One file's percentage, or a total that missed its floor, rounded down, so that
+ * 93.996 does not read "94.00% < 94%". A figure of two decimals can lie a hair
+ * under itself in floating point, and is shown as it is.
+ */
+function shown(pct) {
+  const nearest = Number(pct.toFixed(2))
+  return (nearest - pct > 1e-9 ? nearest - 0.01 : nearest).toFixed(2)
+}
+
+/**
+ * The floor for the total, for a format that has one: the web and Rust totals
+ * are held by their own tools before this script runs. Compared in whole lines,
+ * and a report with no lines fails, since nothing was measured.
+ */
+function checkTotal({ tree, totalFloor }, files) {
+  if (totalFloor === undefined) return true
+  const total = files.reduce((n, f) => n + f.lines.count, 0)
+  const covered = files.reduce((n, f) => n + f.lines.covered, 0)
+  if (total === 0) {
+    console.error(`coverage-floor: the report has no lines of ${tree}, so nothing was measured.`)
+    return false
+  }
+  if (covered * 100 >= totalFloor * total) return true
+  const pct = shown((covered / total) * 100)
+  console.error(`coverage-floor: ${tree}'s total is under its floor: lines ${pct}% < ${totalFloor}%`)
+  console.error(`${covered} of ${total} lines are covered. Raise the coverage, or — if the drop is`)
+  console.error('deliberate and defensible — move the floor and say why.')
+  return false
+}
 
 /**
  * The aggregate figures, derived from the same report this gate just walked.
@@ -340,6 +425,15 @@ function reportAggregate(format, files) {
   const covered = files.reduce((n, f) => n + f.lines.covered, 0)
   if (total === 0) return
   const pct = ((covered / total) * 100).toFixed(2)
+  if (typeof format.totalFloor === 'number') {
+    // No other tool prints these floors, so a green run says how near they are.
+    const [lowest] = files.filter((f) => f.pcts.lines !== undefined).sort((a, b) => a.pcts.lines - b.pcts.lines)
+    console.log(
+      `coverage-floor: ${total} lines, ${covered} covered, ${pct}% (floor ${format.totalFloor}%); ` +
+        `lowest file ${lowest.file} at ${shown(lowest.pcts.lines)}% (floor ${format.floors.lines}%)`,
+    )
+    return
+  }
   if (typeof format.aggregateFloor !== 'number') {
     console.log(`coverage-floor: ${total} lines, ${covered} covered, ${pct}%`)
     return
@@ -402,6 +496,20 @@ function assertAggregateFloorMatches(format) {
     console.error('Fix: change `aggregateFloor` in this file to match, so the printed slack is real.')
     process.exit(2)
   }
+}
+
+/**
+ * The package's modules, as `TaiyakuKit/Sources/<name>`: one directory each.
+ * Refuses when there is none, as `workspaceMembers` does.
+ */
+function swiftModules() {
+  const dir = `${SWIFT_PACKAGE}/Sources`
+  const modules = existsSync(dir) ? readdirSync(dir, { withFileTypes: true }).filter((d) => d.isDirectory()) : []
+  if (modules.length === 0) {
+    console.error(`coverage-floor: no module under ${dir}, so the module check has nothing to check.`)
+    process.exit(2)
+  }
+  return modules.map((d) => `TaiyakuKit/Sources/${d.name}`)
 }
 
 /**

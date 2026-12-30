@@ -221,6 +221,15 @@ swift test --no-parallel --package-path clients/ios/Packages/TaiyakuKit
 
 `--no-parallel` runs one test at a time, as CI does. Without it, tests can fail on a busy Mac because their time limits run out while they wait their turn (docs/ci.md, "The workflows that are not jobs").
 
+CI also fails when the coverage of these tests is under its floors (docs/ci.md, "The iOS gate"). To check that before a push, from the repository's root:
+
+```bash
+TAIYAKU_SKIP_LOOPBACK_TESTS=1 swift test --no-parallel --enable-code-coverage --package-path clients/ios/Packages/TaiyakuKit &&
+  node scripts/coverage-floor.mjs "$(swift test --show-codecov-path --package-path clients/ios/Packages/TaiyakuKit)"
+```
+
+`TAIYAKU_SKIP_LOOPBACK_TESTS=1` leaves out the tests that CI cannot run, so that the figure is CI's.
+
 Run these UIKit tests on an iPhone simulator from the package directory:
 
 ```bash

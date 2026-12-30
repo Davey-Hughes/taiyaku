@@ -1,5 +1,5 @@
 import Foundation
-import os
+import TestSupport
 import Testing
 
 /// Says what a test waited for in vain, and where.
@@ -26,18 +26,12 @@ func waitUntil(
     throw TimedOut("Waited in vain until \(what)", at: location)
 }
 
-/// The end of `task`, waited for with the same limit. Waiting for its value goes on for as long as the task
-/// does, whatever happens to the one waiting.
-func outcome<Value: Sendable>(
-    of task: Task<Value, any Error>,
+/// The end of `task`, as `TestSupport` waits for it. `FakeStore` lets a read that it holds back go on after ten
+/// seconds, so a limit as long as that would pass a flip that waits for the store.
+func outcome<Value: Sendable, Failure: Error>(
+    of task: Task<Value, Failure>,
     _ what: String,
     at location: SourceLocation = #_sourceLocation
-) async throws -> Result<Value, any Error> {
-    let outcome = OSAllocatedUnfairLock<Result<Value, any Error>?>(initialState: nil)
-    Task {
-        let result = await task.result
-        outcome.withLock { $0 = result }
-    }
-    try await waitUntil(what, at: location) { outcome.withLock { $0 != nil } }
-    return try #require(outcome.withLock { $0 })
+) async throws -> Result<Value, Failure> {
+    try await TestSupport.outcome(of: task, what, within: .seconds(8), at: location)
 }
