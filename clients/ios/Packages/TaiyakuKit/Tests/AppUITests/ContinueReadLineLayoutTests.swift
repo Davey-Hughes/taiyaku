@@ -115,6 +115,38 @@ struct ContinueReadLineLayoutTests {
         #expect(try await screen(from: .local, number: 3) == screen(from: .local, number: nil))
     }
 
+    /// A long press enlarges the card where it lies, by a few points on each side, before its menu opens.
+    @Test("The Continue row has room for a pressed card to grow, and takes no more of the page for it")
+    func pressedCardsHaveRoomToGrow() async throws {
+        let stage = try Stage()
+        let series = Series(id: "tale", sourceID: "s", title: "Tale", volumeCount: 1, unreadCount: 1)
+        try stage.store([series], volumes: [Stage.volume("t", in: "tale")])
+        try stage.environment.progressStore.saveProgress(
+            ReadingProgress(volumeID: "t", editionKey: "raw", pageIndex: 11, totalPages: 48)
+        )
+        stage.environment.reloadFromStore()
+        await stage.environment.loadLibraryMetadataIfNeeded()
+        let (page, row) = try await stage.pageWithContinueRow()
+        // The line lies at the foot of the cover, which is 168 pt tall.
+        let line = try #require(page.lines.first)
+        let top = CGFloat(line / Stage.scale) + TaiyakuTheme.readLineHeight - 168
+        let foot = top + stage.height(of: Stage.card(Stage.read(page: 12, of: 48), showsProgress: true), textSize: .large)
+        #expect(top - row.minY >= 12, "row \(row), card \(top)–\(foot)")
+        #expect(row.maxY - foot >= 12, "row \(row), card \(top)–\(foot)")
+
+        // The headings above and below stay 10 and 22 pt away, and a little more to the letters in them.
+        let isInk = { (y: Int) in
+            (16..<100).contains { x in
+                let c = page.rgb(x * Stage.scale, y * Stage.scale)
+                return max(c.red, c.green, c.blue) < 60
+            }
+        }
+        let above = try #require((0..<Int(top)).last(where: isInk))
+        let below = try #require((Int(foot.rounded(.up))..<page.height / Stage.scale).first(where: isInk))
+        #expect((10..<18).contains(top - CGFloat(above)), "heading \(above), card \(top)")
+        #expect((22..<32).contains(CGFloat(below) - foot), "card \(foot), heading \(below)")
+    }
+
     @Test("VoiceOver finds a grid's line as an image, and a Continue card's not at all")
     func onlyASpokenLineIsInTheAccessibilityTree() throws {
         let stage = try Stage()
@@ -716,6 +748,24 @@ final class Stage {
                 traits: $0.accessibilityTraits, frame: $0.accessibilityFrame
             )
         }
+    }
+
+    /// The library's page as drawn, and where the Continue row lies in it.
+    func pageWithContinueRow() async throws -> (page: Pixels, row: CGRect) {
+        let window = show(LibraryView().background(TaiyakuTheme.surfaceGrouped).ignoresSafeArea(), height: 1200)
+        defer { window.isHidden = true }
+        // The row is a list in the page's own.
+        func rows(in view: UIView, isInList: Bool = false) -> [UIView] {
+            let isList = view is UIScrollView
+            return (isList && isInList && view.bounds.height > 100 ? [view] : [])
+                + view.subviews.flatMap { rows(in: $0, isInList: isInList || isList) }
+        }
+        for _ in 0..<500 where rows(in: window).isEmpty {
+            try await Task.sleep(for: .milliseconds(10))
+            window.layoutIfNeeded()
+        }
+        let row = try #require(rows(in: window).first)
+        return try (draw(window, from: 0), row.convert(row.bounds, to: window))
     }
 
     private func show(

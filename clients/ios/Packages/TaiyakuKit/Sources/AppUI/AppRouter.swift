@@ -8537,7 +8537,7 @@ public final class AppEnvironment {
     }
 
     /// Launches the reader directly for a standalone `.book` tile without pushing `SeriesDetailView`.
-    public func openStandaloneBook(series: Series, editionKey: String? = nil) {
+    public func openStandaloneBook(series: Series) {
         let resolvedVolume: Volume?
         if let volumeID = series.standaloneVolumeID,
            let direct = try? catalogStore.fetchVolume(id: volumeID, includeEPUB: true)
@@ -8547,7 +8547,19 @@ public final class AppEnvironment {
             resolvedVolume = (try? catalogStore.fetchVolumes(seriesID: series.id, includeEPUB: true))?.first
         }
         guard let volume = resolvedVolume else { return }
-        openReader(volume: volume, editionKey: editionKey)
+        openReader(volume: volume)
+    }
+
+    /// The loaded series whose page shows `volume`; a standalone book has no such page.
+    func seriesPage(for volume: Volume) -> Series? {
+        series.first { $0.id == volume.seriesID && $0.itemKind != .book }
+    }
+
+    /// The same series as the grid of `scope` has it, since a library or a group has a cover and counts of its own.
+    func seriesPage(for volume: Volume, in scope: LibraryScope) -> Series? {
+        let page = seriesPage(for: volume)
+        guard scope.hasOwnTiles, let page else { return page }
+        return scopedSeries(for: scope).first { $0.id == page.id } ?? page
     }
 
     /// The series ID that the library currently has for `volume`, falling back to `volume.seriesID`.

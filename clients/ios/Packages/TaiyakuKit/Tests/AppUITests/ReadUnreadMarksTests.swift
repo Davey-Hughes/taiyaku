@@ -965,6 +965,46 @@ struct ReadUnreadMarksTests {
         }
     }
 
+    @Test(
+        "Either mark takes a part-read volume out of Continue Reading at once, also offline",
+        arguments: [true, false]
+    )
+    func eitherMarkTakesAPartReadVolumeOutOfContinueReading(completed: Bool) async throws {
+        let (env, taiyaku, cleanup) = try await makeEnv(server: nil)
+        defer { cleanup() }
+        let opds = Source(id: "opds-1", kind: .opds, name: "OPDS", baseURL: URL(string: "https://offline.local"))
+        let local = Source(id: "local-1", kind: .local, name: "Local", baseURL: nil)
+        try env.catalogStore.upsertSources([opds, local])
+        for source in [taiyaku, opds, local] {
+            let (_, volume) = try seedSeriesAndVolume(
+                in: env,
+                source: source,
+                seriesID: "\(source.id):series:1",
+                remoteWorkID: source.kind == .taiyaku ? 42 : nil,
+                serverReadState: source.kind == .taiyaku ? .unread : nil
+            )
+            try env.progressStore.saveProgress(
+                ReadingProgress(
+                    volumeID: volume.id, editionKey: "raw", pageIndex: 25, totalPages: 200, isCompleted: false,
+                    updatedAt: Date()
+                ),
+                needsSync: false
+            )
+        }
+        env.reloadFromStore()
+
+        var left: Set<String> = [taiyaku.id, opds.id, local.id]
+        #expect(Set(env.scopedContinueReading(for: .all, statusFilter: .all).map(\.sourceID)) == left)
+        for source in [taiyaku, opds, local] {
+            let volume = try #require(
+                env.scopedContinueReading(for: .all, statusFilter: .all).first { $0.sourceID == source.id }
+            )
+            env.markVolume(volume, completed: completed)
+            left.remove(source.id)
+            #expect(Set(env.scopedContinueReading(for: .all, statusFilter: .all).map(\.sourceID)) == left)
+        }
+    }
+
     @Test("Series and catalog refresh flushes marks first, reconciles web Read/Unread without breaking O916, and preserves pending local marks")
     func testWebReadAndUnreadReconciliationOnSeriesAndCatalogRefreshPreservesO916Conflict() async throws {
         let server = LibraryMarksServerStub()

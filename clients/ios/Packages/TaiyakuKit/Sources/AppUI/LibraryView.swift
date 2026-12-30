@@ -808,14 +808,18 @@ import UIKit
 /// media-type chips, and an adaptive grid of series and standalone book tiles.
 @MainActor
 public struct LibraryView: View {
-    private struct BookPickerRequest: Identifiable {
+    private struct PickerRequest: Identifiable {
         let id = UUID()
         let title: String
         let subtitle: String?
         let options: [EditionPickerOption]
         let mode: EditionPickerSheet.Mode
-        let series: Series
         let volume: Volume
+    }
+
+    /// Where Go to Series leads. Not a bare `Series`, which the stack already has a destination for.
+    private struct SeriesPage: Hashable {
+        let series: Series
     }
 
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -824,8 +828,9 @@ public struct LibraryView: View {
 
     @State private var selectedMediaFilter: LibraryMediaFilter = .all
     @State private var selectedStatusFilter: LibraryStatusFilter = .all
-    @State private var bookPickerRequest: BookPickerRequest?
-    @State private var activeBookModalID: UUID?
+    @State private var pickerRequest: PickerRequest?
+    @State private var openedSeriesPage: SeriesPage?
+    @State private var pickerModalID: UUID?
     @State private var isSelectingLocalImports = false
     @State private var selectedLocalSeriesIDs: Set<String> = []
     @State private var pendingLocalDeleteConfirmation: LocalImportDeleteConfirmation?
@@ -942,6 +947,13 @@ public struct LibraryView: View {
                 taiyakuGroupID: activeTaiyakuGroupID
             )
         }
+        .navigationDestination(item: $openedSeriesPage) { page in
+            SeriesDetailView(
+                series: page.series,
+                taiyakuLibraryID: activeTaiyakuLibraryID,
+                taiyakuGroupID: activeTaiyakuGroupID
+            )
+        }
         .navigationDestination(for: ServerHit.self) { hit in
             ServerSeriesPage(hit: hit)
         }
@@ -1050,8 +1062,8 @@ public struct LibraryView: View {
             environment: environment
         )
         .coordinatedChildSheet(
-            item: $bookPickerRequest,
-            activeModalID: $activeBookModalID,
+            item: $pickerRequest,
+            activeModalID: $pickerModalID,
             environment: environment
         ) { request in
             EditionPickerSheet(
@@ -1060,10 +1072,10 @@ public struct LibraryView: View {
                 options: request.options,
                 mode: request.mode,
                 onConfirmDownload: { selectedKeys in
-                    enqueueSelectedBookKeys(selectedKeys, for: request.volume)
+                    enqueueSelectedKeys(selectedKeys, for: request.volume)
                 },
                 onSelectForReader: { selectedKey in
-                    environment.openStandaloneBook(series: request.series, editionKey: selectedKey)
+                    environment.openReader(volume: request.volume, editionKey: selectedKey)
                 }
             )
         }
@@ -1075,6 +1087,11 @@ public struct LibraryView: View {
         .onChange(of: activeScope) { _, _ in
             exitLocalSelectionMode()
             opener.cancel()
+            // The sidebar empties the stack's path, and this page is not in the path. Without a sidebar, the
+            // scope changes under a page only when what is open goes away, and the page stays, as the grid's do.
+            if usesPadLayout {
+                openedSeriesPage = nil
+            }
         }
         .onChange(of: isViewingLocalScope) { _, isLocal in
             // Local Imports has no refresh button, so nothing else would close its list.
@@ -1348,7 +1365,11 @@ public struct LibraryView: View {
     // MARK: - Continue Reading
 
     private func continueReadingSection(volumes: [Volume]) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
+        // A long press enlarges a card where it lies until its menu opens, and the row cuts off what is outside it.
+        let roomToGrow: CGFloat = 16
+        // At most half the space between two cards.
+        let liftMargin: CGFloat = 6
+        return VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("Continue Reading")
                     .font(.title3.weight(.bold))
@@ -1375,11 +1396,37 @@ public struct LibraryView: View {
                         ) {
                             environment.openReader(volume: volume)
                         }
+                        // The system rounds the corners of what it lifts, and would cut into the caption's first letter.
+                        // A `contentShape` for the preview brings a heavy shadow, which shows through a cover.
+                        .padding(liftMargin)
+                        .contextMenu {
+                            continueReadingContextMenu(for: volume)
+                        }
+                        .padding(-liftMargin)
                     }
                 }
                 .padding(.horizontal, 16)
+                .padding(.vertical, roomToGrow)
             }
+            .padding(.vertical, -roomToGrow)
         }
+    }
+
+    private func continueReadingContextMenu(for volume: Volume) -> some View {
+        let editions = availableEditions(for: volume)
+        let hasSeriesPage = environment.seriesPage(for: volume) != nil
+        return VolumeMenu(
+            volume: volume,
+            editions: editions,
+            canDownloadRemote: environment.source(id: volume.sourceID)?.kind != .local,
+            onRead: { environment.openReader(volume: volume) },
+            onChooseEdition: { presentEditionReaderPicker(for: volume, editions: editions) },
+            onDownload: { requestDownload(of: volume, editions: editions) },
+            // The scope's own tile can take a read of the whole scope from the store, so only a tap looks for it.
+            onGoToSeries: hasSeriesPage ? {
+                openedSeriesPage = environment.seriesPage(for: volume, in: activeScope).map(SeriesPage.init)
+            } : nil
+        )
     }
 
     // MARK: - Filter Chips
@@ -1647,62 +1694,20 @@ public struct LibraryView: View {
         let editions = volume.map { availableEditions(for: $0) } ?? []
         let canDownloadRemote = environment.source(id: item.sourceID)?.kind != .local
 
-        Button {
-            environment.openStandaloneBook(series: item)
-        } label: {
-            Label(volume?.isInProgress == true ? "Continue Reading" : "Read", systemImage: "book.fill")
-        }
-
         if let volume {
-            if editions.count > 1 {
-                Button {
-                    presentBookEditionReaderPicker(for: item, volume: volume, editions: editions)
-                } label: {
-                    Label("Choose Edition", systemImage: "books.vertical")
-                }
-            }
-
-            let downloadable = editions.filter {
-                !environment.isEditionAvailableOffline(volume: volume, edition: $0)
-            }
-            if canDownloadRemote && !downloadable.isEmpty {
-                Button {
-                    requestStandaloneBookDownload(series: item, volume: volume, editions: editions)
-                } label: {
-                    Label("Download", systemImage: "arrow.down.circle")
-                }
-            }
-
-            let downloaded = editions.filter { $0.downloadState.isCompleted }
-            if !downloaded.isEmpty {
-                Button(role: .destructive) {
-                    for edition in downloaded {
-                        try? environment.deleteDownload(
-                            sourceID: volume.sourceID,
-                            volumeID: volume.id,
-                            editionKey: edition.key
-                        )
-                    }
-                } label: {
-                    Label("Remove Download", systemImage: "trash")
-                }
-            }
-
-            Divider()
-
-            if !volume.isFinished {
-                Button {
-                    environment.markVolume(volume, completed: true)
-                } label: {
-                    Label("Mark as Read", systemImage: "checkmark.circle")
-                }
-            }
-            if volume.canMarkUnread {
-                Button {
-                    environment.markVolume(volume, completed: false)
-                } label: {
-                    Label("Mark as Unread", systemImage: "circle")
-                }
+            VolumeMenu(
+                volume: volume,
+                editions: editions,
+                canDownloadRemote: canDownloadRemote,
+                onRead: { environment.openStandaloneBook(series: item) },
+                onChooseEdition: { presentEditionReaderPicker(for: volume, editions: editions) },
+                onDownload: { requestDownload(of: volume, editions: editions) }
+            )
+        } else {
+            Button {
+                environment.openStandaloneBook(series: item)
+            } label: {
+                Label("Read", systemImage: "book.fill")
             }
         }
 
@@ -1747,7 +1752,7 @@ public struct LibraryView: View {
         }
     }
 
-    private func presentBookEditionReaderPicker(for item: Series, volume: Volume, editions: [Edition]) {
+    private func presentEditionReaderPicker(for volume: Volume, editions: [Edition]) {
         let options = editions.map { edition in
             EditionPickerOption(
                 key: edition.key,
@@ -1757,17 +1762,16 @@ public struct LibraryView: View {
                 isDownloaded: environment.isEditionAvailableOffline(volume: volume, edition: edition)
             )
         }
-        bookPickerRequest = BookPickerRequest(
-            title: item.title,
+        pickerRequest = PickerRequest(
+            title: volume.title,
             subtitle: "Choose an edition to read.",
             options: options,
             mode: .openReader(activeEditionKey: volume.progress?.editionKey),
-            series: item,
             volume: volume
         )
     }
 
-    private func requestStandaloneBookDownload(series: Series, volume: Volume, editions: [Edition]) {
+    private func requestDownload(of volume: Volume, editions: [Edition]) {
         let decision = EditionDownloadPlanner.resolveEditions(
             for: volume,
             editions: editions,
@@ -1791,18 +1795,17 @@ public struct LibraryView: View {
                     isDownloaded: environment.isEditionAvailableOffline(volume: volume, edition: edition)
                 )
             }
-            bookPickerRequest = BookPickerRequest(
-                title: series.title,
+            pickerRequest = PickerRequest(
+                title: volume.title,
                 subtitle: "Choose which edition(s) to download for offline reading.",
                 options: options,
                 mode: .download,
-                series: series,
                 volume: volume
             )
         }
     }
 
-    private func enqueueSelectedBookKeys(_ selectedKeys: [String], for volume: Volume) {
+    private func enqueueSelectedKeys(_ selectedKeys: [String], for volume: Volume) {
         let keySet = Set(selectedKeys)
         let editions = availableEditions(for: volume)
         let matching = editions.filter { keySet.contains($0.key) }

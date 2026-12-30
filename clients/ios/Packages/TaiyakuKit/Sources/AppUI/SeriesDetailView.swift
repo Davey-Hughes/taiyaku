@@ -877,63 +877,15 @@ public struct SeriesDetailView: View {
 
     @ViewBuilder
     private func volumeContextMenu(volume: Volume, editions: [Edition]) -> some View {
-        Button {
-            environment.openReader(volume: volume)
-        } label: {
-            Label(volume.isInProgress ? "Continue Reading" : "Read", systemImage: "book.fill")
-        }
-
-        if editions.count > 1 {
-            Button {
-                presentEditionReaderPicker(for: volume, editions: editions)
-            } label: {
-                Label("Choose Edition", systemImage: "books.vertical")
-            }
-        }
-
-        let downloadable = editions.filter { !environment.isEditionAvailableOffline(volume: volume, edition: $0) }
-        if canDownloadRemote && !downloadable.isEmpty {
-            Button {
-                requestSingleVolumeDownload(volume: volume, editions: editions)
-            } label: {
-                Label("Download", systemImage: "arrow.down.circle")
-            }
-        }
-
-        let downloaded = editions.filter { $0.downloadState.isCompleted }
-        if !downloaded.isEmpty {
-            Button(role: .destructive) {
-                for edition in downloaded {
-                    try? environment.deleteDownload(
-                        sourceID: volume.sourceID,
-                        volumeID: volume.id,
-                        editionKey: edition.key
-                    )
-                }
-                loadVolumes()
-            } label: {
-                Label("Remove Download", systemImage: "trash")
-            }
-        }
-
-        Divider()
-
-        if !volume.isFinished {
-            Button {
-                environment.markVolume(volume, completed: true)
-                loadVolumes()
-            } label: {
-                Label("Mark as Read", systemImage: "checkmark.circle")
-            }
-        }
-        if volume.canMarkUnread {
-            Button {
-                environment.markVolume(volume, completed: false)
-                loadVolumes()
-            } label: {
-                Label("Mark as Unread", systemImage: "circle")
-            }
-        }
+        VolumeMenu(
+            volume: volume,
+            editions: editions,
+            canDownloadRemote: canDownloadRemote,
+            onRead: { environment.openReader(volume: volume) },
+            onChooseEdition: { presentEditionReaderPicker(for: volume, editions: editions) },
+            onDownload: { requestSingleVolumeDownload(volume: volume, editions: editions) },
+            onChanged: loadVolumes
+        )
 
         if isLocalSource {
             Divider()
