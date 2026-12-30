@@ -41,8 +41,8 @@ env:
 # need either a composite action, which reintroduces the node problem, or a
 # script from the repository, which is not on disk until after the clone.
 #
-# Every job but `docker` carries `timeout-minutes: 30` (that one builds an
-# image, takes 60, and says why where it sets it), and it is the outer half of a bound
+# Every job but the two image jobs carries `timeout-minutes: 30` (`docker` and
+# `site-image` take 60, and `docker` says why where it sets it), and it is the outer half of a bound
 # that has two halves. `.config/nextest.toml` bounds a *test* — precisely, by
 # name, at 90 s. This bounds a *job*, which is the only thing that can catch a
 # hang outside a test: a stalled `curl` in one of the six tool-install steps
@@ -53,7 +53,8 @@ env:
 # jobs, because a number tuned per job has to be re-tuned as jobs shift.
 
 jobs:
-  # Picks the jobs below that the changes of a pull request into `main` need.
+  # Picks the jobs below that the changes of a pull request into `main` need, and on
+  # a push to `main` leaves out the app's or the site's when it changed only the other.
   # Anything else runs them all. Each one skips only on an explicit `false`, under `always()`,
   # because the forge passes a required check whose job was skipped, and a job
   # whose `needs` failed is skipped by default: without both, a failure here
@@ -67,6 +68,7 @@ jobs:
     outputs:
       rust: ${{ steps.pick.outputs.rust }}
       web: ${{ steps.pick.outputs.web }}
+      site: ${{ steps.pick.outputs.site }}
     steps:
       - name: Checkout
         env:
@@ -114,17 +116,24 @@ jobs:
       # Before the pick, so rules that fail their own tests pick nothing and every job runs.
       - name: Test the script that picks the jobs
         run: node --test scripts/ci-changes.test.mjs
-      # Picks only for a pull request into `main`. Retargeting one starts no run of
-      # this workflow, so skips earned against another branch would still pass on `main`.
+      # Picks for a pull request into `main`, not into another branch: retargeting one
+      # starts no run of this workflow, so its skips would still pass on `main`. And for a
+      # push of one commit, when that is the one cloned: the clone is main's tip, and the
+      # last commit's changes say nothing about an earlier one's.
       - name: Pick the jobs
         id: pick
         env:
           BASE: ${{ steps.base.outputs.rev }}
+          SHA: ${{ github.sha }}
+          BEFORE: ${{ github.event.before }}
         run: |
           if [ "${FORGEJO_BASE_REF:-}" = main ]; then
             picked=$(node scripts/ci-changes.mjs "$BASE")
+          elif [ "${FORGEJO_EVENT_NAME:-}" = push ] && [ "$(git rev-parse HEAD)" = "$SHA" ] &&
+            [ "$(git rev-parse "$BASE")" = "$BEFORE" ]; then
+            picked=$(node scripts/ci-changes.mjs --push "$BASE")
           else
-            picked=$(printf 'rust=true\nweb=true')
+            picked=$(printf 'rust=true\nweb=true\nsite=true')
           fi
           echo "$picked" | tee -a "$GITHUB_OUTPUT"
       # Keeps comments from growing back once trimmed; see
@@ -704,8 +713,48 @@ jobs:
         # aggregated over its matches, and `perFile` inside one is ignored.
         run: node scripts/coverage-floor.mjs
 
+  # The home page of taiyaku.app: a Cargo workspace of its own, with its own toolchain pin, so
+  # none of the jobs above builds it. See docs/ci.md, "The site's jobs".
+  site:
+    needs: changes
+    if: always() && needs.changes.outputs.site != 'false'
+    runs-on: docker
+    timeout-minutes: 30
+    container:
+      image: rust:1-trixie
+      # As in `lint`, whose `volumes:` comment gives the reasons.
+      volumes:
+        - taiyaku-ci-cargo-registry:/usr/local/cargo/registry
+        - taiyaku-ci-cargo-git:/usr/local/cargo/git
+        - taiyaku-ci-target-site:/ci/target
+    steps:
+      - name: Checkout
+        env:
+          TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+        run: |
+          host="${FORGEJO_SERVER_URL#http://}"; host="${host#https://}"
+          scheme="${FORGEJO_SERVER_URL%%://*}"
+          git init -q .
+          git remote add origin "${scheme}://x-access-token:${TOKEN}@${host}/${FORGEJO_REPOSITORY}.git"
+          git fetch -q --depth 1 origin "$FORGEJO_REF"
+          git checkout -q FETCH_HEAD
+      - name: Formatting
+        working-directory: site
+        run: cargo fmt -- --check
+      # In `site/`, so that the script reads the site's toolchain pin and lockfile.
+      - name: Build volumes
+        working-directory: site
+        run: |
+          ../scripts/ci-volumes.sh || echo "not using a build volume: scripts/ci-volumes.sh failed"
+      - name: Clippy
+        working-directory: site
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        working-directory: site
+        run: cargo test --locked
+
   # Builds the image, runs it until its health check passes, and pushes it —
-  # on `main` only, after every job above passes, for a push, the weekly
+  # on `main` only, after every job above but `site` passes, for a push, the weekly
   # schedule or a dispatch. Never a required status: branch protection names
   # only `(pull_request)` contexts, and this job does not run on a pull
   # request. See docs/ci.md, "The image job".
@@ -713,7 +762,7 @@ jobs:
     needs: [changes, lint, test, default-features, wasm, web]
     if: >-
       (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
-      && github.ref == 'refs/heads/main'
+      && github.ref == 'refs/heads/main' && needs.changes.outputs.rust != 'false'
     runs-on: docker
     # Nothing has timed a cold image build on the storage server. That
     # machine is slower per core than the workstation and carries other load,
@@ -846,37 +895,140 @@ jobs:
           REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
           REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
         run: echo "$REGISTRY_TOKEN" | docker login forge.daveynet.xyz -u "$REGISTRY_USER" --password-stdin
-      # `:latest` is moved only by the job whose commit is still main's tip.
-      # The runner takes two jobs at once and nothing serialises them, so an
-      # older merge's job can finish after a newer one's, and whichever push
-      # lands last would own `:latest`. The clone above has an authenticated
-      # `origin`, so the tip is asked of the forge now rather than assumed. A
-      # tip that cannot be read is treated as "not the tip": a `sha-` tag is
-      # always safe, and a stale `:latest` is the thing being kept out. POSIX
-      # `sh -e`: the failing command sits on the left of `||`, and no pipeline
-      # carries the status that matters.
+      # `:latest` is moved only while main holds nothing newer for the app. The runner
+      # takes two jobs at once and nothing serialises them, so an older merge's job can
+      # finish after a newer one's, and whichever push lands last would own `:latest`.
+      # A later commit that holds nothing of the app does not count (`NOT_THE_APP` in
+      # scripts/ci-changes.mjs): it builds no image, so it would leave `:latest` behind. A main that cannot be
+      # read counts as newer: a `sha-` tag is always safe.
       #
       # **A refresh tags the same way as a push**: it re-pushes, with patched
       # packages, the `sha-` tag of the commit it built (main's tip when the
-      # run started), and `:latest` only if that commit is still the tip.
+      # run started), and `:latest` under the same rule.
       - name: Push
         env:
           SHORT: ${{ steps.t.outputs.short }}
           SHA: ${{ github.sha }}
           EVENT: ${{ github.event_name }}
         run: |
-          tips=$(timeout 30 git ls-remote origin refs/heads/main) || tips=""
-          tip=${tips%%[[:space:]]*}
           set -- -t "forge.daveynet.xyz/davey/taiyaku:sha-$SHORT"
-          if [ "$tip" = "$SHA" ]; then
+          if timeout 60 git fetch -q --depth 50 origin refs/heads/main &&
+            git diff --quiet "$SHA" FETCH_HEAD -- . \
+              ':(exclude)site' ':(exclude).gitignore' ':(exclude)scripts/comment-budget.json'; then
             set -- "$@" -t forge.daveynet.xyz/davey/taiyaku:latest
-          elif [ -z "$tip" ]; then
-            echo "could not confirm this commit is main's tip; pushing sha-$SHORT only, not :latest"
           else
-            echo "main has moved on (tip: $tip); pushing sha-$SHORT only, not :latest"
+            echo "main has moved on, or could not be read; pushing sha-$SHORT only, not :latest"
           fi
           case "$EVENT" in
             schedule|workflow_dispatch) set -- "$@" --no-cache-filter runtime ;;
           esac
           docker buildx build --builder taiyaku-builder --push \
             --provenance=false --sbom=false --build-arg "TAIYAKU_COMMIT=$SHA" "$@" .
+
+  # Builds the site's image, starts it, and pushes it, on the events `docker` runs on. The two
+  # do not wait for each other: a fault in the site must not hold back the app's image, nor the
+  # other way round. See docs/ci.md, "The site's jobs".
+  site-image:
+    needs: [changes, site]
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      && github.ref == 'refs/heads/main' && needs.changes.outputs.site != 'false'
+    runs-on: docker
+    timeout-minutes: 60
+    # No `container:`, for the reason `docker` gives.
+    steps:
+      - name: Checkout
+        env:
+          TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+        run: |
+          host="${FORGEJO_SERVER_URL#http://}"; host="${host#https://}"
+          scheme="${FORGEJO_SERVER_URL%%://*}"
+          git init -q .
+          git remote add origin "${scheme}://x-access-token:${TOKEN}@${host}/${FORGEJO_REPOSITORY}.git"
+          git fetch -q --depth 1 origin "$FORGEJO_REF"
+          git checkout -q FETCH_HEAD
+      - name: Install the docker CLI and buildx
+        run: |
+          curl -fsSL -o /tmp/docker.tgz \
+            https://download.docker.com/linux/static/stable/x86_64/docker-29.5.3.tgz
+          echo "34eea64e9c3435f5af1b760827a56a561cd67fc2d6e9cd1813b8bb1e3ff7930b  /tmp/docker.tgz" | sha256sum -c -
+          tar -xzf /tmp/docker.tgz -C /usr/local/bin --strip-components=1 docker/docker
+          mkdir -p "$HOME/.docker/cli-plugins"
+          curl -fsSL -o "$HOME/.docker/cli-plugins/docker-buildx" \
+            https://github.com/docker/buildx/releases/download/v0.34.0/buildx-v0.34.0.linux-amd64
+          echo "0144479d5a1cd710be3464ae898628cfa68033e16b225aef52f81930c45ac9b5  $HOME/.docker/cli-plugins/docker-buildx" | sha256sum -c -
+          chmod +x "$HOME/.docker/cli-plugins/docker-buildx"
+          docker version
+          docker buildx version
+      # A builder of its own beside `taiyaku-builder`: the first line below would stop a build
+      # that the `docker` job has running under the same name.
+      - name: Set up the isolated builder
+        run: |
+          docker rm -f buildx_buildkit_taiyaku-site-builder0 >/dev/null 2>&1 || true
+          docker buildx create --name taiyaku-site-builder --driver docker-container \
+            --driver-opt cpu-period=100000 --driver-opt cpu-quota=400000 --use
+      - name: Name the build
+        id: t
+        env:
+          SHA: ${{ github.sha }}
+        run: echo "short=$(echo "$SHA" | cut -c1-7)" >> "$GITHUB_OUTPUT"
+      # A refresh rebuilds the `runner` stage, whose cached layer would otherwise hand back the
+      # last `apk upgrade` unchanged.
+      - name: Build, and load it under a throwaway tag
+        env:
+          SHORT: ${{ steps.t.outputs.short }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set --
+          case "$EVENT" in
+            schedule|workflow_dispatch) set -- --no-cache-filter runner ;;
+          esac
+          docker buildx build --builder taiyaku-site-builder --load \
+            --provenance=false --sbom=false "$@" -t "taiyaku-site-ci:$SHORT" site
+      - name: Run it until it is healthy
+        env:
+          SHORT: ${{ steps.t.outputs.short }}
+        run: |
+          name="taiyaku-site-ci-$SHORT"
+          docker run -d --name "$name" "taiyaku-site-ci:$SHORT"
+          status=starting
+          for _ in $(seq 1 30); do
+            status=$(docker inspect -f '{{.State.Health.Status}}' "$name")
+            [ "$status" = healthy ] && break
+            [ "$(docker inspect -f '{{.State.Running}}' "$name")" = true ] || break
+            sleep 2
+          done
+          docker logs "$name"
+          [ "$status" = healthy ]
+      - name: Remove the probe container and image
+        if: always()
+        env:
+          SHORT: ${{ steps.t.outputs.short }}
+        run: |
+          docker rm -f "taiyaku-site-ci-$SHORT" >/dev/null 2>&1 || true
+          docker rmi "taiyaku-site-ci:$SHORT" >/dev/null 2>&1 || true
+      - name: Log in to the forge's registry
+        env:
+          REGISTRY_USER: ${{ secrets.REGISTRY_USER }}
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        run: echo "$REGISTRY_TOKEN" | docker login forge.daveynet.xyz -u "$REGISTRY_USER" --password-stdin
+      # `:latest` moves only while main's `site/` is this commit's, for the reason the
+      # `docker` job's push gives.
+      - name: Push
+        env:
+          SHORT: ${{ steps.t.outputs.short }}
+          SHA: ${{ github.sha }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -- -t "forge.daveynet.xyz/davey/taiyaku-site:sha-$SHORT"
+          if timeout 60 git fetch -q --depth 50 origin refs/heads/main &&
+            git diff --quiet "$SHA" FETCH_HEAD -- site; then
+            set -- "$@" -t forge.daveynet.xyz/davey/taiyaku-site:latest
+          else
+            echo "main's site/ has moved on, or could not be read; pushing sha-$SHORT only, not :latest"
+          fi
+          case "$EVENT" in
+            schedule|workflow_dispatch) set -- "$@" --no-cache-filter runner ;;
+          esac
+          docker buildx build --builder taiyaku-site-builder --push \
+            --provenance=false --sbom=false "$@" site

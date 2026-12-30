@@ -1,0 +1,6 @@
+target/
+art/
+*.md
+# With this in the build, rustup would download the toolchain and components it names; the
+# base image already has the Rust to build with.
+rust-toolchain.toml

@@ -25,12 +25,17 @@
 [graph]
 all-features = true
 
+# The workflow checks `site/Cargo.lock` against this file too:
+#
+#   cargo deny --manifest-path site/Cargo.toml --locked check advisories
+
 [advisories]
 unsound = "all"
 ignore = [
   # paste 1.0.15, via image's AVIF and EXR codecs: rav1e, and pulp under exr.
+  # In `site/`, via leptos and the crates under it.
   { id = "RUSTSEC-2024-0436", reason = """\
     Unmaintained, not vulnerable, and no release will follow: its repository \
-    is archived. It is a proc macro, so it runs while rav1e and pulp compile \
-    and none of it ships. Revisit when image's codecs move off it.""" },
+    is archived. It is a proc macro, so it runs while rav1e, pulp and leptos \
+    compile and none of it ships. Revisit when image's codecs and leptos move off it.""" },
 ]

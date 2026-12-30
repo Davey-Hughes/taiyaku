@@ -11,6 +11,7 @@ name: ios
 on:
   push:
     branches: [main]
+    paths-ignore: ["site/**"]
   pull_request:
     paths:
       - "clients/ios/**"

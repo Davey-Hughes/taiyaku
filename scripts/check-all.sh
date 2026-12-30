@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The local mirror of CI (.forgejo/workflows/ci.yml), and with `--local-only` the part CI cannot run.
 # Run `--local-only` yourself before pushing a branch; nothing runs it for you. The full run is for
-# when waiting on CI would be slower: it runs all five jobs whatever the branch changed, where a pull
+# when waiting on CI would be slower: it runs all six jobs whatever the branch changed, where a pull
 # request runs only those its changes need.
 #
 #   scripts/check-all.sh --local-only    # before a push: what CI cannot run, and the quick checks
@@ -16,7 +16,7 @@
 # and a real image decode — and is named as unmeasured when no Playwright
 # browsers are installed.
 #
-# The point of this file is that the local gate and the CI gate cannot drift: CI's five jobs are
+# The point of this file is that the local gate and the CI gate cannot drift: CI's six jobs are
 # reproduced here in the same order with the same flags. When a job changes there, change it here.
 #
 # --- Two profiles, and which one measures what -------------------------------
@@ -58,7 +58,7 @@
 #
 # This is the one place the "local gate and CI gate cannot drift" claim above has an exception,
 # and it is stated here so that the exception is a decision rather than a gap: `mutants.yml` is
-# not one of the five jobs, and nothing waits on it.
+# not one of the six jobs, and nothing waits on it.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
@@ -218,7 +218,7 @@ fi
 # and the filter is deliberately narrow: `crates/**/*.rs` only. Generated
 # artefacts under `crates/taiyaku-wasm/pkg/` are `.js` and `.ts`, and
 # `.taiyaku-cache/` holds no Rust, so neither trips this.
-hidden_rust=$(git ls-files --others --ignored --exclude-standard -- 'crates/*.rs' || true)
+hidden_rust=$(git ls-files --others --ignored --exclude-standard -- 'crates/*.rs' 'site/src/*.rs' 'site/tests/*.rs' || true)
 if [ -n "${hidden_rust}" ]; then
   echo "error: Rust sources exist on disk but are gitignored — they will not reach CI:" >&2
   echo "${hidden_rust}" | sed 's/^/  /' >&2
@@ -662,5 +662,14 @@ else
     browser_tests
   fi
 fi
+
+# --- the `site` job ---
+# In a subshell, so that rustup reads the toolchain pin in `site/`.
+(
+  cd site
+  run cargo fmt -- --check
+  run cargo clippy --locked --all-targets -- -D warnings
+  run cargo test --locked
+)
 
 closing "all green"

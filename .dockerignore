@@ -6,6 +6,7 @@ target
 corpus
 models
 spike
+site
 mutants.out
 .taiyaku-cache
 .superpowers

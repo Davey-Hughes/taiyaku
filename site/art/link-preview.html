@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <title>The picture for a shared link</title>
+  <link rel="stylesheet" href="../assets/site.css" />
+  <style>
+    /* The site's sheet names its fonts from the server's root, which a file does not have. */
+    @font-face {
+      font-family: "Shippori Mincho B1";
+      font-weight: 700;
+      src: url("../assets/shippori-700.woff2");
+    }
+
+    @font-face {
+      font-family: "Zen Kaku Gothic New";
+      font-weight: 700;
+      src: url("../assets/zen-700.woff2");
+    }
+
+    body {
+      display: grid;
+      grid-template-columns: 1fr 339px 339px;
+      gap: 6px;
+      width: 1200px;
+      max-width: none;
+      height: 630px;
+      padding: 0;
+      overflow: hidden;
+    }
+
+    .words {
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 48px 0 48px 52px;
+    }
+
+    .wordmark {
+      gap: 16px;
+      font-size: 40px;
+    }
+
+    h1 {
+      font-size: 76px;
+      line-height: 1.13;
+    }
+
+    .edition {
+      position: relative;
+      background-position: -268px -36px;
+      background-size: 1000px auto;
+    }
+
+    .edition span {
+      position: absolute;
+      bottom: 0;
+      left: 0;
+      padding: 8px 18px;
+      background: var(--accent);
+      color: var(--on-accent);
+      font-size: 26px;
+      font-weight: 700;
+    }
+  </style>
+  <div class="words">
+    <span class="wordmark"><span class="stamp" lang="ja">対訳</span><span class="wordmark-name">taiyaku</span></span>
+    <h1>Read the<br />same page<br />in two<br />editions.</h1>
+  </div>
+  <div class="edition" style="background-image: url('../assets/shochan-en.webp')"><span>English</span></div>
+  <div class="edition" style="background-image: url('../assets/shochan-ja.webp')"><span lang="ja">日本語</span></div>
+</html>

@@ -1,0 +1,22 @@
+# A workspace of its own, so its dependencies and its toolchain pin stay out of the app's.
+[workspace]
+
+[package]
+name = "taiyaku-site"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
+leptos = { version = "0.8.23", features = ["ssr"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tower-http = { version = "0.7", features = ["compression-br", "compression-gzip", "set-header"] }
+
+[dev-dependencies]
+serde_json = "1"
+tower = { version = "0.5", features = ["util"] }
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }

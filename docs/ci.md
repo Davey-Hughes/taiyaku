@@ -16,7 +16,9 @@ repository's mirror there, and publishes the public image: see "The public image
 | `default-features` | the build a plain `cargo build` makes, with no libarchive or libdav1d installed: fails if the default dependency graph reaches `compress-tools`, any `hayro` crate or any `dav1d` crate, then `cargo clippy -D warnings`, `cargo clippy --lib --bins` with `-W clippy::pedantic -A clippy::too_many_lines -D warnings`, the doc-link check and `cargo nextest run --workspace`, all without features — see "The default-features job, and why RAR and PDF are features" and "The pedantic lints, and why they block" |
 | `wasm` | builds `taiyaku-core` and `taiyaku-wasm` for `wasm32-unknown-unknown`, builds the browser package with `wasm-pack`, and runs `scripts/smoke-wasm.mjs` against the compiled module |
 | `web` | `pnpm install --frozen-lockfile`, `biome check` (formatting **and** lint), `tsc -b` typecheck, `vitest run --coverage` in `web/`, then `scripts/coverage-floor.mjs` for the per-file half |
-| `docker` | **on `main` only (a push, the weekly schedule or a dispatch), after every job above passes**: builds the image in an isolated buildx builder, runs it until its health check passes, probes three paths and checks its binary holds the commit, then pushes `forge.daveynet.xyz/davey/taiyaku:sha-<7>`, and `:latest` when its commit is main's tip (a refresh re-pushes, with patched packages, the `sha-<7>` of the commit it built and, at the tip, `:latest`) — see "The image job" |
+| `site` | in `site/`, the home page of taiyaku.app: `cargo fmt --check`, `cargo clippy -D warnings` and `cargo test` — see "The site's jobs" |
+| `docker` | **on `main` only (a push, the weekly schedule or a dispatch), after every job above but `site` passes**: builds the image in an isolated buildx builder, runs it until its health check passes, probes three paths and checks its binary holds the commit, then pushes `forge.daveynet.xyz/davey/taiyaku:sha-<7>`, and `:latest` when main holds nothing newer for the app (a refresh re-pushes both, with patched packages, under the same rule); skipped for a push that changed only `site/` — see "The image job" |
+| `site-image` | **on `main` only, as `docker`, after `changes` and `site` pass**: builds the site's image, runs it until its health check passes, then pushes `forge.daveynet.xyz/davey/taiyaku-site` with the same tags; skipped for a push that `site` need not check — see "The site's jobs" |
 
 The `test` job's tests run with `TAIYAKU_COMMIT` set to the commit under test,
 so `about`'s route test compares the commit `/api/about` reports with a real
@@ -41,28 +43,44 @@ point the offending dependency is load-bearing.
 
 ### What a pull request runs
 
-**A pull request into `main` runs the jobs that read what it changed; every
-other event runs them all, and so does a pull request into another branch.**
+**A pull request into `main` runs the jobs that read what it changed. A push to
+`main` runs the app's jobs, the site's or both. Every other event runs them all,
+and so does a pull request into another branch.**
 Retargeting a pull request starts no run of `ci.yml` and keeps its statuses, so
 skips earned against another branch would pass on `main` for a diff nobody
 judged. The `changes` job gives the paths to `scripts/ci-changes.mjs`:
 
 | Changed | Runs |
 | --- | --- |
-| `clients/ios/`, `ios.yml` | none of the five, except: the Rust jobs for `scripts/`, both of whose scripts `scripts/try-app-icons.test.mjs` runs in `test`; and those with `web` for `Resources/AppIcon/`, which that test reads too and whose light icon `web/tests/favicons.test.ts` reads |
-| `web/` | `web`, and the Rust jobs too for `web/public/theme.js`, which `taiyaku-serve`'s tests read |
-| `crates/`, `.cargo/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.config/nextest.toml` | the Rust jobs: `lint`, `test`, `default-features` and `wasm` |
-| `docs/contracts/` | all five |
+| `clients/ios/`, `ios.yml` | none of the six, except: the Rust jobs for `scripts/`, both of whose scripts `scripts/try-app-icons.test.mjs` runs in `test`; and those with `web` for `Resources/AppIcon/`, which that test reads too and whose light icon `web/tests/favicons.test.ts` reads |
+| `web/` | `web`; the Rust jobs too for `web/public/theme.js`, which `taiyaku-serve`'s tests read; and `site` too for the files `site/tests/app.rs` reads |
+| `site/` | `site` |
+| `.cargo/` | the Rust jobs and `site`, since cargo reads the root's config from `site/` too |
+| `crates/`, `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml`, `.config/nextest.toml` | the Rust jobs: `lint`, `test`, `default-features` and `wasm` |
+| `docs/contracts/` | the Rust jobs and `web` |
 | the rest of `docs/`, and Markdown at the root | none |
 | `docs/status.md` | the Rust jobs, only when a test count it states moved, since `test` checks that count |
+| `.gitignore`, `deny.toml`, `scripts/comment-budget.json` | none: no job here reads the first two, and `changes` reads the last |
 | `names-and-paths.yml`, its scripts and their tests | none, since `names-and-paths.yml` runs those tests itself |
 | `.github/workflows/release.yml`, `scripts/release-tags.sh` and its tests | none, since `changes` runs those tests itself |
-| anything else | all five |
+| `Dockerfile`, `LICENSE`, `deploy/`, `spike/`, and the rest of `scripts/` but `ci-changes` and `ci-volumes.sh` | the Rust jobs and `web` |
+| anything else | all six |
 
 A moved file counts under both its paths. `ios.yml` and `advisories.yml` pick
 their own pull requests, with a `paths:` filter.
 
-**The five jobs skip on a condition, not a `paths:` filter, because they are
+**On a push to `main`, a commit that changed only `site/` skips the five jobs of
+the app and its image**, so a new line on the home page does not rebuild and
+redeploy the app. `.gitignore` and `scripts/comment-budget.json` may change with
+it: a new picture or comment there often needs one, and neither reaches an image. Any other commit runs all five, whichever of them it needs,
+because the app's image holds the commit it was built from. `site` and
+`site-image` run by the table above. The runner clones `main`'s tip, which can be
+a later merge than the one the run is for; the commit's own changes are then not
+at hand, and every job runs. So does a push of more than one commit. A skip also means that the next push does not repair
+a failed run: rerun that run, or dispatch one on `main`. `ios.yml` leaves out a
+push that changed only `site/` with `paths-ignore`.
+
+**The six jobs skip on a condition, not a `paths:` filter, because they are
 required checks.** A workflow its filter leaves out posts no status, and a
 required check with no status holds the merge for good. A skipped job does post
 one, `skipped`, and Forgejo 17.0.2 ranks that above `success`
@@ -71,7 +89,7 @@ one, `skipped`, and Forgejo 17.0.2 ranks that above `success`
 **That is also what makes a broken `changes` dangerous.** A job whose `needs`
 failed is skipped by default, and the skips would pass. So each condition is
 `always() && needs.changes.outputs.<flag> != 'false'`: a job skips only when told
-`false`, and a `changes` that fails at any step runs all five, since the runner
+`false`, and a `changes` that fails at any step runs all six, since the runner
 publishes no outputs from a failed job. A re-run whose pull request has moved on
 fails there too, because its skips would be posted on the commit it left.
 `changes` is itself a required check, `CI / changes (pull_request)`, since a
@@ -80,7 +98,7 @@ reports it and waits until it is rebased.
 
 **A test that starts reading a file outside its own tree needs a rule**, or the
 pull request that breaks that file skips the test. `scripts/ci-changes.test.mjs`
-looks for `../` paths in `crates/` and `web/` that reach a name at the
+looks for `../` paths in `crates/`, `web/` and `site/` that reach a name at the
 repository's root, and fails when no rule runs the job for one. It does not see a
 path built another way, such as `join("../..")` and then a name, and it can
 mistake one split across lines from its `CARGO_MANIFEST_DIR` for a file beside it.
@@ -246,7 +264,8 @@ dispatch, a weekly schedule, and pull requests that touch the lockfile, the
 manifests or its own configuration. Nothing in `ci.yml` waits on it, so a newly
 published advisory cannot hold up the image. See "The advisory check" below.
 
-`ios.yml` runs on the optional `macos` host runner on every push to `main` and on pull
+`ios.yml` runs on the optional `macos` host runner on every push to `main` that
+changed more than `site/`, and on pull
 requests that touch `clients/ios/**`, `docs/contracts/**`, `LICENSE`,
 `scripts/coverage-floor.mjs` or itself, plus `workflow_dispatch`. Its single
 `test` job runs the `TaiyakuKit` SwiftPM unit tests on macOS
@@ -320,7 +339,7 @@ default for their settings, so a test that passes none does not compile.
 
 ## The local mirror, and the one thing it cannot mirror
 
-`scripts/check-all.sh` reproduces the five gate jobs above, in the same order with
+`scripts/check-all.sh` reproduces the six gate jobs above, in the same order with
 the same flags, whatever the branch changed, the `changes` job's tests and
 comment guard, and the names-and-paths check, so the local gate and the CI gate
 cannot drift. That claim was false between M5a and 2026-08-07: the script said "three
@@ -330,7 +349,7 @@ drifted the narrower way over the same period — its two `cargo build`s were
 mirrored, but not the `wasm-pack` package build or the smoke run, which is the
 only thing anywhere that *executes* the generated module.
 
-The `Build volumes` step of the four Rust jobs is CI's alone, and the script
+The `Build volumes` step of the four Rust jobs and `site` is CI's alone, and the script
 does not mirror it: a local target directory already persists between runs.
 
 Skips are named twice, once where they happen and again in a closing summary
@@ -354,7 +373,7 @@ job has none.
 
 ### What to run before a push
 
-**`scripts/check-all.sh --local-only`, and not the full run.** The five jobs are
+**`scripts/check-all.sh --local-only`, and not the full run.** The six jobs are
 required checks on the pull request, so running them here as well finds a failure
 sooner, but it is CI's run that holds the merge. The mode keeps what CI cannot do
 in time, or at all:
@@ -529,7 +548,7 @@ which is what makes a `slow-timeout` advisory rather than a kill:
 minutes, and a global kill would destroy that measurement every time
 someone ran one.
 
-`timeout-minutes: 30` on every job but `docker` bounds a **job** — the only thing that
+`timeout-minutes: 30` on every job but `docker` and `site-image` bounds a **job** — the only thing that
 can catch a hang outside a test, such as a stalled `curl` in one of the six
 tool-install steps across this file or a `cargo build` that never finishes.
 It is 30 minutes by the owner's ruling of 2026-12-26, applied uniformly
@@ -1936,7 +1955,7 @@ JSON, Markdown and other YAML are not read.
    20-line block to 12, or editing one of its lines, passes; adding a line to
    it fails.
 3. **The comment share.** For each area (the six crates, `web/src`,
-   `web/tests` and `scripts`) the share is comment lines ÷ (comment lines +
+   `web/tests`, `site` and `scripts`) the share is comment lines ÷ (comment lines +
    code lines), with blank lines counting as neither, compared with
    `scripts/comment-budget.json` at its 4 decimals. A share above its budget
    fails. A share more than 0.0050 below it fails too, as stale, when the
@@ -1944,7 +1963,7 @@ JSON, Markdown and other YAML are not read.
    trimming branch locks its gain in rather than leaving room to grow back
    into. A share that fell only because the branch added more code than
    comments passes. A crate with no budget fails until it has one, as does
-   `web/src`, `web/tests` or `scripts` left out of the budget, and so does a
+   `web/src`, `web/tests`, `site` or `scripts` left out of the budget, and so does a
    budget area with no lines under it.
 
 ### What is exempt
@@ -2498,11 +2517,11 @@ the job, the day its one import can't be resolved.
 A registered `forgejo-runner` with:
 
 - a label matching `runs-on: docker`
-- Docker support, since every job but `docker` specifies a `container:`
+- Docker support, since every job but `docker` and `site-image` specifies a `container:`
 - a Docker socket in the default job container, given by `docker_host` in
-  the runner's config, which the `docker` job builds with
+  the runner's config, which those two jobs build with
 - `container.valid_volumes: ["taiyaku-ci-*"]` in the runner's config, for the
-  four Rust jobs' volumes (see "Build volumes, and what a run keeps").
+  volumes of the four Rust jobs and `site` (see "Build volumes, and what a run keeps").
   forgejo-runner v12.13.2 drops a volume that list does not allow: it writes
   `[<name>] is not a valid volume, will be ignored` to the job log, creates
   the job's container without that volume and mounts the ones it allows. A
@@ -2561,26 +2580,27 @@ image carrying both toolchains; two are measured working below.
 
 ## Build volumes, and what a run keeps
 
-The four Rust jobs (`lint`, `test`, `default-features`, `wasm`) keep cargo's
+The four Rust jobs (`lint`, `test`, `default-features`, `wasm`) and `site` keep cargo's
 downloads and their built dependencies in named Docker volumes, so that a run
 need not download and build the third-party crates again. Nothing has to be
 there: with no volume a job builds in `./target` from nothing and gives the
 same verdict.
 
-**What is kept, and where.** Six volumes, named under each job's
+**What is kept, and where.** Seven volumes, named under each job's
 `container.volumes` in `ci.yml`:
 
 | Volume | Mounted at | Jobs |
 | ------ | ---------- | ---- |
-| `taiyaku-ci-cargo-registry` | `/usr/local/cargo/registry` | all four |
-| `taiyaku-ci-cargo-git` | `/usr/local/cargo/git` | all four |
+| `taiyaku-ci-cargo-registry` | `/usr/local/cargo/registry` | all five |
+| `taiyaku-ci-cargo-git` | `/usr/local/cargo/git` | all five |
 | `taiyaku-ci-target-lint` | `/ci/target` | `lint` |
 | `taiyaku-ci-target-test` | `/ci/target` | `test` |
 | `taiyaku-ci-target-default-features` | `/ci/target` | `default-features` |
 | `taiyaku-ci-target-wasm` | `/ci/target` | `wasm` |
+| `taiyaku-ci-target-site` | `/ci/target` | `site` |
 
 The first two hold the crates cargo downloads and the git dependencies it
-checks out. The other four hold what cargo builds, one volume per job, so the
+checks out. The other five hold what cargo builds, one volume per job, so the
 jobs of one run never wait on each other's build. Every name must match each
 runner's `container.valid_volumes` glob, `taiyaku-ci-*`. The mounts are two
 directories of cargo's home and not `/usr/local/cargo` itself, because an empty
@@ -2598,14 +2618,14 @@ the first run's.
   next run's Clippy, test build and wasm builds would start from it.
 - rustup's download of the pinned toolchain (see "Toolchain note") and the tool
   tarballs each job fetches.
-- The `web` and `docker` jobs, `advisories.yml` and `mutants.yml` get no
-  volume. What the `docker` job keeps between runs is buildx's own layer cache;
+- The `web`, `docker` and `site-image` jobs, `advisories.yml` and `mutants.yml` get no
+  volume. What the two image jobs keep between runs is buildx's own layer cache;
   see "The image job".
 
 **The `Build volumes` step.** `scripts/ci-volumes.sh` runs as one step of each
-of the four jobs. In `test`, `default-features` and `wasm` it is the step
+of the five jobs. In `test`, `default-features` and `wasm` it is the step
 after the clone, and no earlier, because the script comes from the clone. In
-`lint` it is the step after `Formatting`: `cargo fmt --check` compiles
+`lint` and `site` it is the step after `Formatting`: `cargo fmt --check` compiles
 nothing, so a kept directory has nothing to give it, and a formatting failure
 waits for no fetch. The script prints which of its three mount points are
 volumes, fetches, takes a build directory, and writes `CARGO_TARGET_DIR` and
@@ -2721,14 +2741,14 @@ outside the two volumes, so every container starts without one. A step that
 took a directory prints the sizes instead: each directory in its target
 volume, the registry and the git checkouts. To clear the volumes by hand, do it
 on each runner's host, in the Docker that runner uses: wait until that runner
-is idle and remove all six in one command:
+is idle and remove all seven in one command:
 
-    docker volume rm taiyaku-ci-cargo-registry taiyaku-ci-cargo-git taiyaku-ci-target-lint taiyaku-ci-target-test taiyaku-ci-target-default-features taiyaku-ci-target-wasm
+    docker volume rm taiyaku-ci-cargo-registry taiyaku-ci-cargo-git taiyaku-ci-target-lint taiyaku-ci-target-test taiyaku-ci-target-default-features taiyaku-ci-target-wasm taiyaku-ci-target-site
 
 **Two runners, a set of volumes each.** The volumes belong to the Docker each
 runner uses, and both runners (see "Runner requirements") take the `docker`
 label, so either takes any job and the workflow does not choose. Each host
-keeps its own six volumes. A job's first run on a host builds from nothing,
+keeps its own seven volumes. A job's first run on a host builds from nothing,
 whatever the other host's volume for that job holds, and a run whose jobs are
 split between the hosts reads and fills both sets.
 
@@ -2975,25 +2995,27 @@ probed. Before the image is removed,
 `grep -qaF` over `/usr/local/bin/taiyaku` must find the full commit: a build
 that lost the argument still starts and passes every probe. Because the
 argument changes with every commit, the server stage's `cargo build` runs on
-every push to `main`, a docs-only or web-only one included, rather than being
+every push to `main` but one of `site/` alone, a docs-only or web-only one included, rather than being
 taken from the layer cache.
 
 **Each probe runs under `timeout 10`**, so a server that accepts a connection
 and never answers fails the job quickly instead of holding it until the job's
 own timeout.
 
-**`:latest` moves only for the commit that is still `main`'s tip.** Each runner
+**`:latest` moves only while `main` holds nothing newer for the app.** Each runner
 takes two jobs at once and nothing serialises them, so an older merge's job can
 finish after a newer one's, and the order in which pushes finish is not the
-order of the merges. Before pushing, the job asks the forge for
-`refs/heads/main` (`git ls-remote origin`, through the clone's authenticated
-remote, under `timeout 30`) and compares it with its own commit. When they
-differ, or when the forge cannot be read, it pushes the `sha-<7>` tag alone and
-says so in the log. That keeps a stale build from taking `:latest` in nearly
-every case; a check followed by a push leaves a small window, in which a newer
-merge can land between the two. A refresh tags the same way: it re-pushes the
-`sha-<7>` of the commit it built, which is main's tip when the run started,
-with patched packages, and `:latest` only if that commit is still the tip.
+order of the merges. Before pushing, the job fetches `main` through the clone's
+authenticated remote, under `timeout 60`, and compares it with its own commit,
+leaving out `site/` and the two files that may change with it: a commit that
+changed only those builds no image of the app, so giving way to it would leave
+`:latest` behind. When they differ, or when the
+forge cannot be read, it pushes the `sha-<7>` tag alone and says so in the log.
+That keeps a stale build from taking `:latest` in nearly every case; a check
+followed by a push leaves a small window, in which a newer merge can land between
+the two. A refresh tags the same way: it re-pushes the `sha-<7>` of the commit it
+built, which is main's tip when the run started, with patched packages, and
+`:latest` under the same rule.
 
 **Two secrets**, `REGISTRY_USER` and `REGISTRY_TOKEN`, hold a forge account and
 a token with package write access. Without them the job fails at
@@ -3005,6 +3027,29 @@ the job, and nothing has timed a cold image build on the storage server,
 which is slower per core than the workstation and carries other
 load. A first run also pulls three base images and installs the toolchain
 twice. Re-size the figure from the first real runs.
+
+## The site's jobs
+
+[`site/`](../site/README.md) is the home page of taiyaku.app, a small Rust
+server. It is a Cargo workspace of its own, with its own lockfile and its own
+`rust-toolchain.toml`, so the Rust jobs neither build it nor lint it, and what a
+web page needs stays out of the app's dependency tree. The `[workspace]` table
+in `site/Cargo.toml` is what makes it one, not `exclude` in the root manifest: in
+a worktree under `.worktrees/`, cargo looks past that worktree's root to the main
+checkout's manifest, which does not exclude the longer path.
+
+**`site` is a gate job.** It formats, lints and tests, with the toolchain that
+`site/rust-toolchain.toml` pins. `tests/app.rs` holds the site's colours,
+wordmark, icon and list of licences to the files in `web/` they come from, so a
+pull request that changes one of those files runs `site` too.
+
+**`site-image` publishes from `main`**, on the events the `docker` job runs on
+but for a push that `site` need not check, in a builder of its own, `taiyaku-site-builder`. It waits for `changes` and
+`site` only, and `docker` does not wait for `site`: a fault in one must not hold
+back the other's image. It builds `site/` as its context, starts the image, waits
+for its health check, and pushes under the rules and the secrets "The image job"
+gives, except that `:latest` compares `site/` alone. A refresh adds `--no-cache-filter runner`, which reruns the `runner`
+stage's `apk upgrade`.
 
 ## The public image
 
@@ -3074,7 +3119,8 @@ itself runs only once a tag is out.
 
 ## The advisory check
 
-`.forgejo/workflows/advisories.yml` checks the workspace's `Cargo.lock` against
+`.forgejo/workflows/advisories.yml` checks the workspace's `Cargo.lock` and
+`site/Cargo.lock` against
 the RustSec database with cargo-deny 0.20.2, a pinned and checksummed release
 binary, in the same `rust:1-trixie` container as the Rust gate jobs (lint,
 test, default-features, wasm), on the image's own toolchain. The database is
@@ -3082,11 +3128,11 @@ cloned fresh each run, so this is the one check that can go red with nothing
 merged, and that is why it is a workflow of its own: an advisory published on a
 Saturday must not stop Sunday's rebuild, which exists to ship fixes. For the
 same reason it runs weekly, Mondays 15:00 UTC, and on every push to `main`.
-Pull requests run it only when they touch `Cargo.lock`, a manifest,
+Pull requests run it only when they touch either `Cargo.lock`, a manifest,
 `deny.toml`, the cargo config or the workflow, so a new advisory does not turn
 every open pull request red at once — which is also why it is not a required
 status: a pull request that touches none of those never reports it.
-`check-all.sh` does not run it: it is not one of the five `ci.yml` jobs the
+`check-all.sh` does not run it: it is not one of the six `ci.yml` jobs the
 script mirrors.
 
 `deny.toml` gives the command that checks the same graph locally. How to

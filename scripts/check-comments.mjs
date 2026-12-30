@@ -459,7 +459,7 @@ const asShare = (units) => (units / UNITS).toFixed(4)
 // Areas are the budget's keys, plus every crate and each of AREAS: a new crate
 // is judged from its first commit, and an area dropped from the budget fails
 // for want of one rather than going unmeasured.
-const AREAS = ['web/src', 'web/tests', 'scripts']
+const AREAS = ['web/src', 'web/tests', 'site', 'scripts']
 
 function measureAreas(files, budget) {
   const measured = new Map(Object.keys(budget).map((area) => [area, { comment: 0, code: 0 }]))

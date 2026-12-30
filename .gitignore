@@ -267,6 +267,14 @@ web/.vitest/
 !clients/ios/Resources/AppIcon/bookplate/dark.svg
 !clients/ios/Resources/AppIcon/bookplate/tinted.svg
 
+# The home page's pictures (site/art/README.md). The comic is a page of 1926 in the
+# public domain, and the English lettering is this project's own.
+!site/art/shochan-1926-page-6.png
+!site/assets/shochan-en.webp
+!site/assets/shochan-ja.webp
+!site/assets/link-preview.jpg
+!site/assets/favicon.svg
+
 # The JPEG XL decoder's pages, references and sources, drawn by
 # crates/taiyaku-serve/fixtures/jxl/make.sh from fixed seeds: no published page.
 !crates/taiyaku-serve/fixtures/jxl/alpha.djxl.png

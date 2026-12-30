@@ -21,8 +21,9 @@ comes next. This file adds the conventions and traps they leave out.
   `jsdom`, `*.browser.test.tsx` in `browser`. `pnpm -C web test` is the
   `node` project alone; the gate runs `test:coverage` (node and jsdom).
 - `TAIYAKU_CORPUS` points the gate at a local directory of real archives for
-  the standing corpus checks. Published pages are never committed; fixtures
-  are generated or transcribed.
+  the standing corpus checks. Published pages are never committed, but for the
+  home page's one of 1926, in the public domain (`site/art/README.md`);
+  fixtures are generated or transcribed.
 - `TAIYAKU_NAME_LIST` points at a local file holding the name list
   (docs/ci.md, "The names-and-paths check"). Without it the gate checks home
   paths and tailnet hosts only, and reports the names `NOT MEASURED`. A red
@@ -80,8 +81,10 @@ comes next. This file adds the conventions and traps they leave out.
 
 - `README.md` introduces the project to a new user: what it is, a quick
   start, and a Documentation table linking each guide. How-to detail goes in
-  a guide. `web/`, `clients/ios/` and `crates/taiyaku-wasm/` each have a
+  a guide. `web/`, `clients/ios/`, `crates/taiyaku-wasm/` and `site/` each have a
   README for building that part.
+- `site/` is the home page of taiyaku.app, a Cargo workspace of its own. Its
+  `AGENTS.md` holds what applies only there.
 - `docs/guide/`: one guide per user task; a new guide gets a row in the
   README's Documentation table. `docs/sidecar.md`: the sidecar format.
 - `docs/status.md`: status and open items. `docs/notes.md`: the working log
@@ -118,11 +121,14 @@ comes next. This file adds the conventions and traps they leave out.
 - Before merging, check each claim the PR adds to `status.md`, the notes or
   the description (a figure, a cause, a test name) against the code or the
   measurement it cites. A green gate says nothing about prose.
-- A green push to `main` publishes the forge's image as `:latest` (the
-  `docker` job; docs/ci.md, "The image job"), so run the change against a real
+- A green push to `main` publishes the forge's image as `:latest`, unless it
+  changed only `site/` (the `docker` job; docs/ci.md, "The image job"), so run the change against a real
   library before merging.
 - A `vX.Y.Z` tag publishes the public image, for good: anyone may have pulled it
   (docs/ci.md, "The public image"). Tag only when the maintainer asks.
+- A green push to `main` that changed `site/`, or a file its tests read,
+  publishes the home page's image, `taiyaku-site`, as `:latest` (docs/ci.md,
+  "The site's jobs").
 
 ## Conventions
 

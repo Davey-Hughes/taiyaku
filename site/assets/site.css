@@ -1,0 +1,562 @@
+/* Shippori Mincho B1 and Zen Kaku Gothic New, cut down to basic Latin, with 対訳 in the
+   first for the stamp. Other Japanese takes the system's font. Licence:
+   /assets/OFL.txt */
+@font-face {
+  font-family: "Shippori Mincho B1";
+  font-weight: 700;
+  font-display: swap;
+  src: url("/assets/shippori-700.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Zen Kaku Gothic New";
+  font-weight: 400;
+  font-display: swap;
+  src: url("/assets/zen-400.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "Zen Kaku Gothic New";
+  font-weight: 700;
+  font-display: swap;
+  src: url("/assets/zen-700.woff2") format("woff2");
+}
+
+/* The app's own names and values, in its light theme. `tests/app.rs` holds each to the
+   app's; `--margin` alone is this site's. */
+:root {
+  color-scheme: light;
+
+  --bg: #f3eee3;
+  --line: #d6ccb9;
+  --line-strong: #897d68;
+  --text: #231e17;
+  --muted: #6b6151;
+  --accent: #b0361d;
+  --on-accent: #fbf8f2;
+
+  --font-title: "Shippori Mincho B1", serif;
+  --font-ui: "Zen Kaku Gothic New", system-ui, sans-serif;
+
+  --text-h3: 1.25rem;
+  --radius-control: 2px;
+
+  --margin: 1.25rem;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body {
+  max-width: 100rem;
+  margin: 0 auto;
+  padding: 0 var(--margin);
+  background: var(--bg);
+  color: var(--text);
+  font: 1rem / 1.5 var(--font-ui);
+  text-size-adjust: 100%;
+  -webkit-text-size-adjust: 100%;
+}
+
+h1,
+h2 {
+  margin: 0;
+  font-family: var(--font-title);
+  font-weight: 700;
+  line-height: 1.15;
+  text-wrap: balance;
+}
+
+p {
+  margin: 0;
+  text-wrap: pretty;
+}
+
+a {
+  color: inherit;
+  text-underline-offset: 0.2em;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+.unbroken {
+  white-space: nowrap;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* The header and the footer */
+
+header {
+  display: flex;
+  padding: 0.75rem 0;
+}
+
+header a {
+  text-decoration: none;
+}
+
+.links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 1.5rem;
+  margin: 0;
+  padding: 0;
+  color: var(--muted);
+  font-size: 0.9375rem;
+  list-style: none;
+}
+
+.links a {
+  display: flex;
+  align-items: center;
+  min-width: 2.75rem;
+  min-height: 2.75rem;
+}
+
+/* The wordmark as the app draws it at the top of its sidebar. `tests/app.rs` holds these
+   three rules to the app's. */
+.wordmark {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-family: var(--font-title);
+  font-size: calc(var(--text-h3) + 2pt);
+  font-weight: 700;
+}
+
+/* Its length is set rather than left to the two characters: some engines advance a
+   vertical character by whole pixels at this size. */
+.stamp {
+  box-sizing: content-box;
+  inline-size: calc(2 * 1.1em);
+  padding: calc(1em / 3) 0.25em 0.25em;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-size: 0.6em;
+  line-height: 1;
+  letter-spacing: 0.1em;
+  white-space: nowrap;
+  writing-mode: vertical-rl;
+}
+
+/* The face's ascent is far deeper than its descent, so its letters sit low in their
+   line; this lift centres them on the stamp. */
+.wordmark-name {
+  position: relative;
+  top: -0.155em;
+}
+
+/* The home page. A phone scrolls. An iPad mini held upright, 744px, and anything wider get
+   one screen, with nothing to scroll to where the screen allows it. The widths are in em so
+   that a reader with larger text gets the layout for a narrower screen. */
+
+.home {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  min-height: 100svh;
+}
+
+/* A plain 1fr column grows with its content. In Chromium the long alt text of a picture
+   that did not load would make it wider than the screen. */
+.home main {
+  display: grid;
+  flex: 1;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: center;
+  gap: 1.5rem;
+}
+
+.pitch {
+  display: grid;
+  gap: 0.75rem;
+  container-type: inline-size;
+}
+
+/* Sized by its column, so that "Read the same page" is one line: it takes 9.8 em. A phone on
+   its side gets it smaller. */
+.home h1 {
+  font-size: min(5rem, 9.7cqi, max(2.25rem, 12svh));
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.button {
+  display: flex;
+  align-items: center;
+  min-height: 2.75rem;
+  padding: 0.25rem 1rem;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-control);
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.button:hover {
+  text-decoration: underline;
+}
+
+/* The swap */
+
+/* On a phone the picture gives way so that all of it is on the first screen, under the words
+   and the switch. What is taken from the screen's height is theirs and the caption's; the
+   part in vw is the headline's, which grows with the width. */
+.swap {
+  width: min(100%, max(12rem, 100svh - 15.5rem - 20vw));
+  margin: 0;
+}
+
+.swap fieldset {
+  position: relative;
+  display: flex;
+  flex-wrap: wrap;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+/* The labels are the switch. The inputs keep their place under them, out of sight, so
+   that the keyboard and screen readers still have real radio buttons. */
+.swap input {
+  position: absolute;
+  width: 1px;
+  height: 2.75rem;
+  margin: 0;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.swap label {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  justify-content: center;
+  min-height: 2.75rem;
+  border: 1px solid var(--line-strong);
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.swap input:checked + label {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+}
+
+.swap input:focus-visible + label {
+  z-index: 1;
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+/* WebKit does not match :focus-visible once an arrow key has moved between radio
+   buttons, which would take the ring away in use. Only WebKit has this property. */
+@supports (hanging-punctuation: first) {
+  .swap input:focus + label {
+    z-index: 1;
+    outline: 2px solid var(--accent);
+    outline-offset: 3px;
+  }
+}
+
+.frame {
+  display: grid;
+  flex: 0 0 100%;
+  margin-top: 0.5rem;
+}
+
+.frame img {
+  grid-area: 1 / 1;
+  width: 100%;
+  height: auto;
+}
+
+/* Hidden this way, and not by stacking, so that a screen reader finds only the edition
+   on show. */
+#edition-ja:checked ~ .frame .picture-en,
+#edition-en:checked ~ .frame .picture-ja {
+  visibility: hidden;
+}
+
+figcaption {
+  margin-top: 0.5rem;
+  color: var(--muted);
+  font-size: 0.8125rem;
+  line-height: 1.4;
+  text-wrap: pretty;
+}
+
+.facts {
+  display: grid;
+  margin: 0;
+}
+
+.facts > div {
+  padding: 0.75rem 0;
+  border-top: 1px solid var(--line);
+}
+
+.facts dt {
+  font-weight: 700;
+}
+
+.facts dd {
+  margin: 0;
+  color: var(--muted);
+  text-wrap: pretty;
+}
+
+/* The licence page and the 404 page */
+
+.licence main,
+.not-found {
+  display: grid;
+  gap: 2.5rem;
+  max-width: 44rem;
+  padding: 1.5rem 0 4rem;
+}
+
+.not-found {
+  gap: 1rem;
+}
+
+.licence h1,
+.not-found h1 {
+  font-size: 2rem;
+}
+
+.licence section {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.licence h2 {
+  font-size: 1.375rem;
+}
+
+.licence ul:not(.links) {
+  margin: 0;
+  padding-left: 1.25rem;
+}
+
+.licence table {
+  border-collapse: collapse;
+  text-align: left;
+}
+
+.licence th,
+.licence td {
+  padding: 0.375rem 1rem 0.375rem 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.licence dl {
+  display: grid;
+  gap: 0.25rem;
+  margin: 0;
+}
+
+.licence dt {
+  font-weight: 700;
+}
+
+.licence dd {
+  margin: 0 0 0.75rem;
+  overflow-wrap: anywhere;
+}
+
+@media (min-width: 37.5em) {
+  :root {
+    --margin: 2rem;
+  }
+
+  .swap label {
+    flex: 0 0 8rem;
+  }
+
+  .licence dl {
+    grid-template-columns: 7rem minmax(0, 1fr);
+  }
+}
+
+/* The facts beside the picture. The picture gives way to a low screen, here and below: the
+   length taken from the screen's is the height of everything above and below it. */
+@media (min-width: 46.25em) {
+  .home main {
+    --picture: min(100vw - 2 * var(--margin) - 15rem, max(24rem, 100svh - 32.5rem));
+
+    grid-template-columns: var(--picture) minmax(0, 1fr);
+    column-gap: 2rem;
+  }
+
+  .pitch,
+  .actions {
+    grid-column: 1 / -1;
+  }
+
+  /* Above the switch here, where one screen has room for everything. */
+  .actions {
+    order: -1;
+    margin-top: -0.5rem;
+  }
+
+  .pitch {
+    order: -1;
+    gap: 1rem;
+  }
+
+  .lead {
+    font-size: 1.25rem;
+  }
+
+  .swap {
+    width: 100%;
+  }
+
+  /* Level with the picture, below the switch. */
+  .facts {
+    align-content: space-between;
+    margin: 3.25rem 0 1.625rem;
+    font-size: 1.0625rem;
+  }
+
+  .facts dt {
+    font-size: 1.125rem;
+  }
+
+  .facts > div:last-child {
+    padding-bottom: 0;
+  }
+}
+
+/* The words beside the picture, on a screen wider than it is tall. */
+@media (min-width: 60em) and (min-aspect-ratio: 1 / 1) {
+  .home main {
+    --picture: min(50rem, 50vw, max(24rem, 100svh - 13rem));
+
+    flex: none;
+    margin-block: auto;
+    grid-template:
+      ". swap" 1fr "pitch swap" auto "actions swap" auto ". swap" 1fr "facts swap" auto
+      / minmax(0, 1fr) var(--picture);
+    gap: 0 4rem;
+  }
+
+  .pitch {
+    grid-area: pitch;
+    gap: 1.25rem;
+  }
+
+  .actions {
+    grid-area: actions;
+    margin: 1.25rem 0 1.5rem;
+  }
+
+  .swap {
+    grid-area: swap;
+  }
+
+  .facts {
+    grid-area: facts;
+    margin: 0 0 1.625rem;
+    font-size: 1rem;
+  }
+
+  .facts dt {
+    font-size: 1rem;
+  }
+
+  .facts > div {
+    display: grid;
+    grid-template-columns: 10.75rem minmax(0, 1fr);
+    gap: 1rem;
+    padding-block: 0.625rem;
+  }
+}
+
+/* A tablet on its side: the words get more of the width, and stand closer. */
+@media (min-width: 60em) and (max-width: 74.9375em) and (min-aspect-ratio: 1 / 1) {
+  .home main {
+    --picture: min(44vw, max(24rem, 100svh - 13rem));
+
+    column-gap: 3rem;
+  }
+
+  .pitch {
+    gap: 1rem;
+  }
+
+  .actions {
+    margin-top: 1rem;
+  }
+
+  .facts > div {
+    padding-block: 0.5rem;
+  }
+}
+
+/* A phone on its side: the picture beside the words, whole, and the rest further down. */
+@media (min-width: 35em) and (max-height: 30em) and (min-aspect-ratio: 1 / 1) {
+  .home main {
+    --picture: min(44vw, max(10rem, 100svh - 10.25rem));
+
+    grid-template:
+      ". swap" 1fr "pitch swap" auto ". swap" 1fr "facts facts" auto "actions actions" auto
+      / minmax(0, 1fr) var(--picture);
+    gap: 0 2rem;
+  }
+
+  .pitch {
+    grid-area: pitch;
+  }
+
+  .swap {
+    grid-area: swap;
+    width: 100%;
+  }
+
+  .swap label {
+    flex: 1;
+  }
+
+  .actions {
+    grid-area: actions;
+    margin: 1.5rem 0 0;
+  }
+
+  .facts {
+    grid-area: facts;
+    margin: 1.5rem 0 0;
+  }
+}
+
+/* Forced colours drop backgrounds, and with them the mark of the chosen edition. */
+@media (forced-colors: active) {
+  .swap input:checked + label {
+    forced-color-adjust: none;
+    border-color: Highlight;
+    background: Highlight;
+    color: HighlightText;
+  }
+}

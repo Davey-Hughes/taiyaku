@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, posix } from 'node:path'
 import { after, beforeEach, describe, test } from 'node:test'
 import { fileURLToPath } from 'node:url'
-import { jobsFor } from './ci-changes.mjs'
+import { jobsFor, jobsForPush } from './ci-changes.mjs'
 
 const SCRIPT = fileURLToPath(new URL('./ci-changes.mjs', import.meta.url))
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
@@ -17,16 +17,19 @@ const ROOT_ENV = Object.fromEntries(Object.entries(process.env).filter(([name]) 
 // keeps it, since `safe.directory` may be what lets git read it.
 const ENV = { ...ROOT_ENV, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' }
 
-const NONE = { rust: false, web: false }
-const RUST = { rust: true, web: false }
-const WEB = { rust: false, web: true }
-const ALL = { rust: true, web: true }
+const NONE = { rust: false, web: false, site: false }
+const RUST = { ...NONE, rust: true }
+const WEB = { ...NONE, web: true }
+const SITE = { ...NONE, site: true }
+const RUST_AND_WEB = { ...RUST, web: true }
+const WEB_AND_SITE = { ...WEB, site: true }
+const ALL = { rust: true, web: true, site: true }
 
 describe('the jobs a path needs', () => {
   for (const [path, want] of [
     ['clients/ios/App/AppMain.swift', NONE],
     ['clients/ios/README.md', NONE],
-    ['clients/ios/Resources/AppIcon/shubun/light.svg', ALL],
+    ['clients/ios/Resources/AppIcon/shubun/light.svg', RUST_AND_WEB],
     ['clients/ios/scripts/render-app-icon.sh', RUST],
     ['clients/ios/scripts/inject-build-info.sh', RUST],
     ['.forgejo/workflows/ios.yml', NONE],
@@ -42,25 +45,39 @@ describe('the jobs a path needs', () => {
     ['README.md', NONE],
     ['docs/guide/server.md', NONE],
     ['docs/status.md', NONE],
-    ['docs/contracts/position-saves.json', ALL],
+    ['docs/contracts/position-saves.json', RUST_AND_WEB],
     ['web/src/App.tsx', WEB],
     ['web/README.md', WEB],
-    ['web/public/theme.js', ALL],
+    ['web/public/theme.js', RUST_AND_WEB],
+    ['web/public/favicon.svg', WEB_AND_SITE],
+    ['web/src/Licence.tsx', WEB_AND_SITE],
+    ['web/src/styles/tokens.css', WEB_AND_SITE],
+    ['web/src/styles/book.css', WEB],
+    ['site/src/page.rs', SITE],
+    ['site/Cargo.lock', SITE],
+    ['site/README.md', SITE],
     ['crates/taiyaku-core/src/lib.rs', RUST],
     ['crates/taiyaku-wasm/README.md', RUST],
     ['Cargo.lock', RUST],
     ['rust-toolchain.toml', RUST],
     ['.config/nextest.toml', RUST],
-    ['LICENSE', ALL],
+    ['LICENSE', RUST_AND_WEB],
+    ['.gitignore', NONE],
+    ['deny.toml', NONE],
+    ['scripts/comment-budget.json', NONE],
+    ['Dockerfile', RUST_AND_WEB],
+    ['scripts/ci-volumes.sh', ALL],
+    ['scripts/ci-changes.mjs', ALL],
+    ['.cargo/config.toml', { ...RUST, site: true }],
     ['.forgejo/workflows/ci.yml', ALL],
-    ['scripts/check-all.sh', ALL],
+    ['scripts/check-all.sh', RUST_AND_WEB],
     ['a-new-tree/file.txt', ALL],
   ]) {
     test(path, () => assert.deepEqual(jobsFor([path]), want))
   }
 
   test('several paths need the jobs of each', () => {
-    assert.deepEqual(jobsFor(['README.md', 'web/src/App.tsx', 'Cargo.toml']), ALL)
+    assert.deepEqual(jobsFor(['README.md', 'web/src/App.tsx', 'Cargo.toml']), RUST_AND_WEB)
     assert.deepEqual(jobsFor(['docs/status.md', 'clients/ios/project.yml']), NONE)
   })
 
@@ -69,6 +86,20 @@ describe('the jobs a path needs', () => {
   })
 
   test('an empty diff runs everything', () => assert.deepEqual(jobsFor([]), ALL))
+})
+
+describe('the jobs a push to main needs', () => {
+  for (const [name, paths, want] of [
+    ['only the site', ['site/src/page.rs', 'site/Cargo.lock'], SITE],
+    ['a new picture of the site', ['site/assets/a.webp', '.gitignore', 'scripts/comment-budget.json'], SITE],
+    ['only the app', ['crates/taiyaku-core/src/lib.rs'], RUST_AND_WEB],
+    ['only docs, which the image of the commit still needs', ['docs/notes.md'], RUST_AND_WEB],
+    ['the site and the app', ['site/src/page.rs', 'web/src/App.tsx'], ALL],
+    ['an app file the site is held to', ['web/src/styles/tokens.css'], ALL],
+    ['nothing', [], ALL],
+  ]) {
+    test(name, () => assert.deepEqual(jobsForPush(paths), want))
+  }
 })
 
 // A job that reads a file its rule does not name would skip the pull request that breaks it.
@@ -106,6 +137,12 @@ describe('every file a job reads from outside its own tree runs that job', () =>
     assert.ok(found.includes('clients/ios/Resources/AppIcon/shubun/light.svg'), 'the scan no longer finds a read known to be there')
     assert.deepEqual(found.filter((path) => !jobsFor([path]).web), [])
   })
+
+  test('site', () => {
+    const found = reads('site')
+    assert.ok(found.includes('web/src/styles/tokens.css'), 'the scan no longer finds a read known to be there')
+    assert.deepEqual(found.filter((path) => !jobsFor([path]).site), [])
+  })
 })
 
 let repo
@@ -138,26 +175,26 @@ describe('the command', () => {
   test('prints a flag per group of jobs', () => {
     put('web/src/a.ts', 'export const a = 2\n')
     commit()
-    assert.equal(run().stdout, 'rust=false\nweb=true\n')
+    assert.equal(run().stdout, 'rust=false\nweb=true\nsite=false\n')
   })
 
   test('a status row beside an unmoved count needs no Rust job', () => {
     put('docs/status.md', status('7,113', 'closed'))
     commit()
-    assert.equal(run().stdout, 'rust=false\nweb=false\n')
+    assert.equal(run().stdout, 'rust=false\nweb=false\nsite=false\n')
   })
 
   test('a moved count needs the Rust jobs', () => {
     put('docs/status.md', status('7,114', 'open'))
     commit()
-    assert.equal(run().stdout, 'rust=true\nweb=false\n')
+    assert.equal(run().stdout, 'rust=true\nweb=false\nsite=false\n')
   })
 
   test('a file moved out of a tree counts under both paths', () => {
     mkdirSync(join(repo, 'docs/guide'))
     renameSync(join(repo, 'web/src/a.ts'), join(repo, 'docs/guide/a.ts'))
     commit()
-    assert.equal(run().stdout, 'rust=false\nweb=true\n')
+    assert.equal(run().stdout, 'rust=false\nweb=true\nsite=false\n')
   })
 
   test('what landed on the base since the branch left it does not count', () => {
@@ -167,7 +204,7 @@ describe('the command', () => {
     put('crates/x/src/lib.rs', '')
     commit()
     git('switch', '-q', 'branch')
-    assert.equal(run().stdout, 'rust=false\nweb=false\n')
+    assert.equal(run().stdout, 'rust=false\nweb=false\nsite=false\n')
   })
 
   test('a base it cannot resolve fails and prints no flag', () => {
@@ -190,14 +227,19 @@ const jobs = Object.fromEntries(
 // The forge passes a required check whose job was skipped, and a job whose `needs` failed is
 // skipped by default, so without this condition a broken `changes` would skip the gate.
 describe('ci.yml skips a job only on an explicit "false"', () => {
-  const flags = { lint: 'rust', test: 'rust', 'default-features': 'rust', wasm: 'rust', web: 'web' }
+  const flags = { lint: 'rust', test: 'rust', 'default-features': 'rust', wasm: 'rust', web: 'web', site: 'site' }
 
   test('no job is left out of these tests', () => {
-    assert.deepEqual(Object.keys(jobs), ['changes', ...Object.keys(flags), 'docker'])
+    assert.deepEqual(Object.keys(jobs), ['changes', ...Object.keys(flags), 'docker', 'site-image'])
   })
 
-  test('docker waits for every other job', () => {
-    assert.ok(jobs.docker.includes(`\n    needs: [changes, ${Object.keys(flags).join(', ')}]\n`))
+  // Neither image waits for the other's jobs, so a fault in the site cannot hold back the app's.
+  test('each image waits for the jobs that check it', () => {
+    const app = Object.keys(flags).filter((job) => job !== 'site')
+    assert.ok(jobs.docker.includes(`\n    needs: [changes, ${app.join(', ')}]\n`))
+    assert.ok(jobs['site-image'].includes('\n    needs: [changes, site]\n'))
+    assert.ok(jobs.docker.includes("&& needs.changes.outputs.rust != 'false'\n"))
+    assert.ok(jobs['site-image'].includes("&& needs.changes.outputs.site != 'false'\n"))
   })
 
   for (const [job, flag] of Object.entries(flags)) {
@@ -208,22 +250,69 @@ describe('ci.yml skips a job only on an explicit "false"', () => {
   }
 })
 
+// The app and the site skip each other's builds, so a later commit to one must not keep
+// `:latest` from the other's image, and a later commit to the same one must.
+describe("which image moves its ':latest'", () => {
+  const push = (job) => /- name: Push\n[^]*?run: \|\n((?: {10}.*\n)+)/.exec(jobs[job])[1]
+  const moves = (job, later) => {
+    git('switch', '-q', 'main')
+    const sha = git('rev-parse', 'HEAD').trim()
+    if (later) {
+      put(later, 'later\n')
+      commit()
+    }
+    const clone = join(repo, 'clone')
+    git('clone', '-q', repo, clone)
+    const bin = join(repo, 'bin')
+    mkdirSync(bin)
+    writeFileSync(join(bin, 'docker'), '#!/bin/sh\necho "$@"\n', { mode: 0o755 })
+    const env = { ...ENV, PATH: `${bin}:${process.env.PATH}`, SHA: sha, SHORT: sha.slice(0, 7), EVENT: 'push' }
+    const out = execFileSync('sh', ['-ec', push(job)], { cwd: clone, env, encoding: 'utf8' })
+    assert.ok(out.includes(`:sha-${sha.slice(0, 7)}`))
+    return / -t \S+:latest /.test(out)
+  }
+  for (const [job, later, want] of [
+    ['docker', undefined, true],
+    ['docker', 'site/src/page.rs', true],
+    ['docker', '.gitignore', true],
+    ['docker', 'scripts/comment-budget.json', true],
+    ['docker', 'web/src/a.ts', false],
+    ['site-image', undefined, true],
+    ['site-image', 'web/src/a.ts', true],
+    ['site-image', 'site/src/page.rs', false],
+  ]) {
+    test(`${job}, with ${later ?? 'nothing'} changed since`, () => assert.equal(moves(job, later), want))
+  }
+})
+
 describe("the changes job's steps", () => {
   const step = (name) => new RegExp(`- name: ${name}\\n[^]*?run: \\|\\n((?: {10}.*\\n)+)`).exec(jobs.changes)[1]
-  const pick = (baseRef) => {
-    put('web/src/a.ts', 'export const a = 2\n')
+  const pick = (baseRef, { path = 'web/src/a.ts', event = '', sha, before } = {}) => {
+    put(path, 'export const a = 2\n')
     commit()
+    const SHA = sha ?? git('rev-parse', 'HEAD').trim()
     symlinkSync(join(ROOT, 'scripts'), join(repo, 'scripts'))
     const output = join(repo, 'output')
-    const env = { ...ENV, GITHUB_OUTPUT: output, BASE: 'main', FORGEJO_BASE_REF: baseRef }
+    const env = { ...ENV, GITHUB_OUTPUT: output, BASE: 'main', FORGEJO_BASE_REF: baseRef, FORGEJO_EVENT_NAME: event, SHA, BEFORE: before ?? git('rev-parse', 'main').trim() }
     execFileSync('sh', ['-ec', step('Pick the jobs')], { cwd: repo, env, encoding: 'utf8' })
     return readFileSync(output, 'utf8')
   }
 
-  test('a pull request into main gets the jobs it needs', () => assert.equal(pick('main'), 'rust=false\nweb=true\n'))
+  test('a pull request into main gets the jobs it needs', () => assert.equal(pick('main'), 'rust=false\nweb=true\nsite=false\n'))
   // A retarget starts no run of ci.yml, so a skip earned against another branch would pass on `main`.
-  test('a pull request into another branch gets every job', () => assert.equal(pick('feature'), 'rust=true\nweb=true\n'))
-  test('a push gets every job', () => assert.equal(pick(''), 'rust=true\nweb=true\n'))
+  test('a pull request into another branch gets every job', () => assert.equal(pick('feature'), 'rust=true\nweb=true\nsite=true\n'))
+  test('a push of the site alone gets its job alone', () =>
+    assert.equal(pick('', { path: 'site/src/page.rs', event: 'push' }), 'rust=false\nweb=false\nsite=true\n'))
+  test('a push of the app alone leaves the site out', () =>
+    assert.equal(pick('', { event: 'push' }), 'rust=true\nweb=true\nsite=false\n'))
+  // The clone is main's tip, so a second merge can be what is on disk.
+  test('a push whose clone is a later commit gets every job', () =>
+    assert.equal(pick('', { path: 'site/src/page.rs', event: 'push', sha: '0'.repeat(40) }), 'rust=true\nweb=true\nsite=true\n'))
+  test('a push of several commits gets every job', () =>
+    assert.equal(pick('', { path: 'site/src/page.rs', event: 'push', before: '0'.repeat(40) }), 'rust=true\nweb=true\nsite=true\n'))
+  test('a refresh gets every job', () => {
+    assert.equal(pick('', { path: 'site/src/page.rs', event: 'schedule' }), 'rust=true\nweb=true\nsite=true\n')
+  })
 
   const findBase = (headSha) => {
     git('update-ref', 'refs/pull/1/head', 'HEAD')
@@ -256,6 +345,6 @@ describe("the changes job's steps", () => {
   })
 
   test('each flag is published under its own name', () => {
-    for (const flag of ['rust', 'web']) assert.ok(jobs.changes.includes(`\n      ${flag}: \${{ steps.pick.outputs.${flag} }}\n`))
+    for (const flag of ['rust', 'web', 'site']) assert.ok(jobs.changes.includes(`\n      ${flag}: \${{ steps.pick.outputs.${flag} }}\n`))
   })
 })

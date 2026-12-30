@@ -1,0 +1,18 @@
+taiyaku | GPL-3.0-or-later
+Shippori Mincho B1 | OFL-1.1
+Zen Kaku Gothic New | OFL-1.1
+taiyaku marks | OFL-1.1
+Literata | OFL-1.1
+EB Garamond | OFL-1.1
+Libre Baskerville | OFL-1.1
+Lora | OFL-1.1
+Source Serif 4 | OFL-1.1
+Inter | OFL-1.1
+DM Sans | OFL-1.1
+Atkinson Hyperlegible | OFL-1.1
+JetBrains Mono | OFL-1.1
+hayro | MIT OR Apache-2.0
+Foxit fonts | BSD-3-Clause
+Adobe CMaps | BSD-3-Clause
+dav1d | BSD-2-Clause
+libarchive | BSD-2-Clause

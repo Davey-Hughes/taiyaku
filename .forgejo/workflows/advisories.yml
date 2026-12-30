@@ -1,13 +1,13 @@
 name: advisories
 
-# `cargo deny check advisories` over the workspace's `Cargo.lock`, configured
-# by `deny.toml`, which gives the command to run it locally. **The one check
-# here that can go red with nothing merged**: what it compares the lockfile
+# `cargo deny check advisories` over the workspace's `Cargo.lock` and `site/`'s,
+# configured by `deny.toml`, which gives the commands to run it locally. **The one
+# check here that can go red with nothing merged**: what it compares a lockfile
 # against, the RustSec advisory database, is cloned fresh each run and moves on
 # its own. Advisories only — not licenses, bans or sources.
 #
 # **Its own workflow rather than another job in `ci.yml`, and that is the
-# point of it.** `docker` there runs only once its other jobs pass, so a
+# point of it.** `docker` there runs only once the app's jobs pass, so a
 # job that fails whenever an advisory is published would hold up the image
 # build, the Sunday rebuild included, whose purpose is to ship fixes. Nothing in
 # `ci.yml` needs this workflow and nothing here needs `ci.yml`. Nor is it a
@@ -40,7 +40,7 @@ on:
   push:
     branches: [main]
   # **Pull requests only when they touch what decides the graph**: the
-  # manifests, `Cargo.lock`, `deny.toml`, the cargo config (which can change the
+  # manifests, both `Cargo.lock`s, `deny.toml`, the cargo config (which can change the
   # resolved graph and the index source) or this file. Not `spike/Cargo.lock`,
   # which is not checked, and not `rust-toolchain.toml`, which this job does not
   # read. Unfiltered, an advisory published today would turn every open pull
@@ -55,6 +55,7 @@ on:
     paths:
       - "**/Cargo.toml"
       - "Cargo.lock"
+      - "site/Cargo.lock"
       - "deny.toml"
       - ".cargo/config.toml"
       - ".cargo/config"
@@ -141,6 +142,7 @@ jobs:
         run: |
           set -eu
           cargo deny --log-level info --locked fetch db index
+          cargo deny --manifest-path site/Cargo.toml --log-level info --locked fetch index
           # Informational only, so it can never fail the step.
           for db in "${CARGO_HOME:-$HOME/.cargo}"/advisory-dbs/*/; do
             [ -d "$db/.git" ] && git -C "$db" log -1 --format='advisory database snapshot: %H (committed %cI)' || true
@@ -178,10 +180,19 @@ jobs:
             '') ;;
             *) echo "ADVISORIES_MODE is '$MODE', not 'warn', so findings fail this step as usual" ;;
           esac
+          # The app's lockfile and the site's, both against the root's deny.toml.
+          deny_both() {
+            both=0
+            for manifest in Cargo.toml site/Cargo.toml; do
+              echo "==> $manifest"
+              cargo deny --manifest-path "$manifest" --locked --offline "$@" || both=$?
+            done
+            return "$both"
+          }
           rc=0
-          cargo deny --log-level info --locked --offline check --show-stats advisories || rc=$?
+          deny_both --log-level info check --show-stats advisories || rc=$?
           if [ "$rc" -ne 0 ] && [ "$MODE" = warn ]; then
-            cargo deny --log-level error --locked --offline check \
+            deny_both --log-level error check \
               -W vulnerability -W notice -W unmaintained -W unsound -W yanked advisories
             echo "WARN-ONLY MODE: the check above failed, and passed again with every kind of finding demoted to a warning, so findings are all that failed it. This step passes only because ADVISORIES_MODE=warn; delete the variable to restore the gate."
             rc=0
