@@ -95,6 +95,11 @@ public struct OPDSLibraryIndex: Sendable {
     public var datesAreOfTheRequest: Bool?
     /// How the server is searched, as the first feed says. Nil when that is not known.
     public var search: OPDSSearchSupport?
+    /// That of the first list.
+    public var version: OPDSVersion?
+    /// Whether the first list links to a list of the newest books, whether or not that one could be read. `nil` if
+    /// `outcome` is not `.full`.
+    public var linksToNewestBooks: Bool?
     public var outcome: Outcome
     /// The entries of the series that were left out. They are still listed. The index lacks their books, but for those that
     /// another list has, such as that of a library that lists its books alone.
@@ -105,6 +110,9 @@ public struct OPDSLibraryIndex: Sendable {
     /// The books by which the crawl told what changed (`OPDSKnownCatalog.Use.readTheirSeries`), each with the address of the
     /// series that it names. The list of that series can have failed, or lack the book.
     public var newBooks: [String: String]
+    /// Whether a crawl of the changes found a new book in the list of the newest, also one that names no known series. If it
+    /// needs a full read for that reason, it has told what it can.
+    public var listsNewBooks: Bool
 
     /// How many series the lists of series name, and how many of those could be read. One that two libraries have
     /// counts in both.
@@ -137,7 +145,10 @@ public struct OPDSLibraryIndex: Sendable {
         outcome: Outcome = .full,
         unchanged: Set<OPDSSeriesEntry> = [],
         namesAllSeries: Bool = false,
-        newBooks: [String: String] = [:]
+        newBooks: [String: String] = [:],
+        listsNewBooks: Bool = false,
+        version: OPDSVersion? = nil,
+        linksToNewestBooks: Bool? = nil
     ) {
         self.series = series
         self.volumes = volumes
@@ -158,6 +169,9 @@ public struct OPDSLibraryIndex: Sendable {
         self.unchanged = unchanged
         self.namesAllSeries = namesAllSeries
         self.newBooks = newBooks
+        self.listsNewBooks = listsNewBooks
+        self.version = version
+        self.linksToNewestBooks = linksToNewestBooks
     }
 
     /// The books of `newestBooks` that the crawl found in no list that it stores books of. Empty unless `hasReadAllLists`,

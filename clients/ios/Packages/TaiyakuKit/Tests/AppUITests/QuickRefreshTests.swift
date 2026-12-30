@@ -106,6 +106,12 @@ struct QuickRefreshTests {
             serve()
         }
 
+        /// Lists one more series, of one book and without a date.
+        mutating func addSeries(_ name: String) {
+            series[name] = Entry(text: "")
+            serve()
+        }
+
         mutating func addGuest(_ book: String, to name: String) {
             guests[name, default: []].append(book)
             serve()
@@ -256,6 +262,19 @@ struct QuickRefreshTests {
 
         func books(of name: String) throws -> [String] {
             try library.volumeIDs(inSeries: name)
+        }
+
+        /// What Info says of quick refresh so many hours from now, in this launch of the app or in `another`.
+        func quickRefresh(inHours hours: Double = 0, in another: AppEnvironment? = nil) -> OPDSSourceInfo.Row? {
+            (another ?? library.environment).opdsSourceInfo(of: library.source, now: Date() + hours * 3600)
+                .sections.flatMap(\.rows).first { $0.title == "Quick refresh" }
+        }
+
+        /// The app after a new start, as iOS would leave it if it closed the app now.
+        func relaunched() -> AppEnvironment {
+            AppEnvironment(
+                database: library.environment.database, userDefaults: library.defaults, urlSession: CatalogServer.session()
+            )
         }
 
         /// Reads until the dates are proven.
@@ -1233,6 +1252,352 @@ struct QuickRefreshTests {
         #expect(try await shelf.entries().mapValues(\.booksReadAt) == before.mapValues(\.booksReadAt))
     }
 
+    @Test("A full read notes what the lists give")
+    func notesTheFacts() async throws {
+        var shelf = try await Shelf(["a", "b", "c"])
+        shelf.setCount(1, of: "a")
+        shelf.setCount(1, of: "b")
+        try await shelf.library.refresh()
+
+        let facts = try #require(shelf.record?.server)
+        #expect(facts.version == .v1)
+        let fullRead = try #require(facts.fullRead)
+        #expect(fullRead.series == 3)
+        #expect(fullRead.seriesWithDate == 3)
+        #expect(fullRead.seriesWithCount == 2)
+        #expect(fullRead.comics == 0)
+        #expect(fullRead.linksToNewestBooks == false)
+    }
+
+    @Test("The facts count each series once by its address, and each comic by what the lists give of it")
+    func countsTheFacts() {
+        func reading(_ address: String, in library: String = "", updated: String? = nil, count: Int? = nil)
+            -> OPDSSeriesReading {
+            OPDSSeriesReading(
+                entry: OPDSSeriesEntry(
+                    libraryID: library, address: address, title: address, updated: updated, count: count
+                ),
+                volumeIDs: [], isWhole: true
+            )
+        }
+        func book(_ id: String, _ kind: MediaKind = .comic, pages: Int = 0, streams: Bool = false) -> Volume {
+            Volume(
+                id: id, sourceID: "s", seriesID: "s", title: id, mediaKind: kind,
+                editions: [Edition(
+                    id: id, key: "default", label: "CBZ", pageCount: pages, isDefault: true, mediaKind: kind,
+                    streamMetadata: streams ? OPDSStreamMetadata(pseStreamTemplate: "/p/{pageNumber}") : nil
+                )]
+            )
+        }
+        var facts = OPDSServerFacts()
+        var index = OPDSLibraryIndex(
+            series: [], volumes: [book("1", pages: 3, streams: true), book("2", pages: 2), book("3"), book("4", .epub)],
+            editions: [], feedCount: 1, gaps: OPDSCrawlGaps(),
+            readings: [
+                reading("a", updated: "2026-12-01", count: 1), reading("a", in: "more", updated: "2026-12-01", count: 1),
+                reading("b", updated: "1970-01-01T00:00:00Z"), reading("c"),
+            ],
+            hasReadAllLists: true, version: .v2, linksToNewestBooks: true
+        )
+        facts.note(index)
+        #expect(facts.version == .v2)
+        #expect(facts.fullRead == OPDSServerFacts.FullRead(
+            series: 3, seriesWithDate: 1, seriesWithCount: 1, comics: 3, comicsThatStream: 1, comicsWithPageCount: 2,
+            linksToNewestBooks: true
+        ))
+
+        // Neither counts as a full read, so what the last one gave stays.
+        let noted = facts.fullRead
+        index.hasReadAllLists = false
+        index.readings = []
+        facts.note(index)
+        #expect(facts.fullRead == noted)
+        facts.note(OPDSLibraryIndex(
+            series: [], volumes: [], editions: [], feedCount: 1, gaps: OPDSCrawlGaps(), hasReadAllLists: true
+        ))
+        #expect(facts.fullRead == noted)
+        #expect(facts.version == .v2)
+
+        // The comics can be in the lists that failed, unless none did.
+        func readsNoComic(failedFeeds: Int) -> OPDSLibraryIndex {
+            OPDSLibraryIndex(
+                series: [], volumes: [book("4", .epub)], editions: [], feedCount: 1,
+                gaps: OPDSCrawlGaps(failedFeeds: failedFeeds), readings: [reading("a")], hasReadAllLists: true
+            )
+        }
+        var unknown = OPDSServerFacts()
+        unknown.note(readsNoComic(failedFeeds: 1))
+        #expect(unknown.fullRead?.comics == 0)
+        for (failedFeeds, comics) in [(1, (3, 1, 2)), (0, (0, 0, 0))] {
+            facts.note(readsNoComic(failedFeeds: failedFeeds))
+            #expect(facts.fullRead == OPDSServerFacts.FullRead(
+                series: 1, seriesWithDate: 0, seriesWithCount: 0, comics: comics.0, comicsThatStream: comics.1,
+                comicsWithPageCount: comics.2, linksToNewestBooks: nil
+            ))
+        }
+    }
+
+    @Test("A read of what changed leaves the facts of the last full read")
+    func quickReadLeavesTheFacts() async throws {
+        var shelf = try await Shelf(["a", "b", "c", "d"])
+        try await shelf.proveDates()
+        let before = try #require(shelf.record?.server?.fullRead)
+        shelf.addBook(to: "d")
+        try await shelf.library.refresh()
+        try #require(shelf.record?.lastSync?.extent == .quick)
+        #expect(shelf.record?.server?.fullRead == before)
+    }
+
+    @Test("The record says how much the last good refresh read")
+    func saysHowMuchWasRead() async throws {
+        var shelf = try await Shelf(["a", "b", "c", "d"])
+        func row() -> SourceResult? { shelf.library.environment.rowResult(of: shelf.library.source) }
+        #expect(row() == nil)
+        try await shelf.library.refresh()
+        #expect(shelf.record?.lastSync?.extent == .everything)
+
+        try await shelf.library.refresh()
+        try await shelf.refreshByItself(inHours: 1)
+        #expect(shelf.record?.lastSync?.extent == .some)
+
+        try await shelf.proveDates()
+        try await shelf.library.refresh()
+        let good = try #require(shelf.record?.lastSync)
+        #expect(good.extent == .quick)
+        #expect(row() == .synced(good.endedAt, .quick))
+
+        shelf.setTooDeep(true)
+        try await shelf.refreshInFull()
+        try #require(shelf.record?.problem?.kind == .partial)
+        #expect(shelf.record?.lastSync == good)
+
+        shelf.library.server["/opds"] = .status(500)
+        try? await shelf.library.refresh()
+        try #require(shelf.record?.problem?.kind == .failed)
+        #expect(shelf.record?.lastSync == good)
+        #expect(row() == .synced(good.endedAt, .quick))
+    }
+
+    @Test("A refresh from the row of a source says there how much it read")
+    func rowSaysHowMuchWasRead() async throws {
+        var shelf = try await Shelf(["a", "b", "c", "d"])
+        try await shelf.proveDates()
+        await shelf.library.environment.refreshForRow(of: shelf.library.source)
+        let result = try #require(shelf.library.environment.sourceResults[shelf.library.source.id])
+        // The time of the record, or the row would show another one after the next launch.
+        let sync = try #require(shelf.record?.lastSync)
+        #expect(result == .synced(sync.endedAt, .quick))
+    }
+
+    @Test(
+        "Quick refresh is No while the newest books that it goes by are gone or fail, until they tell again",
+        arguments: [(false, false), (false, true), (true, false), (true, true)]
+    )
+    func newestBooksThatNoLongerTell(fails: Bool, namesSeries: Bool) async throws {
+        var shelf = try await shelfWithNewestBooks(namesSeries: namesSeries)
+        func row(_ title: String) -> OPDSSourceInfo.Row? {
+            shelf.library.environment.opdsSourceInfo(of: shelf.library.source).sections.flatMap(\.rows)
+                .first { $0.title == title }
+        }
+        let (quick, newest) = (row("Quick refresh"), row("Newest books"))
+        #expect(quick?.value == .state(namesSeries ? .yes : .some))
+        #expect(newest?.value == .state(.yes))
+        if fails { shelf.library.server["/books/latest"] = .status(500) } else { shelf.setNewest([]) }
+        for _ in 1...2 {
+            #expect(try await shelf.paths { try await shelf.library.refresh() }.contains("/series/a"))
+        }
+        // After a full read of its own as well, which did not try to tell.
+        for isOwn in [false, true] {
+            if isOwn { try await shelf.refreshInFull() }
+            #expect(row("Quick refresh")?.value == .state(.no))
+            #expect(row("Quick refresh")?.detail
+                == "The last refreshes could not tell what changed, so the app read everything.")
+            #expect(row("Newest books")?.value == .state(fails ? .yes : .no))
+            #expect(shelf.signals?.newest == .proven)
+        }
+
+        shelf.setNewest([[("c-2", "c"), ("b-2", "b"), ("a-2", "a")]])
+        #expect(try await !shelf.paths { try await shelf.library.refresh() }.contains("/series/a"))
+        #expect(row("Quick refresh") == quick)
+        try await shelf.refreshInFull()
+        #expect(row("Newest books") == newest)
+    }
+
+    @Test(
+        "A refresh that finds new books by the newest books could tell, however many in a row do", arguments: [false, true]
+    )
+    func newestBooksThatFindNewOnesEachTime(namesSeries: Bool) async throws {
+        var shelf = try await shelfWithNewestBooks(namesSeries: namesSeries)
+        let line = namesSeries
+            ? "Reads the series of new books." : "Can tell when nothing is new. New books mean reading everything."
+        #expect(shelf.quickRefresh()?.value == .state(namesSeries ? .yes : .some))
+        shelf.library.server["/books/latest"] = .status(500)
+        for _ in 1...2 { try await shelf.library.refresh() }
+        #expect(shelf.quickRefresh()?.value == .state(.no))
+
+        var newest: [(book: String, series: String?)] = [("c-2", "c")]
+        for number in 3...5 {
+            // A series that the app does not know needs a full read, though the list names it.
+            let name = namesSeries ? "new \(number)" : "b"
+            if namesSeries { shelf.addSeries(name) } else { shelf.addBook(to: name) }
+            newest.insert(namesSeries ? ("\(name)-1", name) : ("b-\(number)", nil), at: 0)
+            shelf.setNewest([newest])
+            #expect(try await shelf.paths { try await shelf.library.refresh() }.contains("/series/a"))
+            #expect(shelf.quickRefresh()?.value == .state(namesSeries ? .yes : .some), "\(number)")
+            #expect(shelf.quickRefresh()?.detail == line, "\(number)")
+        }
+        #expect(shelf.signals?.fullReads == 7)
+    }
+
+    @Test("Full reads that are cut off again and again make Quick refresh No, until one is noted")
+    func fullReadsThatAreCutOff() async throws {
+        var shelf = try await Shelf(["a", "b", "c", "d"])
+        try await shelf.proveDates()
+        let (environment, source) = (shelf.library.environment, shelf.library.source)
+        let byDates = "Reads the series whose date changed."
+        let incomplete = "The last full read was not complete, so"
+        let series = shelf.library.server.hold("/series/a")
+        for turn in 1...3 {
+            let hours = 169 + Double(turn)
+            let read = RefreshUnderWay { [shelf] in try await shelf.refreshByItself(inHours: hours) }
+            await series.reached()
+            let during = shelf.quickRefresh(inHours: hours)
+            #expect(during?.value == .state(turn < 3 ? .yes : .no), "\(turn)")
+            #expect(during?.detail == (turn < 3
+                ? "\(byDates) This refresh reads everything." : "\(incomplete) this refresh reads everything again."))
+            // One that ends with the app is among them, and is not under way any more.
+            let relaunched = shelf.quickRefresh(inHours: hours, in: shelf.relaunched())
+            #expect(relaunched?.value == .state(turn < 2 ? .yes : .no), "\(turn)")
+            if turn == 3 {
+                series.open()
+            } else {
+                environment.cancelRefresh(of: source)
+                #expect(shelf.quickRefresh(inHours: hours) == relaunched, "\(turn)")
+            }
+            try await read.end().get()
+            if turn < 3 {
+                #expect(shelf.quickRefresh(inHours: hours) == relaunched, "\(turn)")
+                #expect(relaunched?.detail == (turn < 2
+                    ? "\(byDates) The next refresh reads everything."
+                    : "\(incomplete) the next refresh reads everything again."))
+            }
+        }
+        #expect(shelf.quickRefresh(inHours: 173)?.value == .state(.yes))
+        #expect(shelf.quickRefresh(inHours: 173)?.detail == byDates)
+        #expect(shelf.record?.unfinishedFullReads == 0)
+    }
+
+    @Test("A request for everything changes nothing that Info says of quick refresh, unless it is cut off", arguments: [false, true])
+    func requestForEverythingInInfo(duringAQuickRefresh: Bool) async throws {
+        var shelf = try await Shelf(["a", "b", "c", "d"])
+        try await shelf.proveDates()
+        let (environment, source, server) = (shelf.library.environment, shelf.library.source, shelf.library.server)
+        let before = shelf.quickRefresh()
+        #expect(before?.value == .state(.yes) && before?.detail == "Reads the series whose date changed.")
+        shelf.addBook(to: "d")
+        let quick = server.hold("/series/d")
+        var refreshes: [RefreshUnderWay] = []
+        if duringAQuickRefresh {
+            refreshes.append(RefreshUnderWay { await environment.refreshForRow(of: source) })
+            await quick.reached()
+            #expect(shelf.quickRefresh() == before)
+        }
+        let full = server.hold("/series/a")
+        for _ in 1...2 {
+            refreshes.append(RefreshUnderWay { await environment.refreshForRow(of: source, everything: true) })
+            try await eventually("Nobody asks") { shelf.record?.needsFullRead == true }
+            #expect(shelf.quickRefresh() == before)
+        }
+        await full.reached()
+        #expect(shelf.quickRefresh() == before)
+        // It is still due if the app ends now, and nobody asks any more.
+        let due = "Reads the series whose date changed. The next refresh reads everything."
+        #expect(shelf.quickRefresh(in: shelf.relaunched())?.detail == due)
+        environment.cancelRefresh(of: source)
+        #expect(shelf.quickRefresh()?.detail == due)
+        for refresh in refreshes { try await refresh.end().get() }
+        #expect(shelf.quickRefresh()?.value == .state(.yes) && shelf.quickRefresh()?.detail == due)
+
+        // Now it was due before.
+        let again = RefreshUnderWay { await environment.refreshForRow(of: source, everything: true) }
+        await full.reached()
+        #expect(shelf.quickRefresh()?.detail == "Reads the series whose date changed. This refresh reads everything.")
+        for gate in [quick, full] { gate.open() }
+        try await again.end().get()
+        #expect(shelf.quickRefresh() == before)
+
+        try await environment.refreshSource(source, everything: true)
+        #expect(shelf.quickRefresh() == before && environment.fullReadsDueByRequest == [])
+    }
+
+    @Test("Info knows that a library which lost its series has all of them read, until that is done")
+    func infoOfAnEmptiedLibrary() async throws {
+        var shelf = try await Shelf(["a", "b", "c", "d"])
+        try await shelf.proveDates()
+        let (environment, source) = (shelf.library.environment, shelf.library.source)
+        func quickRefresh() -> OPDSSourceInfo.Row? {
+            environment.opdsSourceInfo(of: source).sections.flatMap(\.rows).first { $0.title == "Quick refresh" }
+        }
+        #expect(quickRefresh()?.value == .state(.yes))
+        try await environment.database.dbQueue.write { try $0.execute(sql: "DELETE FROM series") }
+        shelf.library.server["/opds"] = .status(500)
+        await #expect(throws: (any Error).self) { try await shelf.library.refresh() }
+        #expect(quickRefresh()?.value == .state(.no))
+        #expect(quickRefresh()?.detail
+            == "The last full read was not complete, so the next refresh reads everything again.")
+
+        shelf.serve()
+        // Comes after the record of the refresh, so an open Info has to hear of it.
+        let isToldOfTheEnd = AppUITestBox(false)
+        withObservationTracking { _ = environment.unfinishedFirstReads } onChange: { isToldOfTheEnd.set(true) }
+        try await shelf.library.refresh()
+        // Without the announcement of a full read. The dates are lost, because all books look new and none has moved.
+        #expect(quickRefresh()?.detail == "The app goes through the series a few at a time.")
+        #expect(isToldOfTheEnd.get())
+    }
+
+    @Test("The copied text of Info names nobody")
+    func copiedTextNamesNobody() async throws {
+        let shelf = try await Shelf(["Zebrafinch", "Quokka", "Narwhal"])
+        try await shelf.library.refresh()
+        let source = shelf.library.source
+        let info = shelf.library.environment.opdsSourceInfo(of: source, locale: Locale(identifier: "en_GB"))
+        let text = info.text(app: "1.2 (3)", system: "iOS 27.0")
+        #expect(text.contains("3 series"))
+        let host = try #require(source.baseURL?.host())
+        for name in [source.name, host, "reader", "hunter2", "All Series", "Zebrafinch", "Quokka", "Narwhal"] {
+            #expect(!text.localizedCaseInsensitiveContains(name), "\(name)")
+        }
+    }
+
+    @Test("Facts that do not decode are dropped alone")
+    func factsThatDoNotDecode() async throws {
+        let shelf = try await Shelf(["a", "b", "c"])
+        try await shelf.library.refresh()
+        var record = try #require(shelf.record)
+        record.noteCouldNotTell()
+        record.noteFullReadBegins()
+        var stored = try #require(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(record)) as? [String: Any]
+        )
+        for key in [
+            "storedServer", "storedSync", "storedLastFullReadCounted", "storedRefreshesThatCouldNotTell",
+            "storedUnfinishedFullReads",
+        ] {
+            try #require(stored[key] != nil, "\(key)")
+            stored[key] = "x"
+        }
+
+        let decoded = try JSONDecoder().decode(
+            OPDSRefreshRecord.self, from: JSONSerialization.data(withJSONObject: stored)
+        )
+        #expect(decoded.server == nil)
+        #expect(decoded.lastSync == nil)
+        #expect(decoded.lastFullReadCounted == nil)
+        #expect(decoded.refreshesThatCouldNotTell == 0 && decoded.unfinishedFullReads == 0)
+        #expect(decoded.signals == record.signals)
+    }
+
     @Test("Everything is read once in a week")
     func weeklyFullRead() async throws {
         var shelf = try await Shelf(["a", "b", "c", "d"])
@@ -1471,6 +1836,144 @@ struct QuickRefreshTests {
         #expect(shelf.signals?.fullReads == fullReads + 1)
         #expect(shelf.record?.cancelledAt == nil && shelf.record?.needsFullRead == nil && shelf.record?.problem == nil)
         #expect(!environment.isRefreshing(source) && environment.opdsRefreshesAskedFor == [])
+        // The person ended the quick read, which might have told.
+        #expect(shelf.record?.refreshesThatCouldNotTell == 0)
+    }
+
+    @Test("A refresh gives everything from when a person asks for it, also while the smaller read is still ending")
+    func endsWithEverything() {
+        let quick = OPDSReadUnderWay(kind: .quick(.date))
+        #expect(!quick.endsWithEverything)
+        #expect(!quick.noteRequest(forEverything: false) && !quick.endsWithEverything)
+        #expect(quick.noteRequest(forEverything: true) && quick.kind != .full && quick.endsWithEverything)
+        quick.beginFullRead()
+        #expect(quick.endsWithEverything)
+
+        let rotation = OPDSReadUnderWay(kind: .rotation)
+        #expect(!rotation.endsWithEverything)
+        #expect(rotation.noteRequest(forEverything: false) && rotation.endsWithEverything)
+    }
+
+    @Test("Everything can be asked for during a quick refresh, and then not again until it was read")
+    func askingForEverythingOnce() async throws {
+        var shelf = try await Shelf(["a", "b", "c", "d"])
+        try await shelf.proveDates()
+        shelf.addBook(to: "d")
+        let (environment, source, server) = (shelf.library.environment, shelf.library.source, shelf.library.server)
+        #expect(!environment.isReadingEverything(of: source))
+        let (quick, full) = (server.hold("/series/d"), server.hold("/series/a"))
+        let isTold = AppUITestBox(false)
+        func lookAtTheButton() {
+            isTold.set(false)
+            let isReadingEverything = withObservationTracking {
+                environment.isReadingEverything(of: source)
+            } onChange: {
+                isTold.set(true)
+            }
+            #expect(!isReadingEverything && !isTold.get())
+        }
+        // What the button goes by is another thing before the read begins than during it.
+        let refresh = RefreshUnderWay { await environment.refreshForRow(of: source) }
+        // The read begins in a task that this refresh makes, so on the main actor it waits behind the next one. After a
+        // yield it could have begun, because the way back from that goes over another thread.
+        try await Task {
+            try #require(environment.isRefreshing(source) && environment.opdsReadsUnderWay[source.id] == nil)
+            lookAtTheButton()
+        }.value
+        try await eventually("The begin is not told") { isTold.get() }
+        await quick.reached()
+        lookAtTheButton()
+
+        let asked = RefreshUnderWay { await environment.refreshForRow(of: source, everything: true) }
+        await full.reached()
+        #expect(environment.isReadingEverything(of: source) && isTold.get())
+        quick.open()
+        full.open()
+        for refresh in [refresh, asked] { try await refresh.end().get() }
+        #expect(!environment.isReadingEverything(of: source))
+
+        let last = server.hold("/series/a")
+        let again = RefreshUnderWay { await environment.refreshForRow(of: source, everything: true) }
+        await last.reached()
+        #expect(environment.isReadingEverything(of: source))
+        last.open()
+        try await again.end().get()
+    }
+
+    @Test("A full read that failed or was cancelled says so once it has ended, and can be asked for again")
+    func problemOfAFullRead() async throws {
+        let shelf = try await Shelf(["a", "b"])
+        try await shelf.library.refresh()
+        let (environment, source, server) = (shelf.library.environment, shelf.library.source, shelf.library.server)
+        #expect(environment.rowState(of: source).problem == nil)
+        server["/opds"] = .status(500)
+        await environment.refreshForRow(of: source, everything: true)
+        let problem = try #require(environment.rowState(of: source).problem)
+        #expect(problem.contains("could not be refreshed. The library shown may be out of date."))
+        #expect(!environment.isReadingEverything(of: source))
+
+        let root = server.hold("/opds")
+        let again = RefreshUnderWay { await environment.refreshForRow(of: source, everything: true) }
+        await root.reached()
+        #expect(environment.rowState(of: source).problem == nil)
+        root.open()
+        try await again.end().get()
+        #expect(environment.rowState(of: source).problem == problem)
+        #expect(!environment.isReadingEverything(of: source) && environment.rowState(of: source).remark == nil)
+
+        let held = server.hold("/opds")
+        let cancelled = RefreshUnderWay { await environment.refreshForRow(of: source, everything: true) }
+        await held.reached()
+        environment.cancelRefresh(of: source)
+        try await cancelled.end().get()
+        #expect(environment.rowState(of: source).remark?.hasPrefix("Cancelled ") == true)
+        held.open()
+    }
+
+    @Test("Info says when the last good refresh ended and what else to know of the last one, or its problem instead")
+    func lastRefreshInInfo() async throws {
+        var shelf = try await Shelf(["a", "b", "c", "d"])
+        let (environment, source, server) = (shelf.library.environment, shelf.library.source, shelf.library.server)
+        // After a connection test, whose result is only for the row.
+        func lastRefresh() -> SourceRowState? {
+            environment.noteResult(.message("Connected"), of: source)
+            return environment.lastRefreshState(of: source)
+        }
+        #expect(lastRefresh() == nil)
+
+        func cancelARead() async throws -> SourceRowState {
+            let root = server.hold("/opds")
+            let cancelled = RefreshUnderWay { await environment.refreshForRow(of: source, everything: true) }
+            await root.reached()
+            environment.cancelRefresh(of: source)
+            try await cancelled.end().get()
+            root.open()
+            return environment.rowState(of: source)
+        }
+        let firstRead = try await cancelARead()
+        try #require(firstRead.remark != nil)
+        #expect(lastRefresh() == .idle(result: nil, problem: nil, remark: firstRead.remark))
+
+        try await shelf.proveDates()
+        try await shelf.library.refresh()
+        let good = try #require(shelf.record?.lastSync)
+        let time = SourceResult.synced(good.endedAt, .quick)
+        #expect(lastRefresh() == .idle(result: time, problem: nil, remark: nil))
+
+        let afterACancel = try await cancelARead()
+        try #require(afterACancel.problem == nil && afterACancel.remark != nil)
+        #expect(lastRefresh() == .idle(result: time, problem: nil, remark: afterACancel.remark))
+
+        server["/opds"] = .status(500)
+        await environment.refreshForRow(of: source, everything: true)
+        let problem = try #require(environment.rowState(of: source).problem)
+        #expect(shelf.record?.lastSync == good)
+        #expect(lastRefresh() == .idle(result: nil, problem: problem, remark: nil))
+
+        let row = try await cancelARead()
+        try #require(row.problem != nil && row.remark != nil)
+        #expect(shelf.record?.lastSync == good)
+        #expect(lastRefresh() == .idle(result: nil, problem: row.problem, remark: row.remark))
     }
 
     @Test("A person who refreshes during a rotation gets a full read in its place", arguments: [false, true])

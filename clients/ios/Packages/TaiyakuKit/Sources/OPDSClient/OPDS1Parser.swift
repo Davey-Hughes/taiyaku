@@ -57,7 +57,8 @@ public struct OPDS1Parser: Sendable {
             navigation: delegate.navigationLinks,
             groups: [],
             publications: delegate.publications,
-            unreadableItemCount: delegate.unreadableItemCount
+            unreadableItemCount: delegate.unreadableItemCount,
+            version: .v1
         )
     }
 }

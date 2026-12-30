@@ -415,6 +415,7 @@ public struct OPDSFeed: Sendable, Hashable, Codable {
     public let publications: [OPDSPublication]
     /// Entries that are malformed, and so missing above in whole or in part.
     public let unreadableItemCount: Int
+    public let version: OPDSVersion?
 
     public init(
         id: String? = nil,
@@ -425,7 +426,8 @@ public struct OPDSFeed: Sendable, Hashable, Codable {
         navigation: [OPDSLink] = [],
         groups: [OPDSGroup] = [],
         publications: [OPDSPublication] = [],
-        unreadableItemCount: Int = 0
+        unreadableItemCount: Int = 0,
+        version: OPDSVersion? = nil
     ) {
         self.id = id
         self.title = title
@@ -436,6 +438,7 @@ public struct OPDSFeed: Sendable, Hashable, Codable {
         self.groups = groups
         self.publications = publications
         self.unreadableItemCount = unreadableItemCount
+        self.version = version
     }
 
     /// Resolved URL of the next page in a paginated feed (`rel="next"`), if present.

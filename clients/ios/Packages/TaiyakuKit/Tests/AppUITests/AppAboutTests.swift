@@ -164,6 +164,12 @@ struct AppAboutTests {
         #expect(AppBuildInfo(infoDictionary: nil).tryLane == nil)
     }
 
+    @Test("Only a build with a lane is a try app", arguments: [("ios-ebook-turns", true), (nil, false), ("", false)])
+    func isTryApp(lane: String?, isTryApp: Bool) {
+        let info = lane.map { ["TaiyakuTryLane": $0] }
+        #expect(AppBuildInfo(infoDictionary: info).isTryApp == isTryApp)
+    }
+
     @Test("The support page's address, and how About shows it")
     func supportAddress() {
         #expect(AppBuildInfo.supportURL == URL(string: "https://taiyaku.app/support"))

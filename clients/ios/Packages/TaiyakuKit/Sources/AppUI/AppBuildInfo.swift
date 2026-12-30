@@ -54,6 +54,9 @@ public struct AppBuildInfo: Sendable, Equatable {
         )
     }
 
+    /// Whether to show what is of use for a try of a branch, and not for a reader.
+    var isTryApp: Bool { tryLane != nil }
+
     public static var main: AppBuildInfo {
         AppBuildInfo(infoDictionary: Bundle.main.infoDictionary)
     }

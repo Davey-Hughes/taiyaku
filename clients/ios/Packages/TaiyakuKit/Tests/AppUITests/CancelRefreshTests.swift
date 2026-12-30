@@ -139,7 +139,7 @@ struct CancelRefreshTests {
         }
     }
 
-    @Test("Cancelling a later refresh before its save changes only the time of the cancel, and waits a day")
+    @Test("Cancelling a later refresh before its save notes only the cancel and the cut-off read, and waits a day")
     func cancelledLaterRefresh() async throws {
         let library = try await OPDSLibrary()
         let (environment, source) = (library.environment, library.source)
@@ -158,6 +158,8 @@ struct CancelRefreshTests {
         gate.open()
         #expect(library.seriesTitles == ["a"])
         let record = try #require(environment.opdsRefreshRecords[source.id])
+        // Its full read began, and never came to its end.
+        expected.noteFullReadBegins()
         expected.noteCancel(at: try #require(record.cancelledAt), isFirstRead: false)
         #expect(record == expected)
 
@@ -195,6 +197,8 @@ struct CancelRefreshTests {
         #expect(try library.volumeIDs(inSeries: "a") == ["a-1"])
         #expect(try library.volumeIDs(inSeries: "gone") == ["gone-1"])
         let record = try #require(environment.opdsRefreshRecords[library.source.id])
+        // Its full read began, and never came to its end.
+        expected.noteFullReadBegins()
         expected.noteCancel(at: try #require(record.cancelledAt), isFirstRead: false)
         #expect(record == expected)
     }
@@ -391,6 +395,32 @@ struct CancelRefreshTests {
         #expect(!environment.canCancelRefresh(of: source))
     }
 
+    @Test("Everything can be asked for again once a full read is cancelled, also while that is still ending")
+    func everythingWhileTheCancelledReadEnds() async throws {
+        let library = try await OPDSLibrary()
+        let (environment, source) = (library.environment, library.source)
+        let gate = library.server.hold("/series/last")
+        let (first, waits) = try await beginFirstReadThatEndsLate(in: library)
+        #expect(environment.isReadingEverything(of: source))
+        environment.cancelRefresh(of: source)
+        let isTold = AppUITestBox(false)
+        let isReadingEverything = withObservationTracking {
+            environment.isReadingEverything(of: source)
+        } onChange: {
+            isTold.set(true)
+        }
+        #expect(environment.isRefreshing(source) && !isReadingEverything && !isTold.get())
+        let next = RefreshUnderWay { try await library.refresh() }
+        try await eventually("Nobody asks") { environment.opdsRefreshesAskedFor == [source.id] }
+        #expect(environment.isReadingEverything(of: source) && isTold.get())
+
+        waits.end()
+        _ = try await first.end()
+        gate.open()
+        try await next.end().get()
+        #expect(!environment.isReadingEverything(of: source))
+    }
+
     @Test("A return leaves a source alone whose cancelled read is still ending, and takes no request for it away")
     func returnWhileTheCancelledReadEnds() async throws {
         let library = try await OPDSLibrary()
@@ -512,11 +542,11 @@ struct CancelRefreshTests {
         let (environment, source) = (library.environment, library.source)
         let gate = library.server.hold("/series/last")
         let (first, waits) = try await beginFirstReadThatEndsLate(in: library)
-        environment.cancelRefresh(of: source)
-        environment.cancelRefresh(of: source)
+        #expect(environment.cancelRefresh(of: source))
+        #expect(!environment.cancelRefresh(of: source))
         let next = RefreshUnderWay { try await library.refresh() }
         try await eventually("Nobody asks") { environment.opdsRefreshesAskedFor == [source.id] }
-        environment.cancelRefresh(of: source)
+        #expect(!environment.cancelRefresh(of: source))
         #expect(environment.opdsRefreshesAskedFor == [source.id])
         waits.end()
         gate.open()
@@ -532,9 +562,10 @@ struct CancelRefreshTests {
         let (environment, source) = (library.environment, library.source)
         library.serveSeries(["a"])
         let wasBeingRead = AppUITestBox<Bool?>(nil)
+        let saidItCancelled = AppUITestBox<Bool?>(nil)
         let cancel: @MainActor @Sendable () -> Void = {
             wasBeingRead.set(environment.isRefreshing(source))
-            environment.cancelRefresh(of: source)
+            saidItCancelled.set(environment.cancelRefresh(of: source))
         }
         if beforeItsCallerGoesOn {
             // The read stores its record as the last thing it does, and whoever waits for it goes on only after this.
@@ -547,6 +578,7 @@ struct CancelRefreshTests {
         await environment.refreshForRow(of: source)
         if !beforeItsCallerGoesOn { cancel() }
         #expect(wasBeingRead.get() == beforeItsCallerGoesOn)
+        #expect(saidItCancelled.get() == false)
         #expect(library.seriesTitles == ["a"])
         #expect(environment.opdsRefreshRecords[source.id]?.lastGoodAt != nil)
         #expect(environment.opdsRefreshRecords[source.id]?.cancelledAt == nil)

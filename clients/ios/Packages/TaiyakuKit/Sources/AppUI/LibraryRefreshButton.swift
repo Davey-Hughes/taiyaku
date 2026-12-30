@@ -140,7 +140,7 @@ private struct SourceReadList: View {
 
                         if environment.canCancelRefresh(of: source) {
                             Button {
-                                environment.cancelRefresh(of: source)
+                                environment.cancelRefreshAndAnnounce(of: source)
                             } label: {
                                 Text("Cancel")
                                     .font(.subheadline)

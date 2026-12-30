@@ -51,7 +51,8 @@ public struct OPDS2Parser: Sendable {
             navigation: navigation,
             groups: groups,
             publications: publications,
-            unreadableItemCount: mapper.unreadableItemCount
+            unreadableItemCount: mapper.unreadableItemCount,
+            version: .v2
         )
     }
 

@@ -1076,6 +1076,7 @@ public final class AppEnvironment {
     static let unshownPositionsDefaultsKey = "dev.taiyaku.unshownServerPositions.v1"
     private static let opdsRefreshDefaultsKey = "dev.taiyaku.opdsRefreshes.v1"
     private static let opdsSearchSupportDefaultsKey = "taiyaku.opdsSearchSupport"
+    static let taiyakuSyncDatesDefaultsKey = "dev.taiyaku.taiyakuSyncDates.v1"
     private static let unfinishedFirstReadsDefaultsKey = "dev.taiyaku.unfinishedFirstReads.v1"
     private static let formerAddressesDefaultsKey = "dev.taiyaku.opdsFormerAddresses.v1"
     private static let pendingServerMoveDefaultsKey = "dev.taiyaku.opdsPendingServerMove.v1"
@@ -1182,6 +1183,10 @@ public final class AppEnvironment {
         didSet {
             userDefaults.set(try? JSONEncoder().encode(opdsRefreshRecords), forKey: Self.opdsRefreshDefaultsKey)
         }
+    }
+    /// When the last good refresh of each Taiyaku source ended, by source ID.
+    private(set) var taiyakuSyncDates: [String: Date] = [:] {
+        didSet { userDefaults.set(taiyakuSyncDates, forKey: Self.taiyakuSyncDatesDefaultsKey) }
     }
     /// How each OPDS source is searched, by source ID. A source without an entry was not checked.
     private(set) var opdsSearchSupport: [String: OPDSSearchSupport] = [:] {
@@ -1685,15 +1690,23 @@ public final class AppEnvironment {
     /// source alone is not among them.
     @ObservationIgnored private var activeTaiyakuRefreshes: [String: ActiveTaiyakuRefresh] = [:]
     @ObservationIgnored private var activePull: ActivePull?
-    /// The OPDS sources whose refresh a person is waiting for.
-    @ObservationIgnored private(set) var opdsRefreshesAskedFor: Set<String> = [] {
+    /// The OPDS sources whose refresh a person is waiting for. The screens observe this through `isReadingEverything`.
+    private(set) var opdsRefreshesAskedFor: Set<String> = [] {
         didSet {
             updateScreenAwake()
             updateBackgroundRefresh()
+            // Looked up first, so that Info does not hear of a change where there is none.
+            if !fullReadsDueByRequest.isSubset(of: opdsRefreshesAskedFor) {
+                fullReadsDueByRequest.formIntersection(opdsRefreshesAskedFor)
+            }
         }
     }
-    /// The reads of OPDS sources that are under way, by source ID.
-    @ObservationIgnored private(set) var opdsReadsUnderWay: [String: OPDSReadUnderWay] = [:]
+    /// Those of `opdsRefreshesAskedFor` that have a full read due only because a person asked for everything. Info says
+    /// nothing of that, because it tells nothing of the server. Not stored: a request that is cut off leaves a full read
+    /// that really is due.
+    private(set) var fullReadsDueByRequest: Set<String> = []
+    /// The reads of OPDS sources that are under way, by source ID. Observed as `opdsRefreshesAskedFor` is.
+    private(set) var opdsReadsUnderWay: [String: OPDSReadUnderWay] = [:]
     /// The batches of the first reads that are under way, by source ID.
     @ObservationIgnored private(set) var firstReadBatches: [String: FirstReadBatches] = [:]
     /// Whether Library is scrolled away from its top, so that series put in above would move what the person looks at.
@@ -1709,8 +1722,9 @@ public final class AppEnvironment {
     @ObservationIgnored private var unsaidNotices: Set<String> = []
     /// The sources whose first read has not been saved yet, by ID.
     ///
-    /// Saved, because iOS can end the app before the read is done.
-    @ObservationIgnored private(set) var unfinishedFirstReads: Set<String> {
+    /// Saved, because iOS can end the app before the read is done. Observed, because Info goes by it, and it changes
+    /// after the record of the refresh.
+    private(set) var unfinishedFirstReads: Set<String> {
         didSet {
             guard unfinishedFirstReads != oldValue else { return }
             userDefaults.set(Array(unfinishedFirstReads), forKey: Self.unfinishedFirstReadsDefaultsKey)
@@ -1883,6 +1897,9 @@ public final class AppEnvironment {
            let support = try? JSONDecoder().decode([String: OPDSSearchSupport].self, from: data)
         {
             self.opdsSearchSupport = support
+        }
+        if let dates = userDefaults.dictionary(forKey: Self.taiyakuSyncDatesDefaultsKey) {
+            self.taiyakuSyncDates = dates.compactMapValues { $0 as? Date }
         }
 
         foregroundGate.didChange = { [weak self] in self?.updateScreenAwake() }
@@ -3078,6 +3095,7 @@ public final class AppEnvironment {
         dropResult(of: id)
         noteChange(of: id)
         opdsSearchSupport[id] = nil
+        if taiyakuSyncDates[id] != nil { taiyakuSyncDates[id] = nil }
         // An edit is followed by a request of its own, and a deleted source has none to make.
         opdsRefreshesAskedFor.remove(id)
         interruptedOPDSRefreshes.remove(id)
@@ -3543,6 +3561,13 @@ public final class AppEnvironment {
         changesOfSources[sourceID, default: 0] != changes
     }
 
+    /// Call when a read of the source was saved. One of a Taiyaku source is always a full read, and the record of an
+    /// OPDS source already has the time.
+    private func noteSavedRead(of source: Source) {
+        noteChange(of: source.id)
+        if source.kind == .taiyaku { taiyakuSyncDates[source.id] = .now }
+    }
+
     /// Call when a read of the source was saved, and when it is edited or deleted.
     private func noteChange(of sourceID: String) {
         changesOfSources[sourceID, default: 0] += 1
@@ -3869,13 +3894,18 @@ public final class AppEnvironment {
     /// Notes that a person waits for these OPDS sources. What is read of them already goes on to a full read if they want
     /// more than that.
     private func noteRequest(for sources: [Source], everything: Bool = false) {
+        var dueByRequest: Set<String> = []
         for source in sources {
             let isFollowed = opdsReadsUnderWay[source.id]?.noteRequest(forEverything: everything) == true
+            guard everything || isFollowed else { continue }
+            if nextRead(of: source, wasAskedFor: false, at: .now) != .full { dueByRequest.insert(source.id) }
             // At once, because the full read can be cut off, also by the end of the app. Until one has counted, the next
             // refresh would leave out books again.
-            if everything || isFollowed { noteFullReadIsDue(of: source) }
+            noteFullReadIsDue(of: source)
         }
         opdsRefreshesAskedFor.formUnion(sources.map(\.id))
+        // After the sources are asked for, because it holds none that is not.
+        if !dueByRequest.isEmpty { fullReadsDueByRequest.formUnion(dueByRequest) }
     }
 
     /// Takes the mark of whoever asked for a source as a read of it ends, and returns whether somebody had. It stays for
@@ -4102,7 +4132,10 @@ public final class AppEnvironment {
         let changesBefore = changesOfSources[source.id, default: 0]
         do {
             try await refreshSource(source, everything: everything)
-            noteResult(refreshProblem(of: source) == nil ? .synced(.now) : nil, of: source)
+            // The time that is stored. An OPDS refresh goes on after it to look for removed books, and with the time
+            // from now the row would show an earlier one after the next launch.
+            let result = lastSync(of: source) ?? .synced(.now)
+            noteResult(refreshProblem(of: source) == nil ? result : nil, of: source)
         } catch {
             // After a later read was saved, the failure would stand over a source that was just read well.
             guard !Self.isCancellationError(error), !hasChanged(source.id, since: changesBefore) else { return }
@@ -4117,11 +4150,31 @@ public final class AppEnvironment {
         source.kind == .opds && isRefreshing(source) && endingOPDSRefreshes[source.id] == nil
     }
 
+    /// Whether a full read is under way or asked for already, so that asking for everything would read nothing more.
+    func isReadingEverything(of source: Source) -> Bool {
+        guard isRefreshing(source) else { return false }
+        if let read = opdsReadsUnderWay[source.id], endingOPDSRefreshes[source.id] == nil {
+            return read.endsWithEverything
+        }
+        // Before the read begins, or while a cancelled one is still ending, which gives nobody anything. Whoever has
+        // asked by now waits for the read that follows.
+        return opdsRefreshesAskedFor.contains(source.id) && nextRead(of: source, at: .now) == .full
+    }
+
+    /// Whether a full read is under way. Not one that was cancelled and is still ending, which gives nobody anything.
+    func hasBegunFullRead(of source: Source) -> Bool {
+        opdsReadsUnderWay[source.id]?.kind == .full && endingOPDSRefreshes[source.id] == nil
+    }
+
     /// Cancels the refresh of an OPDS source, whoever asked for it, and leaves the source alone for a day unless a
     /// person asks. The read notes that itself as it ends, because it can have finished by now. A refresh that waits
     /// for an earlier cancelled one goes on.
-    func cancelRefresh(of source: Source) {
-        guard let refresh = activeOPDSRefreshes[source.id] else { return }
+    ///
+    /// Returns whether there was a refresh to cancel. `canCancelRefresh` can still say so for a moment after the read has
+    /// ended, or before it has begun.
+    @discardableResult
+    func cancelRefresh(of source: Source) -> Bool {
+        guard let refresh = activeOPDSRefreshes[source.id] else { return false }
         // Before the removal, which can end the task.
         backgroundRefresh.noteCancel(of: source.id)
         activeOPDSRefreshes[source.id] = nil
@@ -4133,6 +4186,7 @@ public final class AppEnvironment {
         cancelsOfSources[source.id, default: 0] += 1
         if activeRefreshAll != nil { leftOutOfRefreshAll.insert(source.id) }
         refresh.cancel()
+        return true
     }
 
     /// Whether the catalog of a source is being read, whoever asked for that. A refresh that waits for the app counts.
@@ -4222,6 +4276,21 @@ public final class AppEnvironment {
         }
     }
 
+    /// What the row of a source says came of its last refresh or connection test. Without either it says when the
+    /// source was last refreshed well, whoever asked, and still after a new launch.
+    func rowResult(of source: Source) -> SourceResult? {
+        sourceResults[source.id] ?? lastSync(of: source)
+    }
+
+    /// When the source was last refreshed well, as it is stored.
+    func lastSync(of source: Source) -> SourceResult? {
+        switch source.kind {
+        case .taiyaku: taiyakuSyncDates[source.id].map { .synced($0) }
+        case .opds: opdsRefreshRecords[source.id]?.lastSync.map { .synced($0.endedAt, $0.extent) }
+        case .local: nil
+        }
+    }
+
     private func dropResult(of sourceID: String) {
         // Looked up first, so that the screens do not hear of a change where there is none.
         if sourceResults[sourceID] != nil {
@@ -4285,7 +4354,7 @@ public final class AppEnvironment {
             // After an edit the marker belongs to the read that follows it.
             try checkUnchanged(source, since: read.revision)
             unfinishedFirstReads.remove(source.id)
-            noteChange(of: source.id)
+            noteSavedRead(of: source)
         } catch {
             try checkUnchanged(source, since: read.revision)
             throw error
@@ -4611,6 +4680,7 @@ public final class AppEnvironment {
             // leave the signals without what they show. A loss can be missing above: the books that moved look new there, and
             // lead on to a later page of the newest books, where a new one stands.
             let signals = await signalsBefore.noting(evidence)
+            let facts = await (opdsRefreshRecords[source.id]?.server ?? OPDSServerFacts()).noting(index)
             try Task.checkCancellation()
             noteLostSignals(of: source, since: signalsBefore, after: signals)
             let missingVolumeIDs = try await catalogStore.missingVolumeIDs(
@@ -4664,6 +4734,7 @@ public final class AppEnvironment {
             // It can have become due during the save.
             record.needsFullRead = opdsRefreshRecords[source.id]?.needsFullRead
             record.noteSignals(signals)
+            record.noteServer(facts)
             try refreshSavedDownloadDirectionContexts(for: source)
             // Whoever asked still waits for the full read that follows, and hears of that one. The mark stays in any case until
             // the refresh has ended, because it keeps the app at work.
@@ -4776,9 +4847,13 @@ public final class AppEnvironment {
 
     /// What the next refresh of an OPDS source reads.
     private func nextRead(of source: Source, at date: Date) -> OPDSReadKind {
+        nextRead(of: source, wasAskedFor: opdsRefreshesAskedFor.contains(source.id), at: date)
+    }
+
+    private func nextRead(of source: Source, wasAskedFor: Bool, at date: Date) -> OPDSReadKind {
         guard let record = opdsRefreshRecords[source.id] else { return .full }
         return record.nextRead(
-            wasAskedFor: opdsRefreshesAskedFor.contains(source.id),
+            wasAskedFor: wasAskedFor,
             // Its series are put in Library in batches as they are read. And one that has lost its series can have
             // entries that would keep them out.
             wantsEverything: unfinishedFirstReads.contains(source.id),
@@ -4807,16 +4882,25 @@ public final class AppEnvironment {
                     stored: catalogStore.opdsEntries(sourceID: source.id),
                     foundVolumeIDs: catalogStore.opdsListingsOfFoundVolumes(sourceID: source.id)
                 ))
+                read.hasFoundNewBooks = index.listsNewBooks
                 guard index.tellsWhatChanged,
                       try await !catalogStore.findsNewServer(among: index.volumes, sourceID: source.id)
                 else { return nil }
                 return index
             }
             if let index { return index }
+            if read.hasFoundNewBooks {
+                opdsRefreshRecords[source.id]?.noteCouldTell()
+            } else if !read.isFollowedByFullRead {
+                // One that a person ended by asking for everything might have told.
+                opdsRefreshRecords[source.id]?.noteCouldNotTell()
+            }
             read.beginFullRead()
             // At once, so that the full read is still due if it is cut off.
             noteFullReadIsDue(of: source)
         }
+        // Looked up first, because the screens would hear of a change also where there is no record to change.
+        if opdsRefreshRecords[source.id] != nil { opdsRefreshRecords[source.id]?.noteFullReadBegins() }
         return try await crawl(.everything)
     }
 
@@ -6363,7 +6447,7 @@ public final class AppEnvironment {
             if sourceRevision(for: source.id) == revision,
                sessionEpoch(for: source.id) == expectedEpoch
             {
-                if isSaved { noteChange(of: source.id) }
+                if isSaved { noteSavedRead(of: source) }
                 reloadFromStore()
             }
         }

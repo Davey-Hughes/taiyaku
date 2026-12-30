@@ -305,22 +305,23 @@ public struct OPDSAdapter: Sendable {
         let linksOfRoot = root.links + links.navigation + links.groups.flatMap(\.navigation)
         var newBooks: [String: String] = [:]
         if let known, known.newestBooks != .ignore {
-            guard let new = try await newBooksWithSeries(
+            let new = try await newBooksWithSeries(
                 since: known,
                 linkedFrom: linksOfRoot,
                 groups: links.groups,
                 sourceID: sourceID,
                 authHeader: authHeader,
                 state: &state
-            ) else {
+            )
+            guard case .eachWithSeries(let found) = new else {
                 isFinished = true
                 return OPDSLibraryIndex(
                     series: [], volumes: [], editions: [], feedCount: state.requestedFeedCount, gaps: state.gaps,
-                    outcome: .needsFullRead
+                    outcome: .needsFullRead, listsNewBooks: new == .someWithoutSeries
                 )
             }
-            state.readAlso(Set(new.values))
-            newBooks = new
+            state.readAlso(Set(found.values))
+            newBooks = found
         }
         let discovered = try await discoverRootLibraries(
             rootURL: rootURL,
@@ -490,7 +491,11 @@ public struct OPDSAdapter: Sendable {
             outcome: known == nil ? .full : .changes,
             unchanged: state.unchangedEntries,
             namesAllSeries: !hasReachedLimit && !state.hasMissedOtherList && !state.gaps.passedOverLists,
-            newBooks: newBooks
+            newBooks: newBooks,
+            listsNewBooks: !newBooks.isEmpty,
+            version: root.version,
+            linksToNewestBooks: known == nil
+                ? addressOfNewestBooks(linkedFrom: linksOfRoot, groups: links.groups) != nil : nil
         )
     }
 
@@ -1921,8 +1926,17 @@ public struct OPDSAdapter: Sendable {
         )
     }
 
-    /// The new books in the list of newest ones, each with the address of the series that it names, or `nil` if that list
-    /// cannot tell which series have new books.
+    /// What the list of the newest books tells a crawl of the changes.
+    private enum NewBooks: Equatable {
+        /// All of them, each with the address of the series that it names. There can be none.
+        case eachWithSeries([String: String])
+        /// There are new ones, but the list does not tell all of them or not the series of each.
+        case someWithoutSeries
+        /// The list is gone, failed, or gave nothing to go by.
+        case cannotTell
+    }
+
+    /// The new books in the list of newest ones.
     private func newBooksWithSeries(
         since known: OPDSKnownCatalog,
         linkedFrom links: [OPDSLink],
@@ -1930,7 +1944,7 @@ public struct OPDSAdapter: Sendable {
         sourceID: String,
         authHeader: SourceAuthorization?,
         state: inout CrawlState
-    ) async throws -> [String: String]? {
+    ) async throws -> NewBooks {
         // One series can stand in several libraries, so its addresses count and not its entries.
         let addresses = known.newestBooks == .readTheirSeries
             ? Dictionary(grouping: known.entries, by: \.title).mapValues { Set($0.map(\.address)) } : [:]
@@ -1953,17 +1967,27 @@ public struct OPDSAdapter: Sendable {
             authHeader: authHeader,
             state: &state
         )
-        guard let newest, !newest.isCutOff else { return nil }
+        guard let newest else { return .cannotTell }
+        let new = newest.pages.flatMap(newBooks)
+        let withoutSeries = new.isEmpty ? NewBooks.cannotTell : .someWithoutSeries
+        guard !newest.isCutOff else { return withoutSeries }
         // A list that ends without one of the known books can be cut off by the server, and hide older new ones.
         guard known.knownVolumeIDs.isEmpty
             || newest.pages.joined().contains(where: { known.knownVolumeIDs.contains($0.volumeID) })
-        else { return nil }
+        else { return withoutSeries }
         var found: [String: String] = [:]
-        for book in newest.pages.flatMap(newBooks) {
-            guard let address = series(of: book) else { return nil }
+        for book in new {
+            guard let address = series(of: book) else { return withoutSeries }
             found[book.volumeID] = address
         }
-        return found
+        return .eachWithSeries(found)
+    }
+
+    private func addressOfNewestBooks(linkedFrom links: [OPDSLink], groups: [OPDSGroup]) -> URL? {
+        // The own address of a group has the relation "self", which is no way on for the other links.
+        let lists = links.filter(isCrawlableNavigationLink)
+            + groups.flatMap(\.links).filter { $0.isFeedLink && !$0.templated }
+        return lists.first(where: CatalogList.isNewestBooks)?.href
     }
 
     /// Reads the first pages of the root's list of the books that were added last, or gives `nil` if there is none or one
@@ -1979,10 +2003,7 @@ public struct OPDSAdapter: Sendable {
         authHeader: SourceAuthorization?,
         state: inout CrawlState
     ) async throws -> OPDSNewestBooks? {
-        // The own address of a group has the relation "self", which is no way on for the other links.
-        let lists = links.filter(isCrawlableNavigationLink)
-            + groups.flatMap(\.links).filter { $0.isFeedLink && !$0.templated }
-        var nextURL = lists.first(where: CatalogList.isNewestBooks)?.href
+        var nextURL = addressOfNewestBooks(linkedFrom: links, groups: groups)
         var pages: [[OPDSNewestBooks.Book]] = []
         var isCutOff = false
         var visited: Set<String> = []

@@ -1,4 +1,5 @@
 import CoreModels
+import SwiftUI
 import UniformTypeIdentifiers
 
 /// Supported `UTType` values accepted by the local archive file importer (`.cbz`, `.zip`, and `.epub`).
@@ -19,17 +20,25 @@ public enum LocalImportTypes: Sendable {
 
 /// What came of the last refresh or connection test of a source.
 enum SourceResult: Equatable {
-    case synced(Date)
+    case synced(Date, OPDSRefreshRecord.Extent = .everything)
     case message(String)
 
-    /// The row can show it for as long as the app runs, so it names the time, and the day unless that is today.
-    func text(now: Date, calendar: Calendar, locale: Locale) -> String {
+    /// The row can show it for days, also after a new start of the app, so it names the time, and the day unless that is
+    /// today.
+    func text(
+        now: Date = .now, calendar: Calendar = .autoupdatingCurrent, locale: Locale = .autoupdatingCurrent
+    ) -> String {
         switch self {
         case .message(let message):
             return message
-        case .synced(let date):
+        case .synced(let date, let extent):
             let (time, day) = date.timeAndDay(now: now, calendar: calendar, locale: locale)
-            return if let day { "Synced on \(day) at \(time)" } else { "Synced at \(time)" }
+            let synced = if let day { "Synced on \(day) at \(time)" } else { "Synced at \(time)" }
+            return switch extent {
+            case .everything: synced
+            case .quick: "\(synced) · Quick refresh"
+            case .some: "\(synced) · Checked some series"
+            }
         }
     }
 }
@@ -52,10 +61,10 @@ enum SourceRowState: Equatable {
     case connectionTested(name: String)
     /// `result` is what came of the last refresh or connection test, `problem` what was wrong with the last refresh, and
     /// `remark` what else to know of it.
-    case idle(result: String?, problem: String?, remark: String?)
+    case idle(result: SourceResult?, problem: String?, remark: String?)
 
     init(
-        source: Source, isBeingRead: Bool, isTested: Bool, result: String?, problem: SourceRefreshNotice?,
+        source: Source, isBeingRead: Bool, isTested: Bool, result: SourceResult?, problem: SourceRefreshNotice?,
         remark: String?
     ) {
         if isBeingRead {
@@ -67,9 +76,15 @@ enum SourceRowState: Equatable {
         }
     }
 
-    /// The line under the address, unless the source is being read.
+    /// What came of the last refresh or connection test, unless the source is being read.
     var text: String? {
-        if case .idle(let result, _, _) = self { result } else { nil }
+        if case .idle(let result, _, _) = self { result?.text() } else { nil }
+    }
+
+    /// The time of the last sync and the remark as one line. A message can be a sentence, so it keeps a line of its own.
+    var line: String? {
+        guard case .idle(.synced?, _, let remark?) = self, let text else { return nil }
+        return "\(text) · \(remark)"
     }
 
     var problem: String? {
@@ -90,29 +105,112 @@ enum SourceRowState: Equatable {
     }
 }
 
+extension AppEnvironment {
+    /// What the row of a source says.
+    func rowState(of source: Source, isTested: Bool = false) -> SourceRowState {
+        SourceRowState(
+            source: source,
+            isBeingRead: isRefreshing(source),
+            isTested: isTested,
+            result: rowResult(of: source),
+            problem: refreshProblem(of: source),
+            remark: opdsRefreshRecords[source.id]?.remark()
+        )
+    }
+
+    /// What Info says of the last refresh below its button, while the source is not being read. A problem stands in place
+    /// of the time, not below it, because only the first line is sure to be in view. It is `nil` when there is nothing to
+    /// say, as before the first refresh.
+    func lastRefreshState(of source: Source) -> SourceRowState? {
+        let row = rowState(of: source)
+        let time = row.problem == nil ? lastSync(of: source) : nil
+        guard time != nil || row.problem != nil || row.remark != nil else { return nil }
+        return .idle(result: time, problem: row.problem, remark: row.remark)
+    }
+}
+
+extension AppEnvironment {
+    /// For every button that cancels a refresh. The button goes away with the refresh, so VoiceOver would say nothing of the
+    /// cancel by itself.
+    func cancelRefreshAndAnnounce(of source: Source) {
+        guard cancelRefresh(of: source) else { return }
+        announce("Refresh cancelled")
+    }
+}
+
+/// Has VoiceOver say something that the screen shows without words, or no longer has a place for.
+@MainActor
+func announce(_ message: String) {
+    var announcement = AttributedString(message)
+    // VoiceOver also speaks when the file picker closes or a button gets another name, which would cut off anything of
+    // lower priority.
+    announcement.accessibilitySpeechAnnouncementPriority = .high
+    AccessibilityNotification.Announcement(announcement).post()
+}
+
 #if canImport(UIKit)
-import SwiftUI
 import TaiyakuAPI
 import TaiyakuDesign
+
+/// What a source says of its last refresh. The time and the remark share a line where they fit, so that what stands below
+/// does not move when a read is cancelled. Whoever shows it chooses its font.
+struct SourceRefreshLines: View {
+    let state: SourceRowState
+    /// Whether the time gives way to a remark that does not fit beside it, instead of standing above it.
+    var remarkReplacesTime = false
+
+    var body: some View {
+        Group {
+            if let line = state.line {
+                ViewThatFits(in: .horizontal) {
+                    Text(line)
+                    VStack(alignment: .leading, spacing: 8) {
+                        if !remarkReplacesTime { time }
+                        remark
+                    }
+                }
+            } else {
+                time
+                remark
+            }
+        }
+        // The footer of a section is gray already, and would make `.secondary` fainter still.
+        .foregroundStyle(Color.secondary)
+        if let problem = state.problem {
+            Text(problem)
+                .foregroundStyle(.orange)
+        }
+    }
+
+    @ViewBuilder private var time: some View {
+        if let text = state.text { Text(text) }
+    }
+
+    @ViewBuilder private var remark: some View {
+        if let remark = state.remark { Text(remark) }
+    }
+}
 
 /// Manages configured Taiyaku servers, Komga/Stump OPDS catalogs, and local CBZ & EPUB imports.
 @MainActor
 public struct SourcesView: View {
-    private enum EditorPresentation: Identifiable {
+    private enum SheetPresentation: Identifiable {
         case add(SourceKind)
         case edit(Source)
+        case info(Source)
 
         var id: String {
             switch self {
             case .add(let kind): return "add:\(kind.rawValue)"
             case .edit(let source): return "edit:\(source.id)"
+            case .info(let source): return "info:\(source.id)"
             }
         }
     }
 
     @Environment(AppEnvironment.self) private var environment
 
-    @State private var editorPresentation: EditorPresentation?
+    @State private var sheetPresentation: SheetPresentation?
     @State private var activeModalID: UUID?
     @State private var fileImporterModalID: UUID?
     @State private var deleteAlertModalID: UUID?
@@ -146,7 +244,7 @@ public struct SourcesView: View {
 
             Section("Add Content") {
                 Button {
-                    editorPresentation = .add(.taiyaku)
+                    sheetPresentation = .add(.taiyaku)
                 } label: {
                     Label {
                         HStack {
@@ -170,7 +268,7 @@ public struct SourcesView: View {
                 .tint(.primary)
 
                 Button {
-                    editorPresentation = .add(.opds)
+                    sheetPresentation = .add(.opds)
                 } label: {
                     Label {
                         HStack {
@@ -239,12 +337,12 @@ public struct SourcesView: View {
             ToolbarItem(placement: .topBarTrailing) {
                 Menu {
                     Button {
-                        editorPresentation = .add(.taiyaku)
+                        sheetPresentation = .add(.taiyaku)
                     } label: {
                         Label("Taiyaku Server", systemImage: "books.vertical.fill")
                     }
                     Button {
-                        editorPresentation = .add(.opds)
+                        sheetPresentation = .add(.opds)
                     } label: {
                         Label("OPDS Server", systemImage: "globe")
                     }
@@ -261,7 +359,7 @@ public struct SourcesView: View {
             }
         }
         .coordinatedChildSheet(
-            item: $editorPresentation,
+            item: $sheetPresentation,
             activeModalID: $activeModalID,
             environment: environment
         ) { presentation in
@@ -274,6 +372,8 @@ public struct SourcesView: View {
                 )
             case .edit(let source):
                 SourceEditorSheet(kind: source.kind, existingSource: source, initialDraft: nil)
+            case .info(let source):
+                OPDSSourceInfoView(source: source)
             }
         }
         .fileImporter(
@@ -327,15 +427,7 @@ public struct SourcesView: View {
     // MARK: - Source Row
 
     private func sourceRow(_ source: Source) -> some View {
-        let state = SourceRowState(
-            source: source,
-            isBeingRead: environment.isRefreshing(source),
-            isTested: testedSourceID == source.id,
-            result: environment.sourceResults[source.id]?
-                .text(now: .now, calendar: .autoupdatingCurrent, locale: .autoupdatingCurrent),
-            problem: environment.refreshProblem(of: source),
-            remark: environment.opdsRefreshRecords[source.id]?.remark()
-        )
+        let state = environment.rowState(of: source, isTested: testedSourceID == source.id)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
                 Image(systemName: Self.icon(for: source.kind))
@@ -391,22 +483,9 @@ public struct SourcesView: View {
                 SourceReadProgressLine(progress: progress, sourceName: source.name)
                     .font(.caption)
                     .foregroundStyle(.secondary)
-            } else if let text = state.text {
-                Text(text)
+            } else {
+                SourceRefreshLines(state: state)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            if let remark = state.remark {
-                Text(remark)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            if let problem = state.problem {
-                Text(problem)
-                    .font(.caption)
-                    .foregroundStyle(.orange)
             }
 
             if source.kind == .opds, source.baseURL != nil {
@@ -462,7 +541,7 @@ public struct SourcesView: View {
 
                 if environment.canCancelRefresh(of: source) {
                     Button {
-                        environment.cancelRefresh(of: source)
+                        environment.cancelRefreshAndAnnounce(of: source)
                     } label: {
                         Label("Cancel Refresh", systemImage: "xmark.circle")
                     }
@@ -476,8 +555,16 @@ public struct SourcesView: View {
                 // The result is dropped if the read outlasts the test, or another one begins during it.
                 .disabled(environment.isRefreshing(source))
 
+                if source.kind == .opds {
+                    Button {
+                        sheetPresentation = .info(source)
+                    } label: {
+                        Label("Info", systemImage: "info.circle")
+                    }
+                }
+
                 Button {
-                    editorPresentation = .edit(source)
+                    sheetPresentation = .edit(source)
                 } label: {
                     Label("Edit Source", systemImage: "pencil")
                 }
@@ -502,7 +589,7 @@ public struct SourcesView: View {
 
             if source.kind != .local {
                 Button {
-                    editorPresentation = .edit(source)
+                    sheetPresentation = .edit(source)
                 } label: {
                     Label("Edit", systemImage: "pencil")
                 }
@@ -543,7 +630,7 @@ public struct SourcesView: View {
                 do {
                     let report = try await environment.importLocalArchives(urls)
                     if let announcement = report.announcement {
-                        Self.announce(announcement)
+                        announce(announcement)
                     } else {
                         environment.presentRootAlert(title: report.title, message: report.summary)
                     }
@@ -558,13 +645,6 @@ public struct SourcesView: View {
     }
 
     // MARK: - Helpers
-
-    private static func announce(_ message: String) {
-        var announcement = AttributedString(message)
-        // VoiceOver also speaks when the file picker closes, which would cut off anything of lower priority.
-        announcement.accessibilitySpeechAnnouncementPriority = .high
-        AccessibilityNotification.Announcement(announcement).post()
-    }
 
     private static func icon(for kind: SourceKind) -> String {
         switch kind {

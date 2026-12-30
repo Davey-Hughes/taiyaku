@@ -1896,14 +1896,11 @@ struct FirstReadTests {
         let environment = library.environment
         let (source, taiyaku) = try await library.addTaiyakuSource()
         taiyaku.listTaiyakuSeries("a")
-        // Of a volume in a series, only that series is read again.
-        taiyaku["/api/library/series"] = .feed(#"""
-        {"series":[],"unfiled":[{"id":1,"slug":"a","title":"a","aligned":false,"pages":1,"opens":"raw","unread":true,
-         "editions":[{"key":"raw","label":"Raw","pages":1,"members":1,"missing":0}]}]}
-        """#)
+        taiyaku.listTaiyakuBook("a")
         try await environment.refreshSource(source)
         let volumeID = try #require(environment.series.first?.standaloneVolumeID)
         let volume = try #require(try environment.catalogStore.fetchVolume(id: volumeID, includeEPUB: true))
+        let synced = try #require(syncDate(of: source, in: environment))
 
         taiyaku["/api/library/marks"] = .status(400)
         let gate = taiyaku.hold("/api/library/series")
@@ -1912,6 +1909,7 @@ struct FirstReadTests {
         #expect(environment.isRefreshing(source))
         gate.open()
         try await eventually("The source is still being read") { !environment.isRefreshing(source) }
+        #expect(try #require(syncDate(of: source, in: environment)) > synced)
     }
 
     @Test("A read that is refused is not told when the catalog was read well for a mark first", arguments: [false, true])
@@ -1919,14 +1917,7 @@ struct FirstReadTests {
         let library = try await OPDSLibrary()
         let environment = library.environment
         let (source, taiyaku) = try await library.addTaiyakuSource()
-        // Of a volume in a series, only that series is read again.
-        func listABook(_ title: String) {
-            taiyaku["/api/library/series"] = .feed(#"""
-            {"series":[],"unfiled":[{"id":1,"slug":"a","title":"\#(title)","aligned":false,"pages":1,"opens":"raw","unread":true,
-             "editions":[{"key":"raw","label":"Raw","pages":1,"members":1,"missing":0}]}]}
-            """#)
-        }
-        listABook("a")
+        taiyaku.listTaiyakuBook("a")
         try await environment.refreshSource(source)
         let volumeID = try #require(environment.series.first?.standaloneVolumeID)
         let volume = try #require(try environment.catalogStore.fetchVolume(id: volumeID, includeEPUB: true))
@@ -1935,7 +1926,7 @@ struct FirstReadTests {
         let gate = taiyaku.hold("/api/library/series")
         let refused = begin(.source, of: source, in: environment)
         await gate.reached()
-        if !readOfTheMarkFails { listABook("b") }
+        if !readOfTheMarkFails { taiyaku.listTaiyakuBook("b") }
         let gateOfTheMark = taiyaku.hold("/api/library/series")
         taiyaku["/api/library/marks"] = .status(400)
         environment.markVolume(volume, completed: true)
@@ -2136,6 +2127,150 @@ struct FirstReadTests {
             _ = try await new.save(in: environment, existingID: source.id)
         }
         #expect(environment.sourceResults == otherResult)
+    }
+
+    @Test("The row of a source says when it was last refreshed well, whoever began that", arguments: NewServer.kinds)
+    func timeOfTheLastSync(kind: SourceKind) async throws {
+        let library = try await OPDSLibrary()
+        let (environment, new) = (library.environment, NewServer(kind: kind))
+        library.serveSeries(["a"])
+        new.list("b")
+        let source = try await new.save(in: environment)
+        #expect(environment.rowResult(of: source) == nil)
+
+        let start = Date.now
+        try await library.comeBack()
+        let first = try #require(syncDate(of: source, in: environment))
+        #expect(first >= start && first <= .now)
+
+        await environment.refreshForRow(of: source)
+        let second = try #require(syncDate(of: source, in: environment))
+        #expect(second > first)
+
+        try await library.comeBack(now: .now + 3600)
+        let third = try #require(syncDate(of: source, in: environment))
+        #expect(third > second)
+        // The refresh began an hour from now by its own clock, so this is the time at which it ended.
+        #expect(third <= .now)
+    }
+
+    @Test("The row of a source says the same time of the last refresh after a new launch", arguments: NewServer.kinds)
+    func timeOfTheLastSyncAfterALaunch(kind: SourceKind) async throws {
+        let library = try await OPDSLibrary()
+        let (environment, new) = (library.environment, NewServer(kind: kind))
+        new.list("a")
+        let source = try await new.save(in: environment)
+        await environment.refreshForRow(of: source)
+        let shown = try #require(environment.sourceResults[source.id])
+        #expect(relaunch(library).rowResult(of: source) == shown)
+    }
+
+    @Test("A failed refresh leaves the time of the last good one in the row", arguments: NewServer.kinds)
+    func timeOfTheLastSyncAfterAFailure(kind: SourceKind) async throws {
+        let library = try await OPDSLibrary()
+        let (environment, new) = (library.environment, NewServer(kind: kind))
+        library.serveSeries(["a"])
+        new.list("b")
+        let source = try await new.save(in: environment)
+        try await library.comeBack()
+        let synced = try #require(environment.rowResult(of: source))
+        let readCount = new.readCount
+        new.server[new.catalog] = .status(500)
+        try await library.comeBack(now: .now + 3600)
+        #expect(new.readCount > readCount)
+        #expect(environment.rowResult(of: source) == synced)
+    }
+
+    @Test("An edited or deleted source loses the time of its last sync", arguments: NewServer.kinds, [false, true])
+    func timeOfTheLastSyncOfAChangedSource(kind: SourceKind, isDeleted: Bool) async throws {
+        let library = try await OPDSLibrary()
+        let (environment, new) = (library.environment, NewServer(kind: kind))
+        let source = try await new.saveAndRead(in: environment)
+        #expect(environment.rowResult(of: source) != nil)
+        if isDeleted {
+            try environment.deleteSource(source)
+        } else {
+            _ = try await new.save(in: environment, existingID: source.id)
+        }
+        #expect(environment.rowResult(of: source) == nil)
+        #expect(relaunch(library).rowResult(of: source) == nil)
+    }
+
+    @Test("A Taiyaku read that saved its catalog before an edit or a deletion leaves no time", arguments: [false, true])
+    func timeOfAnOvertakenRead(isDeleted: Bool) async throws {
+        let library = try await OPDSLibrary()
+        let (environment, new) = (library.environment, NewServer(kind: .taiyaku))
+        new.list("a")
+        let source = try await new.save(in: environment)
+        // The read asks for this once the catalog is saved.
+        let gate = new.server.hold("/api/me")
+        let refresh = RefreshUnderWay { try await environment.refreshSource(source) }
+        await gate.reached()
+        #expect(try environment.catalogStore.hasSeries(sourceID: source.id))
+
+        if isDeleted {
+            try environment.deleteSource(source)
+        } else {
+            _ = try await new.save(in: environment, existingID: source.id)
+        }
+        gate.open()
+        let result = try await refresh.end()
+        #expect(throws: CancellationError.self) { try result.get() }
+        #expect(environment.rowResult(of: source) == nil)
+        #expect(relaunch(library).rowResult(of: source) == nil)
+    }
+
+    @Test("A read for a mark that the server refused leaves no time when the source is edited meanwhile")
+    func timeOfAnOvertakenReadForAMark() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        let (source, taiyaku) = try await library.addTaiyakuSource()
+        taiyaku.listTaiyakuBook("a")
+        try await environment.refreshSource(source)
+        let volumeID = try #require(environment.series.first?.standaloneVolumeID)
+        let volume = try #require(try environment.catalogStore.fetchVolume(id: volumeID, includeEPUB: true))
+
+        taiyaku["/api/library/marks"] = .status(400)
+        let gate = taiyaku.hold("/api/me")
+        environment.markVolume(volume, completed: true)
+        await gate.reached()
+        // Only the name, because with another address or account it would also be another session.
+        _ = try await environment.saveSource(
+            existingID: source.id, kind: .taiyaku, name: "Renamed", baseURL: taiyaku.url(""), sourceCredentials: nil
+        )
+        gate.open()
+        await environment.directionCoordinator.waitForInFlightSync(sourceID: source.id)
+        // Nothing tells of the end of a read that was overtaken. It needs a few turns of the main actor after the sync.
+        for _ in 0..<100 { await Task.yield() }
+        #expect(environment.rowResult(of: source) == nil)
+        #expect(relaunch(library).rowResult(of: source) == nil)
+    }
+
+    @Test("Stored times of the last sync that cannot be read are none")
+    func unreadableTimesOfTheLastSync() async throws {
+        let library = try await OPDSLibrary()
+        let new = NewServer(kind: .taiyaku)
+        let source = try await new.saveAndRead(in: library.environment)
+        for unreadable in ["today", [source.id: "today"]] as [Any] {
+            library.defaults.set(unreadable, forKey: AppEnvironment.taiyakuSyncDatesDefaultsKey)
+            let environment = relaunch(library)
+            #expect(environment.rowResult(of: source) == nil)
+            try await environment.refreshSource(source)
+            #expect(syncDate(of: source, in: environment) != nil)
+        }
+    }
+
+    @Test("A stored time of the last sync that cannot be read leaves those of the other sources")
+    func unreadableTimeOfAnotherSource() async throws {
+        let library = try await OPDSLibrary()
+        let source = try await NewServer(kind: .taiyaku).saveAndRead(in: library.environment)
+        let synced = try #require(syncDate(of: source, in: library.environment))
+        library.defaults.set([source.id: synced, "other": "today"], forKey: AppEnvironment.taiyakuSyncDatesDefaultsKey)
+        #expect(syncDate(of: source, in: relaunch(library)) == synced)
+    }
+
+    private func syncDate(of source: Source, in environment: AppEnvironment) -> Date? {
+        if case .synced(let date, _) = environment.rowResult(of: source) { date } else { nil }
     }
 
     @Test("A read with no result to take away does not tell the screens of one", arguments: NewServer.kinds)
@@ -3430,6 +3565,15 @@ struct FirstReadTests {
 }
 
 extension CatalogServer {
+    /// Answers with a catalog of one volume that is in no series. For a mark on it that is refused the whole catalog is
+    /// read again; of a volume in a series, only that series is.
+    fileprivate func listTaiyakuBook(_ title: String) {
+        self["/api/library/series"] = .feed(#"""
+        {"series":[],"unfiled":[{"id":1,"slug":"a","title":"\#(title)","aligned":false,"pages":1,"opens":"raw",
+         "unread":true,"editions":[{"key":"raw","label":"Raw","pages":1,"members":1,"missing":0}]}]}
+        """#)
+    }
+
     /// Answers with a catalog whose series a crawl counts, because they are in a list of its own that says so.
     func countOPDSSeries(_ names: [String]) {
         listOPDSSeries(names)

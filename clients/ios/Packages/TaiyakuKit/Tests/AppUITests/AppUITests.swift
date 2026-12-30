@@ -6909,6 +6909,12 @@ struct AppUITests {
             #expect(try text(at: 14, 5, now: later, american) == "Synced on Dec 22 at 2:05 PM")
         }
 
+        for (extent, suffix) in [(OPDSRefreshRecord.Extent.quick, "Quick refresh"), (.some, "Checked some series")] {
+            let result = try SourceResult.synced(date(day: 22, hour: 14, minute: 5), extent)
+            #expect(result.text(now: today, calendar: calendar, locale: british) == "Synced at 14:05 · \(suffix)")
+            #expect(result.text(now: tomorrow, calendar: calendar, locale: british) == "Synced on 22 Dec at 14:05 · \(suffix)")
+        }
+
         let message = SourceResult.message("Connected")
         #expect(message.text(now: today, calendar: calendar, locale: british) == "Connected")
     }
@@ -6916,12 +6922,13 @@ struct AppUITests {
     @Test("The row of a source says that it is read, or else that its connection is tested, or else what came of both")
     func testSourceRowStates() {
         let source = Source(id: "stump", kind: .opds, name: "Stump", baseURL: nil)
+        let synced = SourceResult.synced(Date(timeIntervalSinceReferenceDate: 788_000_000))
         func state(isBeingRead: Bool, isTested: Bool) -> SourceRowState {
             SourceRowState(
                 source: source,
                 isBeingRead: isBeingRead,
                 isTested: isTested,
-                result: "Synced at 14:05",
+                result: synced,
                 problem: SourceRefreshNotice(source: source, problem: .init(kind: .failed, reason: "It gave no answer.")),
                 remark: "The last try got no answer."
             )
@@ -6944,7 +6951,7 @@ struct AppUITests {
         #expect(tested.spinnerLabel == "Testing the connection to Stump")
 
         let idle = state(isBeingRead: false, isTested: false)
-        #expect(idle.text == "Synced at 14:05")
+        #expect(idle.text == synced.text())
         #expect(
             idle.problem
                 == "“Stump” could not be refreshed. The library shown may be out of date. It gave no answer."
@@ -6960,6 +6967,20 @@ struct AppUITests {
         #expect(new.text == nil)
         #expect(new.problem == nil)
         #expect(new.remark == nil)
+    }
+
+    @Test("The time of the last sync and the remark make one line, and the result of a connection test makes none")
+    func testSourceRowLine() {
+        let synced = SourceResult.synced(Date(timeIntervalSinceReferenceDate: 788_000_000), .quick)
+        let remark = "The last try got no answer."
+        func line(_ result: SourceResult?, _ remark: String?) -> String? {
+            SourceRowState.idle(result: result, problem: "It failed.", remark: remark).line
+        }
+        #expect(line(synced, remark) == "\(synced.text()) · The last try got no answer.")
+        #expect(line(synced, nil) == nil)
+        #expect(line(nil, remark) == nil)
+        #expect(line(.message("Connection failed: It gave no answer."), remark) == nil)
+        #expect(SourceRowState.beingRead.line == nil)
     }
 
     @Test("Media filter chips stay hidden whenever any scoped series is unhydrated")

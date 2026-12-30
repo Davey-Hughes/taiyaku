@@ -4745,6 +4745,40 @@ struct OPDSClientTests {
         #expect(index.hasReadAllLists)
     }
 
+    @Test("The index says which OPDS the first list was in", arguments: [OPDSVersion.v1, .v2])
+    func testVersionOfTheFirstList(version: OPDSVersion) async throws {
+        // The list below the root is in the other one, which says nothing of the root.
+        let atom = #"<feed xmlns="http://www.w3.org/2005/Atom"><id>f</id><title>Feed</title>"#
+        let link = #"<entry><title>A</title><id>a</id><link rel="subsection" "#
+            + #"type="application/atom+xml;profile=opds-catalog" href="/a"/></entry>"#
+        let feeds = version == .v1
+            ? ["/opds": StubFeed(text: atom + link + "</feed>"), "/a": StubFeed(books: ["a1"])]
+            : ["/opds": StubFeed(links: [("A", "/a")]), "/a": StubFeed(text: atom + "</feed>")]
+        let (index, _) = try await crawl(feeds)
+        #expect(index.feedCount == 2)
+        #expect(index.version == version)
+    }
+
+    @Test(
+        "The index says whether the first list links to the newest books",
+        arguments: ["a link", "a list that fails", "no link"]
+    )
+    func testLinksToNewestBooks(root: String) async throws {
+        let feeds = root == "no link" ? Self.threeSeries : Self.newestBooks(pages: 1)
+        let (index, _) = try await crawl(feeds) { path, _ in
+            root == "a list that fails" && path == "/books/latest" ? .status(500) : nil
+        }
+        #expect((index.newestBooks != nil) == (root == "a link"))
+        #expect(index.linksToNewestBooks == (root != "no link"))
+    }
+
+    @Test("A read of what changed does not say whether there is a list of newest books")
+    func testNoLinkToNewestBooksFromAReadOfWhatChanged() async throws {
+        let reads = try await readTwice(Self.newestBooks(pages: 1))
+        #expect(reads.full.linksToNewestBooks == true)
+        #expect(reads.index.linksToNewestBooks == nil)
+    }
+
     /// The four lists of the crawl come first. A fifth is the second look, and a sixth the first page of newest books.
     @Test(arguments: [(3, false, false), (4, false, false), (5, true, false), (6, true, true)])
     func testTheLimitHoldsForWhatIsReadLast(maxFeeds: Int, looksAgain: Bool, readsNewest: Bool) async throws {
@@ -5226,6 +5260,9 @@ struct OPDSClientTests {
             failure: { path, _ in path == failing ? .status(500) : nil }
         )
         #expect(reads.index.outcome == .needsFullRead)
+        // Only the others show that something is new.
+        let tellsNothing = ["failed list", "failed page", "no list", "empty list"].contains(reason)
+        #expect(reads.index.listsNewBooks == !tellsNothing)
         let hasTwoPages = ["failed page", "no known book", "empty page before a known book"].contains(reason)
         #expect(reads.paths == ["/opds"] + (reason == "no list" ? [] : ["/books/latest"])
             + (hasTwoPages ? ["/books/latest?page=2"] : []))
@@ -5244,7 +5281,7 @@ struct OPDSClientTests {
         #expect(reads.index.outcome == .changes)
         // One series that could not be read is named all the same.
         #expect(reads.index.namesAllSeries == (failing != "/series"))
-        #expect(reads.index.newBooks.count == 1)
+        #expect(reads.index.newBooks.count == 1 && reads.index.listsNewBooks)
         #expect(reads.index.newBooks.keys.first?.hasSuffix(":vol:n1") == true)
     }
 
@@ -5253,7 +5290,7 @@ struct OPDSClientTests {
         let feeds = Self.threeSeries(newest: [[("b3", "Three"), ("b2", nil)], [("b1", "One")]])
         let reads = try await readTwice(feeds, newestBooks: newestBooks)
         #expect(reads.paths == ["/opds", "/books/latest", "/series"])
-        #expect(reads.index.outcome == .changes)
+        #expect(reads.index.outcome == .changes && !reads.index.listsNewBooks)
         #expect(reads.unchanged == reads.series)
     }
 
@@ -5278,6 +5315,7 @@ struct OPDSClientTests {
             Self.threeSeries(newest: [[("b1", "One")]]), now: later, newestBooks: .readTheirSeries
         )
         #expect(reads.index.outcome == (isEnough ? .changes : .needsFullRead))
+        #expect(reads.index.listsNewBooks)
         #expect(reads.paths.filter { $0.hasPrefix("/books/latest") }.count == 10)
         #expect(reads.paths.filter { !$0.hasPrefix("/books/latest") } == ["/opds"] + (isEnough ? ["/series", "/s/1"] : []))
     }

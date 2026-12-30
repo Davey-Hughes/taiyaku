@@ -1,6 +1,7 @@
 import CoreModels
 import CryptoKit
 import Foundation
+import Observation
 import OPDSClient
 import Storage
 
@@ -29,12 +30,19 @@ enum OPDSReadKind: Equatable {
 /// A person can want more than it reads. It then goes on with a full read itself, so that whoever waits for the source
 /// waits for one refresh, which one Cancel ends.
 @MainActor
+@Observable
 final class OPDSReadUnderWay {
     /// Of the last crawl begun.
     private(set) var kind: OPDSReadKind
     /// Whether a person asked for more since that crawl began.
     private(set) var isFollowedByFullRead = false
-    private var endWork: (() -> Void)?
+    /// Whether a crawl that was to read less found new books by the list of the newest. If a full read follows, that is
+    /// what the signal is for, and not a failure to tell.
+    @ObservationIgnored var hasFoundNewBooks = false
+    @ObservationIgnored private var endWork: (() -> Void)?
+
+    /// Whether whoever waits for this refresh gets a full read.
+    var endsWithEverything: Bool { kind == .full || isFollowedByFullRead }
 
     init(kind: OPDSReadKind) {
         self.kind = kind
@@ -124,6 +132,20 @@ struct OPDSRefreshRecord: Codable, Equatable {
         }
     }
 
+    /// How much of the catalog a refresh read.
+    enum Extent: String, Codable {
+        case everything
+        /// What the signals of the server said had changed.
+        case quick
+        /// Some series in turn, because nothing told which had changed.
+        case some
+    }
+
+    struct Sync: Codable, Equatable {
+        let endedAt: Date
+        let extent: Extent
+    }
+
     /// When the last refresh began, or when the app was last back if it left during that refresh. It is `nil` when the
     /// refresh did not reach the catalog.
     private(set) var crawledAt: Date?
@@ -168,25 +190,42 @@ struct OPDSRefreshRecord: Codable, Equatable {
     /// When the person cancelled a refresh, until the source is read again.
     private(set) var cancelledAt: Date?
     /// How far the source has shown that its server tells of changes.
-    var signals: OPDSRefreshSignals? { storedSignals?.signals }
+    var signals: OPDSRefreshSignals? { storedSignals?.value }
+    var server: OPDSServerFacts? { storedServer?.value }
+    /// The last refresh that missed nothing, whatever earlier ones missed.
+    var lastSync: Sync? { storedSync?.value }
+    /// Whether the signals counted the last full read that ended by itself, well or not. While they do not, each one that is
+    /// due leaves the next one due. One that was cancelled or cut off is in `unfinishedFullReads` alone.
+    var lastFullReadCounted: Bool? { storedLastFullReadCounted?.value }
+    /// How many refreshes in a row were to read less and went on to a full read, because they could not tell what
+    /// changed. Only for the person to see: what a refresh reads does not go by it.
+    var refreshesThatCouldNotTell: Int { storedRefreshesThatCouldNotTell?.value ?? 0 }
+    /// How many full reads in a row began and did not come to `note`, because they were cancelled or the app was away or
+    /// gone. One that is under way is among them. Only for the person to see, like `refreshesThatCouldNotTell`.
+    var unfinishedFullReads: Int { storedUnfinishedFullReads?.value ?? 0 }
 
-    private var storedSignals: StoredSignals?
+    private var storedSignals: Droppable<OPDSRefreshSignals>?
+    private var storedServer: Droppable<OPDSServerFacts>?
+    private var storedSync: Droppable<Sync>?
+    private var storedLastFullReadCounted: Droppable<Bool>?
+    private var storedRefreshesThatCouldNotTell: Droppable<Int>?
+    private var storedUnfinishedFullReads: Droppable<Int>?
 
-    /// Decodes signals that it cannot read as none. They are learned again, and the rest of the record is not lost with
-    /// them, nor the records of all other sources.
-    private struct StoredSignals: Codable, Equatable {
-        let signals: OPDSRefreshSignals?
+    /// Decodes what it cannot read as none. It is learned again, and the rest of the record is not lost with it, nor the
+    /// records of all other sources.
+    private struct Droppable<Value: Codable & Equatable>: Codable, Equatable {
+        let value: Value?
 
-        init(_ signals: OPDSRefreshSignals) {
-            self.signals = signals
+        init(_ value: Value) {
+            self.value = value
         }
 
         init(from decoder: any Decoder) {
-            signals = try? OPDSRefreshSignals(from: decoder)
+            value = try? Value(from: decoder)
         }
 
         func encode(to encoder: any Encoder) throws {
-            try signals.encode(to: encoder)
+            try value.encode(to: encoder)
         }
     }
 
@@ -229,7 +268,7 @@ struct OPDSRefreshRecord: Codable, Equatable {
         return record
     }
 
-    /// What the row in Sources says besides a problem.
+    /// What the row in Sources and Info say besides a problem.
     func remark(
         now: Date = .now, calendar: Calendar = .autoupdatingCurrent, locale: Locale = .autoupdatingCurrent
     ) -> String? {
@@ -255,33 +294,64 @@ struct OPDSRefreshRecord: Codable, Equatable {
         return now < crawledAt || now.timeIntervalSince(crawledAt) >= wait
     }
 
-    /// What the next refresh reads.
-    func nextRead(wasAskedFor: Bool, wantsEverything: Bool, now: Date) -> OPDSReadKind {
-        guard !wantsEverything, needsFullRead != true, newBooksCanHide != true, reachedLimit != true,
-              let signals, signals.fullReads >= Self.fullReadsBeforeOthers, let lastFullReadAt = signals.lastFullReadAt,
-              // One from the future means that the clock was set back.
-              now >= lastFullReadAt, now.timeIntervalSince(lastFullReadAt) < Self.longestTimeWithoutFullRead
-        else { return .full }
-        guard canGoBySeries else {
+    /// What the refreshes go by while no full read is due.
+    enum Basis: Equatable {
+        /// Too few full reads have counted.
+        case notKnownYet
+        case signal(OPDSRefreshSignals.Signal)
+        case rotation
+        case everything(Reason)
+
+        enum Reason {
+            case limit
+            case noSeriesLists
+            /// For signals of an earlier version, which do not say whether there are lists of series.
+            case seriesListsNotKnown
+            case tooManyOtherLists
+        }
+    }
+
+    var basis: Basis {
+        // First, because a source at its limit never counts a full read.
+        if reachedLimit == true { return .everything(.limit) }
+        guard let signals, signals.fullReads >= Self.fullReadsBeforeOthers else { return .notKnownYet }
+        let listsSeries = signals.listsSeries == true
+        let mostOtherLists = max(Self.otherListsOfAnySource, (listsOfLastFullRead ?? 0) / 10)
+        guard listsSeries, signals.otherListCount <= mostOtherLists else {
             // Without lists of series nothing tells which to read, and with too many others a read of what changed saves too
             // little, because it asks for each of those. The newest books can still show that none is new. One that is new
             // can be in any of the lists, whatever series it names.
-            return signals.newest == .proven ? .quick(.newest) : .full
+            if signals.newest == .proven { return .signal(.newest) }
+            let reason: Basis.Reason = switch signals.listsSeries {
+            case true?: .tooManyOtherLists
+            case false?: .noSeriesLists
+            case nil: .seriesListsNotKnown
+            }
+            return .everything(reason)
         }
-        if let signal = signals.best { return .quick(signal) }
-        // A person who asks wants to see what is new, and the rotation can be days from it.
-        return wasAskedFor ? .full : .rotation
+        return signals.best.map(Basis.signal) ?? .rotation
     }
 
-    /// Whether dates and counts can tell what to read: the source has lists of series, and not too many others.
-    private var canGoBySeries: Bool {
-        guard let signals, signals.listsSeries == true else { return false }
-        return signals.otherListCount <= max(Self.otherListsOfAnySource, (listsOfLastFullRead ?? 0) / 10)
+    /// What the next refresh reads.
+    func nextRead(wasAskedFor: Bool, wantsEverything: Bool, now: Date) -> OPDSReadKind {
+        guard !wantsEverything, needsFullRead != true, newBooksCanHide != true,
+              let lastFullReadAt = signals?.lastFullReadAt,
+              // One from the future means that the clock was set back.
+              now >= lastFullReadAt, now.timeIntervalSince(lastFullReadAt) < Self.longestTimeWithoutFullRead
+        else { return .full }
+        return switch basis {
+        case .signal(let signal): .quick(signal)
+        // A person who asks wants to see what is new, and the rotation can be days from it.
+        case .rotation: wasAskedFor ? .full : .rotation
+        case .notKnownYet, .everything: .full
+        }
     }
 
     /// Takes in how many lists a full read asked for. `counts` is whether the signals count it as one.
     private mutating func noteFullRead(lists: Int?, counts: Bool) {
         listsOfLastFullRead = lists
+        storedLastFullReadCounted = Droppable(counts)
+        storedUnfinishedFullReads = nil
         // It can have stored a new book and missed an older one, and so can the reads by dates or counts before it. The list
         // of newest books would then end at the first. Without that signal no read ends at a known book, and another full one
         // would only cost time.
@@ -292,7 +362,28 @@ struct OPDSRefreshRecord: Codable, Equatable {
     /// any more: only the signals know which full reads count.
     mutating func noteSignals(_ new: OPDSRefreshSignals) {
         if new.fullReads > signals?.fullReads ?? 0 { (needsFullRead, newBooksCanHide) = (nil, nil) }
-        storedSignals = StoredSignals(new)
+        // Those refreshes went by the signal from before.
+        if new.best != signals?.best { storedRefreshesThatCouldNotTell = nil }
+        storedSignals = Droppable(new)
+    }
+
+    mutating func noteServer(_ facts: OPDSServerFacts) {
+        storedServer = Droppable(facts)
+    }
+
+    /// Takes in that a refresh goes on to a full read, because it could not tell what changed.
+    mutating func noteCouldNotTell() {
+        storedRefreshesThatCouldNotTell = Droppable(refreshesThatCouldNotTell + 1)
+    }
+
+    /// Takes in that a refresh could tell what changed, also if it goes on to a full read for that.
+    mutating func noteCouldTell() {
+        storedRefreshesThatCouldNotTell = nil
+    }
+
+    /// Call as a full read begins, because nothing is noted of one that ends with the app.
+    mutating func noteFullReadBegins() {
+        storedUnfinishedFullReads = Droppable(unfinishedFullReads + 1)
     }
 
     /// Takes in which of the stored volumes a crawl did not find, and returns those that are gone.
@@ -318,7 +409,7 @@ struct OPDSRefreshRecord: Codable, Equatable {
     /// `wasAskedFor` is for a person who is waiting for the answer, and hears it again.
     mutating func note(
         _ index: OPDSLibraryIndex, after kind: OPDSReadKind, isFirstRead: Bool, startedAt date: Date,
-        wasAskedFor: Bool
+        wasAskedFor: Bool, endedAt: Date = .now
     ) {
         // The short wait is not for lists that were only read late. A server that is late every time would be read in
         // full every half hour.
@@ -330,8 +421,16 @@ struct OPDSRefreshRecord: Codable, Equatable {
                 lists: index.gaps.hidesNothing ? index.feedCount : nil,
                 counts: index.hasReadAllLists && !index.volumes.isEmpty
             )
+        } else {
+            noteCouldTell()
         }
         if index.gaps.hidesNothing {
+            let extent: Extent = switch kind {
+            case .full: .everything
+            case .quick: .quick
+            case .rotation: .some
+            }
+            storedSync = Droppable(Sync(endedAt: endedAt, extent: extent))
             if kind == .full {
                 (problem, problemBeforeFailure) = (nil, nil)
                 lateInARow = index.gaps.readOutOfTurn ? (lateInARow ?? 0) + 1 : 0
