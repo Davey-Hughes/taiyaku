@@ -20,8 +20,9 @@ public enum OPDSError: Error, LocalizedError, Sendable, Equatable {
 
     public var errorDescription: String? {
         switch self {
-        case .invalidURL(let raw):
-            return "Invalid OPDS URL: \(raw)"
+        case .invalidURL:
+            // The address can hold a password.
+            return "Invalid OPDS URL."
         case .invalidResponse:
             return "Received an invalid response from the OPDS server."
         case .unauthorized:

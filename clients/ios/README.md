@@ -236,7 +236,7 @@ Settings → About links to the app's privacy policy.
 
 ## What an EPUB can do
 
-A book shows only what its own file holds. Its scripts do not run, and it loads nothing from the network: no images, styles, fonts, media, frames or connection hints. A chapter stays on screen until you leave it: it cannot load itself again or replace itself with another page, inside the book or outside it. A frame whose page is written in the chapter itself (`srcdoc`) stays blank. A link you tap still opens another chapter or your browser. One exception is still open (O1057 in [docs/status.md](../../docs/status.md)): in a book of a Taiyaku server, holding a link to the web loads that page as a preview.
+A book shows only what its own file holds. Its scripts do not run, and it loads nothing from the network: no images, styles, fonts, media, frames or connection hints. A chapter stays on screen until you leave it: it cannot load itself again or replace itself with another page, inside the book or outside it. A frame whose page is written in the chapter itself (`srcdoc`) stays blank. A link you tap still opens another chapter or your browser. Holding a link to the web does not load its page either: in a book of a Taiyaku server it opens a menu without a preview.
 
 The text a book gives for readers without scripts (`<noscript>`) is shown. If a chapter hides all of its other text and shows no picture, as one that waits for a script does, the reader shows that text too. A chapter that shows anything keeps the rest hidden, as its style says. Text that a script would write is not shown.
 
@@ -466,7 +466,7 @@ paint incomplete {"run":1}
 
 ## Testing the /book reader with real touches
 
-`clients/ios/TouchProbe` is an app that shows the `/book` reader alone, over a book it makes up, and a UI test that taps and swipes it. `ReaderOnScreenTests` calls the reader's own code. The probe's touches reach the reader through UIKit and WebKit, as a finger's do, so it also finds the faults that come from those two. No CI job runs it: when you change how the `/book` reader turns pages, run it yourself, on an iPad simulator:
+`clients/ios/TouchProbe` is an app that shows the `/book` reader alone, over a book it makes up, and a UI test that taps and swipes it. `ReaderOnScreenTests` calls the reader's own code. The probe's touches reach the reader through UIKit and WebKit, as a finger's do, so it also finds the faults that come from those two. No CI job runs it: when you change how the `/book` reader turns pages, or its links and menus, run it yourself, on an iPad simulator:
 
 ```bash
 cd clients/ios/TouchProbe
@@ -480,8 +480,9 @@ xcodebuild test -project TouchProbe.xcodeproj -scheme TouchProbe \
 - `testVerticalBook` opens it in Japanese, set vertically: the next page is on the left, and a swipe to the right goes forward. It takes about 9 minutes.
 - `testComparedBook` opens a short book in Compare editions, Japanese beside English, holds a word and chooses **Highlight match** in the menu, twice, taps at the page's edge and swipes in the highlight match mode that this starts, and then taps and holds there with the mode off. It takes about two and a half minutes.
 - `testBookOfOnePage` pulls a book of a single page past both its ends. It takes under a minute.
+- `testHeldLinks` holds words and a picture that lead to the web, a picture that is no link and one that leads into the book. Each has to open its menu, a picture's with **Save to Photos**, and none may ask the web server in the test for a page. Then a tap on the words, and **Open** in their menu, each have to hand the link on once. It takes about a minute.
 
-Each test is a row of steps. All of them run, whatever the ones before them did, and each prints one line:
+Each test is a row of steps. All of them run, whatever the ones before them did, and each prints one line. In `testHeldLinks` a second one says what the web server was asked for, and what the menu offered or how often the link was handed on:
 
 ```text
 STEP 2 swipes forward on a slant of 13 degrees: expected 2, got 2; reader at page 110, scroll view at page 110; 0.00 points off a page's place, 0.00 slid aside, 0 covers; 2 fingers down, 2 touches arrived, 0 double taps; lines 597 to 707 of probe-en.txt
@@ -499,7 +500,7 @@ STEP 2 swipes forward on a slant of 13 degrees: expected 2, got 2; reader at pag
 - `fingers down` counts the fingers that came down on the page, and `touches arrived` the touches the app was given for them. When the second is lower, look first for an animation of the reader's that does not allow touches: UIKit gives the app none of the touches made during one.
 - `PROBE_COMPARE=<edition>` in the app's environment opens the book compared with that edition, as `testComparedBook` does with `en`. The state that the app gives the test has `lit=1` while a sentence is lit and `lit=0` otherwise, and `mode=1` while the highlight match mode is on and `mode=0` otherwise.
 - `double taps` counts how often a recogniser of WebKit's that wants two taps fired.
-- `probe-en.txt`, `probe-ja.txt`, for the compared book `probe-ja-en-300.txt` and, for the book of one page, `probe-en-1.txt` hold what the app saw: every touch, every frame in which the page was not at rest, and `STUCK` when that lasted a second after the last touch. They are in `Documents` under the directory that `xcrun simctl get_app_container <simulator> dev.taiyaku.probe.TouchProbe data` prints, and the next run writes over them.
+- `probe-en.txt`, `probe-ja.txt`, for the compared book `probe-ja-en-300.txt`, for the book of one page `probe-en-1.txt` and, for the book of links, `probe-en-4.txt` hold what the app saw: every touch, every frame in which the page was not at rest, and `STUCK` when that lasted a second after the last touch. They are in `Documents` under the directory that `xcrun simctl get_app_container <simulator> dev.taiyaku.probe.TouchProbe data` prints, and the next run writes over them.
 
 To run some of the steps, put parts of their names in front of `xcodebuild`, as in `TEST_RUNNER_PROBE_ONLY='paced,swipes forward'`. A test with no such step is skipped. `TEST_RUNNER_PROBE_REQUIRED=1` leaves the printed steps out, with or without `TEST_RUNNER_PROBE_ONLY`. `TEST_RUNNER_PROBE_TRANSITION=instant` or `fade` changes how a tap turns the page; without it, pages slide. With either, the step whose swipes begin during a slide is left out, and its line says so. Any other value fails the test. With Reduce Motion on in the simulator no page slides whatever the transition, and that step is left out as well.
 

@@ -1621,6 +1621,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             )
             webView.stopLoading()
             webView.navigationDelegate = nil
+            webView.uiDelegate = nil
             webView.scrollView.delegate = nil
         }
     }
@@ -1656,6 +1657,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         webView = bookWebView
         webView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         webView.navigationDelegate = self
+        webView.uiDelegate = self
         webView.scrollView.delegate = self
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.scrollView.bounces = true
@@ -3607,6 +3609,24 @@ extension TaiyakuBookReaderViewController: WKNavigationDelegate {
         hasDocumentFailed = true
         liftEditionPicture()
         panelCover?.remove()
+    }
+}
+
+extension TaiyakuBookReaderViewController: WKUIDelegate {
+    /// A book loads nothing from the network by itself, and WebKit's preview of a held link loads the page it leads to.
+    /// Turning link previews off for the whole view would take the menu that saves a picture, too.
+    public func webView(
+        _ webView: WKWebView,
+        contextMenuConfigurationForElement elementInfo: WKContextMenuElementInfo,
+        completionHandler: @escaping @MainActor (UIContextMenuConfiguration?) -> Void
+    ) {
+        completionHandler(Self.menuWithoutPreview(forLink: elementInfo.linkURL))
+    }
+
+    /// WebKit's own items for a link to the web, with no preview. Nil, for anything else, leaves the menu to WebKit.
+    static func menuWithoutPreview(forLink url: URL?) -> UIContextMenuConfiguration? {
+        guard let url, TaiyakuBookTapRouter.isSafeExternalURL(url) else { return nil }
+        return UIContextMenuConfiguration(actionProvider: { UIMenu(children: $0) })
     }
 }
 

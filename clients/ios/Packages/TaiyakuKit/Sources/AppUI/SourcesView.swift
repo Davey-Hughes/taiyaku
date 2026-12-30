@@ -18,6 +18,21 @@ public enum LocalImportTypes: Sendable {
     }
 }
 
+extension Source {
+    /// What the source's row shows for its address: the server and its port. The rest can hold a password or a key, also
+    /// the path, as in the addresses that Kavita gives out.
+    var addressLine: String {
+        guard let baseURL else { return "Stored locally on this device" }
+        var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: true)
+        components?.user = nil
+        components?.password = nil
+        components?.path = ""
+        components?.query = nil
+        components?.fragment = nil
+        return components?.string ?? ""
+    }
+}
+
 /// What came of the last refresh or connection test of a source.
 enum SourceResult: Equatable {
     case synced(Date, OPDSRefreshRecord.Extent = .everything)
@@ -453,7 +468,7 @@ public struct SourcesView: View {
                             .background(Self.tint(for: source.kind).opacity(0.14), in: Capsule())
                     }
 
-                    Text(source.baseURL?.absoluteString ?? "Stored locally on this device")
+                    Text(source.addressLine)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -1236,8 +1251,8 @@ struct SourceEditorSheet: View {
                 return trimmed.isEmpty ? "Server returned HTTP \(code)." : "HTTP \(code): \(trimmed)"
             case .invalidResponse:
                 return "Unexpected response from server."
-            case .invalidURL(let raw):
-                return "Invalid server URL: \(raw)"
+            case .invalidURL:
+                return "Invalid server URL."
             case .pageOutOfBounds:
                 return "Requested page is out of bounds."
             case .unmappedPosition:

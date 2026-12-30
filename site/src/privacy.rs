@@ -7,8 +7,7 @@ const UPDATED: &str = "30 December 2026";
 /// Who publishes the app, as the App Store shows it.
 const PUBLISHER: &str = "Davey Hughes";
 
-/// Each statement about the app has to be true of its code, in `clients/ios/`. The one about
-/// holding a web link goes once O1057 is closed.
+/// Each statement about the app has to be true of its code, in `clients/ios/`.
 #[component]
 pub(crate) fn PrivacyPage() -> impl IntoView {
     view! {
@@ -110,7 +109,7 @@ fn IosApp() -> impl IntoView {
                 "A server’s catalog can point to lists, covers or files on another server. The app fetches those too, without your sign-in details. That other server sees your device’s network address and what was asked for."
             </p>
             <p>
-                "A book loads nothing from the internet by itself. If you tap a web link in a book, the page opens in a browser, and that website’s own policy applies. In a book from a Taiyaku server, holding a web link also loads that page, as a preview."
+                "A book loads nothing from the internet by itself. If you tap a web link in a book, the page opens in a browser, and that website’s own policy applies."
             </p>
             <p>
                 "If a server’s address starts with http rather than https, what the app sends to it is not encrypted."

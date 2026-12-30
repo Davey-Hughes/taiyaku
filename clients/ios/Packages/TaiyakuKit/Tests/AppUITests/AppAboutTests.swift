@@ -218,6 +218,13 @@ struct AppInfoPlistTests {
         )
     }
 
+    /// Without an answer App Store Connect asks about encryption at each upload. The app hashes, and leaves encryption to
+    /// the system's HTTPS and keychain, which are typically exempt. Code of its own that encrypts would change that.
+    @Test("Answers that the app uses no encryption that Apple wants documents for")
+    func encryptionAnswer() throws {
+        #expect(try appPropertyList(named: "Info.plist")["ITSAppUsesNonExemptEncryption"] as? Bool == false)
+    }
+
     /// App Review asks what each background mode is for. Apple's header asks for one only for other kinds of task than
     /// the `BGContinuedProcessingTask` that a refresh uses.
     @Test("Names its refresh tasks and declares no background mode")
@@ -296,6 +303,49 @@ struct LicensedWorkTests {
                     #expect(text.contains(header), "Expected \(work.id) text to contain \(header)")
                 }
             }
+        }
+    }
+
+    /// The licences of the code that GRDB.swift took over ask for their notices, which its own licence file lacks.
+    @Test("GRDB.swift alone comes with the notices of code by others")
+    func noticesOfCodeByOthers() throws {
+        #expect(LicensedWork.all.filter { $0.noticesResourceName != nil }.map(\.id) == ["grdb-swift"])
+        #expect(LicensedWork.all.filter { $0.loadNotices() != nil }.map(\.id) == ["grdb-swift"])
+
+        let grdb = try #require(LicensedWork.all.first { $0.id == "grdb-swift" })
+        let notices = try #require(grdb.loadNotices())
+        #expect(notices.contains("Copyright (c) 2005-2019 David Heinemeier Hansson"))
+        #expect(notices.contains("Copyright (c) 2014 - 2018 Apple Inc. and the Swift project authors"))
+        #expect(notices.contains("Copyright (c) 2014 - 2020 Apple Inc. and the Swift project authors"))
+        #expect(notices.contains("Runtime Library Exception to the Apache 2.0 License"))
+        #expect(notices.contains("TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION"))
+    }
+
+    @Test("The notices of code by others are those of the GRDB.swift that is built, word for word")
+    func noticesMatchTheCheckout() throws {
+        let checkout = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // AppUITests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // TaiyakuKit
+            .appending(path: ".build/checkouts/GRDB.swift/GRDB", directoryHint: .isDirectory)
+        guard FileManager.default.fileExists(atPath: checkout.path()) else { return }
+        let grdb = try #require(LicensedWork.all.first { $0.id == "grdb-swift" })
+        let notices = try #require(grdb.loadNotices())
+
+        for (file, first, last) in [
+            ("Utils/Inflections+English.swift", "Copyright (c) 2005-2019 David", "WITH THE SOFTWARE OR THE USE"),
+            ("Core/Cursor.swift", "Parts of this file are derived", "See https://swift.org/LICENSE.txt"),
+            ("Record/EncodableRecord.swift", "This function is part of the Swift.org", "See https://swift.org/CONTRIBUTORS.txt"),
+            ("Record/FetchableRecord.swift", "This function is part of the Swift.org", "See https://swift.org/CONTRIBUTORS.txt"),
+        ] {
+            let source = try String(contentsOf: checkout.appending(path: file, directoryHint: .notDirectory), encoding: .utf8)
+            let lines = source.components(separatedBy: "\n").map { line in
+                let line = line.trimmingCharacters(in: .whitespaces)
+                return line.hasPrefix("// ") ? String(line.dropFirst(3)) : line == "//" ? "" : line
+            }
+            let start = try #require(lines.firstIndex { $0.hasPrefix(first) }, "\(file)")
+            let end = try #require(lines[start...].firstIndex { $0.hasPrefix(last) }, "\(file)")
+            #expect(notices.contains(lines[start...end].joined(separator: "\n")), "\(file)")
         }
     }
 

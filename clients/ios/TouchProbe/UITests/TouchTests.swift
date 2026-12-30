@@ -1,3 +1,4 @@
+import Network
 import notify
 import XCTest
 
@@ -132,6 +133,56 @@ final class TouchTests: XCTestCase {
         }
         try probe.finish()
     }
+
+    /// A book is to load nothing from the network, and a held link is not a followed one. The links lead to a server in
+    /// the test, which counts what comes.
+    func testHeldLinks() throws {
+        let server = try CountingServer()
+        defer { server.stop() }
+        let probe = try ProbeRun(edition: "en", blocks: 4, links: server.address)
+        probe.holds(server)
+        try probe.finish()
+    }
+}
+
+/// A web server on this machine that writes down the first line of each request.
+private final class CountingServer: @unchecked Sendable {
+    private let listener: NWListener
+    private let queue = DispatchQueue(label: "dev.taiyaku.probe.server")
+    private var lines: [String] = []
+
+    /// The address, without a slash at its end.
+    private(set) var address = ""
+
+    init() throws {
+        let parameters = NWParameters.tcp
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        listener = try NWListener(using: parameters)
+        let ready = DispatchSemaphore(value: 0)
+        listener.stateUpdateHandler = { if case .ready = $0 { ready.signal() } }
+        listener.newConnectionHandler = { [weak self] in self?.answer($0) }
+        listener.start(queue: queue)
+        guard ready.wait(timeout: .now() + 10) == .success, let port = listener.port else {
+            throw CocoaError(.fileNoSuchFile, userInfo: [NSLocalizedDescriptionKey: "the test's web server did not start"])
+        }
+        address = "http://127.0.0.1:\(port.rawValue)"
+    }
+
+    /// The requests that came so far.
+    var requests: [String] { queue.sync { lines } }
+
+    func stop() { listener.cancel() }
+
+    private func answer(_ connection: NWConnection) {
+        connection.start(queue: queue)
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] data, _, _, _ in
+            // A connection counts without a request, too: the book is not to make one.
+            self?.lines.append(data.flatMap { String(decoding: $0, as: UTF8.self).components(separatedBy: "\r\n").first } ?? "a connection")
+            let page = "<!doctype html><title>Page</title><p>A page of the web"
+            let answer = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: \(page.utf8.count)\r\nConnection: close\r\n\r\n\(page)"
+            connection.send(content: Data(answer.utf8), completion: .contentProcessed { _ in connection.cancel() })
+        }
+    }
 }
 
 /// A volume that the reader can ask for at an end of the book.
@@ -164,8 +215,8 @@ private final class ProbeRun {
     private static let paceMargin = 0.15
 
     /// `companion` is the edition to compare the book with. `blocks` makes a short book; without it the book has a
-    /// few hundred pages.
-    init(edition: String, comparedWith companion: String? = nil, blocks: Int? = nil) throws {
+    /// few hundred pages. With `links`, an address, the book is the one of links to it.
+    init(edition: String, comparedWith companion: String? = nil, blocks: Int? = nil, links: String? = nil) throws {
         let environment = ProcessInfo.processInfo.environment
         record = [edition, companion, blocks.map(String.init)].compactMap { $0 }.joined(separator: "-")
         // Two editions side by side are both set horizontally.
@@ -181,6 +232,7 @@ private final class ProbeRun {
         app.launchEnvironment = ["PROBE_EDITION": edition, "PROBE_TRANSITION": transition, "PROBE_RECORD": record]
         if let companion { app.launchEnvironment["PROBE_COMPARE"] = companion }
         if let blocks { app.launchEnvironment["PROBE_BLOCKS"] = String(blocks) }
+        if let links { app.launchEnvironment["PROBE_LINKS"] = links }
         app.launch()
         _ = try XCTUnwrap(state.waitForExistence(timeout: 120) ? state : nil, "the probe app did not open its book")
     }
@@ -694,6 +746,74 @@ private final class ProbeRun {
             at(0.32, 0.508).doubleTap()
             print("STEP \(name): Copy \(app.menuItems["Copy"].waitForExistence(timeout: 2) ? "appears" : "does not appear")")
         }
+    }
+
+    /// Holds a picture and links in the book of links. Each has to open its menu, a picture's with the item that saves
+    /// it, and nothing may ask `server` for a page. A tap on a link, and the first item of its menu, have to hand it on once and turn no page.
+    func holds(_ server: CountingServer) {
+        let menus: [(name: String, held: XCUIElement, item: String)] = [
+            ("a held picture that is no link", app.images["A picture that is no link"], "Save to Photos"),
+            ("held words that lead to the web", app.links["Words that lead to the web"], "Copy Link"),
+            ("a held picture that leads to the web", app.images["A picture that leads to the web"], "Save to Photos"),
+            ("a held picture that leads into the book", app.images["A picture that leads into the book"], "Save to Photos"),
+        ]
+        for (name, held, item) in menus where isPicked(name, required: true) {
+            guard held.waitForExistence(timeout: 5) else {
+                failures.append("\(name): not sent, it is not on the page")
+                continue
+            }
+            var titles: [String] = []
+            let before = server.requests.count
+            step(name, expect: 0) {
+                // The first hold after the simulator started can open no menu.
+                for _ in 0..<2 where titles.isEmpty {
+                    try hold(held)
+                    // A preview loads its page while the menu is open.
+                    Thread.sleep(forTimeInterval: 3)
+                    titles = app.collectionViews.buttons.allElementsBoundByIndex.map(\.label)
+                }
+                let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+                shot.name = name
+                shot.lifetime = .keepAlways
+                XCTContext.runActivity(named: name) { $0.add(shot) }
+                try ProbeTouch.send([touch(from: at(0.5, 0.97).screenPoint, by: .zero, hold: Self.tapHold)])
+            }
+            let asked = server.requests.dropFirst(before)
+            print("STEP \(name): menu \(titles), \(asked.count) requests \(asked)")
+            if !titles.contains(item) { failures.append("\(name): the menu has no \(item), only \(titles)") }
+            if !asked.isEmpty { failures.append("\(name): the web was asked for \(asked.joined(separator: ", "))") }
+        }
+        let words = app.links["Words that lead to the web"]
+        let ways: [(name: String, send: () throws -> Void)] = [
+            ("a tap on words that lead to the web", { words.tap() }),
+            ("the item that opens held words that lead to the web", {
+                try self.hold(words)
+                // WebKit names it "Open Link" in a menu that it makes alone.
+                let open = self.app.collectionViews.buttons["Open"]
+                guard open.waitForExistence(timeout: 5) else { return }
+                // The menu is still growing when its items can be found.
+                Thread.sleep(forTimeInterval: 1)
+                try ProbeTouch.send([self.touch(from: Self.middle(of: open), by: .zero, hold: Self.tapHold)])
+            }),
+        ]
+        for (name, send) in ways where isPicked(name, required: true) {
+            let before = (opened: read()["opened"]?.first ?? .nan, requests: server.requests.count)
+            guard let after = step(name, expect: 0, { try send() }) else { continue }
+            let opened = (after["opened"]?.first ?? .nan) - before.opened
+            let asked = server.requests.dropFirst(before.requests)
+            print("STEP \(name): handed on \(opened) times, \(asked.count) requests \(asked)")
+            if opened != 1 { failures.append("\(name): handed on \(opened) times, not once") }
+            if !asked.isEmpty { failures.append("\(name): the web was asked for \(asked.joined(separator: ", "))") }
+        }
+    }
+
+    /// XCUIAutomation's own press waits a minute for the app to be idle, which it is not while a menu is open.
+    private func hold(_ element: XCUIElement) throws {
+        try ProbeTouch.send([touch(from: Self.middle(of: element), by: .zero, hold: 1.5)])
+    }
+
+    private static func middle(of element: XCUIElement) -> CGPoint {
+        element.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).screenPoint
     }
 
     /// The keys that scroll a web page. The tap before them makes the web page the one that is given keys.

@@ -37,8 +37,9 @@ public enum TaiyakuAPIError: Error, LocalizedError, Sendable, Equatable {
 
     public var errorDescription: String? {
         switch self {
-        case .invalidURL(let raw):
-            return "Invalid Taiyaku server URL: \(raw)"
+        case .invalidURL:
+            // The address can hold a password.
+            return "Invalid Taiyaku server URL."
         case .invalidResponse:
             return "Received an invalid response from the Taiyaku server."
         case .unauthorized:

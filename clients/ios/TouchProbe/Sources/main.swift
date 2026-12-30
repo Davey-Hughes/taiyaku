@@ -31,6 +31,8 @@ final class Probe: NSObject {
     var doubleTaps = 0
     /// Times the reader asked for the next or the previous volume for a swipe, and for either in another way.
     var asks = (next: 0, previous: 0, otherwise: 0)
+    /// Links to the web that the reader asked to have opened.
+    var opened = 0
     let watcher = ScrollWatcher()
     /// Keys of a hardware keyboard that the app was given.
     var keys = 0
@@ -81,6 +83,7 @@ final class Probe: NSObject {
     /// The same made-up book in two editions: English, whose pages go left to right, and Japanese, which
     /// the reader sets vertically because its pages go right to left.
     static func book() -> (TaiyakuBookDocument, [Edition]) {
+        if let links { return bookOfLinks(to: links) }
         let english = blocks(of: ["the", "wizard", "looked", "across", "a", "crowded", "hall", "and", "said", "nothing", "for", "some", "time", "while", "candles", "burned", "low"], between: " ", end: ".", gap: " ")
         let japanese = blocks(of: ["魔法使いは", "静かに", "広間を", "見渡し", "長い", "机の", "上で", "ろうそくが", "燃える", "あいだ", "何も", "言わずに", "窓の", "外の", "雪を", "見て", "いた"], between: "", end: "。", gap: "")
         let document = TaiyakuBookDocument(title: "Probe", hub: "en", editions: [
@@ -92,6 +95,37 @@ final class Probe: NSObject {
                     downloadState: .completed(localPath: "/tmp/\(key).epub", byteSize: 10), volumeID: "v1")
         }
         return (document, editions)
+    }
+
+    /// The web address the links of the book of links lead to; without one the book has no links.
+    private static let links = ProcessInfo.processInfo.environment["PROBE_LINKS"]
+
+    /// One page with words that lead to the web, and with three pictures: one that is no link, one that leads to the
+    /// web and one that leads to a place in the book. The test finds them by what they are called.
+    private static func bookOfLinks(to web: String) -> (TaiyakuBookDocument, [Edition]) {
+        let words = "Words that lead to the web"
+        func figure(_ image: Int, _ alt: String, _ link: TaiyakuBookLinkTarget?) -> TaiyakuBookFigure {
+            TaiyakuBookFigure(before: image + 1, image: image, alt: alt, link: link, width: 200, height: 120)
+        }
+        let edition = TaiyakuBookEdition(label: "en", language: "en", blocks: [
+            TaiyakuBookBlock(text: words, heading: false, sentences: [[0, words.utf16.count]],
+                             marks: [.link(start: 0, end: words.utf16.count, target: TaiyakuBookLinkTarget(note: false, url: web + "/words"))]),
+        ] + (1...3).map { TaiyakuBookBlock(text: "Text \($0).", heading: false, sentences: [[0, 7]]) }, documentStarts: [0], figures: [
+            figure(0, "A picture that is no link", nil),
+            figure(1, "A picture that leads to the web", TaiyakuBookLinkTarget(note: false, url: web + "/picture")),
+            figure(2, "A picture that leads into the book", TaiyakuBookLinkTarget(note: false, block: 0)),
+        ])
+        return (TaiyakuBookDocument(title: "Probe", hub: "en", editions: ["en": edition], alignments: []), [
+            Edition(id: "v1:en", key: "en", label: "en", pageCount: edition.blocks.count, isDefault: true, mediaKind: .epub,
+                    downloadState: .completed(localPath: "/tmp/en.epub", byteSize: 10), volumeID: "v1"),
+        ])
+    }
+
+    private static func picture() -> Data {
+        UIGraphicsImageRenderer(size: CGSize(width: 200, height: 120)).pngData { context in
+            UIColor.systemTeal.setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 200, height: 120))
+        }
     }
 
     /// Block to block and sentence to sentence: both editions are cut alike.
@@ -183,7 +217,7 @@ final class Probe: NSObject {
             "pages=\(snapshot.pageCount) block=\(snapshot.blockIndex) lit=\(snapshot.hasHighlightedSentencePair ? 1 : 0) mode=\(snapshot.isHighlightMatchModeOn ? 1 : 0) resizing=\(resizedAt == nil ? 0 : 1) layouts=\(laidOut.count) layoutTime=\(laidOut.time) laidOutAt=\(laidOut.page)",
             "firstBlock=\(looked.map { String($0.block) } ?? "") lookedAt=\(looked.map { String($0.page) } ?? "")",
             "next=\(asks.next) previous=\(asks.previous) otherAsks=\(asks.otherwise) pastEnd=\(String(format: "%.1f", watcher.pastEnd)) letGoAt=\(String(format: "%.3f", watcher.letGoAt))",
-            "reduceMotion=\(UIAccessibility.isReduceMotionEnabled ? 1 : 0) strays=\(watcher.strays) keys=\(keys) downs=\(downs.count) touches=\(touchesBegan) doubleTaps=\(doubleTaps) lines=\(lines)",
+            "reduceMotion=\(UIAccessibility.isReduceMotionEnabled ? 1 : 0) strays=\(watcher.strays) keys=\(keys) opened=\(opened) downs=\(downs.count) touches=\(touchesBegan) doubleTaps=\(doubleTaps) lines=\(lines)",
             "made=\(list(\.made)) intoSlide=\(list(\.intoSlide)) sinceLift=\(list(\.sinceLift))",
         ].joined(separator: " ")
     }
@@ -289,15 +323,17 @@ final class Probe: NSObject {
         let asked = ProcessInfo.processInfo.environment["PROBE_TRANSITION"] ?? "slide"
         guard let transition = BookPageTransition(rawValue: asked) else { fatalError("PROBE_TRANSITION is \(asked)") }
         let (doc, editions) = Self.book()
+        let picture = Self.picture()
         let c = TaiyakuBookReaderViewController(
             volumeID: "v1", book: doc, editions: editions, activeEditionKey: edition,
             companionEditionKey: Self.companion, isOffline: false, initialLocator: nil,
             preferences: BookReaderPreferences(theme: .warmPaper, fontFamily: .baskerville, fontSize: 18,
                                                pageTransition: transition, layoutMode: .paged,
                                                twoColumnOnWideScreens: true, editionViewMode: Self.companion == nil ? .oneEdition : .compare),
-            imageLoader: { _, _, _ in nil })
+            imageLoader: { _, _, _ in (picture, "image/png") })
         controller = c
         c.onFirstContentReady = { [weak self] in self?.contentReady = true }
+        c.onOpenExternalURL = { [weak self] _ in self?.opened += 1 }
         c.onReachVolumeBoundary = { [weak self] direction, _, interaction in
             guard let self else { return }
             switch (interaction, direction) {

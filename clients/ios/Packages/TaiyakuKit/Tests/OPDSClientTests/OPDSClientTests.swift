@@ -1315,7 +1315,8 @@ struct OPDSClientTests {
         #expect(!invalidFeed.localizedDescription.contains("OPDSError"))
 
         let invalidURL: Error = OPDSError.invalidURL("bad://url")
-        #expect(invalidURL.localizedDescription.contains("bad://url"))
+        // The address can hold a password.
+        #expect(!invalidURL.localizedDescription.contains("bad://url"))
         #expect(!invalidURL.localizedDescription.contains("OPDSError"))
 
         let invalidResponse: Error = OPDSError.invalidResponse

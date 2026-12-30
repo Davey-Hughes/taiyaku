@@ -2671,7 +2671,8 @@ struct TaiyakuAPITests {
         #expect(!unauthorized.localizedDescription.contains("TaiyakuAPIError"))
 
         let invalidURL: Error = TaiyakuAPIError.invalidURL("bad://host")
-        #expect(invalidURL.localizedDescription.contains("bad://host"))
+        // The address can hold a password.
+        #expect(!invalidURL.localizedDescription.contains("bad://host"))
         #expect(!invalidURL.localizedDescription.contains("TaiyakuAPIError"))
 
         let invalidResponse: Error = TaiyakuAPIError.invalidResponse

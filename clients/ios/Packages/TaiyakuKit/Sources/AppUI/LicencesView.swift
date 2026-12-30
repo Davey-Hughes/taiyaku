@@ -10,19 +10,23 @@ public struct LicensedWork: Identifiable, Sendable, Equatable, Hashable {
     public let spdxID: String
     public let terms: String
     public let resourceName: String
+    /// The file with the notices of code by others in this work, for a work whose own licence file leaves them out.
+    public let noticesResourceName: String?
 
     public init(
         id: String,
         name: String,
         spdxID: String,
         terms: String,
-        resourceName: String
+        resourceName: String,
+        noticesResourceName: String? = nil
     ) {
         self.id = id
         self.name = name
         self.spdxID = spdxID
         self.terms = terms
         self.resourceName = resourceName
+        self.noticesResourceName = noticesResourceName
     }
 
     /// Ordered catalog of Taiyaku and the third-party components bundled in the iOS app.
@@ -38,8 +42,9 @@ public struct LicensedWork: Identifiable, Sendable, Equatable, Hashable {
             id: "grdb-swift",
             name: "GRDB.swift",
             spdxID: "MIT",
-            terms: "The SQLite toolkit used for local catalog, download, and reading progress storage, licensed under the MIT License (MIT).",
-            resourceName: "GRDB-LICENSE"
+            terms: "The SQLite toolkit used for local catalog, download, and reading progress storage, licensed under the MIT License (MIT). It contains code from Ruby on Rails (MIT) and from Swift (Apache-2.0 with the Runtime Library Exception).",
+            resourceName: "GRDB-LICENSE",
+            noticesResourceName: "GRDB-notices"
         ),
         LicensedWork(
             id: "zipfoundation",
@@ -72,6 +77,15 @@ public struct LicensedWork: Identifiable, Sendable, Equatable, Hashable {
 
     /// Loads the verbatim UTF-8 licence text from the `Licences` resource directory.
     public func loadText(from bundle: Bundle? = nil) -> String? {
+        Self.loadResource(resourceName, from: bundle)
+    }
+
+    /// Loads the notices of code by others in this work, `nil` for a work that has none.
+    public func loadNotices(from bundle: Bundle? = nil) -> String? {
+        noticesResourceName.flatMap { Self.loadResource($0, from: bundle) }
+    }
+
+    private static func loadResource(_ resourceName: String, from bundle: Bundle?) -> String? {
         let resolvedBundle = bundle ?? .module
         let url =
             resolvedBundle.url(forResource: resourceName, withExtension: "txt", subdirectory: "Licences")
@@ -141,10 +155,12 @@ public struct LicencesView: View {
 public struct LicenceDetailView: View {
     private let work: LicensedWork
     private let licenceText: String?
+    private let notices: String?
 
     public init(work: LicensedWork, bundle: Bundle? = nil) {
         self.work = work
         self.licenceText = work.loadText(from: bundle)
+        self.notices = work.loadNotices(from: bundle)
     }
 
     public var body: some View {
@@ -161,17 +177,11 @@ public struct LicenceDetailView: View {
 
                 Divider()
 
-                if let licenceText {
-                    Text(licenceText)
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(.primary)
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                } else {
-                    Text("The licence text could not be loaded.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                verbatim(licenceText, missing: "The licence text could not be loaded.")
+
+                if work.noticesResourceName != nil {
+                    Divider()
+                    verbatim(notices, missing: "The notices of code by others could not be loaded.")
                 }
             }
             .padding()
@@ -179,6 +189,22 @@ public struct LicenceDetailView: View {
         }
         .navigationTitle(work.name)
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    @ViewBuilder
+    private func verbatim(_ text: String?, missing: String) -> some View {
+        if let text {
+            Text(text)
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.primary)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            Text(missing)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
 }
 #endif
