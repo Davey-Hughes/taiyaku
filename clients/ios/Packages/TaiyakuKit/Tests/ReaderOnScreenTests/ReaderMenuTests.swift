@@ -272,11 +272,12 @@ extension ReaderOnScreenTests {
                 1
                 """)
             // The status bar comes and goes with the menu. This one is taller than any, tall enough
-            // for a page that followed it to move.
+            // for a page that followed it to move. It comes on top of the window's own safe area.
+            let own = shown.page.safeAreaInsets.top
             for top in [48.0, 0.0] {
                 shown.toggleMenu()
                 shown.hosting.additionalSafeAreaInsets.top = top
-                try await wait { abs(shown.page.safeAreaInsets.top - top) < 0.5 }
+                try await wait { abs(shown.page.safeAreaInsets.top - own - top) < 0.5 }
                 try await Task.sleep(for: .milliseconds(500))
                 let log = try await shown.web.evaluateJavaScript("window.pageLog || ['another document']") as? [String]
                 #expect(log == ["first"], "top=\(top)")
@@ -2168,7 +2169,8 @@ extension ReaderOnScreenTests {
             #expect(shown.log.hidesStatusBar == false)
         }
 
-        /// No test's window has a status bar, so the room that one takes is given by hand.
+        /// No test's window has a status bar, so the room that one takes is given by hand. With the bar hidden there is
+        /// none left, as on an iPad.
         @Test(
             "The docked panel's field keeps its place when the status bar goes and comes",
             arguments: Reader.allCases, [false, true]
@@ -2180,8 +2182,7 @@ extension ReaderOnScreenTests {
             defer { shown.close() }
             let barHeight: CGFloat = 32
             func setBar(shows: Bool) {
-                shown.hosting.additionalSafeAreaInsets.top = shows ? barHeight : 0
-                shown.hosting.view.layoutIfNeeded()
+                setRoom(shows ? barHeight : 0, above: shown)
             }
             /// Every place that the field has within half a second.
             func fieldTops() async throws -> Set<CGFloat> {
@@ -2226,8 +2227,7 @@ extension ReaderOnScreenTests {
             let shown = try await openWithMenu(reader)
             defer { shown.close() }
             func setRoom(_ height: CGFloat) {
-                shown.hosting.additionalSafeAreaInsets.top = height
-                shown.hosting.view.layoutIfNeeded()
+                self.setRoom(height, above: shown)
             }
             setRoom(32)
             let field = try await openSearch(in: shown)
@@ -2308,6 +2308,12 @@ extension ReaderOnScreenTests {
         }
 
         // MARK: - Helpers
+
+        /// Has the reader's safe area begin `height` below the window's top, whatever the window keeps clear itself.
+        private func setRoom(_ height: CGFloat, above shown: Shown) {
+            shown.hosting.additionalSafeAreaInsets.top = height - shown.window.safeAreaInsets.top
+            shown.hosting.view.layoutIfNeeded()
+        }
 
         private let englishChapter = "Chapter One"
         private let japaneseChapter = "第一章 港町の朝"

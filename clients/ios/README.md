@@ -243,7 +243,7 @@ xcodebuild test -scheme TaiyakuKit-Package \
   CODE_SIGNING_ALLOWED=NO
 ```
 
-`ReaderOnScreenTests` lays out the comic and book readers, and `ReaderEngineTests/BookPlaceOnScreenTests` checks that a book keeps its place; `swift test` skips both on macOS. Run them the same way with `-only-testing:ReaderOnScreenTests` and `-only-testing:ReaderEngineTests/BookPlaceOnScreenTests`, but on an iPad: `-destination 'platform=iOS Simulator,name=iPad Pro 13-inch (M5)'`. On an iPhone 17 Pro six tests of the first and one of the second fail, because they expect an iPad's screen (`docs/status.md`, O1058).
+`ReaderOnScreenTests` lays out the comic and book readers, and `ReaderEngineTests/BookPlaceOnScreenTests` checks that a book keeps its place; `swift test` skips both on macOS. Run them the same way with `-only-testing:ReaderOnScreenTests` and `-only-testing:ReaderEngineTests/BookPlaceOnScreenTests`, on an iPhone simulator and on an iPad one (`-destination 'platform=iOS Simulator,name=iPad Pro 13-inch (M5)'`). A test's window is not the same on both: an iPhone gives it the screen's safe area wherever it stands and whatever its size, and a wide window there changes its size class after the first layout. A new test has to allow for that.
 
 When a change touches reading-progress sync, `ReaderProgressSession`, `ProgressStore`, or server `saves.rs`, run the checked-save probe suites locally in addition to `swift test` (which always runs `CheckedPositionSaveProbeTests`, and `ProgressServerStubContractTests` against every `"server"` verdict in `docs/contracts/position-saves.json`):
 

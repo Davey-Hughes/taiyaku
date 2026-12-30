@@ -187,8 +187,12 @@ extension ReaderOnScreenTests {
             )
             var firstReadyCount = 0
             controller.onFirstContentReady = { firstReadyCount += 1 }
-            // Clear of the screen's edges, so the window gives the view no safe area.
             let frame = CGRect(x: 100, y: 100, width: 600, height: 500)
+            // A safe area that comes with the window would be a change, so the view takes back what the window gives.
+            let given = ReaderOnScreenTests.safeArea(ofWindowWith: frame)
+            controller.additionalSafeAreaInsets = UIEdgeInsets(
+                top: -given.top, left: -given.left, bottom: -given.bottom, right: -given.right
+            )
             controller.view.frame = CGRect(origin: .zero, size: frame.size)
             controller.view.layoutIfNeeded()
 
@@ -210,7 +214,7 @@ extension ReaderOnScreenTests {
                 preferences: BookReaderPreferences(layoutMode: .paged, writingDirection: .horizontal),
                 blockIndex: 5
             )
-            // Clear of the screen's edges, so the window gives the view no safe area.
+            // Clear of the screen's edges, where an iPad's window gives the view no safe area.
             let window = UIWindow(frame: CGRect(x: 100, y: 100, width: 600, height: 500))
             window.rootViewController = controller
             window.makeKeyAndVisible()
@@ -250,13 +254,12 @@ extension ReaderOnScreenTests {
             #expect(after.contains(first), "\(before) to \(after)")
         }
 
-        @Test("A size taken and given back outside a window leaves the last page in its place")
+        @Test("A size taken and given back outside a window leaves a page near the end in its place")
         func aSizeGivenBackOutsideAWindowKeepsThePage() async throws {
             let controller = makeController(
                 preferences: BookReaderPreferences(layoutMode: .paged, writingDirection: .horizontal),
                 blockIndex: 13
             )
-            // Clear of the screen's edges, so the window gives the view no safe area.
             let window = UIWindow(frame: CGRect(x: 100, y: 100, width: 600, height: 500))
             window.rootViewController = controller
             window.makeKeyAndVisible()
@@ -272,7 +275,10 @@ extension ReaderOnScreenTests {
 
             window.rootViewController = UIViewController()
             try await wait { controller.view.window == nil }
-            for width in [900.0, 600] {
+            // UIKit moves the page only for a view wider than what is left of the book from there on. How many pages
+            // that is depends on the window's safe area.
+            let rest = scrollView.contentSize.width - before
+            for width in [rest + 300, 600] {
                 controller.view.frame = CGRect(x: 0, y: 0, width: width, height: 500)
                 controller.view.layoutIfNeeded()
             }

@@ -91,6 +91,37 @@ struct BookPlaceOnScreenTests {
         return seen[0]...seen[1]
     }
 
+    /// The first and the last character of the chapter that are on the screen in whole, counted from its start. To be
+    /// asked for once `sentences` has seen the page come to rest.
+    @MainActor
+    static func characters(in book: OpenBook) async throws -> ClosedRange<Int> {
+        let script = """
+        (function() {
+          var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+          var range = new Range();
+          var passed = 0;
+          var shown = [];
+          for (var node; (node = walker.nextNode());) {
+            for (var index = 0; index < node.length; index++) {
+              if (!node.nodeValue[index].trim()) { continue; }
+              range.setStart(node, index);
+              range.setEnd(node, index + 1);
+              var box = range.getBoundingClientRect();
+              // Not every character has a box of its own: one without has an empty one at the origin.
+              if (!box.width || !box.height) { continue; }
+              if (box.left > -1 && box.top > -1 && box.right < innerWidth + 1 && box.bottom < innerHeight + 1) {
+                shown.push(passed + index);
+              }
+            }
+            passed += node.length;
+          }
+          return [shown[0], shown[shown.length - 1]];
+        })()
+        """
+        let ends = try #require(try await book.open?.evaluateJavaScript(script) as? [Int])
+        return try #require(ends.first)...(try #require(ends.last))
+    }
+
     @Test("Hiding the reading line in an EPUB gives its space to the text and keeps the place")
     @MainActor
     func hidingTheReadingLine() async throws {
@@ -123,11 +154,17 @@ struct BookPlaceOnScreenTests {
     func sizeChangedOutsideAWindow() async throws {
         let book = try await Self.open(Layout(mode: .paged), at: 0.5)
         defer { book.close() }
-        // Clear of the screen's edges, so the window gives the view no safe area.
+        // A safe area that goes and comes with the window would lay the page out by itself. An iPad's window has none
+        // clear of the screen's edges, and an iPhone's has one everywhere, which the view takes back.
         book.window.frame.origin = CGPoint(x: 100, y: 100)
+        let given = book.window.safeAreaInsets
+        book.controller.additionalSafeAreaInsets = UIEdgeInsets(
+            top: -given.top, left: -given.left, bottom: -given.bottom, right: -given.right
+        )
         let before = try await Self.sentences(in: book)
         let width = "parseFloat(window.getComputedStyle(document.body).width)"
         #expect(try await book.open?.evaluateJavaScript(width) as? Double == 400)
+        #expect(book.controller.view.safeAreaInsets == .zero)
 
         book.window.rootViewController = UIViewController()
         try #require(try await BookContentPolicyTests.wait { book.controller.view.window == nil })
@@ -139,6 +176,7 @@ struct BookPlaceOnScreenTests {
         book.window.rootViewController = book.controller
         let after = try await Self.sentences(in: book)
         #expect(try await book.open?.evaluateJavaScript(width) as? Double == 500)
+        #expect(book.controller.view.safeAreaInsets == .zero)
         #expect(after.overlaps(before), "\(before) to \(after)")
     }
 
@@ -205,12 +243,16 @@ struct BookPlaceOnScreenTests {
         }
         turn { book.controller.turnToNextPage() }
         let next = try await Self.sentences(in: book)
+        // Not the first number on the page: the end of the sentence before it can stand there first, and the page after
+        // the rotation can end between the two.
+        let start = try await Self.characters(in: book).lowerBound
         turn { book.controller.turnToNextPage() }
         let afterNext = try await Self.sentences(in: book)
         turn { book.controller.turnToPreviousPage() }
         book.window.frame.size = CGSize(width: 600, height: 400)
         let turned = try await Self.sentences(in: book)
-        #expect(turned.contains(next.lowerBound) || turned.contains(next.lowerBound + 1), "\(next) to \(turned)")
+        let characters = try await Self.characters(in: book)
+        #expect(characters.contains(start), "\(start) in \(characters), \(next) to \(turned)")
         #expect(next.lowerBound < afterNext.lowerBound)
         book.window.frame.size = CGSize(width: 400, height: 600)
         #expect(try await Self.sentences(in: book) == next)

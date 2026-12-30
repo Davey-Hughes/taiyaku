@@ -12,7 +12,18 @@ import ZIPFoundation
 /// Tests that lay out whole readers. That holds up the main actor, so they have a target of their own, away
 /// from tests that time what happens on it, and run one after another.
 @Suite(.serialized)
-enum ReaderOnScreenTests {}
+enum ReaderOnScreenTests {
+    /// The safe area that a window with this frame gives what it shows. On an iPhone every window has the screen's,
+    /// wherever it stands.
+    @MainActor
+    static func safeArea(ofWindowWith frame: CGRect) -> UIEdgeInsets {
+        let window = UIWindow(frame: frame)
+        window.rootViewController = UIViewController()
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        return window.safeAreaInsets
+    }
+}
 
 extension ReaderOnScreenTests {
     @Suite

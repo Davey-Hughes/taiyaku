@@ -2023,6 +2023,9 @@ extension ReaderOnScreenTests {
         func dragThatOutlastsTheOpening() async throws {
             let (book, editions) = makeSampleBook()
             let reader = PagedBook(book, editions, .instant)
+            // On an iPhone a window this wide is compact in its first layout and regular in the next. The page is laid
+            // out again for that, which voids a drag under way.
+            reader.controller.traitOverrides.horizontalSizeClass = .regular
             let window = show(reader.controller)
             defer {
                 reader.controller.cleanup()

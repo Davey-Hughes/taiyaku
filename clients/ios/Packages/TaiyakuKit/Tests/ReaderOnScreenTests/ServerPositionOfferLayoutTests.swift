@@ -399,12 +399,16 @@ extension ReaderOnScreenTests {
         /// A window this short has no room for the offer between the bars, so it goes in the top one.
         @Test("The edition pill leaves the buttons' row to an offer in the top bar")
         func offerInTheTopBarMovesTheEditionPillDown() async throws {
-            try await withCompareReader(size: CGSize(width: 900, height: 200)) { hosting, reader, model, pill in
+            // The bars stand between the safe area's top and the window's bottom, which are to be 200 pt apart.
+            let frame = CGRect(x: 0, y: 0, width: 900, height: 200)
+            let top = ReaderOnScreenTests.safeArea(ofWindowWith: frame).top
+            try await withCompareReader(size: CGSize(width: 900, height: 200 + top)) { hosting, reader, model, pill in
+                try #require(hosting.view.safeAreaInsets.top == top)
                 reader.onToggleHUD?()
                 try await settle(hosting)
                 let before = surfaces(in: hosting.view)
                 let inRow = try #require(pill())
-                #expect(inRow.minY < 20, "pill=\(inRow)")
+                #expect(inRow.minY < top + 20, "pill=\(inRow)")
 
                 model.offer = offer(
                     BookLocator(chapterIndex: 0, chapterProgress: 0.5, bookProgress: 0.75),
@@ -417,7 +421,7 @@ extension ReaderOnScreenTests {
                         .filter { !Self.isSame($0, below) }
                         .min { $0.minX < $1.minX }
                 )
-                #expect(frame.minY < 20, "The offer is not in the top bar: \(frame)")
+                #expect(frame.minY < top + 20, "The offer is not in the top bar: \(frame)")
                 #expect(below.minY >= frame.maxY, "pill=\(below) offer=\(frame)")
             }
         }

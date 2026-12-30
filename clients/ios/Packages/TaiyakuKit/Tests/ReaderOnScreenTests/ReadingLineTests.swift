@@ -87,8 +87,19 @@ extension ReaderOnScreenTests {
         ], ["123 / 456  •  100%", "Page 123 of 456 • 100%"])
         func theTitleKeepsRoomAtTheLargestSize(screen: Screen, readout: String) async throws {
             let shown = try await measure(line(readout: readout, isMenuOpen: false, on: screen), on: screen)
+            let row = try #require(shown.box.rows.first)
             let titleFrame = try #require(shown.box.title)
-            #expect(titleFrame.width >= 60, "title=\(titleFrame)")
+
+            // At its own width the line gives a title no more room than its text needs. The rest of the line is what no
+            // title can have.
+            let short = try await measure(ReadingLine(title: "A", readout: readout).fixedSize(), on: screen)
+            let shortRow = try #require(short.box.rows.first)
+            let shortTitle = try #require(short.box.title)
+            let room = row.width - (shortRow.width - shortTitle.width)
+            #expect(room >= 60, "room=\(room) row=\(row) short=\(shortRow), \(shortTitle)")
+            // The title is cut after a whole letter, so it can leave some of its room, but less than the width of one.
+            // No letter is wider than the line is high.
+            #expect(titleFrame.width > room - row.height, "title=\(titleFrame) room=\(room)")
         }
 
         /// Only the theme's page colour is behind the line here. What the menu's glass makes of that
