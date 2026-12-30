@@ -1,5 +1,5 @@
 import { act } from 'react'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { Book } from '../src/book'
 import { NoteEditor, NoteList, SelectionBar } from '../src/BookNotes.tsx'
 import type { Note } from '../src/notes'
@@ -70,6 +70,58 @@ describe('NoteEditor', () => {
     act(() => box.focus())
     act(() => box.blur())
     expect(onChange).not.toHaveBeenCalled()
+  })
+
+  it('dates the words by when they were typed, not by when the box is left', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    onTestFinished(() => {
+      vi.useRealTimers()
+    })
+    vi.setSystemTime('2026-12-29T10:00:00Z')
+    const onChange = vi.fn()
+    const onTyped = vi.fn()
+    const host = mount(
+      <NoteEditor
+        book={book}
+        note={note({})}
+        onTyped={onTyped}
+        onChange={onChange}
+        onDelete={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    )
+    const box = host.querySelector('textarea') as HTMLTextAreaElement
+    act(() => box.focus())
+    await typeInto(box, 'typed')
+    vi.setSystemTime('2026-12-29T12:00:00Z')
+    act(() => box.blur())
+    const at = '2026-12-29T10:00:00.000Z'
+    expect(onTyped.mock.lastCall).toEqual(['typed', at])
+    expect(onChange.mock.lastCall?.[0]).toMatchObject({
+      body: 'typed',
+      updated: at,
+    })
+  })
+
+  it('dates words no earlier than a colour picked after them', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    onTestFinished(() => {
+      vi.useRealTimers()
+    })
+    vi.setSystemTime('2026-12-29T10:00:00Z')
+    const onChange = vi.fn()
+    const host = mount(editing({}, onChange))
+    const box = host.querySelector('textarea') as HTMLTextAreaElement
+    await typeInto(box, 'typed')
+    vi.setSystemTime('2026-12-29T10:00:05Z')
+    rerender(
+      editing({ color: 'rose', updated: '2026-12-29T10:00:05.000Z' }, onChange),
+    )
+    expect(onChange.mock.lastCall?.[0]).toMatchObject({
+      body: 'typed',
+      color: 'rose',
+      updated: '2026-12-29T10:00:05.000Z',
+    })
   })
 
   /** The editor on this note, its changes handed to `onChange`. */

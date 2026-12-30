@@ -8,7 +8,7 @@
  * that file would make it a module about two different things.
  */
 import type { FetchedNotes } from './api'
-import { mergeOver, type Note, type NotesDoc } from './notes'
+import { mergeOver, type Note, type NotesDoc, saysTheSame } from './notes'
 import { messageOf } from './message'
 
 /**
@@ -137,6 +137,44 @@ const STALE = 'changed since you read them'
 const KEPT_ON_TOP =
   'These notes changed on another device; yours were kept on top.'
 
+/** Whether `stored` is `notes`, note for note. */
+function holds(stored: Note[], notes: Note[]): boolean {
+  const byId = new Map(stored.map((note) => [note.id, note]))
+  return (
+    stored.length === notes.length &&
+    notes.every((note) => {
+      const there = byId.get(note.id)
+      return there !== undefined && saysTheSame(there, note)
+    })
+  )
+}
+
+/**
+ * Whether `stored` is `read` with nothing in it from another device: each note
+ * is as it was read, or as this one has it or `sent` it, and none that this one
+ * still has is gone but by a write `sent` without it.
+ */
+function onlyFromHere(
+  stored: Note[],
+  read: Note[],
+  notes: Note[],
+  sent: Note[][],
+): boolean {
+  const known = [...read, ...notes, ...sent.flat()]
+  const idsOf = (some: Note[]) => new Set(some.map((note) => note.id))
+  const [there, here] = [idsOf(stored), idsOf(notes)]
+  const without = sent.map(idsOf)
+  return (
+    stored.every((note) =>
+      known.some((k) => k.id === note.id && saysTheSame(k, note)),
+    ) &&
+    read.every(
+      ({ id }) =>
+        there.has(id) || !here.has(id) || without.some((ids) => !ids.has(id)),
+    )
+  )
+}
+
 /**
  * Write a notes document, and on a stale validator re-read, lay `notes` back
  * over what arrived by id, and write that. Retried once and once only.
@@ -164,6 +202,7 @@ export async function saveNotes(
   doc: NotesDoc,
   notes: Note[],
   ports: NotesPorts,
+  sent: Note[][] = [],
 ): Promise<SaveOutcome> {
   try {
     const fresh = await ports.put(work, etag, { work: doc.work, notes })
@@ -185,11 +224,22 @@ export async function saveNotes(
     // does when the notes read fails; inventing a write here would be the one
     // place that guessed.
     if (fresh.etag === undefined) return { kind: 'refused', notice: message }
+    // An earlier write of these same notes landed and its answer did not come
+    // here, as when the page was reloaded meanwhile. No other device wrote.
+    if (holds(fresh.doc.notes, notes)) {
+      return { kind: 'written', doc: fresh.doc, etag: fresh.etag }
+    }
+    // Where the server holds only what the page before this one sent, there is
+    // nobody to tell of, and the notes go as they are: laid by id, one sent then
+    // and deleted since would come back.
+    const alone =
+      sent.length > 0 && onlyFromHere(fresh.doc.notes, doc.notes, notes, sent)
     try {
       const landed = await ports.put(work, fresh.etag, {
         work: doc.work,
-        notes: mergeOver(fresh.doc.notes, notes),
+        notes: alone ? notes : mergeOver(fresh.doc.notes, notes),
       })
+      if (alone) return { kind: 'written', doc: landed.doc, etag: landed.etag }
       return {
         kind: 'merged',
         doc: landed.doc,

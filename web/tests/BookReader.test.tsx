@@ -42,6 +42,7 @@ import { GateContext, type Gated } from '../src/gate'
 import { lookupModule } from '../src/modules/lookup'
 import type { Note } from '../src/notes'
 import { ReaderSessionHost } from '../src/ReaderSessionHost'
+import { forgetNotesWrites } from '../src/useBookNotes'
 import type { VolumeTransitionRequest } from '../src/useVolumeBoundary'
 import { deferred, flush, land } from './support/async'
 import { ADA, MARA, NED, naming } from './support/characters'
@@ -4155,6 +4156,71 @@ describe('BookReader', () => {
         .querySelector('[data-block="1"] .book-note-mark')
         ?.getAttribute('title'),
     ).toBe('who asks?')
+  })
+
+  it('has the words in a note’s box, and a deletion, after the page is left at once and the book opened again (O1048)', async () => {
+    const wire = server()
+    vi.stubGlobal('fetch', (url: string, init?: RequestInit) =>
+      url === '/api/me'
+        ? Promise.resolve(Response.json(administrator.who))
+        : wire.fetch(url, init),
+    )
+    Element.prototype.scrollIntoView = vi.fn()
+    const kept = () =>
+      Array.from({ length: localStorage.length }, (_, i) => localStorage.key(i))
+        .filter((k) => k?.startsWith('taiyaku.unsaved-notes.'))
+        .map((k) => [String(k), localStorage.getItem(String(k)) ?? ''] as const)
+    const box = (host: HTMLElement) =>
+      host.querySelector(
+        '[role="dialog"][aria-label="Note"] textarea',
+      ) as HTMLTextAreaElement
+    const open = async () => {
+      const host = mount(
+        <GateContext value={administrator}>
+          <BookReader work="w" onLeave={vi.fn()} />
+        </GateContext>,
+      )
+      await land()
+      return host
+    }
+    /** What was kept laid back and sent, once the open tabs' time to answer is over. */
+    const laidBack = async (bodies: string[]) => {
+      await act(() =>
+        vi.waitFor(
+          () =>
+            expect(wire.written.at(-1)?.notes.map((n) => n.body)).toEqual(
+              bodies,
+            ),
+          { timeout: 4000 },
+        ),
+      )
+      await land()
+    }
+    /** The tab gone, with no last event: nothing more is sent, nor kept by an unmount. */
+    const gone = (host: HTMLElement) => {
+      const held = kept()
+      forgetNotesWrites()
+      unmount(host)
+      for (const [k] of kept()) localStorage.removeItem(k)
+      for (const [k, v] of held) localStorage.setItem(k, v)
+    }
+    const first = await open()
+    press('n')
+    await typeInto(box(first), 'who asks?')
+    gone(first)
+    expect(wire.written).toHaveLength(0)
+    const second = await open()
+    await laidBack(['who asks?'])
+    expect(kept()).toEqual([])
+    touch(second, { on: second.querySelector('.book-note-mark') })
+    await typeInto(box(second), 'who asks? nobody')
+    const remove = [...second.querySelectorAll('button')].find(
+      (b) => b.textContent === 'Delete',
+    )
+    act(() => remove?.click())
+    gone(second)
+    await open()
+    await laidBack([])
   })
 
   it('offers a selection’s words as a highlight, and marks them in its colour', async () => {

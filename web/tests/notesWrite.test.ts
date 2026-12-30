@@ -199,6 +199,94 @@ describe('saveNotes', () => {
   })
 
   // 3 — pins the correct semantics.
+  it('takes notes the server already holds as written, though its tag had moved on', async () => {
+    const s = server([note('a')])
+    const read = s.etag
+    // An earlier write of the same notes, whose answer never came.
+    await s.ports.put(WORK, read, { work: WORK, notes: [note('a'), note('b')] })
+    const out = await saveNotes(
+      WORK,
+      read,
+      s.doc,
+      [note('a'), note('b')],
+      s.ports,
+    )
+    expect(out).toEqual({
+      kind: 'written',
+      doc: { work: WORK, notes: [note('a'), note('b')] },
+      etag: s.etag,
+    })
+  })
+
+  it('writes again where the server holds the same notes in other words', async () => {
+    const s = server([note('a', 'first')])
+    const mine = s.etag
+    const doc = s.doc
+    s.elsewhere([{ ...note('a', 'theirs'), updated: 'later' }])
+    const out = await saveNotes(WORK, mine, doc, [note('a', 'ours')], s.ports)
+    expect(out.kind).toBe('merged')
+    expect(s.doc.notes).toEqual([note('a', 'ours')])
+  })
+
+  it('tells of no other device where the server holds only what was sent from here before', async () => {
+    const s = server([note('a'), note('b'), note('c')])
+    const [mine, doc] = [s.etag, s.doc]
+    const typed = {
+      ...note('new'),
+      body: 'half',
+      updated: '2026-08-09T11:00:00.000Z',
+    }
+    const later = {
+      ...typed,
+      body: 'whole',
+      updated: '2026-08-09T11:00:01.000Z',
+    }
+    s.elsewhere([note('a'), note('b'), typed, note('gone')])
+    const out = await saveNotes(WORK, mine, doc, [note('a'), later], s.ports, [
+      [note('a'), note('c'), typed, note('gone')],
+    ])
+    expect(out.kind).toBe('written')
+    // As they stand here: a merge would bring back the notes deleted since.
+    expect(s.doc.notes).toEqual([note('a'), later])
+  })
+
+  it.each([
+    ['changed', [{ ...note('a'), body: 'theirs' }, note('sent')]],
+    ['added', [note('a'), note('sent'), note('theirs')]],
+    ['deleted', [note('sent')]],
+  ])(
+    'still tells of a note another device %s beside one sent from here',
+    async (_, there) => {
+      const s = server([note('a')])
+      const [mine, doc] = [s.etag, s.doc]
+      s.elsewhere(there)
+      const out = await saveNotes(
+        WORK,
+        mine,
+        doc,
+        [note('a'), note('b')],
+        s.ports,
+        [[note('a'), note('sent')]],
+      )
+      expect(out.kind).toBe('merged')
+    },
+  )
+
+  it('writes again where the server holds a note’s words with its mark elsewhere', async () => {
+    const s = server([note('a')])
+    const mine = s.etag
+    const doc = s.doc
+    const moved = {
+      ...note('a'),
+      region: { x: 0, y: 0, w: 1, h: 1 },
+      updated: '2026-08-09T11:00:00.000Z',
+    }
+    s.elsewhere([{ ...note('a'), updated: '2026-08-09T10:30:00.000Z' }])
+    const out = await saveNotes(WORK, mine, doc, [moved], s.ports)
+    expect(out.kind).toBe('merged')
+    expect(s.doc.notes).toEqual([moved])
+  })
+
   it('refuses when the retry is refused too, and says why', async () => {
     const second = stale('v3')
     const s = scripted({
@@ -280,7 +368,7 @@ describe('saveNotes', () => {
         Promise.resolve({ doc: { work: WORK, notes: [] }, etag: 'v2' }),
     })
 
-    await saveNotes(WORK, 'v1', { work: WORK, notes: [] }, [], s.ports)
+    await saveNotes(WORK, 'v1', { work: WORK, notes: [] }, [note('a')], s.ports)
 
     expect(s.puts).toHaveLength(2)
     expect(s.gets).toHaveLength(1)

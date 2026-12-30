@@ -23,12 +23,15 @@ import { ColourDot, Swatches } from './Swatches'
 export function NoteEditor({
   book,
   note,
+  onTyped,
   onChange,
   onDelete,
   onClose,
 }: {
   book: Book
   note: Note
+  /** The words in the box and when they were typed, before they are the note's. */
+  onTyped?: (body: string, at: string) => void
   onChange: (next: Note) => void
   onDelete: () => void
   onClose: () => void
@@ -43,8 +46,9 @@ export function NoteEditor({
     setHad(note.body)
     if (draft === had) setDraft(note.body)
   }
-  const kept = useRef({ note, draft, onChange })
-  kept.current = { note, draft, onChange }
+  const typedAt = useRef('')
+  const kept = useRef({ note, draft, typedAt, onChange })
+  kept.current = { note, draft, typedAt, onChange }
   // As the panel goes, and as the note changes under words not yet written: a
   // colour can be pressed without the box being left, and the page then left.
   useEffect(() => {
@@ -72,7 +76,11 @@ export function NoteEditor({
         aria-label="Note"
         rows={4}
         value={draft}
-        onChange={(event) => setDraft(event.target.value)}
+        onChange={(event) => {
+          typedAt.current = new Date().toISOString()
+          setDraft(event.target.value)
+          onTyped?.(event.target.value, typedAt.current)
+        }}
         onBlur={() => keepDraft(kept)}
       />
       <Swatches
@@ -101,17 +109,25 @@ export function NoteEditor({
  * written note is kept as the one in hand: a panel closed before it is drawn
  * with that note would otherwise write the same words again as it goes, a
  * second undo step.
+ *
+ * Dated by when they were typed: Firefox leaves the box as its tab is closed,
+ * and words dated then would go over what another device wrote since. A change
+ * to the note after the typing, a colour, is not dated back.
  */
 function keepDraft(
   kept: RefObject<{
     note: Note
     draft: string
+    typedAt: RefObject<string>
     onChange: (next: Note) => void
   }>,
 ) {
-  const { note, draft, onChange } = kept.current
+  const { note, draft, typedAt, onChange } = kept.current
   if (draft === note.body) return
-  const next = { ...note, body: draft, updated: new Date().toISOString() }
+  const at = typedAt.current
+  const updated =
+    Date.parse(at) > Date.parse(note.updated) ? at : new Date().toISOString()
+  const next = { ...note, body: draft, updated }
   kept.current.note = next
   onChange(next)
 }

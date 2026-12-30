@@ -936,7 +936,7 @@ export function BookReader({
   const [tapsPass, setTapsPass] = useState(false)
   const tapsPassWait = useRef<number>(undefined)
   useEffect(() => () => window.clearTimeout(tapsPassWait.current), [])
-  const notes = useBookNotes(work)
+  const notes = useBookNotes(work, gate?.who.user_id)
   const [openNote, setOpenNote] = useState<string>()
   const [selected, setSelected] = useState<Selected>()
   const [pinning, setPinning] = useState<{ left?: number }>()
@@ -4764,6 +4764,7 @@ export function BookReader({
           key={editing.id}
           book={book}
           note={editing}
+          onTyped={(body, at) => notes.typed(editing.id, body, at)}
           onChange={(next) =>
             notes.change(
               notes.notes.map((note) => (note.id === next.id ? next : note)),

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { getNotes, OPENING_SAVE_WAIT_MS, putNotes } from './api'
+import { getNotes, me, OPENING_SAVE_WAIT_MS, putNotes } from './api'
 import { debounce } from './debounce'
 import {
   current,
@@ -11,6 +11,20 @@ import {
 } from './history'
 import { mergeSince, type Note, type NotesDoc, sameNotes } from './notes'
 import { saveNotes, writeGate } from './notesWrite'
+import { cryptoRandom, ulid } from './ulid'
+import {
+  heldUnsaved,
+  holdUnsaved,
+  keepUnsaved,
+  keptUnsaved,
+  LANDS_WITHIN_MS,
+  layUnsaved,
+  type Sent,
+  stillOut,
+  type Unsaved,
+  unsavedBetween,
+  unsavedKey,
+} from './unsavedNotes'
 import { within } from './within'
 
 /**
@@ -49,6 +63,11 @@ export interface BookNotes {
   redo: () => void
   /** Make an edited document due before the reader is replaced. */
   flush: () => void
+  /**
+   * What a note's open box holds, as it is typed `at`. Kept in this browser, not a
+   * step of the history nor sent: `change` takes the words as the box is left.
+   */
+  typed: (id: string, body: string, at: string) => void
   /** What the last write said, where it did not simply land. */
   notice?: string
 }
@@ -144,22 +163,108 @@ interface Session {
   merges: number
   /** The sign-in it was opened under. */
   signedIn: number
+  /** Where it keeps what is not saved; absent where the account is not known. */
+  keepsAt?: string
+  /** Whether something may be kept there. */
+  kept: boolean
+  /** Where earlier openings kept what this one laid back, until it is kept or saved here. */
+  found: string[]
+  /** Each write sent since one last answered: any of them may have landed. */
+  sent: Sent[]
+  /** Words in a note's box that are not yet the note's, and when they were typed. */
+  typed?: { id: string; body: string; updated: string }
 }
 
-const opened = (): Session => ({
+const opened = (work: string, account: number | undefined): Session => ({
   history: emptyHistory([]),
   shown: true,
   queued: false,
   merges: 0,
   signedIn,
+  keepsAt:
+    account === undefined
+      ? undefined
+      : unsavedKey(account, ulid(Date.now(), cryptoRandom), work),
+  kept: false,
+  found: [],
+  sent: [],
 })
+
+/**
+ * Where books closed in this page kept what a later opening has since laid
+ * back. A closed book's last writes can still be waiting their turn, and what
+ * it kept again then would bring back a note deleted since.
+ */
+const takenOver = new Set<string>()
+
+/**
+ * Keep in this browser what `session` holds over the notes last stored, the
+ * words in a note's box among them, or clear what it kept where all is saved.
+ * What it found kept by an earlier opening goes only once that is done, so a
+ * page left before the write lands, or a storage with no room, still has it.
+ */
+function keep(session: Session): void {
+  if (!session.doc || session.keepsAt === undefined) return
+  if (takenOver.has(session.keepsAt)) return
+  const { typed } = session
+  const notes = current(session.history).map((note) =>
+    note.id === typed?.id ? { ...note, ...typed } : note,
+  )
+  const unsaved = unsavedBetween(session.doc.notes, notes, session.sent)
+  if (unsaved.length > 0 || session.kept) {
+    session.kept = true
+    if (!keepUnsaved(session.keepsAt, unsaved)) return
+    session.kept = unsaved.length > 0
+  }
+  for (const key of session.found.splice(0)) keepUnsaved(key, [])
+}
+
+/** Take the words in `id`'s box, or none where they are the note's own. */
+function takeTyped(
+  session: Session,
+  id: string,
+  body: string,
+  updated: string,
+): void {
+  const own = current(session.history).find((note) => note.id === id)
+  session.typed =
+    own === undefined || own.body === body ? undefined : { id, body, updated }
+}
+
+/**
+ * Whether the browser is still signed in as `account`, however late the server
+ * answers, or undefined where it does not say. A tab goes on showing one account after another tab has
+ * signed in as the next, and then reads that one's notes.
+ */
+async function stillSignedIn(account: number): Promise<boolean | undefined> {
+  const who = await me().catch(() => undefined)
+  return who && who.user_id === account
+}
+
+/** Keep nothing more in this browser, and clear what `session` had kept. */
+function keepNothing(session: Session): void {
+  if (session.keepsAt !== undefined && session.kept) {
+    keepUnsaved(session.keepsAt, [])
+  }
+  session.keepsAt = undefined
+  session.kept = false
+}
+
+/** Where kept words stay as they are, since the server did not say whose notes these are. */
+const NOT_LAID =
+  'Changes you made here earlier are not saved yet. Open the book again to bring them back.'
+
+/** Where another device's later words stood over ones typed here and not saved. */
+const OVERRULED =
+  'A note you changed here was changed later on another device; those words were kept.'
 
 /**
  * A work's notes for the book reader: read once, changed as a whole document
  * kept in an undo history, and written a moment after the last change, kept
- * on top of another device's where the two met.
+ * on top of another device's where the two met. What is not yet saved is kept in
+ * this browser for `account`, and laid back at the next read here.
  */
-export function useBookNotes(work: string): BookNotes {
+export function useBookNotes(work: string, account?: number): BookNotes {
   const [history, setHistory] = useState<History<Note[]>>(() =>
     emptyHistory([]),
   )
@@ -170,10 +275,13 @@ export function useBookNotes(work: string): BookNotes {
   // notes, which a change would otherwise be built from, nor its notice, nor
   // that it was read. Its session is a new one, held as state rather than
   // memoised, since a session dropped and rebuilt would lose its validator.
-  const [held, setHeld] = useState(() => ({ work, session: opened() }))
+  const [held, setHeld] = useState(() => ({
+    work,
+    session: opened(work, account),
+  }))
   let session = held.session
   if (held.work !== work) {
-    session = opened()
+    session = opened(work, account)
     setHeld({ work, session })
     setHistory(emptyHistory([]))
     setReady(false)
@@ -201,22 +309,39 @@ export function useBookNotes(work: string): BookNotes {
         return
       }
       const sent = current(from)
-      const outcome = await saveNotes(work, gate.etag, gate.doc, sent, {
-        put: (at, etag, doc) =>
-          send(session.signedIn, 'writing notes', (signal) =>
-            putNotes(at, etag, doc, signal),
-          ),
-        get: (at) =>
-          send(session.signedIn, 'reading notes', (signal) =>
-            getNotes(at, signal),
-          ),
-      }).catch(
+      const before = session.sent.filter(
+        (write) => write.before && Date.now() - write.at < LANDS_WITHIN_MS,
+      )
+      const outcome = await saveNotes(
+        work,
+        gate.etag,
+        gate.doc,
+        sent,
+        {
+          put: (at, etag, doc) =>
+            send(session.signedIn, 'writing notes', (signal) => {
+              // Kept with the write before it goes: the page may be left while
+              // it is out. These notes, and not a merge's: another device's
+              // note is no change made here.
+              const write = { notes: sent, tag: etag, at: Date.now() }
+              session.sent = [...session.sent, write]
+              keep(session)
+              return putNotes(at, etag, doc, signal)
+            }),
+          get: (at) =>
+            send(session.signedIn, 'reading notes', (signal) =>
+              getNotes(at, signal),
+            ),
+        },
+        before.map(({ notes }) => notes),
+      ).catch(
         (why: unknown) => ({ kind: 'refused', notice: String(why) }) as const,
       )
       if (outcome.kind === 'refused') {
         tell(outcome.notice)
         return
       }
+      session.sent = []
       if (outcome.kind === 'merged') {
         // The history starts again at the merge: an undo past it would
         // write the other device's notes away. A change made while the
@@ -250,6 +375,7 @@ export function useBookNotes(work: string): BookNotes {
         // it would take it down a round trip after it went up.
         if (session.merges === merges) tell(undefined)
       }
+      keep(session)
     }
     // The 700 ms run out, or the book closed: the notes are due. A write
     // already queued and not yet started will read them when it goes, so a
@@ -265,16 +391,66 @@ export function useBookNotes(work: string): BookNotes {
   useEffect(() => {
     session.shown = true
     let live = true
-    readInTurn(work, () =>
-      send(session.signedIn, 'reading notes', (signal) =>
+    const letGo = session.keepsAt ? holdUnsaved(session.keepsAt) : undefined
+    // Laid as a step the reader can undo, and sent at once.
+    const layBack = (read: Note[], found: [string, Unsaved[]][]) => {
+      const laid = layUnsaved(
+        read,
+        found.flatMap(([, unsaved]) => unsaved),
+      )
+      session.history = record(session.history, laid.notes, sameNotes)
+      session.sent = stillOut(
+        read,
+        session.etag,
+        found.flatMap(([, unsaved]) => unsaved),
+      )
+      session.found = found
+        .map(([key]) => key)
+        .filter((key) => key !== session.keepsAt)
+      for (const key of session.found) takenOver.add(key)
+      keep(session)
+      if (!sameNotes(laid.notes, read)) {
+        save()
+        save.flush()
+      }
+      if (laid.overruled) {
+        // As a merge is told of: the write just queued does not take it down.
+        session.merges += 1
+        setNotice(OVERRULED)
+      }
+    }
+    readInTurn(work, async () => {
+      const same = account === undefined ? undefined : stillSignedIn(account)
+      // The notes read are then another account's, and none of them may be
+      // kept as this one's.
+      void same?.then((is) => {
+        if (is === false) keepNothing(session)
+      })
+      const holding =
+        account !== undefined && keptUnsaved(account, work).size > 0
+          ? Promise.all([
+              same && within(same, OPENING_SAVE_WAIT_MS),
+              heldUnsaved(),
+            ])
+          : undefined
+      const read = await send(session.signedIn, 'reading notes', (signal) =>
         getNotes(work, signal),
-      ),
-    )
-      .then(({ doc, etag }) => {
+      )
+      const [mine, held] = (await holding) ?? []
+      return { ...read, mine, held }
+    })
+      .then(({ doc, etag, mine, held }) => {
         if (!live) return
         session.doc = doc
         session.etag = etag
         session.history = emptyHistory(doc.notes)
+        if (account !== undefined && held && mine !== false) {
+          const found = [...keptUnsaved(account, work)].filter(
+            ([key]) => key === session.keepsAt || !held.has(key),
+          )
+          if (mine) layBack(doc.notes, found)
+          else if (found.length > 0) setNotice(NOT_LAID)
+        }
         setHistory(session.history)
         setReady(true)
       })
@@ -286,16 +462,23 @@ export function useBookNotes(work: string): BookNotes {
     return () => {
       live = false
       session.shown = false
+      letGo?.()
       // Closing the book, or moving to another work, makes a change still
       // in its 700 ms due now; it goes once the write out, if any, answers.
       save.flush()
     }
-  }, [work, session, save])
+  }, [work, account, session, save])
 
   return useMemo(() => {
     const drawn = current(history)
     const step = (to: (h: History<Note[]>) => History<Note[]>) => {
       session.history = to(session.history)
+      const { typed } = session
+      if (typed) {
+        const now = current(session.history).find((n) => n.id === typed.id)
+        if (!now || now.body === typed.body) session.typed = undefined
+      }
+      keep(session)
       setHistory(session.history)
       save()
     }
@@ -315,6 +498,10 @@ export function useBookNotes(work: string): BookNotes {
       undo: () => step(undo),
       redo: () => step(redo),
       flush: save.flush,
+      typed: (id: string, body: string, at: string) => {
+        takeTyped(session, id, body, at)
+        keep(session)
+      },
       notice,
     }
   }, [history, ready, failed, notice, save, session])

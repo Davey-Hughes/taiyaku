@@ -721,6 +721,15 @@ export function editsToWrite(
 }
 
 /**
+ * Whether two copies of a note say the same: every edit made here moves
+ * `updated`. Not by the whole note, since which page it is on is the server's
+ * to change, as an edition is numbered afresh.
+ */
+export function saysTheSame(a: Note, b: Note): boolean {
+  return a.body === b.body && a.color === b.color && a.updated === b.updated
+}
+
+/**
  * Another device's document with this reader's own notes laid back over it.
  *
  * What a stale-validator retry sends. Notes belonging to ids this reader did
