@@ -230,6 +230,7 @@ public struct SettingsView: View {
                 }
 
                 aboutLink("Source", to: buildInfo.repositoryURL, showing: buildInfo.repositoryDisplayHostPath)
+                aboutLink("Support", to: AppBuildInfo.supportURL, showing: AppBuildInfo.supportDisplayHostPath)
                 aboutLink(
                     "Privacy Policy",
                     to: AppBuildInfo.privacyPolicyURL,

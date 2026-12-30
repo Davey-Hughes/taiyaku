@@ -1,8 +1,9 @@
 import Foundation
 
-/// Build version, git commit, repository and privacy policy metadata displayed in Settings -> About.
+/// Build version, git commit, repository, support and privacy policy metadata displayed in Settings -> About.
 public struct AppBuildInfo: Sendable, Equatable {
     public static let defaultRepositoryURL = URL(string: "https://github.com/Davey-Hughes/taiyaku")!
+    public static let supportURL = URL(string: "https://taiyaku.app/support")!
     public static let privacyPolicyURL = URL(string: "https://taiyaku.app/privacy")!
     public static let commitInfoKey = "TaiyakuGitCommit"
     public static let dirtyInfoKey = "TaiyakuGitDirty"
@@ -104,6 +105,10 @@ public struct AppBuildInfo: Sendable, Equatable {
 
     public var repositoryDisplayHostPath: String {
         Self.displayHostPath(of: repositoryURL)
+    }
+
+    public static var supportDisplayHostPath: String {
+        displayHostPath(of: supportURL)
     }
 
     public static var privacyPolicyDisplayHostPath: String {

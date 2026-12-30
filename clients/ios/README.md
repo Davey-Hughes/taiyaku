@@ -4,6 +4,8 @@ Native iOS (iPhone and iPad) manga reader client for `taiyaku serve`, OPDS 2.0 /
 
 The app isn't on the App Store yet. To use it now, build it on a Mac with Xcode (see [Prerequisites](#prerequisites)) and [install it on your own iPhone or iPad](#install-your-own-build-on-an-iphone-or-ipad-free-apple-id); a free Apple ID is enough.
 
+For help, open Settings → About → Support.
+
 ## Search the library
 
 Type in **Search library** above the cover grid. Search starts in the selected library, group or source. Tap **All Libraries** above the results to widen the same search, even when there are no matches; in a narrow window with 2 or more sources, it is in the menu of the first chip. Tap **This Library**, **This Group**, **This Source**, or the chip of the original library to narrow it again; in a narrow window with 2 or more sources, use the chip of the original source, whose menu has its libraries. A group has no chip: in a narrow window the heading over the results, or the page without matches, names the group that is searched. Once widened, clear the search to return to the group. Clearing the search returns to your original library, group or source, Continue Reading and previous media filter.

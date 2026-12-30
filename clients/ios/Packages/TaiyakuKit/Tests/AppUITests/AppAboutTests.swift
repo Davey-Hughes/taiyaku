@@ -164,6 +164,12 @@ struct AppAboutTests {
         #expect(AppBuildInfo(infoDictionary: nil).tryLane == nil)
     }
 
+    @Test("The support page's address, and how About shows it")
+    func supportAddress() {
+        #expect(AppBuildInfo.supportURL == URL(string: "https://taiyaku.app/support"))
+        #expect(AppBuildInfo.supportDisplayHostPath == "taiyaku.app/support")
+    }
+
     @Test("The privacy policy's address, and how About shows it")
     func privacyPolicyAddress() {
         #expect(AppBuildInfo.privacyPolicyURL == URL(string: "https://taiyaku.app/privacy"))
@@ -204,6 +210,17 @@ struct AppInfoPlistTests {
             try appPropertyList(named: "Info.plist")["NSPhotoLibraryAddUsageDescription"] as? String
                 == "Taiyaku saves a picture to your photo library when you choose Save to Photos."
         )
+    }
+
+    /// App Review asks what each background mode is for. Apple's header asks for one only for other kinds of task than
+    /// the `BGContinuedProcessingTask` that a refresh uses.
+    @Test("Names its refresh tasks and declares no background mode")
+    func backgroundRefresh() throws {
+        let info = try appPropertyList(named: "Info.plist")
+        #expect(
+            info["BGTaskSchedulerPermittedIdentifiers"] as? [String] == ["$(PRODUCT_BUNDLE_IDENTIFIER).refresh.*"]
+        )
+        #expect(info["UIBackgroundModes"] == nil)
     }
 }
 
