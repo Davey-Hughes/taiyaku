@@ -476,7 +476,7 @@ extension ReaderOnScreenTests {
             let editions: [Edition]
             let model: BookSwitchModel
             let onFirstContentReady: @MainActor () -> Void
-            let onProgress: @MainActor (ReadingProgress, TimeInterval) -> Void
+            let onProgress: @MainActor (ReadingProgress, TimeInterval?) -> Void
 
             var body: some View {
                 BookReaderView(
@@ -552,7 +552,7 @@ extension ReaderOnScreenTests {
             let editions: [Edition]
             let reconciledTarget: ReconciledReaderTarget
             let model: ComicMountModel
-            let onProgress: @MainActor (ReadingProgress, TimeInterval) -> Void
+            let onProgress: @MainActor (ReadingProgress, TimeInterval?) -> Void
 
             var body: some View {
                 let _ = model.showHUDToggleCount

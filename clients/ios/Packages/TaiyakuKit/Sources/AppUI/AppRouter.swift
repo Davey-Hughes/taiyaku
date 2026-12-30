@@ -13068,7 +13068,7 @@ private struct ReaderPresentationView: View {
         onAdvanceToNextVolume(currentSnapshot, previousSession, nil)
     }
 
-    private func handleReaderProgress(_ progress: ReadingProgress, began: TimeInterval) {
+    private func handleReaderProgress(_ progress: ReadingProgress, began: TimeInterval?) {
         guard !hasHandedOff else { return }
         if liveEditionKey != progress.editionKey {
             liveEditionKey = progress.editionKey

@@ -2983,7 +2983,7 @@ extension ReaderOnScreenTests {
             var isReady = false
             let onReady: @MainActor () -> Void = { isReady = true }
             let onChrome: @MainActor (Bool) -> Void = { log.hidesStatusBar = !$0 }
-            let onProgress: @MainActor (ReadingProgress, TimeInterval) -> Void = { _, _ in log.reports += 1 }
+            let onProgress: @MainActor (ReadingProgress, TimeInterval?) -> Void = { _, _ in log.reports += 1 }
             let testEditions = testEditions ?? (isComparing
                 ? [
                     TestEdition(key: "en", label: "English, Second Printing"),

@@ -215,14 +215,22 @@ struct BookLastPageSaveTests {
     }
 
     @MainActor
-    private final class Reader {
+    final class Reader {
         let controller: TaiyakuBookReaderViewController
         private(set) var reported: ReadingProgress?
         /// When the gesture of the last report began.
         private(set) var began: TimeInterval?
         private let window: UIWindow
 
-        init(_ volume: Volume, rows: Int, english: Int, active: String = "en") {
+        init(
+            _ volume: Volume,
+            rows: Int,
+            english: Int,
+            active: String = "en",
+            at block: Int? = nil,
+            layoutMode: BookLayoutMode = .paged,
+            fontSize: Double = 34
+        ) {
             controller = TaiyakuBookReaderViewController(
                 volumeID: volume.id,
                 book: Self.book(rows: rows, english: english),
@@ -234,14 +242,15 @@ struct BookLastPageSaveTests {
                     chapterIndex: 0,
                     chapterProgress: 0,
                     bookProgress: 0,
-                    blockIndex: max(0, english - 10),
+                    blockIndex: block ?? max(0, english - 10),
                     charOffsetInBlock: 0
                 ),
                 // Large text in wide lines, so that a long book needs fewer blocks.
                 preferences: BookReaderPreferences(
-                    fontSize: 34,
+                    fontSize: fontSize,
                     lineSpacing: 2.2,
                     pageTransition: .instant,
+                    layoutMode: layoutMode,
                     editionViewMode: .compare
                 ),
                 imageLoader: { _, _, _ in nil }
@@ -307,6 +316,14 @@ struct BookLastPageSaveTests {
 
         func changeToOneEdition() async throws {
             try await change { $0.editionViewMode = .oneEdition }
+        }
+
+        func changeFontSize(to size: Double) async throws {
+            var preferences = controller.preferences
+            preferences.fontSize = size
+            controller.applyPreferences(preferences)
+            try await Task.sleep(for: .milliseconds(500))
+            try await wait { self.controller.isDocumentReadyForTesting }
         }
 
         func changeToScrolling() async throws {

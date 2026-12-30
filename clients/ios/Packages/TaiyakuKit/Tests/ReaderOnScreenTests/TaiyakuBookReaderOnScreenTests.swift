@@ -908,7 +908,7 @@ extension ReaderOnScreenTests {
                 preferences: BookReaderPreferences(layoutMode: .scroll, editionViewMode: .oneEdition),
                 imageLoader: { _, _, _ in nil }
             )
-            var emitted: [(ReadingProgress, TimeInterval)] = []
+            var emitted: [(ReadingProgress, TimeInterval?)] = []
             var firstReadyCount = 0
             controller.onProgressChange = { progress, began in
                 emitted.append((progress, began))
@@ -1015,7 +1015,7 @@ extension ReaderOnScreenTests {
             let controller: TaiyakuBookReaderViewController
             private(set) var reports: [ReadingProgress] = []
             /// When the turn behind each of the reports began, by the system's uptime.
-            private(set) var reportedStarts: [TimeInterval] = []
+            private(set) var reportedStarts: [TimeInterval?] = []
             private(set) var isReady = false
             /// The page that the scroll view stood at when the reader said it was ready.
             private(set) var pageOnScreenWhenReady: Int?
@@ -2040,18 +2040,18 @@ extension ReaderOnScreenTests {
             try #require(reader.controller.currentSnapshot.pageCount > 6)
             // The place that the book opens at is not the drag's doing.
             #expect(!reader.reports.isEmpty)
-            #expect(reader.reportedStarts.allSatisfy { $0 < before })
+            #expect(reader.reportedStarts.allSatisfy { $0 == nil })
             var reported = reader.reports.count
             reader.endDrag(toPage: 1)
             try await wait { reader.reports.count > reported }
-            let start = try #require(reader.reportedStarts.last)
+            let start = try #require(reader.reportedStarts.last ?? nil)
             #expect(before <= start && start <= after, "\(start), not from \(before) to \(after)")
 
             reported = reader.reports.count
             reader.beginDrag()
             reader.endDrag(toPage: 2)
             try await wait { reader.reports.count > reported }
-            #expect(try #require(reader.reportedStarts.last) > after)
+            #expect(try #require(reader.reportedStarts.last ?? nil) > after)
         }
 
         @Test("A drag that ends while an edition is being swapped changes nothing")

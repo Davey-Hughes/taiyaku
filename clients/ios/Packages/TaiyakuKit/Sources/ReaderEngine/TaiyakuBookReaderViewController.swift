@@ -322,7 +322,8 @@ public final class TaiyakuBookReaderViewController: UIViewController {
 
     public var onStateChange: (@MainActor (TaiyakuBookSnapshot) -> Void)?
     public var onToggleHUD: (@MainActor () -> Void)?
-    public var onProgressChange: (@MainActor (_ progress: ReadingProgress, _ began: TimeInterval) -> Void)?
+    /// `began` is nil while nobody has moved the book since it opened. The report then says where it stands.
+    public var onProgressChange: (@MainActor (_ progress: ReadingProgress, _ began: TimeInterval?) -> Void)?
     public var onCompanionEditionChange: (@MainActor (String) -> Void)?
     public var onOpenFootnote: (@MainActor (_ editionKey: String, _ blockIndex: Int) -> Void)?
     public var onOpenFigure: (@MainActor (_ editionKey: String, _ imageIndex: Int, _ alt: String) -> Void)?
@@ -375,7 +376,11 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     private var highlightMatchRequest: UInt64 = 0
     private var backStack: [TaiyakuBookAnchor] = []
     private var progressReportGate = BookProgressReportGate()
-    private var lastTurnBeganUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    private let openedUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    /// Nil until the reader has moved the book.
+    private var lastTurnBeganUptime: TimeInterval?
+    /// When the last drag of a scrolling book began that may still become the reader's first move.
+    private var firstDragBegan: TimeInterval?
     private var resizeDebounceState = BookResizeDebounceState()
     private var resizeDebounceWorkItem: DispatchWorkItem?
     private var scrubCoordinator = BookScrubCoordinator()
@@ -2449,7 +2454,12 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             let targetPage = forward ? currentPageIndex + 1 : currentPageIndex - 1
             if targetPage < 0 || targetPage >= currentPageCount {
                 // No page follows, so the turn that is still on its way is left to finish.
-                onReachVolumeBoundary?(forward ? .next : .previous, anchor, interaction)
+                reachVolumeBoundary(
+                    forward ? .next : .previous,
+                    anchor,
+                    interaction,
+                    began: beganUptime ?? ProcessInfo.processInfo.systemUptime
+                )
                 return
             }
             settlePageTransition()
@@ -2474,11 +2484,18 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             let currentX = Double(scrollView.contentOffset.x)
             let targetX = forward ? max(0.0, currentX - step) : min(maxX, currentX + step)
             if abs(targetX - currentX) < 1.0 {
-                onReachVolumeBoundary?(forward ? .next : .previous, anchor, interaction)
+                reachVolumeBoundary(
+                    forward ? .next : .previous,
+                    anchor,
+                    interaction,
+                    began: beganUptime ?? ProcessInfo.processInfo.systemUptime
+                )
                 return
             }
             landingReturnsLeft = nil
-            markUserNavigationBegan(beganUptime ?? ProcessInfo.processInfo.systemUptime)
+            if forward || lastTurnBeganUptime != nil || !isAtTheFirstLetter {
+                markUserNavigationBegan(beganUptime ?? ProcessInfo.processInfo.systemUptime)
+            }
             isProgrammaticScroll = true
             scrollView.setContentOffset(CGPoint(x: targetX, y: 0), animated: !UIAccessibility.isReduceMotionEnabled)
             scheduleScrollAnchorSync(after: 0.25)
@@ -2490,11 +2507,18 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             let currentY = Double(scrollView.contentOffset.y)
             let targetY = forward ? min(maxY, currentY + step) : max(0.0, currentY - step)
             if abs(targetY - currentY) < 1.0 {
-                onReachVolumeBoundary?(forward ? .next : .previous, anchor, interaction)
+                reachVolumeBoundary(
+                    forward ? .next : .previous,
+                    anchor,
+                    interaction,
+                    began: beganUptime ?? ProcessInfo.processInfo.systemUptime
+                )
                 return
             }
             landingReturnsLeft = nil
-            markUserNavigationBegan(beganUptime ?? ProcessInfo.processInfo.systemUptime)
+            if forward || lastTurnBeganUptime != nil || !isAtTheFirstLetter {
+                markUserNavigationBegan(beganUptime ?? ProcessInfo.processInfo.systemUptime)
+            }
             isProgrammaticScroll = true
             scrollView.setContentOffset(CGPoint(x: 0, y: targetY), animated: !UIAccessibility.isReduceMotionEnabled)
             scheduleScrollAnchorSync(after: 0.25)
@@ -2976,6 +3000,21 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         putOutSentenceHighlight()
     }
 
+    /// Reading on at the end turns no page and so would report nothing. In a book that opened there it is the first move,
+    /// and it finishes the book.
+    private func reachVolumeBoundary(
+        _ direction: VolumeBoundaryDirection,
+        _ anchor: VolumeBoundaryAnchor?,
+        _ interaction: VolumeBoundaryInteraction,
+        began: TimeInterval
+    ) {
+        if direction == .next, lastTurnBeganUptime == nil {
+            markUserNavigationBegan(began)
+            emitProgressUpdate()
+        }
+        onReachVolumeBoundary?(direction, anchor, interaction)
+    }
+
     /// The end of a finger's drag on a paged book, with the scroll view about to run to `targetOffsetX`.
     ///
     /// The page counts as turned here and not once it is at rest: a tap that comes during the run turns the
@@ -2997,13 +3036,16 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             isRTL: isVerticalMode()
         ) {
             lastSwipeTurn = ProcessInfo.processInfo.systemUptime
-            // The reader's own move, though it turns no page.
-            markSwipeAsTurn()
+            let began = swipeBegan ?? ProcessInfo.processInfo.systemUptime
+            // The reader's own move, though it turns no page. As the first one, it counts only past the end.
+            if lastTurnBeganUptime != nil {
+                markSwipeAsTurn()
+            }
             let anchor = VolumeBoundaryAnchor(
                 normalizedX: Double(fingerAt.x / max(1, view.bounds.width)),
                 normalizedY: Double(fingerAt.y / max(1, view.bounds.height))
             )
-            onReachVolumeBoundary?(isNext ? .next : .previous, anchor, .swipe)
+            reachVolumeBoundary(isNext ? .next : .previous, anchor, .swipe, began: began)
             return
         }
         let page = pagedPageIndex(atOffsetX: targetOffsetX)
@@ -3329,6 +3371,19 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         )
     }
 
+    /// Whether the book ends on the page it begins on. No turn could finish it, so showing it does.
+    private var isWholeBookInView: Bool {
+        BookChapterBoundaryDetector.isAtBookEnd(
+            chapterIndex: 0,
+            chapterCount: 1,
+            layoutMode: preferences.layoutMode,
+            pageInChapter: 0,
+            pagesInChapter: currentPageCount,
+            chapterProgress: 0,
+            scrollMaxOffset: currentScrollMaxOffset
+        )
+    }
+
     private func updateMetrics(from dict: [String: Any]) {
         if let pageCount = (dict["pageCount"] as? NSNumber)?.intValue {
             currentPageCount = max(1, pageCount)
@@ -3402,6 +3457,10 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     }
 
     private func markUserNavigationBegan(_ uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        if lastTurnBeganUptime == nil {
+            // The first move counts also where it leads to the place that the opening has reported.
+            progressReportGate.reset()
+        }
         lastTurnBeganUptime = uptime
         swipeBegan = nil
     }
@@ -3450,7 +3509,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             updatedAt: now,
             bookLocator: locator
         )
-        onProgressChange?(progress, lastTurnBeganUptime)
+        onProgressChange?(progress, lastTurnBeganUptime ?? (isWholeBookInView ? openedUptime : nil))
     }
 
     private static func clampBlockIndex(_ raw: Int, blockCount: Int) -> Int {
@@ -3566,6 +3625,10 @@ extension TaiyakuBookReaderViewController: UIScrollViewDelegate {
             return
         }
         guard !isProgrammaticScroll else { return }
+        guard lastTurnBeganUptime != nil else {
+            firstDragBegan = ProcessInfo.processInfo.systemUptime
+            return
+        }
         markUserNavigationBegan()
     }
 
@@ -3588,6 +3651,19 @@ extension TaiyakuBookReaderViewController: UIScrollViewDelegate {
             return
         }
         noteScroll(of: scrollView)
+    }
+
+    /// Whether a scroll in a scrolling book that nobody has moved yet is a move. A finger that rests on the page is none,
+    /// nor is the way up from the first letter, as a book opens a margin below its top. A pull past the end reads on.
+    ///
+    /// - Parameter offset: Where the scroll view stands, past either end too.
+    private func isFirstMove(to offset: Double, end: Double) -> Bool {
+        guard let placeOffset, offset <= end + 2 else { return true }
+        return offset > placeOffset + 2 || (offset < placeOffset - 2 && !isAtTheFirstLetter)
+    }
+
+    private var isAtTheFirstLetter: Bool {
+        currentAnchor.blockIndex == 0 && currentAnchor.charOffsetInBlock == 0
     }
 
     /// Has the place read where a scrolling book was moved to, once it has rested there for a moment.
@@ -3618,9 +3694,14 @@ extension TaiyakuBookReaderViewController: UIScrollViewDelegate {
                 return
             }
             if bringBackToThePlace(scrollView) { return }
-            if unreadScroll == nil {
+            if unreadScroll == nil, lastTurnBeganUptime != nil || isFirstMove(to: rawOffset, end: maxOffset) {
                 markUserNavigationBegan()
             }
+        }
+        if lastTurnBeganUptime == nil, isFirstMove(to: rawOffset, end: maxOffset) {
+            // A drag that began before the book was ready has not been noted. It gets the time of the opening, so that
+            // it answers no offer that has come up since.
+            markUserNavigationBegan(firstDragBegan ?? openedUptime)
         }
         landingReturnsLeft = nil
         scheduleScrollAnchorSync(after: 0.12, scrolledTo: offset)

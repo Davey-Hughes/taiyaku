@@ -144,7 +144,7 @@ private struct TaiyakuBookReaderRepresentable: UIViewControllerRepresentable {
     let positionProbe: ReaderPositionProbe?
     let imageLoader: TaiyakuBookImageLoader
     let bridge: TaiyakuBookReaderBridge
-    let onProgressChange: (@MainActor (_ progress: ReadingProgress, _ began: TimeInterval) -> Void)?
+    let onProgressChange: (@MainActor (_ progress: ReadingProgress, _ began: TimeInterval?) -> Void)?
     let onCompanionEditionChange: (@MainActor (String) -> Void)?
     let onActiveEditionChange: (@MainActor (String) -> Void)?
     let onReachVolumeBoundary: @MainActor (VolumeBoundaryDirection, VolumeBoundaryAnchor?, VolumeBoundaryInteraction) -> Void
@@ -299,7 +299,7 @@ public struct TaiyakuBookReaderView: View {
     private let nextVolumeHint: NextVolumeHint?
     private let previousVolumeHint: NextVolumeHint?
     private let imageLoader: TaiyakuBookImageLoader
-    private let onProgressChange: (@MainActor (_ progress: ReadingProgress, _ began: TimeInterval) -> Void)?
+    private let onProgressChange: (@MainActor (_ progress: ReadingProgress, _ began: TimeInterval?) -> Void)?
     private let onPreferencesChange: (@MainActor (BookReaderPreferences) -> Void)?
     private let onCompanionEditionChange: (@MainActor (String) -> Void)?
     private let onActiveEditionChange: (@MainActor (String) -> Void)?
@@ -343,7 +343,7 @@ public struct TaiyakuBookReaderView: View {
         nextVolumeHint: NextVolumeHint? = nil,
         previousVolumeHint: NextVolumeHint? = nil,
         imageLoader: @escaping TaiyakuBookImageLoader,
-        onProgressChange: (@MainActor (_ progress: ReadingProgress, _ began: TimeInterval) -> Void)? = nil,
+        onProgressChange: (@MainActor (_ progress: ReadingProgress, _ began: TimeInterval?) -> Void)? = nil,
         onPreferencesChange: (@MainActor (BookReaderPreferences) -> Void)? = nil,
         onCompanionEditionChange: (@MainActor (String) -> Void)? = nil,
         onActiveEditionChange: (@MainActor (String) -> Void)? = nil,

@@ -1187,6 +1187,41 @@ struct CrossEditionOfferTests {
         reader.close()
     }
 
+    @Test("A book's report of where it opened leaves an unshown finish unknown, and a turn makes it known", arguments: [false, true])
+    func testReportOfTheOpeningPlaceLeavesAnUnshownFinishUnknown(turns: Bool) async throws {
+        let fix = try await makeMultiEditionEnv()
+        defer { fix.cleanup() }
+        let finish = ReadingProgress(
+            volumeID: fix.volume.id,
+            editionKey: "raw",
+            pageIndex: 198,
+            totalPages: 200,
+            isCompleted: true,
+            updatedAt: Date(timeIntervalSince1970: 1_797_000_000)
+        )
+        try fix.env.progressStore.saveProgress(
+            finish,
+            needsSync: false,
+            metadata: PendingProgressSaveMetadata(saveID: "raw-198f")
+        )
+        let session = fix.env.makeReaderSession(volume: fix.volume, editionKey: "raw")
+        let reader = ReaderProgressSession(environment: fix.env, session: session)
+        reader.open()
+        reader.openedWithoutAnswer()
+
+        var start = finish
+        start.pageIndex = 0
+        start.isCompleted = false
+        reader.readerMoved(to: start, began: turns ? .infinity : nil)
+
+        #expect(try fix.env.progressStore.isSaveConfirmedKnown(
+            volumeID: fix.volume.id,
+            editionKey: "raw",
+            saveID: "raw-198f"
+        ) == turns)
+        #expect(try fix.env.progressStore.fetchProgress(volumeID: fix.volume.id, editionKey: "raw")?.isCompleted == !turns)
+    }
+
     @Test("Opening offline at an unshown in-progress position marks it shown without hiding an unshown finish")
     func testOfflineOpenAtUnshownInProgressPositionMarksItShown() async throws {
         // In-progress stored position opened offline becomes confirmed known.

@@ -3851,6 +3851,68 @@ struct ReaderPositionGateTests {
         #expect(gate.offer == at(150))
     }
 
+    @Test("A report of where an unmoved reader stands saves nothing and still lets it follow the server")
+    func testStandingReport() {
+        var gate = ReaderPositionGate(readsServer: true)
+        gate.show(at(10))
+        #expect(gate.moved(to: at(9), began: nil) == .none)
+        #expect(gate.place == at(9))
+        #expect(!gate.hasMoved)
+        #expect(gate.answered(.newer(at(150)), isOnScreen: false) == .sendSaved)
+        #expect(gate.moved(to: at(8), began: nil) == .none)
+        #expect(gate.close() == .none)
+        #expect(gate.phase == .closed)
+    }
+
+    @Test("A report of where the reader stands answers no offer and takes no accepted place back")
+    func testStandingReportUnderAnOffer() {
+        var gate = returnedGate()
+        _ = gate.answered(.newer(at(150)), isOnScreen: false)
+        #expect(gate.moved(to: at(9), began: nil) == .none)
+        #expect(gate.offer == at(150))
+        #expect(gate.accept() == at(150))
+        #expect(gate.moved(to: at(9), began: nil) == .none)
+        #expect(gate.place == at(150))
+    }
+
+    @Test("A turn to the last page is a finish when the page before it was only opened at")
+    func testTurnToTheEndFromTheOpeningPage() {
+        func inBook(isCompleted: Bool) -> ReadingProgress {
+            var progress = at(4)
+            progress.isCompleted = isCompleted
+            progress.bookLocator = BookLocator(chapterIndex: 0, chapterProgress: 0, bookProgress: 0.5, blockIndex: 4)
+            return progress
+        }
+        var gate = returnedGate()
+        #expect(gate.moved(to: inBook(isCompleted: false), began: nil) == .none)
+        _ = gate.answered(.newer(at(150)), isOnScreen: false)
+        let end = inBook(isCompleted: true)
+        #expect(gate.moved(to: end, began: .infinity) == .saveAndSend(end))
+        #expect(gate.offer == nil)
+    }
+
+    @Test("Reading on at the last page a book opened at answers an offer with the finish")
+    func testReadingOnAtTheEndUnderAnOffer() {
+        var end = at(199)
+        end.isCompleted = true
+        end.bookLocator = BookLocator(chapterIndex: 0, chapterProgress: 0, bookProgress: 1, blockIndex: 199)
+        var gate = returnedGate()
+        _ = gate.moved(to: end, began: nil)
+        _ = gate.answered(.newer(at(150)), isOnScreen: false)
+        #expect(gate.moved(to: end, began: nil) == .none)
+        #expect(gate.moved(to: end, began: .infinity) == .saveAndSend(end))
+        #expect(gate.offer == nil)
+
+        // A swipe under way when the offer appeared answers nothing, and closing sends the finish.
+        var drifting = returnedGate()
+        _ = drifting.moved(to: end, began: nil)
+        _ = drifting.answered(.newer(at(150)), isOnScreen: false, uptime: 100)
+        #expect(drifting.moved(to: end, began: 99) == .none)
+        #expect(drifting.offer == at(150))
+        end.updatedAt = now
+        #expect(drifting.close(now: now) == .saveAndSend(end))
+    }
+
     @Test("Nothing is offered when the local position is newer")
     func testLocalNewer() {
         var gate = ReaderPositionGate(readsServer: true)

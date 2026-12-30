@@ -102,14 +102,16 @@ struct ReaderPositionGate: Equatable, Sendable {
         place = progress
     }
 
-    /// `began` is the system uptime at which the gesture that turned the page began.
+    /// `began` is the system uptime at which the gesture that turned the page began. It is `nil` while nobody has
+    /// moved the reader since it opened: the report then says where it stands, which is nothing to save.
     mutating func moved(
         to progress: ReadingProgress,
-        began: TimeInterval = ProcessInfo.processInfo.systemUptime,
+        began gestureBegan: TimeInterval? = ProcessInfo.processInfo.systemUptime,
         now: Date = Date()
     ) -> Action {
         guard phase != .closed, phase != .closing else { return .none }
-        let turnsToEnd = isTurnToEnd(progress, began: began)
+        let began = gestureBegan ?? 0
+        let turnsToEnd = isTurnToEnd(progress, began: began) || isFirstMoveAtEnd(progress, began: gestureBegan)
         defer { lastReport = Report(isAtEnd: progress.isCompleted, began: began) }
         if readsServer, let place, place.editionKey != progress.editionKey {
             return changedEdition(landingOn: progress, now: now)
@@ -119,6 +121,7 @@ struct ReaderPositionGate: Equatable, Sendable {
         let staysOnPage = isOnPlace(progress) && !turnsToEnd
         guard !(isLandingPage && staysOnPage) else { return .none }
         place = progress
+        guard gestureBegan != nil else { return .none }
         hasMoved = true
         isLandingPage = false
         switch phase {
@@ -383,6 +386,13 @@ struct ReaderPositionGate: Equatable, Sendable {
     private func isTurnToEnd(_ progress: ReadingProgress, began: TimeInterval) -> Bool {
         guard progress.isCompleted, progress.bookLocator?.blockIndex != nil, let lastReport else { return false }
         return !lastReport.isAtEnd && began > max(lastReport.began, offeredAt)
+    }
+
+    /// Whether this is the first move in a book that opened on its last page, and leaves it there. Reading on there turns
+    /// no page, and is told from the opening only by its gesture.
+    private func isFirstMoveAtEnd(_ progress: ReadingProgress, began: TimeInterval?) -> Bool {
+        began != nil && !hasMoved && progress.isCompleted && progress.bookLocator?.blockIndex != nil
+            && lastReport?.isAtEnd == true
     }
 
     private func isOnPlace(_ progress: ReadingProgress) -> Bool {
@@ -1039,13 +1049,15 @@ final class ReaderProgressSession {
         isUnpersistedAdoptedFinishOffer = false
     }
 
-    /// `began` is the system uptime at which the gesture that turned the page began.
-    func readerMoved(to progress: ReadingProgress, began: TimeInterval) {
+    /// `began` is the system uptime at which the gesture that turned the page began, and `nil` while nobody has moved
+    /// the reader since it opened.
+    func readerMoved(to progress: ReadingProgress, began: TimeInterval?) {
         guard !isClosed else { return }
         holdWhileOpening()
         let offered = gate.offer
-        // While an offer is open the stored position is the one on offer, not the one on screen.
-        if offered == nil, let editionKey = gate.place?.editionKey {
+        // While an offer is open the stored position is the one on offer, not the one on screen. The stored position
+        // of a finished book is its end, and it opens at its start.
+        if began != nil, offered == nil, let editionKey = gate.place?.editionKey {
             environment.markSettledPlaceShown(
                 volumeID: volume.id,
                 sourceID: volume.sourceID,
