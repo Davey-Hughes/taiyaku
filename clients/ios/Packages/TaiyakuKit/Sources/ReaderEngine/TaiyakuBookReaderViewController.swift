@@ -443,8 +443,9 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     private let switchedOffDoubleTaps = NSHashTable<UITapGestureRecognizer>.weakObjects()
     /// Whether the last touch came down on a paged book's page that was still on its way to its place.
     private var didTouchStopAPage = false
-    /// When the last drag began, by the system's uptime, if the document was not ready then.
-    private var earlyDragBegan: TimeInterval?
+    /// When the last swipe of a paged book began, by the system's uptime. Nil once it counts as a turn, or once another
+    /// gesture has moved the book.
+    private var swipeBegan: TimeInterval?
     /// How often the scroll view is still brought back to where the document opened (`bringBackToTheLanding`,
     /// `bringBackToThePlace`). Nil once the reader has moved the book.
     private var landingReturnsLeft: Int?
@@ -1193,7 +1194,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     ///
     /// The page stays where it is, and the place in the active edition is read from it, unless the reader comes back to
     /// a page that has not changed. Where the page shows no text of that edition, the place stays the counterpart of the
-    /// old one: the web page would answer with the next text, which can be many pages on, or with the start of the book.
+    /// old one: the web page would answer with the next text, or the last before the end, which can be many pages off.
     ///
     /// - Parameters:
     ///   - unseenOffset: Where the page is to stand for the exchange, if the web page may not know it.
@@ -2996,6 +2997,8 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             isRTL: isVerticalMode()
         ) {
             lastSwipeTurn = ProcessInfo.processInfo.systemUptime
+            // The reader's own move, though it turns no page.
+            markSwipeAsTurn()
             let anchor = VolumeBoundaryAnchor(
                 normalizedX: Double(fingerAt.x / max(1, view.bounds.width)),
                 normalizedY: Double(fingerAt.y / max(1, view.bounds.height))
@@ -3006,9 +3009,6 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         let page = pagedPageIndex(atOffsetX: targetOffsetX)
         if page != currentPageIndex {
             lastSwipeTurn = ProcessInfo.processInfo.systemUptime
-            if let earlyDragBegan {
-                markUserNavigationBegan(earlyDragBegan)
-            }
         }
         restOnPagedPage(page)
     }
@@ -3017,7 +3017,15 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     private func restOnPagedPage(_ page: Int) {
         guard page != currentPageIndex else { return }
         currentPageIndex = page
+        markSwipeAsTurn()
         syncAnchorFromWebView(pageOverride: page, emitProgress: true)
+    }
+
+    /// Not done when the drag begins: a swipe can turn no page, or begin before the document is ready, and the next report
+    /// of an opening or a new layout would then pass for the reader's own turn.
+    private func markSwipeAsTurn() {
+        guard let swipeBegan else { return }
+        markUserNavigationBegan(swipeBegan)
     }
 
     private func isInReachOfASwipe(offsetX: CGFloat) -> Bool {
@@ -3395,6 +3403,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
 
     private func markUserNavigationBegan(_ uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         lastTurnBeganUptime = uptime
+        swipeBegan = nil
     }
 
     private func emitSnapshot() {
@@ -3545,18 +3554,15 @@ extension TaiyakuBookReaderViewController: WKNavigationDelegate {
 extension TaiyakuBookReaderViewController: UIScrollViewDelegate {
     public func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
         guard !isCleanedUp else { return }
-        // Such a drag can end once the document is ready, and turn a page. It is not marked here, or the report
-        // of the place that the document opens at would carry its start, though no finger turned to that place.
-        earlyDragBegan = isDocumentReady ? nil : ProcessInfo.processInfo.systemUptime
         landingReturnsLeft = nil
         if preferences.layoutMode == .paged {
             swipe = .underWay
+            swipeBegan = ProcessInfo.processInfo.systemUptime
         }
         guard isDocumentReady else { return }
         if preferences.layoutMode == .paged {
             // The finger moves the page itself, which a cover would hide.
             settlePageTransition(liftingCover: true)
-            markUserNavigationBegan()
             return
         }
         guard !isProgrammaticScroll else { return }

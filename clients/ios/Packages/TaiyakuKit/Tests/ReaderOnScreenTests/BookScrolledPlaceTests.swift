@@ -82,6 +82,33 @@ extension ReaderOnScreenTests {
             }
         }
 
+        /// A line that the edge cuts is no place, so what follows it is, the other edition's text too.
+        @Test(arguments: [("en", nil), ("ja", nil), ("en", "ja")] as [(String, String?)])
+        func aCutLastLineOfAParagraphKeepsTheTextAfterIt(_ edition: String, _ companion: String?) async throws {
+            let reader = Reader(edition, companion: companion)
+            defer { reader.close() }
+            try await open(reader)
+            let isVertical = reader.controller.currentSnapshot.isVertical
+            func edges(_ edition: String, _ block: Int) -> (start: String, end: String) {
+                let box = "document.querySelector('[data-edition=\"\(edition)\"][data-block=\"\(block)\"]').getBoundingClientRect()"
+                return isVertical
+                    ? ("window.innerWidth - \(box).right", "window.innerWidth - \(box).left")
+                    : ("\(box).top", "\(box).bottom")
+            }
+            let next = companion.map { edges($0, 12) } ?? edges(edition, 13)
+            let target = try await (reader.number("\(edges(edition, 12).end) + placeTest.scrolled()") - 6).rounded()
+            // No line of the paragraph is whole on the page, and it has its start as its place.
+            try #require(try await reader.firstPlace(at: target) == Place(block: 12, character: 0))
+            reader.scroll(to: target)
+            try await waitForTheRead(of: target, by: reader)
+
+            for isBack in [false, true] {
+                try await makeAndWait(.textSize, isBack: isBack, in: reader)
+                let distance = try await reader.number(next.start)
+                #expect(abs(distance - 24) <= 1, "back \(isBack): \(distance)")
+            }
+        }
+
         @Test func aJumpJustAfterAScrollWins() async throws {
             let reader = Reader("en")
             defer { reader.close() }

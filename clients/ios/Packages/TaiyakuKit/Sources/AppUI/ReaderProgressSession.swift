@@ -63,6 +63,13 @@ struct ReaderPositionGate: Equatable, Sendable {
     private var acceptedAt: TimeInterval = -.infinity
     /// The place on screen is where a change of edition landed. Nobody turned to it.
     private var isLandingPage = false
+    private var lastReport: Report?
+
+    /// What the reader reported: whether a book's end, and when its gesture began.
+    private struct Report: Equatable, Sendable {
+        var isAtEnd: Bool
+        var began: TimeInterval
+    }
 
     init(readsServer: Bool) {
         self.readsServer = readsServer
@@ -102,12 +109,14 @@ struct ReaderPositionGate: Equatable, Sendable {
         now: Date = Date()
     ) -> Action {
         guard phase != .closed, phase != .closing else { return .none }
+        let turnsToEnd = isTurnToEnd(progress, began: began)
+        defer { lastReport = Report(isAtEnd: progress.isCompleted, began: began) }
         if readsServer, let place, place.editionKey != progress.editionKey {
             return changedEdition(landingOn: progress, now: now)
         }
         // Going to the server's position cuts short a scroll that can still report a page it was passing.
         guard began > acceptedAt else { return .none }
-        let staysOnPage = isOnPlace(progress)
+        let staysOnPage = isOnPlace(progress) && !turnsToEnd
         guard !(isLandingPage && staysOnPage) else { return .none }
         place = progress
         hasMoved = true
@@ -367,6 +376,13 @@ struct ReaderPositionGate: Equatable, Sendable {
     private func isAtEnd(finishedAt server: ReadingProgress) -> Bool {
         guard server.isCompleted, let place, place.totalPages > 0 else { return false }
         return place.editionKey == server.editionKey && place.pageIndex >= place.totalPages - 1
+    }
+
+    /// Whether the reader has turned to a book's last page from one before it. Both can have the same block as their
+    /// place. The report of a new layout has the time of the last gesture, and that of an opening has none before it.
+    private func isTurnToEnd(_ progress: ReadingProgress, began: TimeInterval) -> Bool {
+        guard progress.isCompleted, progress.bookLocator?.blockIndex != nil, let lastReport else { return false }
+        return !lastReport.isAtEnd && began > max(lastReport.began, offeredAt)
     }
 
     private func isOnPlace(_ progress: ReadingProgress) -> Bool {

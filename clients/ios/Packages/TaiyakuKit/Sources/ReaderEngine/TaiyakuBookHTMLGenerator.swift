@@ -713,6 +713,19 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
             return false;
           }
 
+          // A block's box, or the rectangle of its text where WebKit gives the box as 0 by 0, as it does for blocks on
+          // the last page of a very long book. By its size the box would pass for that of a hidden block, which has no
+          // text on screen either. Its left edge is still on the right page.
+          function rectOfBlock(block) {
+            var rect = block.getBoundingClientRect();
+            if (rect.width !== 0 || rect.height !== 0 || typeof Range === 'undefined') { return rect; }
+            var text = new Range();
+            text.selectNodeContents(block);
+            return text.getBoundingClientRect();
+          }
+
+          // The first block that ends after `from`, or else the last of all: a book can end in pages without text of
+          // the edition, and its first block would send the reader back to the start.
           function firstBlockOnScreen(from, ax) {
             var blocks = state.mode === 'compare'
               ? document.querySelectorAll('[data-column="active"] p[data-block], [data-column="active"] h2[data-block]')
@@ -720,15 +733,14 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
             if (!blocks || blocks.length === 0) {
               blocks = document.querySelectorAll('p[data-block], h2[data-block]');
             }
+            var last = null;
             for (var i = 0; i < blocks.length; i++) {
-              var block = blocks[i];
-              var rect = block.getBoundingClientRect ? block.getBoundingClientRect() : null;
-              if (!rect || (rect.width === 0 && rect.height === 0)) { continue; }
-              if (ax.elementEnd(rect) > from + 1) {
-                return block;
-              }
+              var rect = rectOfBlock(blocks[i]);
+              if (rect.width === 0 && rect.height === 0) { continue; }
+              last = blocks[i];
+              if (ax.elementEnd(rect) > from + 1) { break; }
             }
-            return blocks.length > 0 ? blocks[0] : null;
+            return last;
           }
 
           // The first text that begins at or after `from`, of whichever edition. In stacked rows the page can
@@ -736,7 +748,7 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
           function firstTextOnScreen(from, ax) {
             var blocks = document.querySelectorAll('p[data-block], h2[data-block]');
             for (var i = 0; i < blocks.length; i++) {
-              var rect = blocks[i].getBoundingClientRect();
+              var rect = rectOfBlock(blocks[i]);
               if ((rect.width === 0 && rect.height === 0) || ax.elementEnd(rect) <= from + 1) { continue; }
               var charOffset = findCharOffsetInBlock(blocks[i], from, ax).charOffset;
               // Offset 0 is also the answer for a block of which only a cut line is left on screen.
@@ -900,13 +912,29 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
           function savePlace(position) {
             var ax = makeAxis();
             var from = typeof position !== 'number' ? startOfPage(ax) : ax.isPaged ? position * ax.w : position;
-            savedAnchor = computeAnchor(position);
+            var anchor = computeAnchor(position);
+            var hasItsText = isOnPage(anchor, from, ax);
+            savedAnchor = hasItsText ? anchor : placeOfOtherText(from, ax) || Object.assign({
+              isBookEnd: ax.isPaged && from >= ax.maxScroll() - 1
+            }, anchor);
             heldText = null;
-            return Object.assign({}, savedAnchor, { isOnPage: isOnPage(savedAnchor, from, ax) });
+            return Object.assign({}, anchor, { isOnPage: hasItsText });
+          }
+
+          // The first whole text on the page that begins at `from`, for a page without text of the active edition. It
+          // keeps the page through a change of style. A page of pictures alone has none.
+          function placeOfOtherText(from, ax) {
+            var text = firstTextOnScreen(from, ax);
+            if (!text || startOfText(text.block, text.charOffset, ax) >= from + ax.extent - 1) { return null; }
+            return {
+              blockIndex: parseInt(text.block.getAttribute('data-block'), 10),
+              charOffsetInBlock: text.charOffset,
+              editionKey: text.block.getAttribute('data-edition')
+            };
           }
 
           // Whether an answer of `computeAnchor` is on the page that begins at `from`. Where that has no text of the
-          // edition, the answer is a text pages away, or the first of the book.
+          // edition, the answer is a text pages away.
           function isOnPage(anchor, from, ax) {
             var block = anchor.editionKey ? findBlockElement(anchor.blockIndex, anchor.editionKey) : null;
             var rect = block ? block.getBoundingClientRect() : null;
@@ -963,23 +991,13 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
           function placeInFirstEdition(editionKey, isToBeSaved) {
             var ax = makeAxis();
             var from = startOfPage(ax);
-            var end = from + ax.extent - 1;
             var anchor = computeAnchor();
             var hasItsText = anchor.editionKey === editionKey && isOnPage(anchor, from, ax);
             if (isToBeSaved && hasItsText) {
               savedAnchor = anchor;
             } else if (isToBeSaved) {
-              // The first whole text on the page, mostly the other edition's, keeps the page through a change of
-              // style. A page of pictures alone has none, and the place saved before is nearer than any that could
-              // be read from it.
-              var text = firstTextOnScreen(from, ax);
-              if (text && startOfText(text.block, text.charOffset, ax) < end) {
-                savedAnchor = {
-                  blockIndex: parseInt(text.block.getAttribute('data-block'), 10),
-                  charOffsetInBlock: text.charOffset,
-                  editionKey: text.block.getAttribute('data-edition')
-                };
-              }
+              // On a page of pictures alone the place saved before is nearer than any that could be read from it.
+              savedAnchor = placeOfOtherText(from, ax) || savedAnchor;
             }
             return Object.assign({}, anchor, { exchanged: isToBeSaved, isOnPage: hasItsText });
           }
@@ -1097,6 +1115,12 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
             }
             styleEl.textContent = cssText || '';
             syncPagedWidth();
+            // No text says where the page is that ends a book with a picture.
+            if (savedAnchor.isBookEnd) {
+              var ax = makeAxis();
+              ax.scrollToOffset(ax.maxScroll());
+              return computeMetrics();
+            }
             return scrollToBlock(
               savedAnchor.blockIndex,
               savedAnchor.charOffsetInBlock,

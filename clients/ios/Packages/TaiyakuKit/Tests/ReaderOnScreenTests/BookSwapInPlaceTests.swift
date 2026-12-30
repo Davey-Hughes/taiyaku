@@ -139,10 +139,10 @@ extension ReaderOnScreenTests {
             try await expectThePageIsKept(aScreenOn: 1, from: 40, answering: 30, layout)
         }
 
-        /// Nor has it anything for the last eleven, and with no text to come the answer is the start of the book.
+        /// Nor has it anything for the last eleven, and with no text to come the answer is the last text before them.
         @Test(arguments: [BookLayoutMode.scroll, .paged])
         func aPageAtTheEndWithoutTextOfTheNewEditionIsKept(_ layout: BookLayoutMode) async throws {
-            try await expectThePageIsKept(aScreenOn: -1, from: 80, answering: 0, layout)
+            try await expectThePageIsKept(aScreenOn: -1, from: 80, answering: 49, layout)
         }
 
         /// Leaves the block without telling the bridge, so that the place it has saved is not on the page. In a

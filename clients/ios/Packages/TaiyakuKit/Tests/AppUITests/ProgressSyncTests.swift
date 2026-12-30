@@ -4310,6 +4310,127 @@ struct ReaderPositionGateTests {
         #expect(gate.moved(to: at(11, edition: "en")) == .saveAndSend(at(11, edition: "en")))
     }
 
+    /// A page in the last block of a book. The pages after that block's text have the same place as the page it is on.
+    private func inTheLastBlock(isCompleted: Bool = false) -> ReadingProgress {
+        var progress = at(199, edition: "novel")
+        progress.isCompleted = isCompleted
+        progress.bookLocator = BookLocator(
+            chapterIndex: 0,
+            chapterProgress: 0,
+            bookProgress: isCompleted ? 1 : 0.99,
+            blockIndex: 199
+        )
+        return progress
+    }
+
+    /// A reader whose change of edition, begun at 100, landed on `landing`, and that has had the server's answer.
+    private func landedGate(on landing: ReadingProgress) -> ReaderPositionGate {
+        var gate = ReaderPositionGate(readsServer: true)
+        _ = gate.moved(to: at(11), began: 90)
+        _ = gate.answered(.notNewer, isOnScreen: false)
+        #expect(gate.moved(to: landing, began: 100) == .askAgain)
+        _ = gate.answered(.notNewer, isOnScreen: false)
+        return gate
+    }
+
+    /// A reader on a page in the last block, turned to at 100, with an offer since 101.
+    private func gateOfferingInTheLastBlock() -> ReaderPositionGate {
+        var gate = ReaderPositionGate(readsServer: true)
+        _ = gate.moved(to: inTheLastBlock(), began: 100)
+        _ = gate.answered(.newer(at(150, edition: "novel")), isOnScreen: false, uptime: 101)
+        return gate
+    }
+
+    @Test("A turn to the last page of a book is a turn, though the page landed on has the same block")
+    func testFinishInTheBlockOfTheLandingPage() {
+        let last = inTheLastBlock(isCompleted: true)
+        var gate = landedGate(on: inTheLastBlock())
+        #expect(gate.moved(to: inTheLastBlock(), began: 101) == .none)
+        #expect(gate.moved(to: last, began: 102) == .saveAndSend(last))
+
+        // Landing there finishes nothing. A turn back and forth does.
+        var landing = landedGate(on: last)
+        #expect(landing.moved(to: last, began: 101) == .none)
+        #expect(landing.moved(to: inTheLastBlock(), began: 102) == .none)
+        #expect(landing.moved(to: last, began: 103) == .saveAndSend(last))
+    }
+
+    @Test("A turn to the last page of a book answers an offer, though the page before has the same block")
+    func testFinishInTheBlockOfThePageUnderAnOffer() {
+        let last = inTheLastBlock(isCompleted: true)
+        var turned = gateOfferingInTheLastBlock()
+        #expect(turned.moved(to: inTheLastBlock(), began: 102) == .none)
+        #expect(turned.moved(to: last, began: 103) == .saveAndSend(last))
+        #expect(turned.offer == nil)
+
+        // Begun before the offer appeared.
+        var underWay = ReaderPositionGate(readsServer: true)
+        _ = underWay.moved(to: inTheLastBlock(), began: 99)
+        _ = underWay.answered(.newer(at(150, edition: "novel")), isOnScreen: false, uptime: 101)
+        #expect(underWay.moved(to: last, began: 100) == .none)
+        #expect(underWay.offer == at(150, edition: "novel"))
+        #expect(underWay.close(now: now) == .none)
+
+        // Back from the end, and the end reported again.
+        var finished = ReaderPositionGate(readsServer: true)
+        _ = finished.moved(to: last, began: 100)
+        _ = finished.answered(.newer(at(150, edition: "novel")), isOnScreen: false, uptime: 101)
+        #expect(finished.moved(to: last, began: 102) == .none)
+        #expect(finished.moved(to: inTheLastBlock(), began: 103) == .none)
+        #expect(finished.offer == at(150, edition: "novel"))
+    }
+
+    /// Going back from the next volume opens a book at its end.
+    @Test("The page a book opens at answers no offer, though it is the last")
+    func testOpeningAtTheEndUnderAnOffer() {
+        let last = inTheLastBlock(isCompleted: true)
+        var opened = ReaderPositionGate(readsServer: true)
+        opened.show(inTheLastBlock())
+        _ = opened.answered(.newer(at(50, edition: "novel")), isOnScreen: false, followsServer: false, uptime: 101)
+        #expect(opened.moved(to: last, began: 102) == .none)
+        #expect(opened.offer == at(50, edition: "novel"))
+        #expect(opened.close(now: now) == .none)
+    }
+
+    /// The text can end on the page that another layout shows. The report then has the time of the last gesture.
+    @Test("A new layout that shows a book's end is no turn to it")
+    func testNewLayoutShowsTheEnd() {
+        let last = inTheLastBlock(isCompleted: true)
+        var landing = landedGate(on: inTheLastBlock())
+        #expect(landing.moved(to: last, began: 100) == .none)
+        var turnedAfterLanding = landedGate(on: inTheLastBlock())
+        _ = turnedAfterLanding.moved(to: inTheLastBlock(), began: 101)
+        #expect(turnedAfterLanding.moved(to: last, began: 101) == .none)
+
+        var offering = gateOfferingInTheLastBlock()
+        #expect(offering.moved(to: last, began: 100) == .none)
+        #expect(offering.offer == at(150, edition: "novel"))
+        #expect(offering.close(now: now) == .none)
+        var turnedUnderOffer = gateOfferingInTheLastBlock()
+        _ = turnedUnderOffer.moved(to: inTheLastBlock(), began: 102)
+        #expect(turnedUnderOffer.moved(to: last, began: 102) == .none)
+        #expect(turnedUnderOffer.offer == at(150, edition: "novel"))
+    }
+
+    /// The readers of comics and of EPUB files number their own pages, and report one again when its layout changes.
+    @Test("Only a text block is shared by the last pages", arguments: [
+        nil, BookLocator(chapterIndex: 7, chapterProgress: 1, bookProgress: 1),
+    ])
+    func testFinishWithoutATextBlock(_ locator: BookLocator?) {
+        var before = at(199, edition: "novel")
+        before.bookLocator = locator
+        var last = before
+        last.isCompleted = true
+        var landing = landedGate(on: before)
+        #expect(landing.moved(to: last, began: 102) == .none)
+
+        var offering = ReaderPositionGate(readsServer: true)
+        _ = offering.moved(to: before, began: 100)
+        _ = offering.answered(.newer(at(150, edition: "novel")), isOnScreen: false, uptime: 101)
+        #expect(offering.moved(to: last, began: 102) == .none)
+        #expect(offering.offer == at(150, edition: "novel"))
+    }
+
     @Test("A live 409 refusal transitions a settled gate to offering, or stays settled when on screen")
     func testLiveRefusalOnSettledGate() {
         var offering = ReaderPositionGate(readsServer: true)

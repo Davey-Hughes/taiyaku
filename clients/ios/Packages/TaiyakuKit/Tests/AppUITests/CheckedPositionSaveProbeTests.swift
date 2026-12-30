@@ -27,7 +27,7 @@ private struct SeededPRNG {
 }
 
 @MainActor
-private final class ProbeHarness {
+final class ProbeHarness {
     let server: ProgressServerStub
     let database: DatabaseManager
     let suiteName: String

@@ -533,7 +533,7 @@ extension ReaderOnScreenTests {
             try await expectOneReportOfThePage(in: "ja", of: reader)
         }
 
-        /// The web page would answer with the next text of the other edition, or with the start of the book.
+        /// The web page would answer with the next text of the other edition, or the last before the end.
         @Test(arguments: [34, 72], [BookLayoutMode.scroll, .paged])
         func aPageWithoutTextOfTheOtherEditionKeepsTheCounterpart(_ block: Int, _ layout: BookLayoutMode) async throws {
             let reader = Reader(.compare, .sideBySide, layout)
