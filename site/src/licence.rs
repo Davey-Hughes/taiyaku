@@ -46,7 +46,7 @@ pub(crate) fn LicencePage() -> impl IntoView {
             title="Licences: taiyaku"
             description="The licences of taiyaku, of what it includes, and of this site."
             path="/licence"
-            class="licence"
+            class="text"
         >
             <header>
                 <a href="/" aria-label="taiyaku, home">

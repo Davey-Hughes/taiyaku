@@ -6,6 +6,9 @@ use std::collections::BTreeSet;
 use taiyaku_site::server::router;
 use tower::ServiceExt;
 
+/// Every page, and an address that has none.
+const PAGES: [&str; 5] = ["/", "/licence", "/privacy", "/support", "/nope"];
+
 async fn fetch(request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
     let response = router().oneshot(request).await.expect("a response");
     let (parts, body) = response.into_parts();
@@ -53,11 +56,30 @@ async fn home_is_html_without_scripts() {
     let (status, headers, body) = get("/").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers[header::CONTENT_TYPE], "text/html; charset=utf-8");
-    assert_eq!(headers[header::CACHE_CONTROL], "no-cache");
     assert!(body.starts_with("<!DOCTYPE html>"), "{body}");
     assert!(body.contains(r#"<html lang="en">"#), "{body}");
-    assert!(!body.contains("<script"), "{body}");
     assert!(!body.contains(".wasm"), "{body}");
+}
+
+/// The privacy policy says that the site runs none.
+#[tokio::test]
+async fn no_page_has_a_script() {
+    for path in PAGES {
+        let (_, _, body) = get(path).await;
+        assert!(!body.contains("<script"), "{path}: {body}");
+    }
+}
+
+/// A page whose class has no rules is drawn without its layout.
+#[tokio::test]
+async fn the_style_sheet_knows_each_text_page() {
+    let (_, _, css) = get("/assets/site.css").await;
+    for path in ["/licence", "/privacy", "/support"] {
+        let (_, _, body) = get(path).await;
+        let (_, class) = body.split_once("<body class=\"").expect("a class");
+        let class = class.split('"').next().expect("a first part");
+        assert!(css.contains(&format!(".{class} main")), "{path}: {class}");
+    }
 }
 
 #[tokio::test]
@@ -244,10 +266,87 @@ async fn the_licence_page_answers_to_both_spellings() {
     assert!(home.contains(r#"href="/licence""#), "{home}");
 }
 
+/// The iOS app has these two addresses built in.
 #[tokio::test]
-async fn no_privacy_link_yet() {
-    let (_, _, page) = get("/").await;
-    assert!(!page.contains("/privacy"));
+async fn the_apps_privacy_and_support_pages_are_here() {
+    let (_, _, home) = get("/").await;
+    for (path, heading) in [("/privacy", "Privacy policy"), ("/support", "Support")] {
+        let (status, headers, body) = get(path).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert_eq!(headers[header::CONTENT_TYPE], "text/html; charset=utf-8");
+        assert!(body.contains(&format!("<h1>{heading}</h1>")), "{body}");
+        assert!(
+            body.contains(&format!("https://taiyaku.app{path}\"")),
+            "{body}"
+        );
+        assert!(home.contains(&format!("href=\"{path}\"")), "{home}");
+    }
+}
+
+/// Without `no-transform` Cloudflare adds its analytics script to every page.
+#[tokio::test]
+async fn pages_tell_cloudflare_to_leave_them_as_they_are() {
+    for path in PAGES {
+        let (_, headers, _) = get(path).await;
+        assert_eq!(
+            headers[header::CACHE_CONTROL],
+            "no-cache, no-transform",
+            "{path}"
+        );
+    }
+}
+
+/// The second guard, beside `no-transform`, against a script in place of the address.
+#[tokio::test]
+async fn the_address_to_write_to_is_kept_from_cloudflare() {
+    let link = "<!--email_off--><a href=\"mailto:support@taiyaku.app\">support@taiyaku.app</a><!--/email_off-->";
+    for path in ["/privacy", "/support"] {
+        let (_, _, body) = get(path).await;
+        assert!(body.contains(link), "{body}");
+        assert_eq!(body.matches("@taiyaku.app").count(), 2, "{body}");
+    }
+}
+
+/// What is said of the iOS app stays in its own part, so that another app's can differ.
+#[tokio::test]
+async fn the_privacy_policy_has_a_part_for_each_thing_it_covers() {
+    let (_, _, body) = get("/privacy").await;
+    let (before, rest) = body
+        .split_once(r#"<section id="ios">"#)
+        .expect("the app's part");
+    let (_, after) = rest.split_once("</section>").expect("its end");
+    assert!(after.contains(r#"<section id="website">"#), "{after}");
+    for part in ["ios", "website"] {
+        assert!(before.contains(&format!("href=\"#{part}\"")), "{before}");
+    }
+    // The description and the list of parts name the app.
+    let outside = format!("{before}{after}")
+        .replace("app for iOS", "")
+        .replace("Taiyaku for iOS", "");
+    for word in ["iOS", "the app", "The app", "Keychain", "iCloud", "camera"] {
+        assert!(!outside.contains(word), "{word}: {outside}");
+    }
+}
+
+/// The policy goes live with a date in it, not with the place for one.
+#[tokio::test]
+async fn the_privacy_policy_has_a_date() {
+    const MONTHS: &str =
+        "January February March April May June July August September October November December";
+    let (_, _, body) = get("/privacy").await;
+    let (_, date) = body.split_once("Last updated: ").expect("the line");
+    let date = date.split("</p>").next().expect("a first part");
+    let date = date.trim_start_matches("<!>");
+    let parts: Vec<_> = date.split(' ').collect();
+    let [day, month, year] = parts[..] else {
+        panic!("{date:?}")
+    };
+    assert!(
+        day.parse().is_ok_and(|day| (1..=31).contains(&day)),
+        "{date}"
+    );
+    assert!(MONTHS.split(' ').any(|name| name == month), "{date}");
+    assert!(year.parse().is_ok_and(|year: u16| year >= 2026), "{date}");
 }
 
 #[tokio::test]

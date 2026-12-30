@@ -34,6 +34,8 @@ const SECURITY_HEADERS: [(HeaderName, &str); 3] = [
 pub fn router() -> Router {
     let home = Bytes::from(page::render_home());
     let licence = Bytes::from(page::render_licence());
+    let privacy = Bytes::from(page::render_privacy());
+    let support = Bytes::from(page::render_support());
     let not_found = Bytes::from(page::render_not_found());
 
     let no_demo = not_found.clone();
@@ -66,6 +68,9 @@ pub fn router() -> Router {
             "/license",
             get(|| async { Redirect::permanent("/licence") }),
         )
+        // The iOS app links to these two, and its page on the App Store will.
+        .route("/privacy", get(|| async { html(StatusCode::OK, privacy) }))
+        .route("/support", get(|| async { html(StatusCode::OK, support) }))
         .route("/demo", get(demo))
         .route("/healthz", get(|| async { "ok" }))
         .route("/assets/{name}", get(asset))
@@ -133,10 +138,12 @@ fn has_tag(request: &HeaderMap, etag: &HeaderValue) -> bool {
     })
 }
 
+/// A page. `no-transform` keeps Cloudflare, in front of the site, from adding its analytics
+/// script, which it does by itself: the privacy policy says the site runs none.
 fn html(status: StatusCode, document: Bytes) -> Response {
     let headers = [
         (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-        (header::CACHE_CONTROL, "no-cache"),
+        (header::CACHE_CONTROL, "no-cache, no-transform"),
     ];
     (status, headers, document).into_response()
 }

@@ -49,6 +49,17 @@ fn LinkPreview(
     }
 }
 
+/// The address people write to. Cloudflare, in front of the site, replaces an address with a
+/// script, which the `Content-Security-Policy` blocks. The comments keep it from doing so even
+/// on a page that is sent without `no-transform`. `view!` drops comments, so this is HTML as
+/// it stands.
+#[component]
+pub(crate) fn Contact() -> impl IntoView {
+    view! {
+        <span inner_html="<!--email_off--><a href=\"mailto:support@taiyaku.app\">support@taiyaku.app</a><!--/email_off-->"></span>
+    }
+}
+
 #[component]
 pub(crate) fn Document(
     title: &'static str,

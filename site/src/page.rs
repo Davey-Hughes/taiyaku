@@ -1,6 +1,8 @@
 use crate::{
     layout::{Document, SOURCE, Wordmark},
     licence::LicencePage,
+    privacy::PrivacyPage,
+    support::SupportPage,
 };
 use leptos::prelude::*;
 
@@ -16,6 +18,18 @@ pub fn render_home() -> String {
 #[must_use]
 pub fn render_licence() -> String {
     render_document(|| view! { <LicencePage /> })
+}
+
+/// The privacy policy of the app and the site, a whole document.
+#[must_use]
+pub fn render_privacy() -> String {
+    render_document(|| view! { <PrivacyPage /> })
+}
+
+/// The support page, a whole document.
+#[must_use]
+pub fn render_support() -> String {
+    render_document(|| view! { <SupportPage /> })
 }
 
 /// The page for an address that does not exist, a whole document.
@@ -88,6 +102,12 @@ fn HomePage() -> impl IntoView {
                     </li>
                     <li>
                         <a href="/licence">"Licence"</a>
+                    </li>
+                    <li>
+                        <a href="/privacy">"Privacy"</a>
+                    </li>
+                    <li>
+                        <a href="/support">"Support"</a>
                     </li>
                     <li>"Guides coming soon"</li>
                 </ul>
