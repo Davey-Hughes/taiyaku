@@ -303,6 +303,13 @@ fi
 # in a fresh clone or a directory named for its toolchain. Under the same tool
 # condition as the coverage run below, since without the tools nothing measures.
 if command -v cargo-llvm-cov >/dev/null 2>&1 && command -v cargo-nextest >/dev/null 2>&1; then run scripts/coverage-build-guard.sh; fi
+# The site's build has a directory of its own, also where CARGO_TARGET_DIR is set: its toolchain is not
+# the app's, and the guard would refuse the one build or the other. RUSTC is named because the guard
+# asks for it at the repository's top, where the pin is the app's.
+if command -v cargo-llvm-cov >/dev/null 2>&1; then
+  (cd site && run env CARGO_LLVM_COV_TARGET_DIR="$PWD/target/llvm-cov-target" \
+    RUSTC="$(rustc --print sysroot)/bin/rustc" ../scripts/coverage-build-guard.sh)
+fi
 
 # --- the `lint` job ---
 run cargo fmt --all -- --check
@@ -669,7 +676,15 @@ fi
   cd site
   run cargo fmt -- --check
   run cargo clippy --locked --all-targets -- -D warnings
-  run cargo test --locked
+  if ! command -v cargo-llvm-cov >/dev/null 2>&1; then
+    run cargo test --locked
+  else
+    # The directory that the guard near the top has checked.
+    run env CARGO_LLVM_COV_TARGET_DIR="$PWD/target/llvm-cov-target" cargo llvm-cov --locked --fail-under-lines 95
+  fi
 )
+# Outside the subshell, which would lose the note.
+command -v cargo-llvm-cov >/dev/null 2>&1 \
+  || note_skip "the coverage floor on the site job (cargo-llvm-cov not on PATH — its tests still ran, the threshold did not)"
 
 closing "all green"

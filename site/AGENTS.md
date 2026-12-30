@@ -12,6 +12,8 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
+CI runs the tests with `cargo llvm-cov --locked --fail-under-lines 95`, so it also fails when less than 95% of the lines are covered ([docs/ci.md](../docs/ci.md), "The site's jobs"). With [cargo-llvm-cov](https://github.com/taiki-e/cargo-llvm-cov) installed, that command runs here in place of `cargo test`. Cover new code with a test; never lower the floor to let a change pass.
+
 After a change to `Dockerfile`, `.dockerignore` or a dependency, also run `docker build -t taiyaku-site .`: CI builds the image only once the change is on `main`, and publishes it from there ([docs/ci.md](../docs/ci.md), "The site's jobs").
 
 The Rust version is set in two places here, `Dockerfile` and `rust-toolchain.toml`, and is not the app's. Change them together: the image leaves the toolchain file out, for the reason given in `.dockerignore`, so nothing else keeps the two alike.

@@ -749,9 +749,23 @@ jobs:
       - name: Clippy
         working-directory: site
         run: cargo clippy --locked --all-targets -- -D warnings
-      - name: Test
+      - name: Add llvm-tools
         working-directory: site
-        run: cargo test --locked
+        run: rustup component add llvm-tools-preview
+      # As in `test`, whose step says where the checksum comes from. Bump both together.
+      # In `site/`, so that the last line does not fetch the app's toolchain.
+      - name: Install cargo-llvm-cov
+        working-directory: site
+        run: |
+          curl -fsSL -o /tmp/llvm-cov.tar.gz \
+            https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.1/cargo-llvm-cov-x86_64-unknown-linux-musl.tar.gz
+          echo "3fca950394a3c49457657c158b1619cec8dfd2647ae5b48746734c0ab969a522  /tmp/llvm-cov.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/llvm-cov.tar.gz -C /usr/local/bin
+          cargo llvm-cov --version
+      # Runs the tests, as `cargo test` would. docs/ci.md, "The site's jobs", says why 95.
+      - name: Tests, with coverage
+        working-directory: site
+        run: cargo llvm-cov --locked --fail-under-lines 95
 
   # Builds the image, runs it until its health check passes, and pushes it —
   # on `main` only, after every job above but `site` passes, for a push, the weekly

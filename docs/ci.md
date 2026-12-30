@@ -16,7 +16,7 @@ repository's mirror there, and publishes the public image: see "The public image
 | `default-features` | the build a plain `cargo build` makes, with no libarchive or libdav1d installed: fails if the default dependency graph reaches `compress-tools`, any `hayro` crate or any `dav1d` crate, then `cargo clippy -D warnings`, `cargo clippy --lib --bins` with `-W clippy::pedantic -A clippy::too_many_lines -D warnings`, the doc-link check and `cargo nextest run --workspace`, all without features — see "The default-features job, and why RAR and PDF are features" and "The pedantic lints, and why they block" |
 | `wasm` | builds `taiyaku-core` and `taiyaku-wasm` for `wasm32-unknown-unknown`, builds the browser package with `wasm-pack`, and runs `scripts/smoke-wasm.mjs` against the compiled module |
 | `web` | `pnpm install --frozen-lockfile`, `biome check` (formatting **and** lint), `tsc -b` typecheck, `vitest run --coverage` in `web/`, then `scripts/coverage-floor.mjs` for the per-file half |
-| `site` | in `site/`, the home page of taiyaku.app: `cargo fmt --check`, `cargo clippy -D warnings` and `cargo test` — see "The site's jobs" |
+| `site` | in `site/`, the home page of taiyaku.app: `cargo fmt --check`, `cargo clippy -D warnings`, and `cargo llvm-cov`, which runs the tests and holds their coverage to a floor — see "The site's jobs" |
 | `docker` | **on `main` only (a push, the weekly schedule or a dispatch), after every job above but `site` passes**: builds the image in an isolated buildx builder, runs it until its health check passes, probes three paths and checks its binary holds the commit, then pushes `forge.daveynet.xyz/davey/taiyaku:sha-<7>`, and `:latest` when main holds nothing newer for the app (a refresh re-pushes both, with patched packages, under the same rule); skipped for a push that changed only `site/` — see "The image job" |
 | `site-image` | **on `main` only, as `docker`, after `changes` and `site` pass**: builds the site's image, runs it until its health check passes, then pushes `forge.daveynet.xyz/davey/taiyaku-site` with the same tags; skipped for a push that `site` need not check — see "The site's jobs" |
 
@@ -720,6 +720,9 @@ by regression** before being written up — see "Proving the gate gates" below �
 because an unproven gate is indistinguishable from no gate. For iOS that holds
 for the floor of one file; its total, its file count and its module check were
 proven on made-up reports, in `scripts/coverage-floor.test.mjs`.
+
+The home page in `site/` has a floor of its own, on its total alone: see "The
+site's jobs".
 
 | | aggregate step | per-file step | set in |
 | --- | -------------- | ------------- | ------ |
@@ -3042,6 +3045,24 @@ checkout's manifest, which does not exclude the longer path.
 `site/rust-toolchain.toml` pins. `tests/app.rs` holds the site's colours,
 wordmark, icon and list of licences to the files in `web/` they come from, so a
 pull request that changes one of those files runs `site` too.
+
+**The tests also hold a coverage floor: 95% of lines**, two points under the
+97.18% measured on 2026-12-30 (310 of 319), rounded down. The uncovered lines are
+all in `main.rs`, for a `SITE_ADDR` that is unset, malformed or in use. Proven by
+regression the same day: without `tests/stopping.rs` the total is 83.70%, without
+`tests/site.rs` 66.46%, and either way the step exits 1. The step prints the table
+of files, but not which of them fell.
+
+There is no floor per file, as the app's workspace has. With 95 the site can lose
+6 covered lines and still pass, and its smallest file has 9, so none can go dark
+unseen. That ends at about 410 lines. The floor also
+says little about the words on a page: every page is built when the router is, so
+any test that starts it covers them all. What a page has to say needs a test that
+reads it.
+
+`check-all.sh` gives the site's coverage build a directory of its own. The site and
+the app pin different toolchains, and `scripts/coverage-build-guard.sh` refuses a
+directory that another toolchain built in.
 
 **`site-image` publishes from `main`**, on the events the `docker` job runs on
 but for a push that `site` need not check, in a builder of its own, `taiyaku-site-builder`. It waits for `changes` and
