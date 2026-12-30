@@ -15,6 +15,14 @@ struct DirectionSyncEdgeTests {
         #expect(DirectionScope.normalizeServerURL(url) == "books.local/library")
     }
 
+    @Test(arguments: [
+        ("http://", "http:"), ("https:///library/", "https:///library"), ("http://:8080/", "http://:8080"),
+    ])
+    func anAddressWithASchemeAndNoHostIsComparedAsText(address: String, compared: String) throws {
+        #expect(DirectionScope.normalizeServerURL(address) == compared)
+        #expect(DirectionScope.normalizeServerURL(try #require(URL(string: address))) == compared)
+    }
+
     @Test func aDeviceAndAnAccountOfOneSourceAreDifferentScopes() {
         let device = DirectionScope.local(sourceID: "s")
         let account = DirectionScope.remote(sourceID: "s", serverURL: "https://books.example", userID: 1)

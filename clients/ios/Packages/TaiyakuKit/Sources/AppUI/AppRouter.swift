@@ -143,6 +143,20 @@ public struct SourceEditorDraft: Sendable, Hashable {
         kind == .taiyaku ? .apiKey : .none
     }
 
+    /// The address typed into the form, or `nil` when it cannot be a server's.
+    static func serverURL(from text: String) -> URL? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              url.host?.isEmpty == false
+        else {
+            return nil
+        }
+        return url
+    }
+
     public static func empty(for kind: SourceKind) -> SourceEditorDraft {
         SourceEditorDraft(authMode: defaultAuthMode(for: kind))
     }

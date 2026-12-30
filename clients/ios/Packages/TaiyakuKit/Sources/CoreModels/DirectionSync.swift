@@ -50,9 +50,10 @@ public enum DirectionScope: Hashable, Sendable, Codable {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if let url = URL(string: trimmed),
            let components = URLComponents(url: url, resolvingAgainstBaseURL: true),
-           components.scheme != nil,
-           components.host != nil
+           components.scheme?.isEmpty == false,
+           components.host?.isEmpty == false
         {
+            // The other overload hands back what lacks either, so a looser check here never returns.
             return normalizeServerURL(url)
         }
         var fallback = trimmed

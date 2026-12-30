@@ -964,16 +964,7 @@ struct SourceEditorSheet: View {
     }
 
     private var parsedURL: URL? {
-        let trimmed = urlText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              let url = URL(string: trimmed),
-              let scheme = url.scheme?.lowercased(),
-              scheme == "http" || scheme == "https",
-              url.host != nil
-        else {
-            return nil
-        }
-        return url
+        SourceEditorDraft.serverURL(from: urlText)
     }
 
     private func resolvedInputCredentials() -> SourceCredentialResolver.Resolution {

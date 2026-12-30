@@ -101,6 +101,14 @@ struct AppStateSourceEdgeTests {
         #expect(shelf.env.credentials(for: renamed) == signIn)
     }
 
+    @Test func theFormTakesNoAddressWithoutAHost() {
+        for address in ["", "books.example", "ftp://books.example", "http://", "https:///library", "http://:8080"] {
+            #expect(SourceEditorDraft.serverURL(from: address) == nil, "\(address)")
+        }
+        let typed = SourceEditorDraft.serverURL(from: " https://books.example:8080/library \n")
+        #expect(typed == URL(string: "https://books.example:8080/library"))
+    }
+
     // MARK: - Imports
 
     @Test func anArchiveWithoutPagesIsNamedAndLeavesNothingBehind() async throws {
