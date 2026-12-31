@@ -5,6 +5,8 @@ use taiyaku_core::{Direction, Half, PageHash, PageRange, Run, Slot, calibrate, e
 use super::{Entry, Slots, hamming, informative, leaders, page_runs, score, slots};
 use crate::fingerprint::PagePrint;
 
+mod measured;
+
 /// `n` hashes fixed by `seed`, by xorshift, so a pair of fixtures shares a
 /// page only where a test puts the same hash in both.
 fn hashes(seed: u64, n: usize) -> Vec<PageHash> {

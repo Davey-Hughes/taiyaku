@@ -1314,6 +1314,29 @@ fn a_chapter_not_looked_up_since_a_new_print_keeps_its_pairs() {
     );
 }
 
+/// The two bars were measured over chapters of at least `MIN_SLOTS` slots, so
+/// the three figures hold together. Each moves only with a new measurement.
+#[test]
+fn the_chapter_bars_are_the_measured_ones() {
+    let server = IN_VOLUME_BAR;
+    assert_eq!(
+        server.to_bits(),
+        0.9_f64.to_bits(),
+        "IN_VOLUME_BAR is {server}: it was measured as 0.9, and moves only with a new measurement"
+    );
+    let server = COPY_BAR;
+    assert_eq!(
+        server.to_bits(),
+        0.566_666_666_666_666_7_f64.to_bits(),
+        "COPY_BAR is {server}: it was measured as 0.5666666666666667, and moves only with a new measurement"
+    );
+    let server = MIN_SLOTS;
+    assert_eq!(
+        server, 8,
+        "MIN_SLOTS is {server}: the bars were measured over chapters of 8 slots or more, and it moves only with a new measurement"
+    );
+}
+
 /// Two chapters of one number are copies from the copy bar up, where each has
 /// the eight slots a match needs: either may be the short side, the row naming
 /// the smaller digest first. A chapter in a volume is no copy of it, whatever

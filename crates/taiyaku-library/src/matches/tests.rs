@@ -878,6 +878,30 @@ fn pairs_reads_each_decision() {
     );
 }
 
+/// The V from which two files are one volume was measured. It moves only with
+/// a new measurement.
+#[test]
+fn the_volume_bar_is_the_measured_one() {
+    let server = BAR;
+    assert_eq!(
+        server.to_bits(),
+        0.87_f64.to_bits(),
+        "BAR is {server}: it was measured as 0.87, and moves only with a new measurement"
+    );
+}
+
+/// The C from which a stretch of a pack counts was measured. It moves only
+/// with a new measurement.
+#[test]
+fn the_pack_bar_is_the_measured_one() {
+    let server = PACK_BAR;
+    assert_eq!(
+        server.to_bits(),
+        0.495_655_848_546_315_06_f64.to_bits(),
+        "PACK_BAR is {server}: it was measured as 0.49565584854631506, and moves only with a new measurement"
+    );
+}
+
 /// Spec §2: a pair counts at the bar from V `BAR` itself, or below it when
 /// an admin accepted it; a dismissal lifts nothing.
 #[test]
