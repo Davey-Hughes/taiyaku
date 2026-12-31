@@ -6,7 +6,7 @@
 // Runs every test of the package on an iPhone simulator, given by name or UDID. No CI job does: the
 // runner's sandbox blocks the simulator. Exits with 1 when a test failed, xcodebuild failed, a file is
 // missing from the export or the total is under the floor, and with 2 when nothing was measured.
-// docs/superpowers/specs/2026-12-30-ios-simulator-coverage-design.md says why it is built as it is.
+// The spec 2026-12-30-ios-simulator-coverage-design.md says why it is built as it is.
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'

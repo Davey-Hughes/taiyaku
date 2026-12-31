@@ -51,7 +51,7 @@ export type ReadingIntent = Exclude<
 /**
  * One keypress's worth of state change.
  *
- * Never conflates `swap` and `navigate` — `notes.md`'s swap gotcha is exactly
+ * Never conflates `swap` and `navigate` — the project notes' swap gotcha is exactly
  * what happens if a `toggle`/`view` is allowed to write `slot`. Only `step`
  * calls `navigate`, and never onto a slot it has not confirmed first, and
  * there are two confirmations. On a real page it is `display` reporting

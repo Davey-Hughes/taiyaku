@@ -3,7 +3,7 @@
 //! page is named, the size it is drawn at, the cap on what it may draw, how
 //! it is encoded, and how many documents and renders the process holds.
 //!
-//! The design is `docs/superpowers/specs/2026-12-09-pdf-reading-design.md`.
+//! The design is in the spec `2026-12-09-pdf-reading-design.md`.
 
 use std::collections::HashMap;
 use std::fs::File;

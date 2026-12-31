@@ -1,7 +1,7 @@
 //! Reading an EPUB as an ordered list of text blocks.
 //!
 //! The measurement design's §4
-//! (`docs/superpowers/specs/2026-09-30-book-alignment-measurement-design.md`):
+//! (the spec `2026-09-30-book-alignment-measurement-design.md`):
 //! an aligner for books matches paragraphs the way `solve` matches pages, and
 //! this is where a book becomes paragraphs. A block is one block-level
 //! element that carries text of its own, in spine order and document order.
@@ -692,7 +692,7 @@ impl Sheets {
 /// ([`Source::text`]) and by `format::zip_flavour`, and the most one file may
 /// take to parse ([`cost::of`]). Reading a document takes some seven times its
 /// text, so this bounds the memory a small archive can ask for. It stands far
-/// out from what books hold (`docs/notes.md`, "The EPUB reader's limits against
+/// out from what books hold (the notes, "The EPUB reader's limits against
 /// real books"), since a refusal costs the whole book. A page's read has no
 /// limit, and `pages::MAX_ENTRY_CAPACITY_HINT` says what sizes it instead.
 pub(crate) const MAX_TEXT_BYTES: u64 = 32 << 20;
@@ -833,7 +833,7 @@ impl<'a, R: Read + Seek> Source<'a, R> {
 /// one that overruns its thread's stack ends the process on a signal nothing
 /// catches, at every scan that meets the file. 512 is far past what books nest,
 /// tags a conversion left unclosed among them, and is walked on a spawned
-/// thread's stack even unoptimised (`docs/notes.md`, "The EPUB reader's limits
+/// thread's stack even unoptimised (the notes, "The EPUB reader's limits
 /// against real books").
 const MAX_DEPTH: usize = 512;
 

@@ -13,8 +13,8 @@
 //! §13.1's reasoning and it holds; what does *not* hold is the sentence beside
 //! it calling generation "a copy": an entry that is `DEFLATE` in its archive
 //! is inflated to produce this output. The count of such entries is recorded in
-//! `docs/superpowers/specs/2026-08-23-library-download-design.md` §1 and, with
-//! its reproduction, in `docs/notes.md`, "Four measurements for spec C2's
+//! the spec `2026-08-23-library-download-design.md` §1 and, with
+//! its reproduction, in the notes, "Four measurements for spec C2's
 //! download". The consequence worth knowing is
 //! that a generated CBZ is slightly **larger** than the archive it came from.
 //!

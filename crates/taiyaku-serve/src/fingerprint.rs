@@ -3,7 +3,7 @@
 //!
 //! The one copy of the algorithm, so the CLI and the server hash a page alike.
 //! The thresholds that decide a content match were set on hashes made this
-//! way (`docs/notes.md`, "Edition matching by content"), so a change here
+//! way (the notes, "Edition matching by content"), so a change here
 //! changes what they mean, and raises [`VERSION`].
 
 use std::io::Cursor;
@@ -22,7 +22,7 @@ use taiyaku_read::{MAX_DECODE_ALLOC, Page};
 /// The cap ([`STRIP_RUN_PIXELS`]) left it at 2: no run the join keeps in the
 /// material it was measured on comes near the cap, and a file whose reads
 /// died for memory is stored unreadable for its build alone, so the next
-/// build reads it again (O638; `docs/notes.md`, "O857: a strip run's bound").
+/// build reads it again (O638; the notes, "O857: a strip run's bound").
 pub const VERSION: u32 = 2;
 
 /// Hash grid edge. 16 gives the 256 bits `PageHash` carries.
@@ -35,7 +35,7 @@ const GRID: u32 = 16;
 /// ([`strip_run_bytes`]); in the CLI, for a decode, outside its parallel batch.
 ///
 /// Archival scans exist whose pages decode to hundreds of megabytes each
-/// (`docs/notes.md`, "Art books cannot be aligned, and the solver does not say
+/// (the notes, "Art books cannot be aligned, and the solver does not say
 /// so"), so page size has to bound concurrency; ordinary pages decode side by side.
 pub const LARGE_PAGE_BYTES: usize = 32 * 1024 * 1024;
 

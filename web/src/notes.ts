@@ -102,7 +102,7 @@ export interface NoteHere {
    *
    * The transform exists (`viewport.ts`'s `mapRect`), but nothing draws a
    * region through it: L1's design put that out of scope by name
-   * (`docs/superpowers/specs/2026-08-07-l1-geometry-design.md`, "What L1
+   * (the spec `2026-08-07-l1-geometry-design.md`, "What L1
    * is for").
    */
   travelled: boolean

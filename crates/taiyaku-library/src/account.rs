@@ -8,7 +8,7 @@
 //! header, the cookie — and none of it is here. What is here is the question
 //! "whose credential is this", which has one answer wherever it is asked from.
 //!
-//! Spec A2 is the design; `docs/superpowers/specs/2026-08-14-library-auth-design.md`.
+//! Spec A2 is the design; `2026-08-14-library-auth-design.md`.
 
 use std::fmt::Write as _;
 
@@ -32,7 +32,7 @@ pub struct Account {
     /// Spec C3 §6. **Not folded into the admin role** by
     /// `taiyaku-serve`'s `Principal::from_account`, unlike the two above —
     /// the one exception to O86, argued in
-    /// `docs/superpowers/specs/2026-09-07-comicinfo-write-back-design.md`
+    /// the spec `2026-09-07-comicinfo-write-back-design.md`
     /// §1.1.
     pub can_stamp: bool,
 }

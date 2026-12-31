@@ -1,10 +1,10 @@
 //! Which derived transform maps a rect between editions — a one-off.
 //!
 //! A measurement rather than a check: this is the shape the autocrop and
-//! mirrored-pages hypotheses were settled in (`docs/notes.md`, "Two more
+//! mirrored-pages hypotheses were settled in (the notes, "Two more
 //! hypotheses tested and rejected"). The promotion rule was fixed before the
 //! number was known — see
-//! `docs/superpowers/specs/2026-08-07-l1-geometry-design.md` §4 — so that the
+//! the spec `2026-08-07-l1-geometry-design.md` §4 — so that the
 //! result decides the cost rather than the cost deciding how the result reads.
 //!
 //! **It still asserts a floor**, and the floor is deliberately not a residual
@@ -39,7 +39,7 @@
 //! that silently stops being *compiled* is the failure its own assertions
 //! exist to prevent.
 //!
-//! **What it found** is in `docs/notes.md`, "Which derived transform maps a
+//! **What it found** is in the notes, "Which derived transform maps a
 //! rect between editions", with the table and the exposure.
 //!
 //! **And the falsification that decides whether to believe it.** A best
@@ -88,7 +88,7 @@ const VOLUMES: [&str; 12] = [
 /// the colour and alt editions exist for four volumes between them. Measuring
 /// the pair that exists everywhere is what makes the twelve rows comparable;
 /// the alternative, measuring whatever each volume happened to carry, would
-/// have confounded series with edition pair, which `notes.md`'s "the floor is
+/// have confounded series with edition pair, which the project notes' "the floor is
 /// per edition-pair" section already says is the wrong way round.
 const FROM: &str = "raw-mono";
 const TO: &str = "en-mono";
@@ -127,7 +127,7 @@ const WINDOW: (f64, f64) = (0.20, 0.80);
 /// The cost is that a candidate is resized twice rather than once, so a
 /// hash here is not bit-identical to a hash of the same crop at full
 /// resolution. That is the same property the hash is already relied on for:
-/// `notes.md` records the corpus spanning 685x1024 to 2147x3056 across editions
+/// the project notes record the corpus spanning 685x1024 to 2147x3056 across editions
 /// of one volume and the dhash comparing across it, and `fingerprint`'s own doc
 /// says the result is "independent of exposure and of the page's resolution".
 /// 384 is comfortably above the 685-pixel-wide smallest edition in the corpus
@@ -308,7 +308,7 @@ fn working(page: &GrayImage) -> GrayImage {
 ///
 /// **The control, and the reason there is one.** The score is
 /// `fingerprint` — mandated, and rightly, so the number is in the same currency
-/// as the rest of `notes.md` — but `fingerprint` resizes every crop to a fixed
+/// as the rest of the project notes — but `fingerprint` resizes every crop to a fixed
 /// 17x16 grid whatever its shape. Two crops holding the same artwork at
 /// different aspects are therefore *rendered* differently before they are
 /// compared, and the search can buy similarity by picking a per-axis scale
@@ -380,7 +380,7 @@ struct Search {
 ///
 /// Scored with `fingerprint` on each crop and `taiyaku_core::similarity`
 /// between the two hashes — the existing measure, so the number is in the same
-/// currency as every other figure in `notes.md` and a bad score cannot be a
+/// currency as every other figure in the project notes and a bad score cannot be a
 /// property of a metric invented for this experiment.
 fn best_map(target: PageHash, onto: &GrayImage) -> Search {
     let mut centre = (Axis::IDENTITY, Axis::IDENTITY);
@@ -509,7 +509,7 @@ fn eligible(
             mismatched += 1;
             continue;
         }
-        // `notes.md`, "Blank pages match each other perfectly and lie about
+        // The notes, "Blank pages match each other perfectly and lie about
         // it": a dhash of a blank page is exactly zero in every edition, so
         // every blank page matches every other one and a grid search over such
         // a pair is measuring nothing. Counted, not silently dropped.
@@ -591,7 +591,7 @@ struct Volume {
     /// framing difference the reader still sees and the residuals below still
     /// contain. Printed so that a horizontal residual can be checked against
     /// the one physical cause the corpus has already recorded for one: Tongari
-    /// v09's letterbox, `notes.md` under `common_border`.
+    /// v09's letterbox, the project notes under `common_border`.
     borders: ((f64, f64), (f64, f64)),
     sampled: usize,
     available: usize,
@@ -763,7 +763,7 @@ fn measure(root: &Path, name: &'static str, cache: &Path) -> Result<Volume, Stri
 
     // After the loop, so the frames the borders are divided by are the ones
     // actually measured. Both are per-edition constants — `common_border` is
-    // sampled across the member and `notes.md` says why it must be — so one
+    // sampled across the member and the project notes say why it must be — so one
     // reading each is the whole story.
     if !rows.is_empty() {
         let fraction = |b: crate::fingerprint::Border, (w, h): (u32, u32)| {

@@ -42,7 +42,7 @@ const RULES = [
   { pattern: /^\.cargo\//, rust: true, web: false, site: true },
   { pattern: /^(Cargo\.(toml|lock)|rust-toolchain\.toml|\.config\/nextest\.toml)$/, rust: true, web: false, site: false },
   // Of the scripts, the `site` job runs `ci-volumes.sh` alone, and the picker decides whether it runs.
-  { pattern: /^(Dockerfile|LICENSE|deploy\/|spike\/|scripts\/(?!ci-(changes|volumes)))/, rust: true, web: true, site: false },
+  { pattern: /^(Dockerfile|LICENSE|deploy\/|scripts\/(?!ci-(changes|volumes)))/, rust: true, web: true, site: false },
 ]
 const EVERYTHING = { rust: true, web: true, site: true }
 

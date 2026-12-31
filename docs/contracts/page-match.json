@@ -1,5 +1,5 @@
 {
-  "about": "Generated page pairs for the page matcher, docs/superpowers/specs/2026-12-21-page-matching-design.md, \"The measurement\". No published page is used. A page is width by height pixels of grey 255. A scene's shapes are in units of its art's height, from the art's top-left; a page's art places the scene at [left, top, height] in pixels. A pixel takes the ink of the last shape holding its centre (x + 0.5, y + 0.5): a rect holds x0 <= u < x1 and y0 <= v < y1, a disc the points within its radius. s is the scale B needs, drawn at A's height, to match A; dx and dy are B's offset in A's page heights.",
+  "about": "Generated page pairs for the page matcher, the spec 2026-12-21-page-matching-design.md, \"The measurement\". No published page is used. A page is width by height pixels of grey 255. A scene's shapes are in units of its art's height, from the art's top-left; a page's art places the scene at [left, top, height] in pixels. A pixel takes the ink of the last shape holding its centre (x + 0.5, y + 0.5): a rect holds x0 <= u < x1 and y0 <= v < y1, a disc the points within its radius. s is the scale B needs, drawn at A's height, to match A; dx and dy are B's offset in A's page heights.",
   "matchScore": 0.45,
   "blankDeviation": 20,
   "landscapeAspect": 1,

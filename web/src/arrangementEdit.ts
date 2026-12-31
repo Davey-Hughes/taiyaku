@@ -2,7 +2,7 @@
  * The Account page's Libraries editor, as data: the arrangement the editor
  * holds, the places a row may land, and each move, step and edit it makes,
  * apart from the component so each is checked without drawing it
- * (`docs/superpowers/specs/2026-12-18-library-groups-design.md`, "Editor").
+ * (the spec `2026-12-18-library-groups-design.md`, "Editor").
  * Every function returns new items and leaves the ones it is given alone.
  */
 import type {

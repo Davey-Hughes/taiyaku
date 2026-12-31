@@ -1,7 +1,7 @@
 //! The align suggestions: stored volume pairs under the bar that an admin may
 //! accept, those an admin accepted or dismissed, and the decisions themselves
 //! (align suggestions spec
-//! `docs/superpowers/specs/2026-12-20-content-matching-align-suggestions-design.md`,
+//! `2026-12-20-content-matching-align-suggestions-design.md`,
 //! §1 to §3, §5 and §6). No list is written: each listing reads §1 over the
 //! store as it is, so a suggestion leaves its list when a scan, a rule, a
 //! switch or a decision changes what §1 reads (§6). A decision is an input to

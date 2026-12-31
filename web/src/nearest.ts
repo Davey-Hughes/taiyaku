@@ -33,7 +33,7 @@ export interface NearestOffer {
 /**
  * The nearest slots either side of a gap that do resolve.
  *
- * Offered as explicit moves rather than jumped to. `notes.md` leans this way
+ * Offered as explicit moves rather than jumped to. The project notes lean this way
  * and the design took it: landing on the nearest silently is the behaviour
  * that makes a swap lose your place, and the whole authority model exists to
  * prevent it. Taking one of these is real navigation, so authority moves —

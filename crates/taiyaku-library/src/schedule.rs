@@ -3,7 +3,7 @@
 //!
 //! A directory's stored `scan_interval_secs` is NULL for Automatic, 0 for
 //! Off, and otherwise the interval Every was given
-//! (`docs/superpowers/specs/2026-11-10-pre-deploy-design.md`, §4, "The
+//! (the spec `2026-11-10-pre-deploy-design.md`, §4, "The
 //! setting").
 
 use std::collections::HashMap;

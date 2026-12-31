@@ -444,7 +444,7 @@ export function consequence(
  *
  * The fold (`derive::superseded`, `fold::absorb`) removes the superseded works
  * as the rule is applied and carries a reader's position, notes and marked pages
- * onto the surviving edition, proved against real archives in `docs/notes.md`.
+ * onto the surviving edition, proved against real archives in the project notes.
  * What the sentence cannot promise is that the fold always succeeds:
  * `fold::absorb` refuses per work, leaving it standing, wherever moving a
  * reader's own state would not be safe (an edition key nothing maps, a note id

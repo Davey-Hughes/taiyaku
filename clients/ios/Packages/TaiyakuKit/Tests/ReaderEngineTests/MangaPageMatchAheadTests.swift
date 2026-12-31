@@ -6,7 +6,7 @@ import UIKit
 
 @testable import ReaderEngine
 
-/// Measuring the pages about the place the reader stays at: docs/superpowers/specs/2026-12-21-page-matching-design.md.
+/// Measuring the pages about the place the reader stays at: the spec 2026-12-21-page-matching-design.md.
 @MainActor
 @Suite(.serialized, .timeLimit(.minutes(5)))
 struct MangaPageMatchAheadTests {

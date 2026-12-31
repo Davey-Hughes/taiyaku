@@ -1,4 +1,4 @@
--- Part F1 of docs/superpowers/specs/2026-10-05-libraries-design.md (§2.1): a
+-- Part F1 of the spec 2026-10-05-libraries-design.md (§2.1): a
 -- library is a name and one or more folders, and a folder is the `root` row it
 -- always was.
 --

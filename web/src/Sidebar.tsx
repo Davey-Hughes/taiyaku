@@ -2,7 +2,7 @@
  * The persistent navigation — spec C1 §2, and the sidebar spec's §1: the
  * "Libraries" heading, a link to every library, over the account's
  * arrangement of its libraries (the library groups spec's "Sidebar",
- * `docs/superpowers/specs/2026-12-18-library-groups-design.md`). The
+ * `2026-12-18-library-groups-design.md`). The
  * column's foot (the build's label, More in `AccountMenu.tsx`, and the theme
  * switch) is `Shell.tsx`'s.
  *

@@ -1,5 +1,5 @@
 //! The align suggestions on the wire (align suggestions spec
-//! `docs/superpowers/specs/2026-12-20-content-matching-align-suggestions-design.md`,
+//! `2026-12-20-content-matching-align-suggestions-design.md`,
 //! §8): the list in each state, one suggestion with its pages and its preview,
 //! and the decisions on it. Each handler parses, calls
 //! [`taiyaku_library::suggestions`] and serialises, and answers the statuses

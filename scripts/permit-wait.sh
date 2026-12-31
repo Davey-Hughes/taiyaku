@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Time the permit wait against one build: `docs/notes.md`, "O111".
+# Time the permit wait against one build: the notes, "O111".
 #
 # Serves `gotoubun-v01` from a copy of its sidecar with every member
 # path made absolute, with a new database and cache under WORKDIR, then runs

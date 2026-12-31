@@ -1827,7 +1827,7 @@ describe.each([
 /**
  * The history under the comic reader, walked with `history.back()` and
  * `history.forward()` as the browser's own Back and Forward walk it where
- * they skip nothing (docs/notes.md, "The reader's way back and the browser's
+ * they skip nothing (the notes, "The reader's way back and the browser's
  * history (O431)"): the series page the reader puts under itself, by each
  * timing it may, never past the app's first entry in the frame. Three rounds
  * each, nothing in `act`; each history starts on the frame's last entry.

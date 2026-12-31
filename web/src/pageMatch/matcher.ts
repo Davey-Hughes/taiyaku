@@ -3,7 +3,7 @@
  * found by normalised cross-correlation, coarse to fine. Pure and DOM-free so
  * the worker can run it and the node tests and the shared contract
  * (`docs/contracts/page-match.json`) can hold it. The values are the design's
- * table: `docs/superpowers/specs/2026-12-21-page-matching-design.md`,
+ * table: the spec `2026-12-21-page-matching-design.md`,
  * "The measurement".
  */
 
@@ -40,7 +40,7 @@ export type Measurement =
   | { kind: 'blank'; aspectA: number; aspectB: number }
   | { kind: 'landscape'; aspectA: number; aspectB: number }
 
-/** At least this is a match: `docs/notes.md`, "Page matching across editions", has the scores it sits between. */
+/** At least this is a match: the notes, "Page matching across editions", have the scores it sits between. */
 export const MATCH_SCORE = 0.45
 /** A page whose grey deviates less than this is nearly blank and has nothing to lock on to. */
 export const BLANK_DEVIATION = 20

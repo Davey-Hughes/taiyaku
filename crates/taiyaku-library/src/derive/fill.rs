@@ -3,7 +3,7 @@
 //! [`Mode::Early`] writes new volumes whose files are all hashed, so a reader
 //! sees them before the job ends; [`early_writes`] holds some back for the
 //! full derive (design §7's three rules). Design
-//! `docs/superpowers/specs/2026-11-22-first-scan-series-as-they-finish-design.md`,
+//! `2026-11-22-first-scan-series-as-they-finish-design.md`,
 //! §7, "The hashing queue" to "Cancel".
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};

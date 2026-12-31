@@ -6,7 +6,7 @@
 //! the database and sees a scan the moment it commits. A list built at startup
 //! would leave a volume a scan had just derived listed by the library and
 //! refused by the reader until the process restarted (Part A
-//! of `docs/superpowers/specs/2026-10-04-day-to-day-deployment-design.md`).
+//! of the spec `2026-10-04-day-to-day-deployment-design.md`).
 //!
 //! **How it knows the library moved.** Migration 14 keeps a counter that
 //! triggers bump on every write to a table a `Work` is projected from

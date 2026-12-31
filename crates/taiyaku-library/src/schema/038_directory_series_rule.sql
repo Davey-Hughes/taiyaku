@@ -1,5 +1,5 @@
 -- The directory rule takes seeded rule 1's place (books with no series,
--- `docs/superpowers/specs/2026-12-02-books-with-no-series-design.md`, "The
+-- the spec `2026-12-02-books-with-no-series-design.md`, "The
 -- rule"): a book is in the series its directory names only where that
 -- directory holds several books or numbered ones, so a one-shot in a
 -- directory of its own stands alone instead of being a series of one.

@@ -1,5 +1,5 @@
 //! A loose chapter placed in the volume its pages pair with: §4 of
-//! `docs/superpowers/specs/2026-12-02-content-matching-chapters-design.md`.
+//! the spec `2026-12-02-content-matching-chapters-design.md`.
 //! Each fixture is one library matching by content, its volumes under `raw/S/`
 //! (key `raw`) and its chapters under `fan/S/` (key `fan`), each file of
 //! three pages, and its pairs stored through a lookup's mark, as the match

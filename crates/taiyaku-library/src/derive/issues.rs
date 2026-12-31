@@ -1,6 +1,6 @@
 //! A comic's issues in a derive: the titles they show, and the works a file can
 //! have left as it starts or stops being one
-//! (`docs/superpowers/specs/2026-12-25-comics-issues-design.md`).
+//! (the spec `2026-12-25-comics-issues-design.md`).
 //!
 //! An issue is a book with no volume, keyed by its own path, so no other hides
 //! it. The volume its file had until then can still have its reader, or a copy

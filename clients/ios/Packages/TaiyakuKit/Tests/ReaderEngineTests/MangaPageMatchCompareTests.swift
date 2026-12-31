@@ -7,7 +7,7 @@ import UIKit
 @testable import ReaderEngine
 
 /// The companion in Compare Editions, lined up with the page beside it:
-/// docs/superpowers/specs/2026-12-21-page-matching-design.md.
+/// the spec 2026-12-21-page-matching-design.md.
 @MainActor
 @Suite(.serialized, .timeLimit(.minutes(5)))
 struct MangaPageMatchCompareTests {

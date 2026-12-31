@@ -1,9 +1,10 @@
 //! A range pack's lookup and its stretch search: which single volumes a pack
 //! is scored against, and where in the pack's pages each aligns. Design:
-//! `docs/superpowers/specs/2026-11-22-content-matching-pack-cuts-design.md`,
+//! the spec `2026-11-22-content-matching-pack-cuts-design.md`,
 //! §3 and §4.
 //!
-//! The CLI's pack harness calls it, and part B's match pass will (spec §3).
+//! Part B's match pass will call it (spec §3), and it is public so that a
+//! measurement can run it from outside this crate.
 //! Derive decides a cut from stored stretches with `taiyaku_library::pack_cut`
 //! instead, since `taiyaku-library` cannot depend on this crate.
 

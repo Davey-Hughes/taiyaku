@@ -5,7 +5,7 @@ import { bookTextModule } from './modules/bookText'
  * The base budget for a one-page flow, a figure's cost and a block's cost
  * beside its text, in units. The budget limits a flow's length along its
  * columns because WebKit stops painting long paged boxes. See O831 in
- * docs/notes.md for the calibration and its limits.
+ * the project notes for the calibration and its limits.
  */
 export const FLOW_UNITS = 50_000
 export const FIGURE_UNITS = 350

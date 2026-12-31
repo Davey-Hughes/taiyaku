@@ -1,5 +1,5 @@
 //! The directory scans the server answers for without a press (spec
-//! `docs/superpowers/specs/2026-11-10-pre-deploy-design.md`, §4): at its
+//! `2026-11-10-pre-deploy-design.md`, §4): at its
 //! start, the scans an earlier process cut as they waited or derived; then each
 //! directory's scan on its schedule, as one job per tick (O51). The first tick
 //! takes every directory not Off, and every one whose scan a stop cut, whatever

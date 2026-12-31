@@ -6,7 +6,7 @@ import '../src/index.css'
 /**
  * A rule with a `:has()` before a subject that names nothing makes Chromium
  * restyle the whole document on every insertion or title write, and a reader's
- * open draws a book of tens of thousands of elements (`docs/notes.md`, "Reader
+ * open draws a book of tens of thousands of elements (the notes, "Reader
  * streaming, part 1"). `styles/hasRestyle.css.test.ts` refuses that shape by
  * reading the stylesheets, and is the half CI runs; this asks Chromium itself,
  * so a costly shape that guard does not know is caught too. Only Chromium runs

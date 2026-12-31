@@ -1,5 +1,5 @@
 //! Moving a directory from one library to another: §3.5 of
-//! `docs/superpowers/specs/2026-11-02-overlapping-libraries-design.md`.
+//! the spec `2026-11-02-overlapping-libraries-design.md`.
 //!
 //! **A move relabels the directory and writes nothing else.** It points the
 //! directory's link to the library it leaves, which the caller names, at the

@@ -12,7 +12,7 @@
  * reader knows which: a step back where that page is the entry under the
  * reader's, else that page in the reader's place. The reader puts the page
  * under itself, so that the browser's Back and a phone's back gesture land
- * there too (`docs/notes.md`, "The reader's way back and the browser's
+ * there too (the notes, "The reader's way back and the browser's
  * history (O431)", for what each browser lets a page add). Its route can ask
  * instead for the rule above wherever that page is not already under the
  * reader, which then puts nothing under itself (the other value of O431's

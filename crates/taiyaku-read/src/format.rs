@@ -111,8 +111,8 @@ impl Format {
     /// taiyaku is GPL-3.0-or-later, and RARLAB's `UnRAR` source, which `unrar`
     /// builds and `unrar-rs` incorporates, carries a restriction the GPL does
     /// not allow a distributor to add.
-    /// `docs/superpowers/specs/2026-09-15-o90-unreadable-attribution-design.md`
-    /// §1 and `docs/superpowers/specs/2026-11-17-rar-libarchive-design.md`
+    /// The spec `2026-09-15-o90-unreadable-attribution-design.md`
+    /// §1 and the spec `2026-11-17-rar-libarchive-design.md`
     /// ("Readability") are the record.
     ///
     /// A refusal reaches a person as `DeriveReport::unreadable`'s

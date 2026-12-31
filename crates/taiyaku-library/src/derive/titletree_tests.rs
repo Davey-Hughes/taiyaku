@@ -1,6 +1,6 @@
 //! Titletree's directory layout, `mangas/<source (LANG)>/<title>/<file>`, as
 //! derive reads it: every file of a title is a chapter of the title's entry
-//! (`docs/superpowers/specs/2026-12-02-content-matching-chapters-design.md`,
+//! (the spec `2026-12-02-content-matching-chapters-design.md`,
 //! §2). Each fixture puts the layout at its root's top unless its test names
 //! a directory above it.
 

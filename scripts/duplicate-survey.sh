@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Collect one `set:` line per duplicate set, for a table in docs/notes.md.
+# Collect one `set:` line per duplicate set, for a table in the project notes.
 #
 #   scripts/duplicate-survey.sh corpus/incoming/op-duplicates
 #
@@ -8,7 +8,7 @@
 # `sed` line groups by. Both are run, and the counts are compared below: if
 # this script's shell grouping and inventory's parse ever disagree on how many
 # sets exist, that is a hard failure here rather than a table with the wrong
-# number of rows drifting into docs/notes.md unnoticed. A mismatch means this
+# number of rows drifting into the project notes unnoticed. A mismatch means this
 # script's approximation has diverged from the real grouping, so the table it
 # would print cannot be trusted — better to stop than to hand back a wrong
 # answer that looks like a right one.
@@ -21,7 +21,7 @@
 # own summary, below, is exactly the check that the approximation has not
 # drifted — not a human eyeballing two numbers.
 #
-# The point of this file is that the table in notes.md can be rebuilt rather
+# The point of this file is that the table in the project notes can be rebuilt rather
 # than retyped: the same argument produces the same rows.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"

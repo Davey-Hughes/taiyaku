@@ -17,10 +17,10 @@ export const WHOLE_INTENT = 'zoom:whole'
  *
  * `onSwap: 'content'` means "map through whichever derived transform wins" —
  * `viewport.ts`'s `mapRect`. It is the default because every candidate
- * transform beat throwing the view away (`docs/notes.md`, "Which derived
- * transform maps a rect between editions", carries the figures), and the
+ * transform beat throwing the view away (the notes, "Which derived
+ * transform maps a rect between editions", carry the figures), and the
  * design's own promotion rule
- * (`docs/superpowers/specs/2026-08-07-l1-geometry-design.md` §4) is that
+ * (the spec `2026-08-07-l1-geometry-design.md` §4) is that
  * `'reset'` ships only if no candidate does. A reader who disagrees with the
  * default can still say so.
  *
@@ -68,8 +68,8 @@ export const zoomModule: ReaderModule<ZoomPrefs> = {
  * bottom. A letterbox map corrects nothing on the axis that needs it and adds
  * error on the axis that does not, so it loses to doing nothing at all;
  * `'identity'` is exactly right on the vertical and uncorrected on the
- * horizontal, which `'pillarbox'` corrects. `docs/notes.md`, "Which derived
- * transform maps a rect between editions", is the measurement and carries the
+ * horizontal, which `'pillarbox'` corrects. The notes, "Which derived
+ * transform maps a rect between editions", are the measurement and carry the
  * figures. None of these is what `mapView` corrects most visibly — that is the
  * fit-whole letterbox *inside* the page area, which `paintedIn` removes
  * whichever one is chosen.

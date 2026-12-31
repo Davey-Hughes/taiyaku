@@ -806,7 +806,7 @@ fn a_library_with_nothing_wrong_reports_nothing() {
 /// **The third state.** A document that exists at the right address and
 /// disagrees with the database is neither a gap nor an orphan, so a sweep
 /// counting only presence walks straight past it — and a rebuild then reads the
-/// older title back over the newer one. See `docs/notes.md`.
+/// older title back over the newer one. See the project notes.
 #[test]
 fn a_document_that_disagrees_with_the_database_is_stale_and_is_not_rewritten() {
     let dir = crate::tests::tempdir("hand-reconcile-stale");

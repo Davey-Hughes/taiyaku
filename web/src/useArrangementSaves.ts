@@ -1,7 +1,7 @@
 /**
  * The saves of Account → Libraries (`LibraryArrangement.tsx`): the
  * arrangement the editor draws, and the queue that stores it
- * (`docs/superpowers/specs/2026-12-18-library-groups-design.md`, "Editor"
+ * (the spec `2026-12-18-library-groups-design.md`, "Editor"
  * under "Web"). One `PUT` is out at a time. What is committed meanwhile
  * waits, the latest alone, and goes once the answer lands, made from that
  * answer's revision, so the editor's own quick edits never meet as a

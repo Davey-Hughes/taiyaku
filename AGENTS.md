@@ -29,13 +29,6 @@ comes next. This file adds the conventions and traps they leave out.
   paths and tailnet hosts only, and reports the names `NOT MEASURED`. A red
   `names-and-paths` check is fixed in the commit or the pull request text it
   names, never by a later commit.
-- The match experiment (`crates/taiyaku-cli/src/match_experiment.rs`) reads
-  a library only through a view of links to it
-  (`match_experiment/alias_view.rs`), never the library itself, and refuses
-  a root that is not one. `alias_view::build_alias_view` builds a view from
-  `TAIYAKU_ALIAS_MAP` (a map of names, a file), `TAIYAKU_ALIAS_SOURCE` (the
-  library) and `TAIYAKU_ALIAS_VIEW` (a path that does not exist yet), each
-  an absolute path.
 - `.forgejo/workflows/ios.yml` runs the `TaiyakuKit` SwiftPM unit tests (with
   `TAIYAKU_SKIP_LOOPBACK_TESTS=1` skipping those that start a server on
   `127.0.0.1`), holds their coverage to its floors (docs/ci.md, "The iOS
@@ -93,21 +86,22 @@ comes next. This file adds the conventions and traps they leave out.
   app keeps, sends or asks permission for changes the policy in the same PR.
 - `docs/guide/`: one guide per user task; a new guide gets a row in the
   README's Documentation table. `docs/sidecar.md`: the sidecar format.
-- `docs/status.md`: status and open items. `docs/notes.md`: the working log
-  of measurements and decisions, cited by section title. `docs/ci.md`: why CI
-  and the gate are built as they are. `docs/mutants-baseline.md`: accepted
-  survivors, written by `scripts/mutants.sh --baseline`.
+- `docs/status.md`: status and open items. `docs/ci.md`: why CI and the gate
+  are built as they are. `docs/mutants-baseline.md`: accepted survivors,
+  written by `scripts/mutants.sh --baseline`.
 - `docs/contracts/`: shared JSON that the Rust, web and iOS tests load, each
-  side the contracts it implements. `docs/superpowers/specs/`: dated
-  design records, `YYYY-MM-DD-<topic>.md`. Implementation plans are kept
-  outside the repository; a doc cites one as "the plan `<file name>`". If
-  your instructions or memory don't say where they are kept, ask the
-  maintainer before you look for a plan or write one. Write a plan outside
-  the checkout: `docs/superpowers/plans/` is gitignored, so `git status`
-  hides a plan there and removing the worktree deletes it.
-  `docs/superpowers/notes/`: history moved out of code comments.
-- Gitignored and local: `*.jsonl` request logs (the measurement goes in
-  `docs/notes.md`), corpora, fixture directories and images. Each committed
+  side the contracts it implements.
+- Specs (dated design records, `YYYY-MM-DD-<topic>.md`), the notes (the working
+  log of measurements and decisions), implementation plans and the code history
+  (history moved out of code comments) are kept outside the repository. A doc or
+  a comment cites a section of the notes as: the notes, "Title"; and the others
+  as "the spec `<file name>`", "the plan `<file name>`" and "the code history
+  `<file name>`". If your instructions or memory don't say where they are kept,
+  ask the maintainer before you look for one or write one. Write one outside the
+  checkout: `docs/superpowers/` and `docs/notes.md` are gitignored, so
+  `git status` hides what is written there and removing the worktree deletes it.
+- Gitignored and local: `*.jsonl` request logs (the measurement goes in the
+  notes), corpora, fixture directories and images. Each committed
   exception gets its own `!` line in `.gitignore` saying why; README images
   are hosted outside the repo.
 - A change to behaviour, a command, a flag or the layout updates the README,
@@ -141,4 +135,4 @@ comes next. This file adds the conventions and traps they leave out.
 - Say "directory", never "folder", in UI text, docs and new code.
 - `scripts/check-comments.mjs` fails history markers in added comments
   (docs/ci.md, "The comment guard"); a comment may point at an O-number, a
-  `docs/notes.md` section or a spec.
+  section of the notes or a spec.

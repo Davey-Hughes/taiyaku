@@ -4616,7 +4616,7 @@ export function BookReader({
             style={readoutStyle}
             // `styles/reader.css` lays the row out by these marks, as a
             // `:has()` of what the row holds would restyle the whole document
-            // on every insertion (`docs/notes.md`, "Reader streaming, part
+            // on every insertion (the notes, "Reader streaming, part
             // 1"). Its buttons are always here, Help with them.
             data-buttons=""
             data-help=""

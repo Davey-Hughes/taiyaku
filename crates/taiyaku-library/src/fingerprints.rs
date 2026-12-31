@@ -5,7 +5,7 @@
 //! format the reader reads pages from, other than a PDF (PDF spec §10), under
 //! a directory a library with matching by content reaches. Rows are keyed by
 //! digest, so a copy or a rename of a file already read costs nothing. Design:
-//! `docs/superpowers/specs/2026-11-17-content-matching-fingerprints-design.md`.
+//! the spec `2026-11-17-content-matching-fingerprints-design.md`.
 //!
 //! A pass records each digest it reads before its pages are read
 //! ([`mark_reading`]) and deletes the record once the read ends

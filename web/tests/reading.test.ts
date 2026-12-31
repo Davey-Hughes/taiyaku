@@ -374,7 +374,7 @@ describe('parseReaderTarget and explicit edition/page handoff', () => {
 // Nearly free and nearly tautological as written: `swap` only sets `viewing`,
 // so this cannot fail while `swap` stays one line. It earns its place anyway,
 // as the regression guard for the day someone "optimises" `swap` to resolve
-// eagerly and write position — exactly the drift `notes.md`'s swap gotcha
+// eagerly and write position — exactly the drift the project notes' swap gotcha
 // warns about.
 describe('the round-trip seam', () => {
   it('A to B to A returns to the starting slot, for every slot of every ordered pair', () => {

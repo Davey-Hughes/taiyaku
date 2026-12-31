@@ -177,7 +177,7 @@ fn is_zero(start: &isize) -> bool {
 
 /// Each book's title and chapter titles, read from its log once and kept for
 /// the `Library`'s life: haiyaku has no lighter read of them, and the how-to
-/// (`docs/notes.md`) stops the server for a fill, so a restart refreshes them.
+/// (the project notes) stops the server for a fill, so a restart refreshes them.
 #[derive(Debug, Default)]
 pub struct Titles {
     books: Mutex<HashMap<String, Arc<BookTitles>>>,

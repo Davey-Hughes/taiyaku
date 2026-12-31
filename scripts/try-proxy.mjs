@@ -1,5 +1,5 @@
 // The proxy in front of a try server. It holds the session, so that no browser has to sign in and no
-// server ends another's session. docs/superpowers/specs/2026-12-21-try-server-design.md says why.
+// server ends another's session. The spec 2026-12-21-try-server-design.md says why.
 //
 //   node --test scripts/try-proxy.test.mjs
 import { once } from 'node:events'

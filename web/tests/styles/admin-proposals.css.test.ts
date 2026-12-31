@@ -722,7 +722,7 @@ describe('admin.css carries a coarse-pointer floor', () => {
     // but the text inside it is not symmetric about its own centre.
     // `padding-block: 2.5px 5.5px` keeps the total padding at 8px and moves the
     // content up 1.5px to make up for that. The table is in
-    // `docs/superpowers/notes/2026-10-29-code-history-web-src.md`, under the
+    // the code history `2026-10-29-code-history-web-src.md`, under the
     // `admin.css` entry for `.state`; `admin.css`'s own comment says why `0
     // 6px` would overcorrect.
     //

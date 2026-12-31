@@ -1,4 +1,4 @@
-// Page matching across editions: docs/superpowers/specs/2026-12-21-page-matching-design.md.
+// Page matching across editions: the spec 2026-12-21-page-matching-design.md.
 
 /// One page of one member file, by the file's content rather than its place in a library.
 public struct PageRef: Sendable, Hashable {

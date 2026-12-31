@@ -8,7 +8,7 @@
 //! to is `taiyaku_library::account`'s, because `taiyaku-cli` asks the same
 //! question and cannot depend on this crate.
 //!
-//! Spec A2 §4 is the design; `docs/superpowers/specs/2026-08-14-library-auth-design.md`.
+//! Spec A2 §4 is the design; `2026-08-14-library-auth-design.md`.
 
 use std::sync::Arc;
 
@@ -347,7 +347,7 @@ pub struct Principal {
     /// leaves no half-state — the stamp either happens or it does not.
     ///
     /// Spec C3 §6/§7 and
-    /// `docs/superpowers/specs/2026-09-07-comicinfo-write-back-design.md`
+    /// the spec `2026-09-07-comicinfo-write-back-design.md`
     /// §1.1. Defaults to 0 (`schema/013_can_stamp.sql`), an administrator's
     /// account included.
     ///

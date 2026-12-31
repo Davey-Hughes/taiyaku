@@ -1,5 +1,5 @@
 //! Copies of one volume under one key, and which one its edition shows:
-//! `docs/superpowers/specs/2026-11-22-content-matching-copies-design.md` §1
+//! the spec `2026-11-22-content-matching-copies-design.md` §1
 //! and §3. The copies an edition does not show are [`Spare`]s of the shown
 //! copy's first file, so a join, a follow or a Split carries them with it;
 //! a copy some library would lose as a spare is an edition of its own (§5).

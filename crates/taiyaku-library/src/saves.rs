@@ -1,7 +1,7 @@
 //! Judging a position save against the positions already stored.
 //!
 //! The pure half of the checked save in
-//! `docs/superpowers/specs/2026-12-16-checked-position-saves-design.md`: no
+//! the spec `2026-12-16-checked-position-saves-design.md`: no
 //! database and no route, so the contract in `docs/contracts/position-saves.json`
 //! can pin every row of the spec's table.
 

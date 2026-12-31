@@ -1,6 +1,6 @@
 //! Titletree's directory layout, `mangas/<source (LANG)>/<title>/<chapter>`,
 //! read from a scan entry's `rel_path` wherever it sits under a root
-//! (`docs/superpowers/specs/2026-12-02-content-matching-chapters-design.md`,
+//! (the spec `2026-12-02-content-matching-chapters-design.md`,
 //! §2): the title names the series, every file is a chapter, and `LANG`
 //! gives the language. `thumbnails/` beside `mangas/` holds the covers
 //! Titletree saved, no book.

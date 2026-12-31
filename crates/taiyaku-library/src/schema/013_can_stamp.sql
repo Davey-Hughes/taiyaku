@@ -1,5 +1,5 @@
 -- Spec C3 §6's capability: may this account rewrite the archives of a work?
--- Designed in docs/superpowers/specs/2026-09-07-comicinfo-write-back-design.md
+-- Designed in the spec 2026-09-07-comicinfo-write-back-design.md
 -- §1.1.
 --
 -- **DEFAULT 0, where `can_download` and `can_stream` default to 1.** Those two

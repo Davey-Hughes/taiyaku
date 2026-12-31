@@ -2,7 +2,7 @@ import CoreGraphics
 import CoreModels
 
 /// Draws a page so that its art lands on another page's, the anchor's. Kept as measured, not in points, so that
-/// each new size of the box works it out again: docs/superpowers/specs/2026-12-21-page-matching-design.md.
+/// each new size of the box works it out again: the spec 2026-12-21-page-matching-design.md.
 struct PageCorrection: Equatable, Sendable {
     let fit: PageFit
     let anchorAspect: Double

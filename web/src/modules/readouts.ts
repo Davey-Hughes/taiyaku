@@ -118,7 +118,7 @@ export function spokenPosition({
  *
  * This parses a *filename*, never a chapter *number* — `taiyaku-core`'s own
  * `chapter_at` already refuses to guess a chapter number from a name (see
- * `notes.md`), and this does not reopen that: it extracts whatever label the
+ * the project notes), and this does not reopen that: it extracts whatever label the
  * file already carries, verbatim, and does not interpret it as a sequence.
  */
 function chapterCode(path: string): string {

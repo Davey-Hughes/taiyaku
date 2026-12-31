@@ -92,7 +92,7 @@
         // across a turn: a key derived from the slot remounts `PageView`
         // whenever slots shift, and a freshly-mounted `PageView` has nothing
         // decoded. `App.tsx`'s `renderGroup` says so where it happens, and
-        // `docs/notes.md`'s "The flicker, before and after" put a number on
+        // the project notes' "The flicker, before and after" put a number on
         // it — 3 of 79 animation frames landed mid-load without the gate, 0
         // of 83 with it.
         //

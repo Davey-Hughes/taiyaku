@@ -17,7 +17,7 @@ import { rules, selectors, subject, withoutComments } from './support/css'
  *
  * **Why the model is trusted.** It reproduces four ratios the style pass's
  * spec computed outside this file
- * (`docs/superpowers/specs/2026-09-17-style-pass-design.md`, §2).
+ * (`2026-09-17-style-pass-design.md`, §2).
  *
  * Three regression checks, D2, D3 and the disabled Accept, are recomputed
  * against the tokens. The fixes are described above `.alignment-panel .paired`

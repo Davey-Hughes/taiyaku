@@ -1,6 +1,6 @@
 //! What a single comic issue's file name says it is: its title, its number and
 //! any subtitle, as "Which files are issues" of
-//! `docs/superpowers/specs/2026-12-25-comics-issues-design.md` reads them.
+//! the spec `2026-12-25-comics-issues-design.md` reads them.
 //!
 //! One name can't settle every number: `Wolverine Origins 41` is an issue
 //! beside `Wolverine Origins 005`, and `Catch 22` alone is a title. The

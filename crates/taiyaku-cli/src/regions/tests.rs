@@ -42,7 +42,7 @@ fn a_run_with_no_member_prints_usage() {
     assert!(err.contains("taiyaku regions"), "{err}");
 }
 
-/// Every field a survey collects, in a fixed order, so a table in notes.md
+/// Every field a survey collects, in a fixed order, so a table in the project notes
 /// can be rebuilt rather than retyped. The discipline `--stats`,
 /// `duplicates` and `credits` all follow.
 #[test]

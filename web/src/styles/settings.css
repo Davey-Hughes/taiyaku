@@ -473,7 +473,7 @@
    link's line); the control's own, outside its edge, would show as a sliver
    beside the callout. The subject lists every kind of control drawn, as a
    `:has()` before a subject naming nothing makes Chromium restyle the whole
-   document on every insertion (`docs/notes.md`, "Reader streaming, part 1"). */
+   document on every insertion (the notes, "Reader streaming, part 1"). */
 section:has(.callout[data-over-focus], .linked[data-over-focus])
 :where(a, button, input, select, textarea, summary, [tabindex]):focus-visible {
   outline: none;

@@ -5,7 +5,7 @@ import UIKit
 
 @testable import ReaderEngine
 
-/// How a cell draws a page lined up with another: docs/superpowers/specs/2026-12-21-page-matching-design.md.
+/// How a cell draws a page lined up with another: the spec 2026-12-21-page-matching-design.md.
 @MainActor
 struct MangaPageMatchCellTests {
     private static let portrait = CGSize(width: 300, height: 400)

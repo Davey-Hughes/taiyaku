@@ -6,7 +6,7 @@
 //! so the name alone says whether the store still holds what it renders. A
 //! name that does not parse is left and counted: the sweep deletes only what
 //! it can tell the cache made. Spec §6 of
-//! `docs/superpowers/specs/2026-11-10-pre-deploy-design.md`.
+//! `2026-11-10-pre-deploy-design.md`.
 
 use std::collections::HashSet;
 use std::ffi::OsStr;

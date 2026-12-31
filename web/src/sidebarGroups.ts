@@ -1,7 +1,7 @@
 /**
  * Which of an account's library groups are collapsed in the sidebar, kept in
  * this browser alone (the library groups spec's "Sidebar",
- * `docs/superpowers/specs/2026-12-18-library-groups-design.md`). Keyed by
+ * `2026-12-18-library-groups-design.md`). Keyed by
  * account as well as group: group ids are per account, so two accounts
  * signed in on one browser each have a group 1.
  */

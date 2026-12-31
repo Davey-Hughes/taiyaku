@@ -226,7 +226,7 @@ struct Writer {
 /// queue is full is dropped and counted rather than held, so a disk that hangs
 /// while the server runs costs lines, not memory that grows for as long as it
 /// hangs (O7), and no worker waits on it. Large enough that a hang of minutes
-/// at the request rates a measurement session sees loses nothing (`notes.md`,
+/// at the request rates a measurement session sees loses nothing (the notes,
 /// "O68 and O123").
 const QUEUE_LINES: usize = 4096;
 

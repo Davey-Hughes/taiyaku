@@ -4342,7 +4342,7 @@ mod narrowing {
 
 /// What an administrator is sent of a work's content matches and a reader is
 /// not: spec §6 of
-/// `docs/superpowers/specs/2026-11-19-content-matching-volume-joins-design.md`.
+/// `2026-11-19-content-matching-volume-joins-design.md`.
 mod content_matches {
     use std::collections::BTreeMap;
     use std::io::Write as _;
@@ -4996,7 +4996,7 @@ mod spares {
 /// Each edition's copies and chapters on `/api/library/works/{slug}/curation`:
 /// sent to an administrator and refused to any reader, while `/api/library/works/{slug}`
 /// omits `copies`, `set`, `automatic`, `matched`, and `kept_apart` for every caller.
-/// Spec §8 of `docs/superpowers/specs/2026-11-22-content-matching-copies-design.md`.
+/// Spec §8 of `2026-11-22-content-matching-copies-design.md`.
 mod copies {
     use std::collections::BTreeMap;
 

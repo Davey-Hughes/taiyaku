@@ -6,7 +6,7 @@ import type { Cell } from '../viewport'
  * Page geometry: how large a page is drawn in its own box, and how far apart
  * the two pages of a spread sit.
  *
- * `docs/superpowers/specs/2026-08-02-reader-m5-design.md` specifies this
+ * The spec `2026-08-02-reader-m5-design.md` specifies this
  * module with four settings, of which `trim` and `fillWidth`/`fillHeight` are
  * unbuilt, with their reasoning in that document. `gap` joins `upscaleToFit`
  * and `upscaleFilter` because a seam is geometry, which is the line that
@@ -19,7 +19,7 @@ import type { Cell } from '../viewport'
  * beside a high-resolution edition that fills the page area's height, a
  * low-resolution one sits at 1:1 with space unused, and that reads as a bug
  * in the images, not a setting a reader had not found. The figures are in
- * `docs/superpowers/specs/2026-08-08-fit-seam-and-help-design.md` §1.
+ * the spec `2026-08-08-fit-seam-and-help-design.md` §1.
  *
  * `upscaleFilter` ships with it rather than after it. Enlarging line art with
  * a smoothing filter reads as mush; nearest-neighbour keeps the line crisp and

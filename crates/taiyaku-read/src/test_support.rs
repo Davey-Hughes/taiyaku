@@ -245,7 +245,7 @@ fn wrote_to(call: &Call, target: &Path) -> bool {
 /// machine. Two checkouts running their suites at once, or a `cargo test`
 /// beside a `cargo mutants`, would delete and rewrite each other's files
 /// mid-test and fail with `disk I/O error` or `NotFound` for a reason that was
-/// never the change under test. `docs/notes.md`, "O117", has the reproduction.
+/// never the change under test. The notes, "O117", have the reproduction.
 ///
 /// The name is `taiyaku-test-{label}-{pid}-{n}`. The process id separates two
 /// runs: a counter alone restarts at nought in every process, which under
@@ -638,7 +638,7 @@ pub fn print_fixture_folder(dir: &Path) -> PathBuf {
 
 /// What taiyaku-cli's `describe_pages` gives for [`print_fixture_pages`],
 /// page by page. The thresholds that decide a content match were set on hashes
-/// made this way (`docs/notes.md`, "Edition matching by content"), so every
+/// made this way (the notes, "Edition matching by content"), so every
 /// copy of the fingerprint code must give these exactly: a value that changes
 /// here changes what those thresholds mean.
 #[cfg(feature = "test-support")]

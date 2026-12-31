@@ -1,6 +1,6 @@
 //! The match store: pairs of files scored by content, the files the match
 //! pass has looked up, and which files take part. Design:
-//! `docs/superpowers/specs/2026-11-19-content-matching-volume-joins-design.md`,
+//! the spec `2026-11-19-content-matching-volume-joins-design.md`,
 //! §1 and §3.
 //!
 //! A pair is known by its two digests, the smaller first. Whether it joins is
@@ -13,15 +13,14 @@ use taiyaku_core::{Direction, PageRange};
 
 use crate::{Nested, scan};
 
-/// The V from which a pair joins, a pair exactly at it included: the bar the
-/// volume test froze, which `taiyaku-cli`'s `the_server_bar_is_the_frozen_bar`
-/// holds this equal to.
+/// The V from which a pair joins, a pair exactly at it included. A measurement
+/// fixed it and it moves only with a new one, which
+/// `the_volume_bar_is_the_measured_one` holds.
 pub const BAR: f64 = 0.87;
 
 /// The C from which a candidate's stretch of a pack counts, a stretch exactly
-/// at it included: the bar the print test froze for its `pack` line
-/// (`print_test/bars.json`), which `taiyaku-cli`'s
-/// `the_server_pack_bar_is_the_frozen_bar` holds this equal to.
+/// at it included. A measurement fixed it and it moves only with a new one,
+/// which `the_pack_bar_is_the_measured_one` holds.
 pub const PACK_BAR: f64 = 0.495_655_848_546_315_06;
 
 /// The V from which a pair is stored; under it only the file's lookup is.

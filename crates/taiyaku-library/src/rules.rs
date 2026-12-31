@@ -35,7 +35,7 @@
 //! never reconciled; only a series a capture produced is.
 //!
 //! **A second exception: seeded rule 4 on a lone book**
-//! (`docs/superpowers/specs/2026-12-02-books-with-no-series-design.md`, "The
+//! (the spec `2026-12-02-books-with-no-series-design.md`, "The
 //! rule"). Its pattern reads a series from a name that repeats it before a
 //! volume, and on a book standing alone it would read `Ludwig` out of `Ludwig
 //! von Mises - Human Action.epub`. So where a row as seeded decided the series
@@ -44,7 +44,7 @@
 //! edited is theirs and always applies.
 //!
 //! **A third exception: a chapter phrase in the series' title** (O836,
-//! `docs/superpowers/specs/2026-12-11-chapter-in-series-title-design.md`). The
+//! the spec `2026-12-11-chapter-in-series-title-design.md`). The
 //! built-in chapter rule reads the first marker in its string, so `No Game No
 //! Life Chapter 2 - Eastern Union Arc - v01 (2024).cbz` would be chapter 2.
 //! Where that rule decided the chapter, the series' title reads a chapter of
@@ -63,7 +63,7 @@
 //! kept.
 //!
 //! **A fourth exception: a reading-order number before the title**
-//! (`docs/superpowers/specs/2026-12-22-comics-runs-design.md`, "Rule 1"). Rule
+//! (the spec `2026-12-22-comics-runs-design.md`, "Rule 1"). Rule
 //! 4's pattern begins at the name's start, so from `03. Luminous Seven v02 -
 //! Roadtrip (2013).cbz` it captures `03. Luminous Seven`, and a run would be as
 //! many series as it has books. So where a row as seeded decided the series and
@@ -75,7 +75,7 @@
 //! `Luminous Seven`. A directory's own name keeps its number.
 //!
 //! **A fifth exception: a comic issue is no volume**
-//! (`docs/superpowers/specs/2026-12-25-comics-issues-design.md`), where a rule
+//! (the spec `2026-12-25-comics-issues-design.md`), where a rule
 //! of kind [`RuleKind::BuiltinIssue`] is on and in scope, wherever it stands.
 //! The [`Shape`] knows which books are issues and which `vN` is a run's
 //! number, so the volume the built-in rule read from one is dropped and the

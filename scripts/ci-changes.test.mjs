@@ -93,7 +93,7 @@ describe('the jobs a push to main needs', () => {
     ['only the site', ['site/src/page.rs', 'site/Cargo.lock'], SITE],
     ['a new picture of the site', ['site/assets/a.webp', '.gitignore', 'scripts/comment-budget.json'], SITE],
     ['only the app', ['crates/taiyaku-core/src/lib.rs'], RUST_AND_WEB],
-    ['only docs, which the image of the commit still needs', ['docs/notes.md'], RUST_AND_WEB],
+    ['only docs, which the image of the commit still needs', ['docs/sidecar.md'], RUST_AND_WEB],
     ['the site and the app', ['site/src/page.rs', 'web/src/App.tsx'], ALL],
     ['an app file the site is held to', ['web/src/styles/tokens.css'], ALL],
     ['nothing', [], ALL],

@@ -1643,7 +1643,7 @@ fn a_dismissed_proposal_is_not_raised_again_when_its_target_is_null() {
 /// The pragma that would prevent it cannot live in the migration. `PRAGMA
 /// foreign_keys` is a **no-op inside a transaction** — it does not error and
 /// does not warn, it simply does not apply — and [`apply_pending`] runs every
-/// migration inside one. See `docs/notes.md`.
+/// migration inside one. See the project notes.
 ///
 /// This test is why `migrate_with` disables foreign keys around the whole run
 /// rather than inside it.
@@ -2277,7 +2277,7 @@ fn migration_9_rebuild_carries_a_pre_existing_position_across_intact() {
 /// no account anywhere was already doing that — so defaulting it on would
 /// hand every library's administrators a power none of them asked for, on an
 /// upgrade none of them read. See
-/// `docs/superpowers/specs/2026-09-07-comicinfo-write-back-design.md` §1.1.
+/// the spec `2026-09-07-comicinfo-write-back-design.md` §1.1.
 #[test]
 fn migration_13_gives_every_existing_account_can_stamp_off() {
     let conn = Connection::open_in_memory().expect("in-memory connection");

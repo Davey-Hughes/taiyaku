@@ -1,15 +1,13 @@
 //! What a chapter file's name says it is, as §1 of the chapters design reads
-//! it (`docs/superpowers/specs/2026-12-02-content-matching-chapters-design.md`):
-//! its number, whether it is an extra, the range a pack of chapters spans, and
-//! the volume it hints at.
+//! it (the spec `2026-12-02-content-matching-chapters-design.md`): its number,
+//! whether it is an extra, the range a pack of chapters spans, and the volume
+//! it hints at.
 //!
-//! A copy of `taiyaku-cli`'s chapters test reader
-//! (`match_experiment/chapter_test/name.rs`, with the `manifest.rs` helpers it
-//! calls), because the copy bar was frozen over that reader, and editing it
-//! would change the code the bar was frozen with. The bar holds for this copy
-//! only while the two agree, which the CLI's
-//! `the_product_reads_every_name_as_the_frozen_reader` and
-//! `the_product_number_check_is_the_frozen_one` hold.
+//! The copy bar was fixed by a measurement, and holds only for a reader that
+//! gives the readings it was measured with, which
+//! `every_name_reads_as_it_was_measured` and
+//! `two_names_are_one_chapter_only_where_measured` hold. A reading moves only
+//! with a new measurement.
 //!
 //! The scanner's [`chapter_number`](crate::chapter_number) gives a range such
 //! as `c182-228` the number 182, so it is not the reading the copy bar holds

@@ -1,6 +1,6 @@
 //! Resolving several copies of one volume into a decision.
 //!
-//! The protocol is `docs/status.md` §2, recorded in `docs/notes.md` under
+//! The protocol is `docs/status.md` §2, recorded in the notes under
 //! "Sorting 109 volumes' worth of duplicates": signature, then all pairs
 //! *within* the set, then a ranking of what is genuinely distinct.
 //!
@@ -159,7 +159,7 @@ pub fn command(args: &[String]) -> Result<(), String> {
 ///
 /// Spreads always split. In One Piece v092 c0's slots come out wholly within
 /// c1's — every one of c1's images detects as a spread, so slot expansion
-/// doubles its count. `notes.md` draws the conclusion directly: page counts are
+/// doubles its count. The project notes draw the conclusion directly: page counts are
 /// a property of packaging, slot counts a property of the work. A duplicate
 /// command that compared pages would get its own headline case wrong, so there
 /// is no flag for this.
@@ -494,7 +494,7 @@ pub struct Ranked {
 
 /// Rank clusters: content first, cleanliness only as a tiebreak.
 ///
-/// `notes.md`, on the Chainsaw Man result: "Pages and pairings measure content;
+/// The project notes, on the Chainsaw Man result: "Pages and pairings measure content;
 /// runs measure how cleanly the correspondence holds. Content should win,
 /// because a missing page cannot be recovered from a cleaner alignment of the
 /// pages that remain."

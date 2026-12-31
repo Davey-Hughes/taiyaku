@@ -156,7 +156,7 @@ function TwoCells({
   // nothing decoded, gate or no gate. Rendering the same wrapping `<div>` and
   // the same two child `<PageView>`s on every render, and only ever changing
   // their `src`/layout props, lets React reconcile by position instead — see
-  // `docs/notes.md`'s two-page flicker measurement.
+  // the project notes' two-page flicker measurement.
   const cells = cellsFor(group, reading)
   const { first, second } = cells
   const asked = { first: src(first), second: src(second) }

@@ -13,7 +13,7 @@ import TaiyakuAPI
 @Suite(.serialized, .timeLimit(.minutes(2)))
 @MainActor
 struct BookLastPageSaveTests {
-    /// In a long book WebKit loses the boxes of the last page's blocks (docs/notes.md, "The last page of a book").
+    /// In a long book WebKit loses the boxes of the last page's blocks (the notes, "The last page of a book").
     /// A short one can end in rows without text of the edition that is read.
     @Test(arguments: [true, false], [false, true])
     func theLastPageIsSavedAtItsOwnPlace(isLong: Bool, bySwipe: Bool) async throws {

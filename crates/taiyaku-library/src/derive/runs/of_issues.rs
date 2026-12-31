@@ -1,5 +1,5 @@
 //! Where a series row goes as its issues change series
-//! (`docs/superpowers/specs/2026-12-25-comics-issues-design.md`).
+//! (the spec `2026-12-25-comics-issues-design.md`).
 //!
 //! An issue is in its directory's series, and with the rule for issues off in the
 //! one its name or a directory above gives. So turning the rule on parts a series

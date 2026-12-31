@@ -1835,7 +1835,7 @@ pub(crate) fn state_whose_grant_waits_on_the_library() -> (std::sync::Arc<ServeS
 /// zip decompression from disk, or a round trip to Stump — which a watchdog
 /// holding the mutex does not reach. Waiting on the same mutex here makes a
 /// page read last exactly as long as the watchdog decides.
-/// See `docs/notes.md`, "O71".
+/// See the notes, "O71".
 ///
 /// The page is [`real_page_bytes`], so a tile can be decoded from it; none of
 /// the fixture's archives exist on disk.

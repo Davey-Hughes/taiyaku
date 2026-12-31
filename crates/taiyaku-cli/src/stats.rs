@@ -62,7 +62,7 @@ pub fn shape_line(runs: &[Run], a_len: usize) -> String {
 /// not, so in prose output — `lookup`'s trust line and `verdict_sentence` —
 /// capitals mean "look at this". This is the form for a person and only that:
 /// the machine-readable `shape:` line keeps the enum's own spelling, title
-/// case, because a table of measurements in `notes.md` records that
+/// case, because a table of measurements in the project notes records that
 /// spelling verbatim.
 pub fn verdict_word(verdict: Verdict) -> &'static str {
     match verdict {

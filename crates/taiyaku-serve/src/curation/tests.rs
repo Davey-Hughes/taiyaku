@@ -2045,8 +2045,8 @@ fn the_inbox_reads_its_list_and_its_counts_from_one_snapshot() {
 /// `scan_entry` row, `POST /{id}/resolution` on every keystroke of C3's rule
 /// form among them. On the async worker, a handler stalls the runtime.
 ///
-/// **The milliseconds are deliberately not quoted here, and `docs/notes.md`
-/// says why** ("What a swept row actually costs"): the cost is per byte of
+/// **The milliseconds are deliberately not quoted here, and the project notes
+/// say why** ("What a swept row actually costs"): the cost is per byte of
 /// path swept, so a figure quoted against a row count is a figure about
 /// whichever synthetic paths a harness generated. That is O8/O12's failure
 /// class, which `routes.rs` answers with `spawn_blocking` in every handler but

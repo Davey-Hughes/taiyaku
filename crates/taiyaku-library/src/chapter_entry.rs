@@ -1,5 +1,5 @@
 //! A chapter's place in its series' chapter entry, and the entry's title
-//! words. See `docs/superpowers/specs/2026-12-02-content-matching-chapters-design.md`,
+//! words. See the spec `2026-12-02-content-matching-chapters-design.md`,
 //! §1 for what a chapter is and §6 for the entry.
 
 use std::cmp::Ordering;

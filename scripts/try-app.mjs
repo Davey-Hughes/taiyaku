@@ -4,7 +4,7 @@
 //
 //   scripts/try-app.mjs [name] [--main] [--fresh] [--build-only] [--status] [--release]
 //
-// docs/superpowers/specs/2026-12-23-try-apps-design.md says why it is built as it is.
+// The spec 2026-12-23-try-apps-design.md says why it is built as it is.
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'

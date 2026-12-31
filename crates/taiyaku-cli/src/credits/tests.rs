@@ -813,7 +813,7 @@ fn the_gotoubun_fixture_reproduces_the_four_candidates_notes_md_records() {
     assert_eq!(
         (fixture.pages, fixture.slots),
         (235, 240),
-        "docs/notes.md's `credits:` line for gotoubun-v01 en-fan against \
+        "the project notes' `credits:` line for gotoubun-v01 en-fan against \
              raw-mono, under \"The two `credits:` lines\""
     );
     assert!(

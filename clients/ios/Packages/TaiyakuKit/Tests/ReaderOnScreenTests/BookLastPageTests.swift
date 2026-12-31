@@ -15,7 +15,7 @@ extension ReaderOnScreenTests {
         /// How a book ends.
         ///
         /// In the long ones WebKit loses the boxes of the blocks in the last column that holds text, and draws them all
-        /// the same (docs/notes.md, "The last page of a book"). A block at the top of that page keeps the width of its
+        /// the same (the notes, "The last page of a book"). A block at the top of that page keeps the width of its
         /// box, or in vertical text the height, so the other endings have something else at the top.
         enum Ending: CaseIterable, Sendable {
             /// The companion's text runs on into the last page, above the next row.

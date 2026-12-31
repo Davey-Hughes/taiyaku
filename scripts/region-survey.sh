@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Collect one `regions:` line per surveyable edition, for a table in
-# docs/notes.md.
+# the project notes.
 #
 #   scripts/region-survey.sh corpus
 #
@@ -13,7 +13,7 @@
 # output alone.** They are chosen from this output *and* from drawing the
 # proposed boxes over the pages and looking at them. What this script gives you
 # is which editions to look at, and the reproducibility that the table in
-# notes.md can be rebuilt rather than retyped.
+# the project notes can be rebuilt rather than retyped.
 #
 # Every edition of every work is surveyed, not only the originals: the axis
 # split is the cheapest check that detection is working at all, and it only
@@ -68,7 +68,7 @@ while IFS= read -r name; do
 
     # `regions` identifies its edition by content against the sidecar, and
     # nothing says every edition directory on disk has to be in it —
-    # `gotoubun-v01/en-color` and `raw-color` are exactly this (see notes.md,
+    # `gotoubun-v01/en-color` and `raw-color` are exactly this (see the notes,
     # "The survey ran over four works, not the corpus"): present beside a work
     # whose sidecar never names them. That failure is routine, the same shape as
     # no `taiyaku.json` or no `.cbz` above, and belongs in `skipped` rather than
@@ -110,7 +110,7 @@ done
 
 # A survey that found nothing is a broken invocation — a wrong root, most
 # likely — and not a corpus with no editions in it. Exiting 0 with an empty
-# table would put that mistake into notes.md as a measurement.
+# table would put that mistake into the project notes as a measurement.
 [ "$surveyed" -gt 0 ] || {
   echo "error: no surveyable edition under $root; every work was skipped above" >&2
   exit 4

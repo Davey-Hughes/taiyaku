@@ -1989,7 +1989,7 @@
    it is not taken for the listing asked for. `DirPicker.tsx` marks the read
    slow (`data-slow`) as it draws the line saying so, as a `:has()` of that
    line would make Chromium restyle the whole document on every insertion
-   (`docs/notes.md`, "Reader streaming, part 1"). */
+   (the notes, "Reader streaming, part 1"). */
 .dir-browser[data-slow] > :not(.reading) {
   color: var(--muted);
 }
@@ -3823,7 +3823,7 @@
      a box with no paint centred on each item. A press on a pseudo-element
      is a press on its element, so nothing else needs to know. Nothing it
      covers is drawn differently. What it must not cover is a neighbour's
-     drawn box. `docs/notes.md` (O157) records each grown box against the
+     drawn box. The project notes (O157) record each grown box against the
      other controls' drawn boxes for all three rows, and
      `Config.browser.test.tsx` switches this block on in place
      (`tests/support/pointer.ts`'s `coarseRulesOn`) and measures the

@@ -10,7 +10,7 @@
 //!
 //! So it cannot decide, and gating signal 1 on it would veto the true positives
 //! signal 1 uniquely finds. What it is good for is telling a person reviewing a
-//! candidate *why* a page recurs and where. See `docs/notes.md`,
+//! candidate *why* a page recurs and where. See the notes,
 //! "The dhash signal finds duplicated pages, which is not the same thing".
 
 use std::collections::BTreeMap;
@@ -104,7 +104,7 @@ pub fn recurrences(members: &[Vec<PageHash>]) -> Vec<Recurrence> {
 /// only length anyone has measured. What it does *not* claim is that no edition
 /// prints a two-page credits spread: the editions surveyed are not the
 /// population, and such a spread would go undetected with no sign that it had.
-/// See `docs/notes.md`, "A second group's habits, and what the bound is worth".
+/// See the notes, "A second group's habits, and what the bound is worth".
 const MAX_CREDIT_RUN: u32 = 1;
 
 /// Does this unpaired run read as credits?

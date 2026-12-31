@@ -42,7 +42,7 @@ describe('lenderFor', () => {
     // is true of every gap. Lending it would draw that page, without arrows,
     // annotations, zoom or prefetch, in place of the `Gap` view that names the
     // missing edition and offers both escapes. See §2 of
-    // `docs/superpowers/specs/2026-08-13-borrow-lender-and-arrows-design.md`.
+    // the spec `2026-08-13-borrow-lender-and-arrows-design.md`.
     const twoEditions = fakeResolver({ a: whole(4), b: whole(4) }, pairs)
     expect(lenderFor(inGap, twoEditions, ['a', 'b'])).toBeUndefined()
   })

@@ -1,5 +1,5 @@
 //! Libraries: a name and the directories filed under it. Migration 15, and Part F
-//! of `docs/superpowers/specs/2026-10-05-libraries-design.md`.
+//! of the spec `2026-10-05-libraries-design.md`.
 //!
 //! **A library is born with a directory and goes with its last one.** There is no
 //! public way to make an empty one: [`crate::scan::add_root_in`] creates a

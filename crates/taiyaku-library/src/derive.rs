@@ -4,7 +4,7 @@
 //! **Two inputs, read on every derive, which is what keeps §2's claim true.**
 //! Structure comes from the facts and the rules, and from the pairs matched
 //! by content, which §6 of
-//! `docs/superpowers/specs/2026-11-15-edition-matching-by-content-design.md`
+//! the spec `2026-11-15-edition-matching-by-content-design.md`
 //! adds as the second because a rule is a path pattern and cannot carry a
 //! page range, a score or a Split; a rule's literal series still wins over a
 //! match ([`joins`]). Nothing else — not a manual accept, which §6.1 routes
@@ -112,7 +112,7 @@ const SCANNER_CHAPTER_SOURCE: &str = "filename";
 /// *which* file. Each is joined to its root, since two roots can hold the
 /// same `rel_path`.
 ///
-/// `docs/superpowers/specs/2026-09-15-o90-unreadable-attribution-design.md`
+/// The spec `2026-09-15-o90-unreadable-attribution-design.md`
 /// §2.1 records the argument.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Unreadable {
@@ -131,7 +131,7 @@ pub struct Unreadable {
     /// `pages_of` hands `member_pages`' refusal to the scan's log, not to the
     /// row (O131).
     ///
-    /// The second is not hypothetical (`docs/notes.md`, "O90").
+    /// The second is not hypothetical (the notes, "O90").
     pub uncounted: Vec<String>,
     /// Containers that listed cleanly and held no page images of their own,
     /// so `pages` is `Some(0)` — a volume directory holding archives is one,

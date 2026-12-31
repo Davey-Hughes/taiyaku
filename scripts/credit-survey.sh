@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Collect one `credits:` line per surveyable alt edition, for a table in
-# docs/notes.md.
+# the project notes.
 #
 #   scripts/credit-survey.sh corpus
 #
@@ -12,7 +12,7 @@
 # **The bound in `crates/taiyaku-cli/src/credits.rs` is not chosen from this
 # output.** It is chosen from this output *and* from extracting every candidate
 # page and looking at it. What this script gives you is which pages to look
-# at, and the reproducibility that the table in notes.md can be rebuilt rather
+# at, and the reproducibility that the table in the project notes can be rebuilt rather
 # than retyped.
 #
 # Only `en-fan` is surveyed. An official edition has none of the pages this
@@ -27,7 +27,7 @@ root="${1:?usage: credit-survey.sh <corpus root>}"
 taiyaku=(cargo run --quiet --release -p taiyaku-cli --)
 
 # Named rather than left to the command's default. The default is this same
-# path, but a survey whose figures are quoted in notes.md should not change
+# path, but a survey whose figures are quoted in the project notes should not change
 # which fingerprints it read because a default moved.
 cache=.taiyaku-cache
 
@@ -93,7 +93,7 @@ done
 
 # A survey that found nothing is a broken invocation — a wrong root, most
 # likely — and not a corpus with no alt editions in it. Exiting 0 with an empty
-# table would put that mistake into notes.md as a measurement.
+# table would put that mistake into the project notes as a measurement.
 [ "$surveyed" -gt 0 ] || {
   echo "error: no surveyable alt edition under $root; every work was skipped above" >&2
   exit 4

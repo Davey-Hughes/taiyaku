@@ -55,12 +55,12 @@ mod fingerprint;
 // module-level allows precisely so that a file with many casts cannot switch
 // the lint off wholesale. The exception is granted on the same grounds the
 // coverage gate already excludes this file by name: its arithmetic exists to
-// print a table for docs/notes.md once, and writing bounds for it would spend
+// print a table for the project notes once, and writing bounds for it would spend
 // the mechanism's credibility on the code least able to hurt anyone.
 //
 // The cost, stated: a truncating cast introduced here is invisible. That is
 // accepted because a wrong number in a measurement shows up as a wrong number
-// in the table it prints, which a person reads before it reaches notes.md.
+// in the table it prints, which a person reads before it reaches the project notes.
 #[cfg(test)]
 #[allow(
     clippy::pedantic,
@@ -90,12 +90,12 @@ mod user;
 // forbids module-level allows precisely so that a file with many casts cannot
 // switch the lint off wholesale. The exception is granted on the same grounds
 // the coverage gate already excludes this file by name: its arithmetic exists
-// to print a table for docs/notes.md once, and writing bounds for it would
+// to print a table for the project notes once, and writing bounds for it would
 // spend the mechanism's credibility on the code least able to hurt anyone.
 //
 // The cost, stated: a truncating cast introduced here is invisible. That is
 // accepted because a wrong number in a measurement shows up as a wrong number
-// in the table it prints, which a person reads before it reaches notes.md.
+// in the table it prints, which a person reads before it reaches the project notes.
 #[cfg(test)]
 #[allow(
     clippy::pedantic,
@@ -1200,7 +1200,7 @@ fn sidecar_dir(out: &Path) -> &Path {
 /// on a three-edition star carrying a hand correction, and
 /// `credits::tests::writing_a_credits_list_replaces_the_sidecar_rather_than_truncating_it`
 /// on the pair `credits` rewrites. Neither proves its command *calls* this;
-/// `notes.md` records the corpus run that does.
+/// the project notes record the corpus run that does.
 fn write_sidecar(out: &str, sidecar: &Sidecar) -> Result<(), String> {
     taiyaku_read::atomic::write(Path::new(out), sidecar.to_json().as_bytes(), "json")
 }
@@ -2725,7 +2725,7 @@ fn report_summary(runs: &[Run], a_len: usize) -> (String, String) {
     // one is confetti at roughly the same coverage. Runs per hundred pages is
     // kept here as a diagnostic to show the user, not as the thing judged on:
     // average run length, which `verdict_sentence` reports, is the measure; see
-    // docs/notes.md, "The margin survey, and where the refusal threshold sits".
+    // the notes, "The margin survey, and where the refusal threshold sits".
     #[expect(
         clippy::cast_precision_loss,
         reason = "runs.len() cannot exceed a_len (every run consumes at least one A page), \

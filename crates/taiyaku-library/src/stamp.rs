@@ -1,7 +1,7 @@
 //! Spec C3 §6: the one feature that writes to the user's library.
 //!
 //! Designed in
-//! `docs/superpowers/specs/2026-09-07-comicinfo-write-back-design.md`, whose
+//! the spec `2026-09-07-comicinfo-write-back-design.md`, whose
 //! gates are the store spec's §13.2. Every decision that matters is recorded
 //! there; what is here is the order they run in.
 //!

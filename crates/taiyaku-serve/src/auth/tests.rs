@@ -4248,7 +4248,7 @@ fn regex_free_fill(pattern: &str) -> String {
 /// is about an administrator editing shared rows they cannot see, and no
 /// half-sighted state follows from withholding a per-work file rewrite: a
 /// stamp names one work and either happens or does not. Spec C3 §6/§7 and
-/// `docs/superpowers/specs/2026-09-07-comicinfo-write-back-design.md` §1.1.
+/// the spec `2026-09-07-comicinfo-write-back-design.md` §1.1.
 ///
 /// The three assertions below fail in opposite directions, so a change that
 /// folds `can_stamp` in alongside the others cannot satisfy all three.
@@ -4312,7 +4312,7 @@ fn a_reader_may_stamp_only_when_the_column_says_so() {
 /// `spawn_blocking` takes the mutex wait onto a blocking thread, so the canary
 /// runs and the watchdog lets go before `get_progress` touches SQLite. The test
 /// fails if the guard's resolution moves onto the async worker, and not if only
-/// `get_progress`'s closure does (`docs/notes.md`, "O71"). Whether each handler
+/// `get_progress`'s closure does (the notes, "O71"). Whether each handler
 /// does its own work off the async worker is
 /// `routes::tests::no_works_route_stalls_the_runtime`, which calls them
 /// directly. **Do not model a handler's stall test on this one.**

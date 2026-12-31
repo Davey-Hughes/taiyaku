@@ -1,7 +1,7 @@
 //! Aligning two editions of a book, block by block, in reading order.
 //!
 //! The measurement design's §5 and §6
-//! (`docs/superpowers/specs/2026-09-30-book-alignment-measurement-design.md`).
+//! (the spec `2026-09-30-book-alignment-measurement-design.md`).
 //! The manga problem one level down: two editions never line up
 //! paragraph for paragraph, so the correspondence is recovered by a dynamic
 //! program, as `solve` recovers pages. It is a separate program because a
@@ -12,14 +12,14 @@
 //! It sees two counts and asks a [`BlockScorer`] what pairing two groups costs,
 //! so the scorers can be compared on one program. A block one side lacks is a
 //! one-sided step at a fixed cost. Nothing here reads headings or chapters: a
-//! table of contents can leave a chapter out (`docs/notes.md`, "Books: what the
+//! table of contents can leave a chapter out (the notes, "Books: what the
 //! library's EPUBs hold"), and an aligner that trusted it would be one chapter
 //! off from there on.
 //!
 //! **A band, sized by measurement.** The search stays within `band` blocks of
 //! the length-proportional diagonal, so a book that drifts further from it
 //! than that is misaligned; the experiment scores a narrower band beside the
-//! baseline's, which is how a band too narrow shows (`docs/notes.md`, "Books:
+//! baseline's, which is how a band too narrow shows (the notes, "Books:
 //! nine pairs, five keys, and what held out").
 
 use std::collections::VecDeque;
@@ -161,7 +161,7 @@ fn cell(row: &[f64], band: &Band, i: usize, j: usize) -> f64 {
 
 /// Align two books' texts, block by block, at the setting the measurement
 /// chose: length with anchors, groups of up to four, one block left out at a
-/// time (`docs/notes.md`, "Books: nine pairs, five keys, and what held out").
+/// time (the notes, "Books: nine pairs, five keys, and what held out").
 #[must_use]
 pub fn align_texts(a: &[&str], b: &[&str]) -> Vec<BlockLink> {
     let lengths = |texts: &[&str]| -> Vec<u32> {
@@ -276,7 +276,7 @@ pub const GALE_CHURCH_MERGE: f64 = std::f64::consts::LN_10;
 
 /// Gale and Church's variance of B's length per unit of A's, measured on
 /// their English–French–German corpus. Used as it is: a variance refitted per
-/// pair from a first pass's links scored worse (`docs/notes.md`, "Books: one
+/// pair from a first pass's links scored worse (the notes, "Books: one
 /// novel, English against Korean, aligned by length").
 pub const GALE_CHURCH_VARIANCE: f64 = 6.8;
 

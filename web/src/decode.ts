@@ -178,7 +178,7 @@ export function createDecodeQueue(max: number): DecodeQueue {
  * still caps how many decodes are in flight, the cohort only holds back the
  * presentation of the ones that have finished. See `cohort.ts` for why
  * membership closes on a tick rather than a count, and its entry in
- * `docs/superpowers/notes/2026-10-29-code-history-web-src.md` for the
+ * the code history `2026-10-29-code-history-web-src.md` for the
  * measurement that put it here. Defaults to `noCohort`, so a caller that has
  * not been threaded one presents each image as its own decode settles.
  */

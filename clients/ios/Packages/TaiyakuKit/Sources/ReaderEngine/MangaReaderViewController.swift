@@ -412,7 +412,7 @@ public final class MangaReaderViewController: UIViewController {
     private var pendingLandAtEnd: Bool
     private var initialLoadTracker = InitialPageLoadFailureTracker()
 
-    // Lining up two editions: docs/superpowers/specs/2026-12-21-page-matching-design.md.
+    // Lining up two editions: the spec 2026-12-21-page-matching-design.md.
 
     /// The page read before the flips in Single that led here, or `nil` when the page in view is the one read.
     private(set) var flipAnchor: PagePlace?
@@ -3752,7 +3752,7 @@ extension MangaReaderViewController: UICollectionViewDelegateFlowLayout {
 // MARK: - Lining up two editions
 
 /// The page read is drawn as it always is, and the other edition's page is drawn to line up with it:
-/// docs/superpowers/specs/2026-12-21-page-matching-design.md.
+/// the spec 2026-12-21-page-matching-design.md.
 extension MangaReaderViewController {
     struct PagePlace: Equatable {
         let editionKey: String

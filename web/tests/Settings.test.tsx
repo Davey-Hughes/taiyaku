@@ -734,7 +734,7 @@ describe('Settings', () => {
     // actually lifts. For a press down on the scrim and up over the panel,
     // `pointerup`'s *target* is still the scrim; only its `clientX`/`clientY`
     // say the finger moved. Here a sweep from x=16 to x=24, less than half the
-    // scrim's own ~20px margin (`docs/notes.md`, "Style pass ④") and so a
+    // scrim's own ~20px margin (the notes, "Style pass ④") and so a
     // realistic slip, crosses onto the panel: `pointerdown`, `pointerup` and
     // `click` all target the scrim, with the release's client coordinates
     // over the panel.

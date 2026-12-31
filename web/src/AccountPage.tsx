@@ -778,7 +778,7 @@ function AccountBody({
           mid-save does nothing and shows no cue: the box keeps its real
           value. `aria-disabled` also leaves keyboard focus on the box,
           where in Chromium a control that becomes `disabled` loses it
-          (`docs/notes.md`, "Admin follow-ups"). */}
+          (the notes, "Admin follow-ups"). */}
         {/* O154: one named group, as the grants below are one named group. */}
         <div className="settings-group" role="group" aria-label="Permissions">
           <Row

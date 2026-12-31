@@ -7,7 +7,7 @@
 
 /// The nine editions `region_experiment.rs` already samples.
 ///
-/// Labelling these means every figure already in `docs/notes.md` stays
+/// Labelling these means every figure already in the project notes stays
 /// readable against the new labels, with no second sampling rule in between.
 pub const DEV_EDITIONS: &[(&str, &str)] = &[
     ("gotoubun-v01", "raw-mono"),
@@ -37,7 +37,7 @@ pub const HELD_OUT_EDITIONS: &[(&str, &str)] = &[
 
 /// The dev set's page indices: every other one of `region_experiment`'s ten.
 ///
-/// A strict subset of the pages `notes.md`'s figures are computed over.
+/// A strict subset of the pages the project notes' figures are computed over.
 /// **Thinned rather than recomputed**: calling that module's `sample_indices`
 /// with a count of 5 lands on *different* pages, because the formula divides
 /// by the count, and the subset property is the whole point.

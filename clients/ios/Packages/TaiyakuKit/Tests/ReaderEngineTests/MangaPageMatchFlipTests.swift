@@ -6,7 +6,7 @@ import UIKit
 
 @testable import ReaderEngine
 
-/// The page a flip shows, lined up with the one read before it: docs/superpowers/specs/2026-12-21-page-matching-design.md.
+/// The page a flip shows, lined up with the one read before it: the spec 2026-12-21-page-matching-design.md.
 @MainActor
 @Suite(.serialized, .timeLimit(.minutes(5)))
 struct MangaPageMatchFlipTests {

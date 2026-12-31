@@ -1,6 +1,6 @@
 //! The copies store: the spares derive writes beside an edition's member, the
 //! admin's picks, and each file's page height. Design:
-//! `docs/superpowers/specs/2026-11-22-content-matching-copies-design.md`, §1,
+//! the spec `2026-11-22-content-matching-copies-design.md`, §1,
 //! §3 and §7.
 //!
 //! A pick and a height are known by digest, so each holds wherever derive

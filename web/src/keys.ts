@@ -212,7 +212,7 @@ export function intentOf(
  * area and the panels carry (§3.1 and §3.3). A `select` is `'text'`: without
  * that, a key pressed on one of Settings' selects would reach the reader
  * instead — `s` would close the panel under it and `→` turn the page
- * (O166, `docs/notes.md`).
+ * (O166, the project notes).
  *
  * **`textarea` is in the `'text'` rule because the note editor takes typed
  * text.** Without it every module key would fire mid-word. `contentEditable`

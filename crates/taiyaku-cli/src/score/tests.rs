@@ -44,7 +44,7 @@ fn one_prediction_over_one_truth_box_is_one_to_one() {
 
 #[test]
 fn one_prediction_swallowing_three_truth_boxes_is_a_merge_not_three_misses() {
-    // The failure `notes.md` records: the detector returns whole panels. Under
+    // The failure the project notes record: the detector returns whole panels. Under
     // IoU@0.5 this is three misses and says nothing about why. It must come
     // back as three merges.
     let scored = score_page(
@@ -213,7 +213,7 @@ fn a_report_over_no_pages_renders_without_dividing_by_zero() {
 #[test]
 fn a_whole_panel_prediction_over_one_balloon_is_a_merge_not_one_to_one() {
     // The case this instrument exists for: a whole-panel prediction around
-    // exactly one balloon, as in `docs/notes.md`,
+    // exactly one balloon, as in the notes,
     // "What the pixels said, and the noun this section had wrong". Decided on a
     // count of how many labelled boxes a prediction reaches, it scores as a
     // clean 1:1 hit, `add_page` credits it as `found`, and the detector that
@@ -233,7 +233,7 @@ fn a_whole_panel_prediction_over_one_balloon_is_a_merge_not_one_to_one() {
 
 #[test]
 fn a_prediction_covering_a_sliver_of_a_truth_box_is_a_fragment() {
-    // "a **letter fragment**, a vertical slice of one word" (`docs/notes.md`,
+    // "a **letter fragment**, a vertical slice of one word" (the notes,
     // "What the pixels said, and the noun this section had wrong"). The
     // prediction lies wholly inside the truth box and covers 0.25% of it.
     // Association still holds — it is plainly *about* this box — but it found

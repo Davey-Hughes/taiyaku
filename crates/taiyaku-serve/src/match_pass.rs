@@ -2,7 +2,7 @@
 //! part in content matching that it has not looked up yet, scores it against
 //! the files the lookup leads to, and stores each pair from the floor up for
 //! derive to read. Design:
-//! `docs/superpowers/specs/2026-11-19-content-matching-volume-joins-design.md`,
+//! the spec `2026-11-19-content-matching-volume-joins-design.md`,
 //! §2.
 //!
 //! One pass at a time across the store, on threads of its own, as the
@@ -613,8 +613,7 @@ fn forgotten(
 /// `participant` as the lookup reads it: its entry, its slot table and the
 /// archive entries it spans ([`entries_in`]); `None`, said, where its prints
 /// do not read ([`prints_of`]). [`listed`] reads each participant with this,
-/// and so does `pack_match::listed`, so the pack harness lists a file as the
-/// pass does.
+/// and so does `pack_match::listed`, so both list a file alike.
 pub(crate) fn entry_of(participant: Participant) -> Option<(Entry, Vec<Slot>, u32)> {
     let prints = prints_of(&participant.sha256, &participant.prints)?;
     let Slots { hashes, table } = volume_match::slots(&prints, participant.reading);

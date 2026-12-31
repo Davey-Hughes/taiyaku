@@ -1,5 +1,5 @@
 //! Each account's arrangement of the libraries it sees, read and saved whole
-//! (`docs/superpowers/specs/2026-12-18-library-groups-design.md`).
+//! (the spec `2026-12-18-library-groups-design.md`).
 
 use std::sync::Arc;
 

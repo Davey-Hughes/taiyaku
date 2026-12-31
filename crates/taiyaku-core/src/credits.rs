@@ -8,7 +8,7 @@
 //! **Runs are split at member boundaries.** An unsplit run spanning one
 //! member's last page and the next member's first pages begins and ends
 //! mid-member, so a rule reading position off its endpoints sees no boundary at
-//! all. See `docs/notes.md`, "what the five rows actually hold".
+//! all. See the notes, "what the five rows actually hold".
 
 use std::collections::BTreeSet;
 use std::ops::Range;

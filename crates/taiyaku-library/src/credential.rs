@@ -24,7 +24,7 @@
 //! and `session.token_sha256` and `api_key.secret_sha256` are the only columns
 //! either is written to.
 //!
-//! Spec A2 §2 is the design; `docs/superpowers/specs/2026-08-14-library-auth-design.md`.
+//! Spec A2 §2 is the design; `2026-08-14-library-auth-design.md`.
 
 use base64::Engine as _;
 use sha2::Digest as _;
@@ -537,7 +537,7 @@ pub fn verify_password_in(memory: &mut WorkingMemory, password: &str, phc: &str)
 /// Whether a stored hash asks for more than this module's own cost: more
 /// memory than [`M_COST_KIB`], more work (memory times passes) than
 /// `M_COST_KIB` times [`T_COST`], or more lanes, each adding work, than
-/// [`P_COST`] (O217, `docs/notes.md`). Parameters `argon2` cannot read count
+/// [`P_COST`] (O217, the project notes). Parameters `argon2` cannot read count
 /// as more, so that such a hash too is refused after the decoy.
 ///
 /// **No hash this module writes costs more**, so this refuses none of them.

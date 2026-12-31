@@ -311,7 +311,7 @@ function trackBar(
   // track's clip is as tall as the page (`shell.css`), so for a shrink laid
   // out before the frame's observers run, the scroll's handling runs here
   // before the paint; through a turn it re-places the share held. Shrinks
-  // heard late or not at all: O337's known limits in `docs/notes.md`. After
+  // heard late or not at all: O337's known limits in the project notes. After
   // the observer above, so a turn is seen first.
   const pageResized = new ResizeObserver(() => {
     if (yNow() !== lastY) onScroll()

@@ -87,7 +87,7 @@ row needle "jump-2021-31-to-op-v105" corpus/incoming/needles/op-jump-2021-31 -- 
 # --- offered a lot of candidates, and its margin is real signal rather than
 # --- the noise a needle contributes. Surveyed anyway because a partial
 # --- alignment still has to be refused, and it is the corpus's only example
-# --- of that shape. See docs/notes.md, "The margin survey".
+# --- of that shape. See the notes, "The margin survey".
 # The `?` matches the space in "- v1 c1.cbz". A bare *c1.cbz would be fragile
 # against a series numbering past c10, and this is one chapter, not ten.
 row subset "one-chapter-to-volume" corpus/kaguya-v01/en-fan/*v1?c1.cbz -- corpus/kaguya-v01/raw-mono
@@ -97,7 +97,7 @@ row unrel "gotoubun-raw-vs-kaguya-en" corpus/gotoubun-v01/raw-mono/*.cbz -- corp
 row unrel "bocchi-gaiden-vs-main"     corpus/incoming/bocchi/raw-v01-src-mesvozux -- corpus/incoming/bocchi/en-v01.cbz
 
 # The good rows are discovered, so their count is the check that the discovery
-# found the corpus the table was built from. docs/notes.md records 24 rows, 18
+# found the corpus the table was built from. The project notes record 24 rows, 18
 # of them good; a count that disagrees means a different corpus, not a moved
 # measurement.
-echo "margin-survey: $ROWS rows, $GOOD good (docs/notes.md records 24 and 18)" >&2
+echo "margin-survey: $ROWS rows, $GOOD good (the project notes record 24 and 18)" >&2

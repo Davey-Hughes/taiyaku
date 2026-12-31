@@ -443,7 +443,7 @@ describe('presentWhenDecoded', () => {
   // `two` mode's pair, at the seam `PageView` actually uses: each half would
   // otherwise present the moment its own decode settled, and the halves would
   // not arrive together. See the `cohort.ts` entry in
-  // `docs/superpowers/notes/2026-10-29-code-history-web-src.md`.
+  // the code history `2026-10-29-code-history-web-src.md`.
   it('holds a decoded page until the page beside it has decoded too, when both share a cohort', async () => {
     const cohort = createCohort()
     const fast = deferred<void>()
@@ -501,7 +501,7 @@ describe('presentWhenDecoded', () => {
   // differently can briefly show two generations at once. In a real turn both
   // cells change together, join one cohort and decode together, so they move
   // in lockstep; this is reachable only when one cell's job is skipped and
-  // its partner's is not. See `docs/notes.md`.
+  // its partner's is not. See the project notes.
   it('presents both halves of a cohort once it releases, superseded or not', async () => {
     const cohort = createCohort()
     const fast = deferred<void>()

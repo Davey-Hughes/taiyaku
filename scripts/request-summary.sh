@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Summarise a taiyaku request log into the numbers docs/notes.md wants:
+# Summarise a taiyaku request log into the numbers the project notes want:
 # prefetch depth, page-turn concurrency, image sizes and re-request patterns.
 #
 #   scripts/request-summary.sh panels.jsonl

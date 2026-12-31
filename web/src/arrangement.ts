@@ -1,7 +1,7 @@
 /**
  * Each account's arrangement of the libraries it sees: named groups, and one
  * order for the groups and the libraries in no group
- * (`docs/superpowers/specs/2026-12-18-library-groups-design.md`). The wire
+ * (the spec `2026-12-18-library-groups-design.md`). The wire
  * shapes, the answers and the save rules are
  * `docs/contracts/library-arrangement.json`'s, which the server's tests
  * load as this module's do.

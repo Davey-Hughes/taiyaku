@@ -4,7 +4,7 @@ import routeChunksSource from '../src/routeChunks.ts?raw'
 
 /**
  * Static CI guards (`node` project) paired with the Chromium probe in
- * `tests/support/steady.ts` (`docs/superpowers/specs/2026-12-17-web-flash-prevention-design.md` §5.1).
+ * `tests/support/steady.ts` (the spec `2026-12-17-web-flash-prevention-design.md` §5.1).
  */
 
 interface PageReadSpec {
@@ -53,7 +53,7 @@ const ALLOWED_DIRECT_READS: Record<string, readonly string[]> = {}
 
 // `PageLoading`, `WaitWords`, and `VolumeLoadingPill` are the gated wait primitives.
 // `NotePanel` keeps an inline label in the reader review title slot
-// (`docs/superpowers/specs/2026-12-17-web-flash-prevention-design.md` §5.1).
+// (the spec `2026-12-17-web-flash-prevention-design.md` §5.1).
 // `BookNotes` has the same words in the book reader's Notes panel, where a
 // held wait would leave a panel just opened with nothing under its title.
 const ALLOWED_LOADING_FILES = new Set([

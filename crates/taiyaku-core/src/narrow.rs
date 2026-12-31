@@ -5,7 +5,7 @@
 //! sent a shorter edition instead, numbered from 0, which the reader reads like
 //! any other; everything stored stays in the full numbering, so a page, a slot
 //! or a member crosses between the two through here. See spec §3.8 of
-//! `docs/superpowers/specs/2026-11-02-overlapping-libraries-design.md`.
+//! `2026-11-02-overlapping-libraries-design.md`.
 
 use std::sync::OnceLock;
 

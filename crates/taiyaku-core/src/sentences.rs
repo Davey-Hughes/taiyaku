@@ -135,7 +135,7 @@ fn abbreviated(chars: &[(usize, char)], point: usize) -> bool {
 /// The most block links one pairing of sentences may span, which bounds the
 /// sentences one [`align_texts`] call pairs: a run of lopsided links would
 /// otherwise join into one pairing as long as the run. Four is the figure
-/// `docs/notes.md`, "Books: sentences paired inside the block links", tried.
+/// the notes, "Books: sentences paired inside the block links", tried.
 const MOST_LINKS: usize = 4;
 
 /// The links between two books' sentences, numbered through each book:

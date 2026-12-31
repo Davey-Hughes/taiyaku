@@ -151,7 +151,7 @@ fn a_copy_with_no_pairs_at_all_is_not_flagged() {
     assert_eq!(flagged(3, &pairs), Vec::<usize>::new());
 }
 
-/// Content first. `notes.md`: "a missing page cannot be recovered from a
+/// Content first. The project notes: "a missing page cannot be recovered from a
 /// cleaner alignment of the pages that remain".
 #[test]
 fn ranking_puts_the_copy_with_more_slots_first() {

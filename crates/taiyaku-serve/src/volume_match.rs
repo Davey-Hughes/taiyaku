@@ -3,11 +3,10 @@
 //! the solver's floor. The lookup picks which pairs to score, and the runs are
 //! cut to whole pages of one archive entry each before they are stored.
 //!
-//! A copy of the CLI's `match_experiment` scorer (`features.rs` and
-//! `main.rs`'s `slot_hashes`), because editing that one would change the code
-//! the bars were frozen with. The bars hold for this copy only while the two
-//! agree, which the CLI's `the_server_scorer_agrees_with_the_frozen_one` holds.
-//! The lookup is `lookup.rs`'s `votes`, kept to files sharing a library.
+//! The bars were fixed by a measurement, and hold only for a scorer that gives
+//! the figures it was measured with, which
+//! `the_scorer_gives_the_measured_figures` holds. A figure moves only with a
+//! new measurement. The lookup keeps to files sharing a library.
 
 use std::collections::{BTreeMap, BTreeSet};
 

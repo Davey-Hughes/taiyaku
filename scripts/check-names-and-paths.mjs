@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // The names-and-paths check: finds names from a local list, home paths and tailnet hosts in files,
-// commits and pull requests. docs/superpowers/specs/2026-12-21-names-and-paths-check-design.md says
+// commits and pull requests. The spec 2026-12-21-names-and-paths-check-design.md says
 // why.
 //
 //   node scripts/check-names-and-paths.mjs [--base <rev>] [--fixed-only]   # this checkout and its branch's commits

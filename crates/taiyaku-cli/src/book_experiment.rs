@@ -1,7 +1,7 @@
 //! How well two editions of a book align, measured against keys.
 //!
 //! The measurement design's §3 and §7
-//! (`docs/superpowers/specs/2026-09-30-book-alignment-measurement-design.md`).
+//! (the spec `2026-09-30-book-alignment-measurement-design.md`).
 //! Every pair under `$TAIYAKU_CORPUS/books/` is aligned whole, at
 //! each setting in [`SETTINGS`], and scored three ways where it can be:
 //!
@@ -14,7 +14,7 @@
 //! find the chapter without being told where it is.
 //!
 //! **It asserts nothing about quality.** The tables are read and the decisions
-//! recorded in `docs/notes.md`. What it does assert are the instrument's
+//! recorded in the project notes. What it does assert are the instrument's
 //! controls (§8): each key scored against itself is perfect, the key shifted by
 //! one block scores lower on every metric, and chapter anchors run in order on
 //! both sides.

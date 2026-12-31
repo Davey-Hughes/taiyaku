@@ -130,7 +130,7 @@ export function clampRect(rect: Rect): Rect {
  * A rect grown to the viewport's shape, about its own centre.
  *
  * "The content, fitted" — the spec's §2. The mapped rect is generally not the
- * viewport's shape, because editions differ in aspect (`docs/notes.md`), and
+ * viewport's shape, because editions differ in aspect (the project notes), and
  * something has to give. This grows, never shrinks, so a swap shows a little
  * extra rather than hiding a sliver that was visible a moment ago. Hiding it is
  * the failure that makes the feature untrustworthy; showing extra is harmless,
@@ -553,8 +553,8 @@ export type MapKind = 'identity' | 'pillarbox' | 'reset'
  * says it is, and that the wider-aspect page carries its extra as margin at
  * left and right, split evenly between the two edges.
  *
- * **A measurement put it here, not an argument.** `docs/notes.md`, "Which
- * derived transform maps a rect between editions", is the write-up and the
+ * **A measurement put it here, not an argument.** The notes, "Which
+ * derived transform maps a rect between editions", are the write-up and the
  * authority for every figure, and for what `'pillarbox'` beat.
  *
  * A frame that is non-finite, zero or negative has not decoded yet — a swap
@@ -753,14 +753,14 @@ function cellAspect(cell: Cell, groupAspect: number): number {
  *
  * **Left and right are the image's, not the reader's.** `Position.half` is in
  * image coordinates (`crates/taiyaku-core/src/slot.rs`: "Sides are in image
- * coordinates, not reading order", and `docs/notes.md` gives the reason —
+ * coordinates, not reading order", and the project notes give the reason —
  * "that is what a reader has to crop"). Nothing between an image fraction and
  * the screen mirrors: reading direction decides which *slot* is drawn in which
  * cell (`cellsFor`), never which way round an image is painted. So `'L'` is
  * the left half of the pixels and `rtl` does not enter here.
  *
  * **Exactly half, because the corpus measured exactly half.** See
- * `docs/notes.md`, "What this means for the schema". That is the same
+ * the notes, "What this means for the schema". That is the same
  * measurement that made `Half` a left/right flag instead of a stored geometry,
  * and the alternative it beat is recorded there — "part *i* of *n*", which a
  * three-page gatefold would need and which no corpus volume has asked for. If

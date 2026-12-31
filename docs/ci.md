@@ -6,6 +6,9 @@ Workflows live in `.forgejo/workflows/`, all but one. Forgejo reads
 `.github/workflows/release.yml` never runs on the forge. It runs on GitHub, on the
 repository's mirror there, and publishes the public image: see "The public image".
 
+The notes, the specs and the plans cited here are kept outside the repository.
+[AGENTS.md](../AGENTS.md), "README and docs", says how they are cited.
+
 ## Jobs
 
 | Job | Runs |
@@ -63,7 +66,7 @@ judged. The `changes` job gives the paths to `scripts/ci-changes.mjs`:
 | `.gitignore`, `deny.toml`, `scripts/comment-budget.json` | none: no job here reads the first two, and `changes` reads the last |
 | `names-and-paths.yml`, its scripts and their tests | none, since `names-and-paths.yml` runs those tests itself |
 | `.github/workflows/release.yml`, `scripts/release-tags.sh` and its tests | none, since `changes` runs those tests itself |
-| `Dockerfile`, `LICENSE`, `deploy/`, `spike/`, and the rest of `scripts/` but `ci-changes` and `ci-volumes.sh` | the Rust jobs and `web` |
+| `Dockerfile`, `LICENSE`, `deploy/`, and the rest of `scripts/` but `ci-changes` and `ci-volumes.sh` | the Rust jobs and `web` |
 | anything else | all six |
 
 A moved file counts under both its paths. `ios.yml` and `advisories.yml` pick
@@ -125,7 +128,7 @@ otherwise never read.** Without `--document-private-items`, `cargo doc`
 documents a library crate's public items alone, so a link in a private
 function's or a private module's doc is never resolved, and a rename that
 breaks it passes. Documenting them turned up 30 broken links in their docs
-(O852; `notes.md`, "O852: the doc-link check reads private items' docs
+(O852; the notes, "O852: the doc-link check reads private items' docs
 (2026-12-10)").
 
 **`-D warnings` here would be wrong and would not survive.** The other rustdoc
@@ -176,7 +179,7 @@ hayro needs nothing installed, so PDF is a feature for another reason: on by
 default, every crate that depends on `taiyaku-read` would have to declare
 `default-features = false` for a build to leave it out, and this job would no
 longer prove the refusal (decision D1 of
-`docs/superpowers/specs/2026-12-09-pdf-reading-design.md`).
+the spec `2026-12-09-pdf-reading-design.md`).
 
 `default-features` installs no libarchive or libdav1d, and that is the point.
 Its first step after the tools fails when `cargo tree --workspace -e
@@ -538,7 +541,7 @@ bare `TIMEOUT` with nothing to say which wait hung; at 90 s the wait's own
 message prints first. A test that hangs outside such a wait pays for that: the
 run waits 90 s for its kill rather than 60. An override exempts the tests in
 every file `--ignore-filename-regex` exempts from both coverage steps above except
-`borrow_frequency.rs` and the four `test_support.rs`: its filter names tests,
+`borrow_frequency.rs` and the five `test_support.rs`: its filter names tests,
 not files (read from the filter against the files on 2026-11-16; this said
 nine of fourteen on 2026-11-06, and twelve, the regex's whole count, on
 2026-08-18) — the standing corpus checks, three `corpus::tests::` helpers that
@@ -623,13 +626,13 @@ than re-measuring it; the gap is stated rather than left silent.
 Switching the `test` job's runner from `cargo llvm-cov` to
 `cargo llvm-cov nextest` was measured for a side effect before it shipped:
 nextest runs each test in its own process, which can move coverage — see
-`docs/notes.md`, O39, for the comparison and why neither coverage gate is at
+the project notes, O39, for the comparison and why neither coverage gate is at
 risk from the resulting few lines of run-to-run variance.
 
 The per-test bound was triggered on the forge itself, not only reasoned
 about: the branch's first push carried a deliberately non-terminating test,
 and the `test` job failed by name at 153 s, then passed at 117 s on the exact
-revert. `docs/status.md` and `docs/notes.md`, both under O39, carry the full
+revert. `docs/status.md` and the project notes, both under O39, carry the full
 measurement record.
 
 ### `NOT MEASURED:` is invisible without a nextest override
@@ -707,7 +710,7 @@ the sentence its test prints reaches anyone: a claim that depends on a
 permission actually holding needs a second home that is not stderr in the
 main job — a comment at the assertion it stands in for, and a line in
 `docs/status.md` naming what could not be measured, the way the scanner
-branch's own `docs/notes.md` entries name what could not be measured rather
+branch's own notes entries name what could not be measured rather
 than leaving a silent skip to speak for itself.
 
 ## The coverage gates
@@ -819,7 +822,7 @@ read 97.49 / 93.99 / 99.10 / 99.17 on 2026-08-14 and 97.42 / **92.80** / 99.16 /
 still holds is a judgement rather than a transcription; O103 is that judgement,
 and it went the way this file's own rule says it must. **92 did not move.** The
 arithmetic is under "Why the branches margin narrowed" below and the run is in
-`docs/notes.md` under "O103: the branches margin, and what was actually under
+the notes under "O103: the branches margin, and what was actually under
 it". The Rust *per-file* row moved with
 the same run — `taiyaku-serve/src/lib.rs` at **74.48%** against a floor of 57 —
 and the second summary table further down had named `truth.rs` at 73.68% for it,
@@ -1039,7 +1042,7 @@ the definition of the theatre this gate exists to avoid. The race guards are the
 opposite: each is reachable the moment two reads are in flight, and taking one
 out changes what a person sees. Nine were pinned (`Users.tsx` ×2, `Library.tsx`
 ×2, `Series.tsx` ×2, `RuleEditor.tsx` ×2, `Search.tsx`), every one of them
-hand-mutated and watched to fail — see `docs/notes.md` for the list. The
+hand-mutated and watched to fail — see the project notes for the list. The
 **`cancelled`-on-unmount** guards were deliberately left alone: React 19 warns
 on nothing when state is set after unmount, so a test for one would pass with
 the guard removed, which is a test that passes against its own defect.
@@ -1064,8 +1067,7 @@ from the day it landed until this one. Here they are, with a reason each:
 | `taiyaku-cli/src/truth_population.rs` | the same: a gated one-off measurement, reading 480 hand-drawn boxes over 45 pages to derive `detect.rs`'s size band, ink floor and smear gap rather than guess them |
 | `taiyaku-cli/src/model_experiment.rs` | the same: a gated one-off measurement, scoring phase 3's model candidate against the same 45 pages for a head-to-head table a person reads — asserts only that it measured something, never which detector wins |
 | `taiyaku-cli/src/band_sweep.rs` | the same: a gated one-off measurement, scoring eight component-size bands over those 45 pages so `BAND` is read off a table rather than argued for |
-| `taiyaku-cli/src/book_experiment.rs` | the same: a gated one-off measurement, aligning whole books at sixteen settings and scoring each against hand-made keys, for the tables in `docs/notes.md` |
-| `taiyaku-cli/src/match_experiment.rs` and the files under `match_experiment/` | the same: a gated one-off measurement, scoring whether page fingerprints can match manga and comics editions by content, for the section in `docs/notes.md`; its regex entry, `match_experiment[/a-z_]*`, matches the submodule files too, so one row covers them all |
+| `taiyaku-cli/src/book_experiment.rs` | the same: a gated one-off measurement, aligning whole books at sixteen settings and scoring each against hand-made keys, for the tables in the project notes |
 | `taiyaku-cli/src/borrow_frequency.rs` | the same: a gated one-off measurement, walking the corpus to count how often a reader meets a gap and who lends the page — added to the regex in `bc0f318` and to this table on 2026-08-14, having matched in between without being listed |
 | `taiyaku-cli/src/corpus.rs` | cannot execute without `TAIYAKU_CORPUS`, which CI does not have |
 | `taiyaku-serve/src/corpus.rs` | the same |
@@ -1074,7 +1076,8 @@ from the day it landed until this one. Here they are, with a reason each:
 | `taiyaku-cli/src/score_corpus.rs` | the same |
 | `taiyaku-serve/src/test_support.rs` | `#[cfg(test)]` scaffolding, and a third category rather than a gated module: cargo-llvm-cov's default exclusion drops a file whose basename contains `tests` and so misses this one, for want of an `s` |
 | `taiyaku-serve/src/stump/http/test_support.rs` | the same |
-| `taiyaku-read/src/test_support.rs` | the same, and the first of the four that is not only `#[cfg(test)]`: `taiyaku-read`'s `test-support` feature exposes it to `taiyaku-library`'s tests, since O104's strace harness serves `stamp` as well as `atomic`. Since O117 `taiyaku-serve` and `taiyaku-cli` enable it too, for its `TempDir`. Matched by the existing alternation from the day it landed, and listed the same day |
+| `taiyaku-read/src/test_support.rs` | the same, and the first of the five that is not only `#[cfg(test)]`: `taiyaku-read`'s `test-support` feature exposes it to `taiyaku-library`'s tests, since O104's strace harness serves `stamp` as well as `atomic`. Since O117 `taiyaku-serve` and `taiyaku-cli` enable it too, for its `TempDir`. Matched by the existing alternation from the day it landed, and listed the same day |
+| `taiyaku-read/src/index_cache/test_support.rs` | the same, behind the same feature: one method, which gives a file's stamp without its modification time, for the tests of `taiyaku-read` and `taiyaku-serve` |
 | `taiyaku-library/src/test_support.rs` | the same, and like `taiyaku-read`'s also behind a `test-support` feature, which `taiyaku-serve` and `taiyaku-cli` enable for their tests: one copy of each fixture that files a directory planted by SQL under a library as the add would. Matched by the existing alternation from the day it landed, and listed before its branch merged |
 
 **The regex matches `/corpus.rs` by path segment, and that is the sharp edge.**
@@ -1086,10 +1089,9 @@ files without the regex, 43 with it, and the eleven that disappear are exactly
 the eleven above.** *The table has since grown to fourteen — `taiyaku-library`'s
 `corpus.rs` on 2026-08-18, `taiyaku-read`'s `test_support.rs` with O104 and
 `taiyaku-library`'s with the overlapping-libraries PR 3 — then to sixteen with
-the books work's `taiyaku-read` `corpus.rs` and `book_experiment.rs`, then to
-seventeen with content matching's row, the one row that names more than one
-file (`match_experiment.rs` and every file under `match_experiment/`). The
-2026-08-14 figures in this paragraph are left as measured.* The workspace reads **71.46%** lines without the regex
+the books work's `taiyaku-read` `corpus.rs` and `book_experiment.rs`, and to
+seventeen with `taiyaku-read`'s `index_cache/test_support.rs`. The 2026-08-14
+figures in this paragraph are left as measured.* The workspace reads **71.46%** lines without the regex
 (7,573 of 10,598) against **93.95%** with it (6,735 of 7,169), both
 re-measured the same way.
 
@@ -1120,8 +1122,7 @@ for, arriving in the one document that explains that script. **A per-site list
 is checkable; a count is not** — and the fourth drift shows the converse edge:
 the list is only authoritative if something puts new entries *into* it, which is
 why the diff below is worth running when a file joins the regex and not only
-when a crate joins the workspace. The seventeen rows above are the list, one of
-them naming every file under `match_experiment/`; every number
+when a crate joins the workspace. The seventeen rows above are the list; every number
 in this paragraph is derived from them and was re-measured, not carried
 forward.
 
@@ -1138,7 +1139,7 @@ and silent growth:
 
     env -u TAIYAKU_CORPUS cargo llvm-cov --workspace --all-features --summary-only > /tmp/all.txt
     env -u TAIYAKU_CORPUS cargo llvm-cov --workspace --all-features --summary-only \
-      --ignore-filename-regex '(band_sweep|book_experiment|borrow_frequency|geometry_experiment|match_experiment[/a-z_]*|model_experiment|region_experiment|truth_population|score_corpus|/corpus|test_support)\.rs$' > /tmp/gated.txt
+      --ignore-filename-regex '(band_sweep|book_experiment|borrow_frequency|geometry_experiment|model_experiment|region_experiment|truth_population|score_corpus|/corpus|test_support)\.rs$' > /tmp/gated.txt
     diff <(awk '{print $1}' /tmp/all.txt) <(awk '{print $1}' /tmp/gated.txt)
 
 Both commands above run the tests. To diff the file lists alone against profile
@@ -1707,7 +1708,7 @@ macOS does, and a box that only just holds its words there fails here too. Keys
 and widths that differ between the two come from `web/tests/support/platform.ts`
 and `gutter.ts`. On a Mac that draws scrollbars over the page, the cases about
 the room the document keeps for its scrollbar are skipped, since it keeps none
-(docs/notes.md, "The browser tests on macOS (2026-12-22)").
+(the notes, "The browser tests on macOS (2026-12-22)").
 
 The three projects find their files in `web/tests/`, which mirrors `web/src/`,
 and a file's suffix picks its project: `node` runs `*.test.ts`, `jsdom` runs
@@ -1750,7 +1751,7 @@ without root). Vite, the browsers and the tests are all inside it and talk over
 `localhost`; a test that needed any other host would fail there. Where the system
 does not allow one, as on macOS, they run on the machine's network, and a run red
 with that message is worth checking against the system log for an interface that
-came or went in the same second (docs/notes.md, "A module that did not load, and a
+came or went in the same second (the notes, "A module that did not load, and a
 scroll undone by a font (2026-12-23)").
 
 ### A connection lost on macOS
@@ -1764,12 +1765,12 @@ never run. `web/vitestReconnect.ts` mends that client as Vite serves it to the
 
 `web/tests/vitestReconnect.test.ts` runs the client as installed. It fails where a
 new Vitest has changed that code, or has mended it: then change the plugin, or drop
-it (docs/notes.md, "A lost connection that ended the whole run (O1018, 2026-12-26)").
+it (the notes, "A lost connection that ended the whole run (O1018, 2026-12-26)").
 
 ### Stability guards and the browser probe
 
 Because CI runs `node` and `jsdom` without Playwright, visual stability checks
-split across two halves (`docs/superpowers/specs/2026-12-17-web-flash-prevention-design.md`
+split across two halves (the spec `2026-12-17-web-flash-prevention-design.md`
 §5.1–§5.2):
 
 - **The `node` CI half: `web/tests/steadyGuards.test.ts`** loads `web/src/**/*.tsx`
@@ -2266,7 +2267,7 @@ rather than an oversight. Reconciling by position is what keeps `decode.ts`'s
 gate alive across a page turn; a key derived from the slot remounts `PageView`
 whenever slots shift, and a freshly-mounted `PageView` has nothing decoded.
 `renderGroup` says so where it happens, and "The flicker, before and after" in
-`notes.md` measured it: **3 of 79 animation-frame samples landed mid-load
+the project notes measured it: **3 of 79 animation-frame samples landed mid-load
 without the gate, 0 of 83 with it.** So the rule's fix would undo a measured
 improvement.
 
@@ -3206,9 +3207,6 @@ accept a finding — an `ignore` entry for one advisory, or the `ADVISORIES_MODE
 repository variable for all of them for a while — is described once, in the
 workflow's header.
 
-`spike/Cargo.lock` is not checked: `probe` never ships, and the `tract-onnx`
-it drives is checked through `taiyaku-cli`'s dev-dependency.
-
 **This check covers the bundled SQLite.** `rusqlite`'s `bundled` feature
 compiles SQLite into the binary, so a SQLite security fix ships by updating
 `libsqlite3-sys` in the lockfile, with a `rusqlite` bump when the new release
@@ -3299,7 +3297,7 @@ took an hour" above already gives `cargo test`.** `cargo-mutants` rebuilds and
 reruns the test binary once per mutant, so leaving the variable set would run
 the standing corpus checks and the one-off measurement modules gated on it —
 `geometry_experiment` among them — on every mutant a run tries, rather than
-once. The baseline in `docs/notes.md` was taken with the variable stripped.
+once. The baseline in the project notes was taken with the variable stripped.
 
 **`--output target` puts the results in `target/mutants.out`, inside the
 working tree, and that is safe.** cargo-mutants never copies a directory named
@@ -3315,10 +3313,10 @@ instead, and `.gitignore` lists it.
 dispatched by hand, and nothing waits on it. The numbers needed to size a
 threshold — how many survivors are genuine gaps against how many are
 equivalent mutants that cannot be killed by construction — did not exist
-before the baseline in `docs/notes.md` was measured, and a threshold picked
+before the baseline in the project notes was measured, and a threshold picked
 before its baseline exists is a number chosen to be passed rather than one
 that means something. See
-`docs/superpowers/specs/2026-08-10-mutation-testing-and-pedantic-design.md`,
+the spec `2026-08-10-mutation-testing-and-pedantic-design.md`,
 §5, for the fuller argument: it is also why no `--in-diff` PR gate ships
 alongside this, since such a gate running the CI-visible suite would report
 `solve.rs`'s recurrence as unverified while staying silent about the one
@@ -3378,7 +3376,7 @@ feature on compiles out the code a feature turns off, such as `taiyaku-read`'s
 **It blocks because an advisory step drifted.** #45 took the workspace to 0
 pedantic sites, and under the advisory step it left, which printed its
 warnings and failed on none, the workspace had 907 four months later, at #396
-(`docs/notes.md`, "O851: pedantic sites before and after library and cli
+(the notes, "O851: pedantic sites before and after library and cli
 (2026-12-10)"). A warning that fails nothing is one no one has to read.
 
 **Production code only.** `--lib --bins` checks no test target and no

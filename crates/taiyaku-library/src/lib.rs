@@ -5,7 +5,7 @@
 //! about what a re-solve does to a hand correction lives in `taiyaku-core`,
 //! where it is already tested; this crate reaches it through
 //! `Sidecar::merge_spoke` (see `import::reimport`) rather than reimplementing
-//! it over rows. See `docs/superpowers/specs/2026-08-14-library-store-design.md`,
+//! it over rows. See the spec `2026-08-14-library-store-design.md`,
 //! §4.2.
 
 pub mod account;
@@ -48,7 +48,7 @@ pub mod migrate;
 mod next_volume;
 pub mod pack_cut;
 /// What a proposed rule list would do to the whole library, without doing it.
-/// See `docs/superpowers/specs/2026-09-02-library-configuration-build-design.md`,
+/// See the spec `2026-09-02-library-configuration-build-design.md`,
 /// §2.
 pub mod preview;
 pub mod progress;
@@ -107,7 +107,7 @@ pub(crate) fn has_no_address(name: &str) -> bool {
 
 // Per-person state lives in this crate because it cannot depend on
 // `taiyaku-serve` — the dependency points the other way. See
-// `docs/superpowers/specs/2026-08-14-library-store-design.md`, §3.4 and §4.3.
+// the spec `2026-08-14-library-store-design.md`, §3.4 and §4.3.
 //
 // `TruthDoc`, `TruthEdition` and `TruthRegion` are not defined here: they
 // live in `taiyaku-core`, which this crate depends on.

@@ -1,6 +1,6 @@
 //! Each account's arrangement of the libraries it sees: named groups, and one
 //! order for the groups and the libraries in no group
-//! (`docs/superpowers/specs/2026-12-18-library-groups-design.md`).
+//! (the spec `2026-12-18-library-groups-design.md`).
 //!
 //! **What is stored is read against what the account sees now**, so a grant,
 //! a revoke or a new library needs no write here: a library the account no

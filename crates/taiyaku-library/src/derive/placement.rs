@@ -1,7 +1,7 @@
 //! Placement by pages: a loose chapter in its series' entry anchors in the
 //! volume its pages pair with and moves into that volume's group, under its
 //! own edition key, with any loose copies that can follow it (§4 of
-//! `docs/superpowers/specs/2026-12-02-content-matching-chapters-design.md`).
+//! the spec `2026-12-02-content-matching-chapters-design.md`).
 //! It reads only the pairs [`chapter_matches::readable`] gives, so no chapter
 //! is placed by its number, nor by a pair waiting on its chapter's lookup, and
 //! only where one library with matching on reaches both of a pair's files.

@@ -1,5 +1,5 @@
 //! Which titles are several runs, and which run each file belongs to (O962):
-//! `docs/superpowers/specs/2026-12-22-comics-runs-design.md`, "Rule 2: runs".
+//! the spec `2026-12-22-comics-runs-design.md`, "Rule 2: runs".
 //!
 //! A title splits where one volume of it stands in two directories under two
 //! years. Its directories are then taken oldest first: each goes on with the

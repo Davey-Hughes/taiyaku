@@ -155,7 +155,7 @@ const VOLUME_MARKERS: [Marker; 4] = [
 /// test in [`marked_number`]; see its doc. `話` and `章` both count chapters.
 ///
 /// **`話` and `巻` are measured** in the development corpus; see
-/// `docs/notes.md`'s kanji counter survey. `章` is included on knowledge of
+/// the project notes' kanji counter survey. `章` is included on knowledge of
 /// the language rather than measurement — it appears zero times there. `回`
 /// and `卷` are deliberately absent for the same reason: also measured at
 /// zero, and adding either is a two-line change once a corpus shows one. `章`

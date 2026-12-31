@@ -63,10 +63,10 @@
 //! not [`taiyaku_library::Library::conn`], because `ServeState.library` is
 //! `Arc<Library>` holding a single `Mutex<Connection>`, and a derivation on
 //! that handle stalls every other request behind it for as long as the
-//! derivation runs. What a derivation costs on a real library (`docs/notes.md`,
+//! derivation runs. What a derivation costs on a real library (the notes,
 //! "What a rule preview costs on a real library") is also why this doc comment
 //! does not call the route safe to call on every keystroke. The build design
-//! (`docs/superpowers/specs/2026-09-02-library-configuration-build-design.md`,
+//! (the spec `2026-09-02-library-configuration-build-design.md`,
 //! §2) records the decision that cost forced — the editor previews on demand,
 //! not per keystroke, and that decision is the client's; this route only has to
 //! answer the request it is actually sent.
@@ -96,7 +96,7 @@ use crate::{ServeState, auth::Principal};
 /// [`preview::Rows::truncated`] is what tells a caller the cap was actually
 /// reached rather than that the table happened to hold exactly this many
 /// rows, the same discipline that field's own doc comment states. Generous
-/// against the 2,044-row `scan_entry` table `docs/notes.md` measured, and
+/// against the 2,044-row `scan_entry` table the project notes measured, and
 /// still bounded: an editor showing every match for a near-universal prefix
 /// rule has no use for thousands of identical rows in one response.
 const MATCHED_FILES_LIMIT: usize = 500;

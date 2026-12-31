@@ -138,7 +138,7 @@ fn argon2_is_slow_on_purpose() {
     );
 }
 
-/// Not an assertion — a measurement, printed so `docs/notes.md` can quote a
+/// Not an assertion — a measurement, printed so the project notes can quote a
 /// figure taken here rather than one recalled. Run with
 /// `cargo test --release -p taiyaku-library credential::tests::report -- --ignored --nocapture`.
 ///
@@ -715,7 +715,7 @@ fn a_stored_hash_over_this_modules_work_is_refused() {
 ///
 /// A lane adds no memory but some work of its own, so a hash within this
 /// module's memory and work can still take longer than this module's verify
-/// (`docs/notes.md`, O217).
+/// (the project notes, O217).
 #[test]
 fn a_stored_hash_in_more_lanes_than_this_modules_is_refused() {
     let wider = hashed_at(wider());

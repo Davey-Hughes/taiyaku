@@ -7,7 +7,7 @@ import { stripWoff } from '../src/stripWoff'
  * nothing but it in `css.postcss`, over a literal stylesheet. `@fontsource`'s
  * own files are not read here — the `node` project does not process CSS
  * outside `src/` — so the face below copies their shape; the build is what
- * shows the real ones lose their `.woff` (`docs/notes.md`, the style pass).
+ * shows the real ones lose their `.woff` (the project notes, the style pass).
  */
 async function built(css: string): Promise<string> {
   const config = await resolveConfig(

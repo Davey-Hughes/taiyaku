@@ -4,7 +4,7 @@
 #
 # The weights are **not committed**: 95 MB in every clone forever, for a module
 # that is `#[cfg(test)]` and skips unless you ask for it. See
-# `docs/superpowers/specs/2026-08-11-l2-detector-design.md` §4.2.
+# the spec `2026-08-11-l2-detector-design.md` §4.2.
 #
 # --- where these come from, and why not from the obvious place ---------------
 #
@@ -25,7 +25,7 @@
 #    published work"
 #
 # So anything this project publishes carrying these weights must say so. See
-# `docs/notes.md`, "comic-text-detector through `tract`".
+# the notes, "comic-text-detector through `tract`".
 #
 # --- the checksum -------------------------------------------------------------
 #

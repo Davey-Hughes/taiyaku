@@ -532,9 +532,9 @@ describe('mapRect', () => {
   // So the vertical is asserted *identical* rather than close — `content` is
   // the narrower of the two aspects, so `ch` is 1 for both frames and `axis`
   // hands `y` and `h` straight back — and the horizontal scale is asserted to
-  // be `aFrom / aTo`, which is the relation `docs/notes.md` measures.
+  // be `aFrom / aTo`, which is the relation the project notes measure.
   it('pillarbox scales the horizontal by the aspect ratio and the vertical not at all', () => {
-    // Two hand-picked shapes, then Kaguya's own pair: `docs/notes.md` measures
+    // Two hand-picked shapes, then Kaguya's own pair: the project notes measure
     // its raw at 0.703 against the English 0.667. Off-centre on both axes,
     // because a centred rect maps to itself under a centred scaling and so
     // cannot tell an offset apart from no offset at all.
@@ -615,7 +615,7 @@ describe('mapRect frames whose aspect is not finite', () => {
 
 describe('mapView', () => {
   // A landscape page area holding portrait pages, which is the shape every
-  // measurement in `docs/notes.md` describes: Kaguya's raw is 0.703 and the
+  // measurement in the project notes describes: Kaguya's raw is 0.703 and the
   // English 0.667, both well under any reader window's own aspect.
   const AREA = 2
   const tall: Frame = { w: 700, h: 1000 }
@@ -698,7 +698,7 @@ describe('mapView', () => {
   })
 
   // The two candidates part company on the horizontal axis, which is
-  // `docs/notes.md`'s measurement stated in group space: `pillarbox` makes the
+  // the project notes' measurement stated in group space: `pillarbox` makes the
   // *narrower* of the two aspects the shared content's, so the vertical axis is
   // never rescaled and the wider frame carries its margin at left and right.
   // The rect is deliberately left of centre and inside the drawn page — a
@@ -785,7 +785,7 @@ describe('mapView', () => {
 describe('mapView across a joined spread', () => {
   const AREA = 2
   // Two 700×1000 pages printed as one image. Twice the width of its
-  // neighbours, which is not a convenience: `docs/notes.md` records the
+  // neighbours, which is not a convenience: the project notes record the
   // corpus's spreads at exactly that, and it is why a half is a flag rather
   // than a stored geometry.
   const SPREAD: Frame = { w: 1400, h: 1000 }

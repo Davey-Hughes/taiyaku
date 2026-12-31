@@ -1,5 +1,5 @@
 // The try apps' settings, and which lane has which colour, for scripts/try-app.mjs.
-// docs/superpowers/specs/2026-12-23-try-apps-design.md says why they are kept as they are.
+// The spec 2026-12-23-try-apps-design.md says why they are kept as they are.
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'

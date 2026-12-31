@@ -106,7 +106,7 @@ while the browser's `Origin` stays `localhost:5173`, so the server's CSRF origin
 check compares two different authorities and **every login answers 403**.
 Measured on 2026-08-18; the fix is in the proxy rather than in the cookie policy,
 because a production cookie must not be weakened for a development convenience.
-See `docs/notes.md`, "Spec A2's measurements".
+See the notes, "Spec A2's measurements".
 
 The session cookie carries no `Secure` here, correctly: nothing configures
 `--trusted-proxy`, so it has to survive a plain-HTTP hop to `localhost`.

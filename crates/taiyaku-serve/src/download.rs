@@ -1,6 +1,6 @@
 //! Downloading a member's own bytes, and an edition as one streamed CBZ.
 //!
-//! Spec C2, `docs/superpowers/specs/2026-08-23-library-download-design.md`.
+//! Spec C2, `2026-08-23-library-download-design.md`.
 //! `cbz.rs` is the layout and `taiyaku_library::comicinfo` is the metadata
 //! document; this module is the HTTP part — which shape of body, what headers,
 //! and which of the two guards refused.
@@ -392,7 +392,7 @@ const IDLE_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(10
 ///
 /// **The number.** With `CHANNEL_DEPTH` counting chunks, a generated
 /// download's peak is dominated by one page `Vec` — this corpus's measured
-/// worst case is the Color Walk art books at ~430 MB (`docs/notes.md`,
+/// worst case is the Color Walk art books at ~430 MB (the project notes,
 /// `MAX_ENTRY_CAPACITY_HINT`'s own doc comment) — the same order of
 /// magnitude as the decoded buffer `GENERATION_LIMIT` was sized against. Four
 /// permits bounds the aggregate at roughly four such pages — under 2 GB in the

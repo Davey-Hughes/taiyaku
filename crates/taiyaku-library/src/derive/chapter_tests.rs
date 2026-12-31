@@ -1,5 +1,5 @@
 //! Loose chapters in their series' chapter entry: design §1 and §6
-//! (`docs/superpowers/specs/2026-12-02-content-matching-chapters-design.md`).
+//! (the spec `2026-12-02-content-matching-chapters-design.md`).
 //! Each fixture keeps a series' files in one directory, since each directory
 //! holding books names a series.
 

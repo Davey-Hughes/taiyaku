@@ -1,4 +1,4 @@
-//! The standing check `notes.md` asks for under "Validate it against all-pairs,
+//! The standing check the project notes ask for under "Validate it against all-pairs,
 //! and keep checking": that composing through the hub still agrees with a
 //! direct solve.
 //!
@@ -222,7 +222,7 @@ fn composing_through_the_hub_agrees_with_a_direct_solve() {
                 // arbitrary, so comparing two arbitrary answers measures
                 // nothing about composition. Counted, not silently dropped.
                 //
-                // This is notes.md's "Blank pages match each other perfectly
+                // This is the project notes' "Blank pages match each other perfectly
                 // and lie about it": the score is not merely high, it is
                 // perfect. Refusing to anchor on them is open work in the
                 // solver; this test only declines to measure them.
@@ -474,8 +474,8 @@ fn duplicates_flags_a_file_that_is_not_the_volume_it_claims() {
 /// scans and they refuse it right back, so the set alone reads it as not this
 /// volume. But `mesvozux` is not an impostor of nothing — it is the *Gaiden*
 /// spinoff filed under the main series' name, and the corpus holds the real
-/// edition it belongs to: `en-gaiden-v01.cbz`. `docs/notes.md` records that
-/// pairing and records the main-series scans refusing that same edition.
+/// edition it belongs to: `en-gaiden-v01.cbz`. The project notes record that
+/// pairing and record the main-series scans refusing that same edition.
 /// Handing it to `--against` inverts the flagging: `mesvozux` pairs with the
 /// reference and is ranked, while `hamaji` and `krc` — the two real scans of
 /// the volume the set is actually named for — pair nothing with it and are the
@@ -708,7 +708,7 @@ fn gotoubun_hub_reports_the_pages_its_english_edition_never_reaches() {
 ///
 /// Asserts the *set*, not the count: four-of-six is reachable by classifying
 /// the wrong four, taking `c005.5`'s front matter and leaving `c005`'s
-/// credits page behind. See `docs/notes.md`, "A second group's habits, and
+/// credits page behind. See the notes, "A second group's habits, and
 /// what the bound is worth".
 ///
 /// The six unpaired runs are asserted separately from the four classified
@@ -766,7 +766,7 @@ fn gotoubun_alt_edition_classifies_four_credit_pages() {
 /// rated `FRAGMENTED`. `unpaired_runs` reads that alignment directly, so a
 /// change to the solver, unrelated to credit pages at all, can move this
 /// check's numbers for reasons that have nothing to do with the rule under
-/// test. See `docs/notes.md`,
+/// test. See the notes,
 /// "A second group's habits, and what the bound is worth".
 #[test]
 fn kaguya_alt_edition_classifies_what_the_survey_measured() {

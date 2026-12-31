@@ -1,6 +1,6 @@
 //! Solver alignments between a volume's editions and the chapter editions
 //! placed in it (§4 "Into a volume" and §7 of
-//! `docs/superpowers/specs/2026-12-02-content-matching-chapters-design.md`).
+//! the spec `2026-12-02-content-matching-chapters-design.md`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 

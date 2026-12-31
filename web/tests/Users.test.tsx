@@ -1284,7 +1284,7 @@ describe('Users, making one', () => {
     // the person reading the screen cannot open. The wording is asserted on
     // each element that says it rather than the page, which holds other words.
     // The backtick and `<code>` checks hold that the help draws no markdown
-    // backticks as themselves (`docs/notes.md`, "What the pixels found that
+    // backticks as themselves (the notes, "What the pixels found that
     // the tests did not").
     const host = await at(NEW)
     const page = host.querySelector('.new-account') as HTMLElement

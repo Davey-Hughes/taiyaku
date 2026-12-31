@@ -13,7 +13,7 @@ export interface PageMatchPrefs {
  * so without it the art jumps on every flip. Off, or with `prefetch` off (only
  * a page decoded before it is shown can wait for its measurement), nothing is
  * measured and nothing corrected. The design is
- * `docs/superpowers/specs/2026-12-21-page-matching-design.md`.
+ * in the spec `2026-12-21-page-matching-design.md`.
  */
 export const pageMatchModule: ReaderModule<PageMatchPrefs> = {
   id: 'page-match',

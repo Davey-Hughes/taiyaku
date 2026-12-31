@@ -1,5 +1,5 @@
 //! The `/api/library/libraries*` handlers: Configuration → Libraries, §6 of
-//! `docs/superpowers/specs/2026-10-05-libraries-design.md`.
+//! the spec `2026-10-05-libraries-design.md`.
 //!
 //! **A library that exists is addressed by its id**, in the path. A name is
 //! read only to make a library or to rename one: a name of white space alone

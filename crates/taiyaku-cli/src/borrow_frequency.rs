@@ -1,6 +1,6 @@
 //! How often a reader meets a gap, and therefore a borrowed page.
 //!
-//! The design is `docs/superpowers/specs/2026-08-13-borrow-lender-and-arrows-design.md`.
+//! The design is in the spec `2026-08-13-borrow-lender-and-arrows-design.md`.
 //! Gated on `TAIYAKU_CORPUS` through `corpus::corpus()` — the *same* gate as
 //! `corpus.rs`, deliberately not a second spelling of it, because two
 //! spellings is how one ends up skipping in silence (O30).

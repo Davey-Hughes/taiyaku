@@ -1,6 +1,6 @@
 -- Each account's arrangement of its libraries: named groups, and one order
 -- for the groups and the libraries in no group
--- (docs/superpowers/specs/2026-12-18-library-groups-design.md). Nothing here
+-- (the spec 2026-12-18-library-groups-design.md). Nothing here
 -- is shared between accounts.
 
 -- The revision a save names as its base, and the highest group id the

@@ -30,7 +30,7 @@ export const prefetchModule: ReaderModule<PrefetchPrefs> = {
   // itself. Raising `maxConcurrent` does the same: more decode in flight is
   // more eviction, not more readiness. The 26 MB is a full-size decode: one
   // fetched at 1024 decodes to about 6 MB (the `pageSize.ts` table in
-  // `docs/superpowers/notes/2026-10-29-code-history-web-src.md`), and neither
+  // the code history `2026-10-29-code-history-web-src.md`), and neither
   // depth nor `maxConcurrent` has been measured against the smaller decode.
   //
   // `behind: 1` rather than `0`: a reversal is the single most likely

@@ -1,7 +1,7 @@
 # The sidecar format — draft
 
 **Status: draft, with both open questions now settled.** Everything here is
-settled by measurement against the corpus; see `notes.md` for the evidence behind
+settled by measurement against the corpus; see the project notes for the evidence behind
 each decision.
 
 `taiyaku.json` sits beside the archives it describes and records how the editions
@@ -550,7 +550,7 @@ aligned against volumes they share no page with — were run through the solver.
 Seven cleared calibration and paired **every page they had**, indistinguishable
 from a real alignment by coverage alone; run shape was the only statistic that
 separated them from genuine pairings, which is why `verdict` judges average run
-length rather than how much of the edition was paired. See `notes.md`,
+length rather than how much of the edition was paired. See the notes,
 "Twenty-two needles, and margin is not merely tight but inverted".
 
 ## Forward compatibility
@@ -603,7 +603,7 @@ open at no cost, which is the reason not to have walked through it on no
 evidence. It is the same ground the gatefold question above is deferred on. What
 would reopen it is a pair the derived transform cannot serve: it was measured
 over twelve corpus volumes and can say nothing about an edition nobody has
-looked at. See `notes.md`, "Which derived transform maps a rect between
+looked at. See the notes, "Which derived transform maps a rect between
 editions", and `docs/status.md`, §5 of "What comes next".
 
 **A database is now a second consumer of this format.** `taiyaku-library`
@@ -612,7 +612,7 @@ projects `taiyaku.json` into SQLite rows — `taiyaku library import` and
 reconciles a sidecar against existing rows by content identity first — and
 `taiyaku library export` projects rows back out to `taiyaku.json` and its
 siblings, `<stem>.library.json` (§4.4 of
-`docs/superpowers/specs/2026-08-14-library-store-design.md`) among them.
+the spec `2026-08-14-library-store-design.md`) among them.
 
 The format remains the interchange, and an existing install that only ever reads
 `taiyaku.json` files directly is unaffected: every rule in this document still

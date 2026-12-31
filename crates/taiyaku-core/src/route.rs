@@ -31,7 +31,7 @@ pub enum Via {
 /// pairing relation, checked on corpus pairs, where every paired run is
 /// identical to its transpose. `calibrate` is asymmetric on paper, since
 /// `signal` is a median of per-A-page maxima, and it does not reach the DP's
-/// output on any material measured. See `notes.md`.
+/// output on any material measured. See the project notes.
 #[must_use]
 pub fn invert(runs: &[Run]) -> Vec<Run> {
     let mut inverted: Vec<Run> = runs
@@ -68,8 +68,8 @@ impl Route {
     /// counterpart of *that half*. Resolving its page instead names the first
     /// half, which is a different slot and, where a run ends mid-spread, a
     /// different answer — so a reader doing that moves a page without being
-    /// asked to. `notes.md`, "swapping must not round-trip through the
-    /// alignment", is the same failure reached by a different route.
+    /// asked to. The notes, "swapping must not round-trip through the
+    /// alignment", are the same failure reached by a different route.
     #[must_use]
     pub fn resolve_slot(&self, slot: Slot) -> Option<Slot> {
         let here =

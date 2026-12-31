@@ -1,5 +1,5 @@
 /* Design tokens — every colour the themed screens use (spec 2026-09-17 §2,
- * `docs/superpowers/specs/2026-09-17-style-pass-design.md`).
+ * `2026-09-17-style-pass-design.md`).
  *
  * Each colour is written once, as `light-dark(<paper>, <ink>)`, and
  * `color-scheme` picks the half: the OS's preference by default, or the

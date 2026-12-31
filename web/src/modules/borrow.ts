@@ -40,7 +40,7 @@ export const borrowModule: ReaderModule<BorrowPrefs> = {
  * gap — so lending it would draw a page one keypress away, and draw it
  * without arrows, annotations, zoom or prefetch, in place of the `Gap` view
  * that explains the state. See §2 of
- * `docs/superpowers/specs/2026-08-13-borrow-lender-and-arrows-design.md`. A
+ * the spec `2026-08-13-borrow-lender-and-arrows-design.md`. A
  * two-edition work therefore never borrows at all.
  *
  * **Which third edition lends, where more than one could, is imperfect.** The

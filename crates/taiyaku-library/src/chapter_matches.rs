@@ -1,5 +1,5 @@
 //! Loose chapters matched by content. Design:
-//! `docs/superpowers/specs/2026-12-02-content-matching-chapters-design.md`,
+//! the spec `2026-12-02-content-matching-chapters-design.md`,
 //! §3 to §5.
 //!
 //! A chapter pair is judged on C, the containment score the match pass's
@@ -18,16 +18,15 @@ use taiyaku_read::{ChapterName, read_chapter_name};
 use crate::{Nested, derive, matches};
 
 /// The C from which a chapter of [`MIN_SLOTS`] or more is inside a volume, a
-/// pair exactly at it included: the chapters test's frozen `chapter_in_volume`,
-/// which `taiyaku-cli`'s `the_server_chapter_bars_are_the_frozen_ones` holds
-/// this equal to.
+/// pair exactly at it included. A measurement fixed it and it moves only with a
+/// new one, which `the_chapter_bars_are_the_measured_ones` holds.
 pub const IN_VOLUME_BAR: f64 = 0.9;
 
 /// The C from which two chapters of one number, each of [`MIN_SLOTS`] or more,
-/// are copies of each other, a pair exactly at it included: the chapters test's
-/// frozen `copy`, held equal by the same test. Chapters of two numbers are
-/// never copies by C; only a volume holding both on the same pages makes them
-/// so ([`same_pages`]).
+/// are copies of each other, a pair exactly at it included. A measurement fixed
+/// it, and the same test holds it. Chapters of two numbers are never copies by
+/// C; only a volume holding both on the same pages makes them so
+/// ([`same_pages`]).
 pub const COPY_BAR: f64 = 0.566_666_666_666_666_7;
 
 /// The C from which a chapter pair is stored; under it only the chapter's
@@ -36,8 +35,8 @@ pub const COPY_BAR: f64 = 0.566_666_666_666_666_7;
 pub const FLOOR: f64 = 0.3;
 
 /// The fewest slots a chapter needs before it can match without a person: a
-/// short side always finds somewhere to align. The chapters test's
-/// `MIN_CHAPTER_SLOTS`, held equal by the same test.
+/// short side always finds somewhere to align. Both bars were measured over
+/// chapters of at least this many, and the same test holds it.
 pub const MIN_SLOTS: u32 = 8;
 
 /// A loose chapter that takes part in matching (design §3).

@@ -3,7 +3,7 @@
 # taiyaku: the server and the web app it serves. Four stages: the WebAssembly
 # package the app imports, the paired web app and renderer, the server binary,
 # and a slim runtime holding the last two stages' output. See
-# docs/superpowers/specs/2026-10-04-day-to-day-deployment-design.md §3.2.
+# the spec 2026-10-04-day-to-day-deployment-design.md §3.2.
 #
 # Versions follow what CI already pins: `rust:1-trixie` and
 # `node:26-trixie` as its jobs' images, wasm-pack 0.15.0 by checksum as its

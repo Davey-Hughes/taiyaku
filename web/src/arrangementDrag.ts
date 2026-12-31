@@ -1,6 +1,6 @@
 /**
  * Moving a row of Account → Libraries by pointer, mouse and touch alike
- * (`docs/superpowers/specs/2026-12-18-library-groups-design.md`, "Editor"
+ * (the spec `2026-12-18-library-groups-design.md`, "Editor"
  * under "Web"): the place a pointer is at, and the press on a handle by
  * which a row is taken up, carried and let go. On pointer events, since
  * native drag and drop does not work dependably with touch. The editor

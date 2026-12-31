@@ -5,7 +5,7 @@
 //! rule editor is a promise that the preview is true. Running the same
 //! function makes that true by construction; a preview pass of its own makes
 //! it true only for as long as a test keeps two implementations in step. See
-//! `docs/superpowers/specs/2026-09-02-library-configuration-build-design.md`,
+//! the spec `2026-09-02-library-configuration-build-design.md`,
 //! §2.
 //!
 //! **It writes nothing.** The transaction rolls back, and the derivation runs
@@ -267,7 +267,7 @@ pub struct Row {
 ///
 /// **Capped, and the cap is stated rather than silently applied** — the same
 /// discipline `inventory` holds over its own listings. A rule can reach more
-/// scan entries than `limit` (`docs/notes.md`, "What a rule preview costs on a
+/// scan entries than `limit` (the notes, "What a rule preview costs on a
 /// real library"), and a table that quietly stopped at `limit` rows would read
 /// to whoever is looking at it as though it were the whole list.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -502,7 +502,7 @@ pub fn preview(conn: &Connection, proposed: &[crate::rules::Rule]) -> Result<Imp
 /// rolled-back derivation this function already runs to answer [`Impact`] —
 /// a standalone row-building function would have to open a second
 /// transaction and derive again. What a derivation over a real library costs is
-/// in `docs/notes.md`, "What a rule preview costs on a real library", and the
+/// in the notes, "What a rule preview costs on a real library", and the
 /// HTTP route this feeds sends one request carrying both the proposed list and
 /// which rule is selected — paying that cost twice would double the wait for
 /// data this one pass already holds.
@@ -911,7 +911,7 @@ struct PartialOverride {
 /// [`preview_with_rows`], this reads `scan_entry` and the rule set as they
 /// stand — it never calls [`crate::rules::replace_all`] or
 /// [`fn@crate::derive::derive_with`], so it takes no write lock and pays
-/// none of a derivation's own cost (`docs/notes.md`,
+/// none of a derivation's own cost (the notes,
 /// "What a rule preview costs on a real library"). That is also why it cannot
 /// lean on a minted database id the way [`rows_for`] does through
 /// `written_ids`: see the next paragraph.

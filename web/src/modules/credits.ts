@@ -28,7 +28,7 @@ export interface CreditsPrefs {
  * not academic: a filter can only drop a group whose every slot is skipped,
  * and a credit page paired with an ordinary page in two-page mode is in no
  * such group. Deciding while pairing lets the partner search step past a
- * skipped slot so its neighbour pairs forward. See `docs/notes.md`, "The
+ * skipped slot so its neighbour pairs forward. See the notes, "The
  * credit-pages panel, and where skipping had to be decided".
  *
  * **`C`, not `c`.** Lower-case `c` is `keys.ts`'s own reserved built-in for

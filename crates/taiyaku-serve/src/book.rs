@@ -728,7 +728,7 @@ fn hex_digest(bytes: &[u8]) -> String {
 const RESPONSE_KEPT: usize = 16;
 
 /// The bytes [`response_cache`] keeps, every coding of every document kept
-/// counted. `docs/notes.md`, "The book response cache's budget", has the
+/// counted. The notes, "The book response cache's budget", have the
 /// documents it was chosen against.
 const RESPONSE_BUDGET: usize = 64 * 1024 * 1024;
 
@@ -2484,7 +2484,7 @@ type AlignedSlot = Arc<OnceLock<Arc<Found>>>;
 type Aligned = crate::lru::LruCache<AlignedKey, AlignedSlot>;
 
 /// The alignment of two books through `pins`, cached by their files'
-/// `sha256`s and the pins, since aligning a pair is slow (`docs/notes.md`,
+/// `sha256`s and the pins, since aligning a pair is slow (the notes,
 /// "Books: a novel read in the browser, end to end") and its answer
 /// changes only with them. Requests that miss together align it once (O680).
 /// Kept on disk in `books` too ([`align_file`]), so a restart or an

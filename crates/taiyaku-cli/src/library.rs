@@ -726,7 +726,7 @@ fn root_command(args: &[String]) -> Result<(), String> {
 
 /// `taiyaku library root documents <PATH> on|off [--db PATH]`: flip
 /// `root.keeps_documents` — migration 012's column, off by default since
-/// `docs/superpowers/specs/2026-09-02-hand-documents-off-by-default-design.md`
+/// the spec `2026-09-02-hand-documents-off-by-default-design.md`
 /// — for the one root `PATH` names, and nothing else.
 ///
 /// **Changes one column and stops.** It does not scan, does not derive, and
@@ -1625,7 +1625,7 @@ fn proposals(args: &[String]) -> Result<(), String> {
 /// What a decision on an align suggestion leaves to do: it queues no update,
 /// as one would run only when a server next started or an accept in the web
 /// app woke it, at a time nobody chose (align suggestions spec
-/// `docs/superpowers/specs/2026-12-20-content-matching-align-suggestions-design.md`,
+/// `2026-12-20-content-matching-align-suggestions-design.md`,
 /// §14).
 const APPLY_IT: &str = "run taiyaku library derive to apply it";
 

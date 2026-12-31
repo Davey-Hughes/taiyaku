@@ -63,7 +63,7 @@ import type { Frame } from './viewport'
  * pair's two halves hug the seam: there is no margin left on a page's seam
  * side, so the left page's tabs are drawn in the margin *away* from the seam
  * (`Annotations.tsx`'s `tabSide`), as
- * `docs/superpowers/specs/2026-08-08-fit-seam-and-help-design.md` specifies.
+ * the spec `2026-08-08-fit-seam-and-help-design.md` specifies.
  */
 
 /**
@@ -170,7 +170,7 @@ export interface PageViewProps {
    * `App.tsx` builds one instance and hands it to every cell, so the two halves
    * of a spread do not appear one after the other; see `cohort.ts` for why
    * membership is decided by tick rather than by count, and its entry in
-   * `docs/superpowers/notes/2026-10-29-code-history-web-src.md` for the
+   * the code history `2026-10-29-code-history-web-src.md` for the
    * measurement. Ignored when `buffered` is false. Defaults to `noCohort`.
    */
   cohort?: Cohort
@@ -347,7 +347,7 @@ export function PageView({
     // fit-whole, and `-` then `=` would leave the lower rung drawn zoomed.
     // `decode.ts` shows a superseded decode on the promise that it "can never
     // paint over a newer one", and a return is the newest request there is. See
-    // O113 in `docs/notes.md`.
+    // O113 in the project notes.
     //
     // Unbuffered, this is also what keeps `shown` from going stale —
     // `displayed` below ignores it in this branch (it reads `src` directly),

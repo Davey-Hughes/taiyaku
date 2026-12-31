@@ -52,7 +52,7 @@ const sentence: Record<Verdict, string> = {
  * A view, not a toast: nothing here dismisses itself or times out, because
  * the gap is exactly as real a state as any page and stays until a real
  * navigation — one of the buttons below, or the toggle back — leaves it.
- * `notes.md`'s swap gotcha is what a silent jump to the nearest would cause;
+ * The project notes' swap gotcha is what a silent jump to the nearest would cause;
  * this names the edition and the page instead, and offers the move rather
  * than taking it.
  */

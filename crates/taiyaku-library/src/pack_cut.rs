@@ -1,6 +1,6 @@
 //! Whether a range-named pack is cut into one piece per volume, decided from
 //! the stretches its candidates align over. Design:
-//! `docs/superpowers/specs/2026-11-22-content-matching-pack-cuts-design.md`, §4.
+//! the spec `2026-11-22-content-matching-pack-cuts-design.md`, §4.
 //!
 //! Pure, and in this crate rather than the serve crate that finds the
 //! stretches, so derive can decide a cut from stored stretches.

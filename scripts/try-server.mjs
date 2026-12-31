@@ -4,7 +4,7 @@
 //   scripts/try-server.mjs [name] [--db FILE] [--fresh] [--login] [-- <serve flags>]
 //
 // web/README.md, "Trying a branch on a server", is the guide, and
-// docs/superpowers/specs/2026-12-21-try-server-design.md says why it is built as it is.
+// the spec 2026-12-21-try-server-design.md says why it is built as it is.
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'

@@ -1,5 +1,5 @@
 //! Which stored pairs apply at this derive (spec §1 and §4 of
-//! `docs/superpowers/specs/2026-11-19-content-matching-volume-joins-design.md`):
+//! `2026-11-19-content-matching-volume-joins-design.md`):
 //! the match table, the fingerprints and the libraries are read on the
 //! connection derive is given, so a preview sees what a derive would.
 //!

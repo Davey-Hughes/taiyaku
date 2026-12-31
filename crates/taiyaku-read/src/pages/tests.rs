@@ -1179,7 +1179,7 @@ fn a_directory_and_an_archive_of_the_same_pages_size_identically() {
     assert_eq!(from_dir, vec![6, 6, 7], "p1.jpg, p2.jpg, p10.jpg by length");
 }
 
-/// Same declared size as the probe docs/notes.md records: ~2 GiB for an
+/// Same declared size as the probe the project notes record: ~2 GiB for an
 /// entry whose real content is a handful of bytes.
 const OVERSTATED: u32 = 0x7FFF_FFF0;
 

@@ -47,7 +47,7 @@ describe('prefetchModule', () => {
   // One group each way, not two: reaching further is slower, because a decoded
   // page is ~26 MB and a wide window evicts the pages the reader is arriving
   // at. The table is the `prefetch.ts` entry in
-  // `docs/superpowers/notes/2026-10-29-code-history-web-src.md`.
+  // the code history `2026-10-29-code-history-web-src.md`.
   it('defaults to enabled, one group either side, and a capped decode concurrency', () => {
     expect(prefetchModule.defaults).toEqual({
       enabled: true,

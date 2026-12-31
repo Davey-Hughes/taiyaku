@@ -360,7 +360,7 @@ describe('a page turn after the reader has flicked the rail', () => {
  * rule reaches it. It is not the scrollbar: Playwright's defaults launch
  * Chromium with `--hide-scrollbars`, so in this project the rail's
  * `clientHeight` equals its `offsetHeight` with the rule or without it
- * (O145). The scrollbar itself is read on the running app (`docs/notes.md`).
+ * (O145). The scrollbar itself is read on the running app (the project notes).
  */
 describe("the rail's scrollbar", () => {
   it('is declared away on the rail itself', async () => {

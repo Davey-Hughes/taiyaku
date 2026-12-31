@@ -1,5 +1,5 @@
 //! Which directories of a root hold a series, read from its scan entries
-//! (`docs/superpowers/specs/2026-12-02-books-with-no-series-design.md`,
+//! (the spec `2026-12-02-books-with-no-series-design.md`,
 //! "The rule").
 //!
 //! A directory holding several books, or numbered books, is a series
@@ -30,7 +30,7 @@
 //!
 //! **A reading-order number** opens a book's name to say where the book comes
 //! in its directory, `03. ` or `01.05 `, and is no part of its series
-//! (`docs/superpowers/specs/2026-12-22-comics-runs-design.md`, "Rule 1"). A
+//! (the spec `2026-12-22-comics-runs-design.md`, "Rule 1"). A
 //! title can open with a number too, so a shape tells them apart by the books
 //! of the one directory: a number that starts with a zero and a digit is a
 //! reading order's, and so is any other where the books carry different

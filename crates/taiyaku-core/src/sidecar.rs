@@ -635,7 +635,7 @@ impl std::fmt::Display for NotCorrected {
 /// `path` is the member's path as the sidecar records it, offered as a label.
 /// Nothing here parses it: an alt release's `c000.cbz` may or may not be
 /// chapter zero, and inferring a chapter number from a filename is precisely
-/// what `Sidecar::chapter_at` exists to avoid — `notes.md` records series
+/// what `Sidecar::chapter_at` exists to avoid — the project notes record series
 /// where the declared names are wrong and the content-derived answer is right.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChapterAt {

@@ -31,7 +31,7 @@
 //!
 //! # Across libraries
 //!
-//! §3.3 of `docs/superpowers/specs/2026-11-02-overlapping-libraries-design.md`.
+//! §3.3 of the spec `2026-11-02-overlapping-libraries-design.md`.
 //! [`raise`] pairs series wherever their files are, reading no library.
 //! An accepted rule is still scoped to one directory or to every
 //! directory, and `common_directory_pattern` refuses a subject whose entries

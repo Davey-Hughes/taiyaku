@@ -676,7 +676,7 @@ export function Chrome({
           style={readoutStyle}
           // `styles/reader.css` lays the row out by this mark, as a `:has()`
           // of what the row holds would restyle the whole document on every
-          // insertion (`docs/notes.md`, "Reader streaming, part 1").
+          // insertion (the notes, "Reader streaming, part 1").
           data-help={onHelp ? '' : undefined}
         >
           <span style={readoutTextStyle}>{row}</span>

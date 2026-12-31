@@ -5,7 +5,7 @@ import { rules, selectors } from '../support/css'
  * A selector with a `:has()` in a compound before a subject that names nothing
  * makes Chromium restyle the whole document on every insertion or title
  * write, and a reader's open draws tens of thousands of elements
- * (`docs/notes.md`, "Reader streaming, part 1"). Whether one such rule costs
+ * (the notes, "Reader streaming, part 1"). Whether one such rule costs
  * anything depends on the rest of the sheet, so the shape is refused in every
  * stylesheet whatever else is there. `../restyle.browser.test.tsx` measures
  * the restyle itself; this half is the one CI runs.

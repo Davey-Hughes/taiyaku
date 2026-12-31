@@ -3,7 +3,7 @@
 -- another work, and the reader rows hanging off the work it left have to move
 -- with it. `UPDATE progress SET work_id = <target>` is refused by the old key
 -- whenever the reader held a position on both works, which is the ordinary
--- case rather than the corner (`docs/notes.md`).
+-- case rather than the corner (the project notes).
 --
 -- **What the widening also fixes, which is older than O73.** Under the old key
 -- a work holds one position per reader, so a reader at slot 50 of one edition

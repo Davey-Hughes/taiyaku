@@ -1,5 +1,5 @@
 //! `GET /api/library/dirs`: the directory browser behind "add a directory", §6.1
-//! of `docs/superpowers/specs/2026-10-05-libraries-design.md`.
+//! of the spec `2026-10-05-libraries-design.md`.
 //!
 //! **It answers only beneath the prefixes the server was started with**
 //! (`--dirs`, `TAIYAKU_DIRS`), and names directories only: no file, no

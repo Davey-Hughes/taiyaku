@@ -1,6 +1,6 @@
 //! Why the text-block detector fails, reproduced against real pages — a one-off.
 //!
-//! This module reproduces the diagnosis behind `docs/notes.md`, "The
+//! This module reproduces the diagnosis behind the notes, "The
 //! text-block detector, measured against four works, and why it does not work
 //! yet": the diagnosis is what turns the negative result into a finding rather
 //! than a symptom of some later, unrelated bug. It calls `detect.rs`'s own
@@ -20,7 +20,7 @@
 //! fails when the thing it measures improves is a check pretending to be a
 //! measurement. The one assertion specific to this module is a consistency
 //! check rather than a quality bar: the staged pipeline computed here is
-//! deliberately band-free — it reproduces `docs/notes.md`'s diagnosis of the
+//! deliberately band-free — it reproduces the project notes' diagnosis of the
 //! detector as it stood before the component-size band — so it must land
 //! on exactly the block count `detect::detect_page_with(page, detect::NO_BAND)`
 //! returns for the same page, not `detect_page` itself, which applies that
@@ -45,7 +45,7 @@
 //! **Nine editions, named rather than globbed** — the same four works
 //! `region-survey.sh` covered (`gotoubun-v01`, `kaguya-v01`, `oshinoko-v01`,
 //! `kobayashi-v01`) and the same nine editions its `regions:` lines report, so
-//! this module's aggregate figures sit next to `notes.md`'s table without a
+//! this module's aggregate figures sit next to the project notes' table without a
 //! second sampling decision in between. A glob that stops matching is the
 //! silent-nothing failure this module's assertions refuse to have, and the
 //! assertion that *every* named edition contributed a row only means something
@@ -58,7 +58,7 @@
 //! **`ScaleRule` measures three rules from the same strokes on the same
 //! pages**, so the comparison between `stroke_scale`,
 //! `stroke_scale_above_floor` and `stroke_scale_modal` is like-for-like; see
-//! `docs/notes.md`, "The scale rule, tried three ways, and neither candidate
+//! the notes, "The scale rule, tried three ways, and neither candidate
 //! clears the bar".
 //!
 //! **Counts alone cannot say what a block holds**, so this module also
@@ -66,7 +66,7 @@
 //! (`SurvivorDiag`), the page's own pixel dimensions and the smear gap as a
 //! fraction of them, the largest single component *before* any smearing, and
 //! what each of the four filters rejected over the whole sample. See
-//! `docs/notes.md`, "The edition that clears the bar is the one finding no
+//! the notes, "The edition that clears the bar is the one finding no
 //! text", for the account, and O34 for what it opened.
 //!
 //! **This module stays band-free on purpose.** Its staged pipeline
@@ -93,7 +93,7 @@ use crate::corpus::{corpus, members};
 use crate::detect::{self, Block, Bounds};
 use crate::fingerprint::decode_luma;
 
-/// The nine editions `docs/notes.md`'s survey reports on, paired with the axis
+/// The nine editions the project notes' survey reports on, paired with the axis
 /// a healthy detector should find there — vertical for the Japanese editions,
 /// horizontal for the translated editions. Named rather than globbed; see the
 /// module header for why. The axis is carried purely so a wrong one can be
@@ -119,7 +119,7 @@ const EDITIONS: [(&str, &str, Axis); 9] = [
 /// 180 flood fills, and keeps the whole run in the tens of seconds in release.
 const SAMPLE: usize = 10;
 
-/// Longer side, in pixels, under which `notes.md` calls a component "tiny" —
+/// Longer side, in pixels, under which the project notes call a component "tiny" —
 /// screentone dots, JPEG ringing and antialiasing fragments, rather than a
 /// glyph or a line stroke.
 const TINY_STROKE: u32 = 5;
@@ -568,7 +568,7 @@ fn measure_edition(
 /// `regions.rs::median_area` reports, taken over the sample rather than the
 /// whole edition. `median_area` is not part of Task 9's acceptance rule (see
 /// the L2A Task 9 brief for why) but is kept in the printed tables because it
-/// is what `notes.md`'s nine-line table reports.
+/// is what the project notes' nine-line table reports.
 fn median_final_area<'a>(rows: impl Iterator<Item = &'a PageDiag>) -> f64 {
     median_f64(rows.flat_map(|r| r.survivors.iter().map(|s| s.area))).unwrap_or(0.0)
 }
@@ -584,7 +584,7 @@ fn median_f64(values: impl Iterator<Item = f64>) -> Option<f64> {
 }
 
 /// One edition's figures under one scale rule — the same shape
-/// `notes.md`'s nine `regions:` lines report, taken over the sample.
+/// the project notes' nine `regions:` lines report, taken over the sample.
 struct EditionSummary {
     sampled: usize,
     blocks: usize,
@@ -600,7 +600,7 @@ struct EditionSummary {
 }
 
 /// Fold one edition's per-page diagnoses under `rule` into the figures the
-/// Task 9 acceptance rule and `notes.md`'s table are stated in terms of.
+/// Task 9 acceptance rule and the project notes' table are stated in terms of.
 ///
 /// Block-weighted, not page-counted: each surviving block is counted under
 /// the axis whose smear produced *it*. `regions.rs::survey_line`'s v/h is a
@@ -840,7 +840,7 @@ fn region_experiment_reproduces_the_filter_pipeline() {
     }
 
     // Whether `merge_along` is what builds the page-spanning blob, or whether
-    // it arrives already built. `notes.md`'s diagnosis says the former — "a
+    // it arrives already built. The project notes' diagnosis says the former — "a
     // few pixels of tolerance already lets `merge_along`'s transitive passes
     // weld thousands of specks into one component spanning most of a page" —
     // and that is testable by comparing the largest block the smear produced
@@ -909,13 +909,13 @@ fn region_experiment_reproduces_the_filter_pipeline() {
     }
 
     // Per edition, over the sample only — explicitly "of N sampled" rather
-    // than "of N pages": `taiyaku regions` (and `notes.md`'s nine `regions:`
+    // than "of N pages": `taiyaku regions` (and the project notes' nine `regions:`
     // lines) count every page of the edition, this counts only the ones drawn
     // above, and conflating the two would silently claim a coverage this
     // module does not have. Printed once per scale rule, all three over the
     // same sample, so the comparison between them is like-for-like.
     println!(
-        "\n-- per edition, over the sample, by scale rule (beside notes.md's `regions:` line) --"
+        "\n-- per edition, over the sample, by scale rule (beside the notes' `regions:` line) --"
     );
     let summaries: Vec<[EditionSummary; 3]> = measured
         .iter()

@@ -4,7 +4,7 @@
 //! merged, split, fragment, missed — and the reason is recorded rather than
 //! assumed. The detector's two known failure modes both
 //! score as a flat miss under IoU@0.5 and it cannot tell them apart:
-//! `docs/notes.md` records *both* on one edition at one gap — panels
+//! the project notes record *both* on one edition at one gap — panels
 //! over-merged, and "blocks" that are vertical slices of one word. A single
 //! overlap number reports "recall 0.0" for each and says nothing about which.
 //!
@@ -26,13 +26,13 @@ pub enum Outcome {
     OneToOne,
     /// Its prediction is mostly something else: it also swallows other
     /// labelled boxes, or it swallows this one inside a far larger area — the
-    /// whole-panel-around-one-balloon case (`docs/notes.md`,
+    /// whole-panel-around-one-balloon case (the notes,
     /// "What the pixels said, and the noun this section had wrong").
     Merged,
     /// Two or more predictions cover it.
     Split,
     /// Its prediction sits inside it and covers little of it — "a **letter
-    /// fragment**, a vertical slice of one word" (`docs/notes.md`,
+    /// fragment**, a vertical slice of one word" (the notes,
     /// "What the pixels said, and the noun this section had wrong").
     Fragment,
     /// Nothing significantly overlaps it.
@@ -114,7 +114,7 @@ fn significant(t: &TruthRegion, p: &Region, coverage: f64) -> bool {
 /// `reach` is how many *scored* truth boxes the prediction covers. Deciding
 /// on that count alone is the defect this instrument exists to catch: a
 /// prediction can be a whole panel and still touch exactly one labelled
-/// balloon, and the table in `docs/notes.md`,
+/// balloon, and the table in the notes,
 /// "What the pixels said, and the noun this section had wrong", lists such
 /// panels. Counting says 1:1 and credits the detector for returning panels.
 /// Geometry says the prediction is 99% something else.

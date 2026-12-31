@@ -33,20 +33,18 @@ name: advisories
 #    that is set and is not `warn` is named in the log, so a typo cannot read
 #    as a working switch.
 #
-# `spike/Cargo.lock` is not checked; `deny.toml` says why. See docs/ci.md,
-# "The advisory check".
+# See docs/ci.md, "The advisory check".
 
 on:
   push:
     branches: [main]
   # **Pull requests only when they touch what decides the graph**: the
   # manifests, both `Cargo.lock`s, `deny.toml`, the cargo config (which can change the
-  # resolved graph and the index source) or this file. Not `spike/Cargo.lock`,
-  # which is not checked, and not `rust-toolchain.toml`, which this job does not
-  # read. Unfiltered, an advisory published today would turn every open pull
-  # request red for a change none of them made. A push to `main`, the schedule
-  # and a dispatch stay unfiltered: they are what catch a new advisory against
-  # an unchanged lockfile.
+  # resolved graph and the index source) or this file. Not `rust-toolchain.toml`,
+  # which this job does not read. Unfiltered, an advisory published today would
+  # turn every open pull request red for a change none of them made. A push to
+  # `main`, the schedule and a dispatch stay unfiltered: they are what catch a
+  # new advisory against an unchanged lockfile.
   #
   # **That filter is also why this must never become a required status**: a
   # pull request that touches none of these never reports it, so a required

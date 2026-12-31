@@ -362,7 +362,7 @@ const reseatOf = (tile: Element) =>
 /**
  * Holds each glide in `list` where it stands, and gives what lets them run on
  * from there. A press through the test runner is a round trip that can outlast
- * a glide (`docs/notes.md`, "O348: the glide-after-a-scroll case's second
+ * a glide (the notes, "O348: the glide-after-a-scroll case's second
  * change, mid-glide"), so a case that presses mid-glide holds the glides for
  * the trip and lets them go as the press lands.
  */
@@ -387,7 +387,7 @@ const FRAME_MS = 1000 / 60
  * `FRAME_MS` at most however late a frame is, until `runOn` lets them go on
  * from there by the clock. A drag here gives a size a frame while a glide
  * lasts `RESEAT_MS` on the clock, so late frames can end a glide that the drag
- * is to interrupt (`docs/notes.md`, "O994: the glides the drags interrupt, by
+ * is to interrupt (the notes, "O994: the glides the drags interrupt, by
  * the frame"). Hold a glide in the frame it starts in: one late frame can
  * outlast it. `lag` is how far the clock has got ahead of the glides.
  */

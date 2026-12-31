@@ -1,5 +1,5 @@
 //! Reach: the directories a library shows. Spec
-//! `docs/superpowers/specs/2026-11-02-overlapping-libraries-design.md` §4.
+//! `2026-11-02-overlapping-libraries-design.md` §4.
 //!
 //! A library shows its own directories and every directory of any library
 //! nested inside one of them that its walk would reach. Reach is decided by

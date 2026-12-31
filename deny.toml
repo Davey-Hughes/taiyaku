@@ -17,10 +17,6 @@
 # unsound advisories on transitive crates without even a note. A yanked crate
 # only warns. How to accept a finding, by an `ignore` entry or for everything at
 # once, is in the workflow's header.
-#
-# `spike/Cargo.lock` is not checked. `probe` is a tool pointed at the next
-# model candidate, outside the workspace and never shipped; the `tract-onnx` it
-# drives is checked here anyway, as `taiyaku-cli`'s dev-dependency.
 
 [graph]
 all-features = true

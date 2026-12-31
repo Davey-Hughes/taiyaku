@@ -1,7 +1,7 @@
 /**
  * Account → Libraries: this account's groups and order of the libraries in
  * its sidebar, edited where they are drawn
- * (`docs/superpowers/specs/2026-12-18-library-groups-design.md`, "Editor"
+ * (the spec `2026-12-18-library-groups-design.md`, "Editor"
  * under "Web"). Every row has one handle. By keyboard, Space or Enter lifts
  * the row and drops it, as a screen reader's click does, the arrows step it
  * through the places `placesFor` offers, and Escape puts it back, while a

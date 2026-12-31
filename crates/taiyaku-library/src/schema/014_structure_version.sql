@@ -1,4 +1,4 @@
--- Part A of docs/superpowers/specs/2026-10-04-day-to-day-deployment-design.md
+-- Part A of the spec 2026-10-04-day-to-day-deployment-design.md
 -- (§2.2): a counter that moves whenever anything a served `Work` is built
 -- from is written, so `taiyaku serve` can tell its in-memory works are stale
 -- without every job that changes them having to say so.

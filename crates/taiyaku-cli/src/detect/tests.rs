@@ -142,7 +142,7 @@ fn stroke_scale_is_the_median_longer_side() {
 /// A page of mostly noise (20 specks at 2px) and a handful of glyph-sized
 /// components (20px, 24px, 28px): `stroke_scale` stays with the noise
 /// population because it outnumbers everything else, exactly the failure
-/// `docs/notes.md` measured; `stroke_scale_above_floor` separates the two
+/// the project notes measured; `stroke_scale_above_floor` separates the two
 /// populations first and takes the median over the one above the floor.
 #[test]
 fn stroke_scale_above_floor_ignores_the_noise_population() {
@@ -731,7 +731,7 @@ fn a_block_over_the_area_ceiling_is_not_a_region() {
 ///
 /// Sized deliberately, off the measured population rather than off whatever
 /// `BAND` is. The outside population's own ‱ percentiles run to a p95 of 17
-/// (`docs/notes.md`, "What text is made of, measured against 480 hand-drawn
+/// (the notes, "What text is made of, measured against 480 hand-drawn
 /// boxes"); 2px on 2400 is 8, inside that range rather than at its edge, and
 /// the assertion below is what pins the behaviour.
 fn screentone_page(width: u32, height: u32, glyphs: &[(u32, u32, u32, u32)]) -> GrayImage {

@@ -962,7 +962,7 @@ fn a_sidecar_the_export_kept_is_not_reported_rewritten() {
 ///
 /// **`--ignored`, on the pattern `credential::tests::report_the_argon2_cost`
 /// set** for argon2's parameters: a figure that depends on the machine is a
-/// measurement to record in `docs/notes.md`, not a threshold to fail a build
+/// measurement to record in the project notes, not a threshold to fail a build
 /// on. Run it as
 /// `TAIYAKU_CORPUS=corpus cargo test --release -p taiyaku-library \
 ///  stamp::tests::report -- --ignored --nocapture`.

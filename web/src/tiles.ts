@@ -186,7 +186,7 @@ export function refinedStripUnit(
  * is a weaker guarantee than "rare in the edition", and deliberately stated
  * as the weaker one — the sample is only the tiles loaded around where the
  * reader is, and a chrome opened among unmarked scans that sit together
- * (`docs/notes.md` records unmarked scans on `akame-ga-kill…v01`) is exactly
+ * (the project notes record unmarked scans on `akame-ga-kill…v01`) is exactly
  * the case an appeal to edition-wide rarity would wave away. With three of
  * five samples against it the median gives the outlier outright. What bounds
  * the damage then is that every tile contributes, so the sample is as wide

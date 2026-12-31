@@ -130,7 +130,7 @@
 //! is written down rather than left to be discovered.
 //!
 //! **The preprocessing is a port of the ONNX branch of upstream's pipeline, not
-//! the torch branch**, and the two disagree. See `docs/notes.md`,
+//! the torch branch**, and the two disagree. See the notes,
 //! "comic-text-detector through `tract`", for both hazards: the letterbox is
 //! **not centred** (the page goes top-left, padding on the bottom and right,
 //! upstream's centring lines commented out), and the torch branch reverses the
@@ -547,7 +547,7 @@ fn stroke(img: &mut image::RgbImage, b: (f64, f64, f64, f64), colour: image::Rgb
 /// the full-resolution mask, recalls the same text at glyph granularity and
 /// would score as `split` and `fragment` rather than `1:1`; `det` is the line
 /// head, below the level L2 pairs on. Neither is decoded here — both are
-/// described in `docs/notes.md` and neither is what the promotion rule counts.
+/// described in the project notes and neither is what the promotion rule counts.
 fn detect_with_model(
     plan: &std::sync::Arc<TypedRunnableModel>,
     page: &GrayImage,

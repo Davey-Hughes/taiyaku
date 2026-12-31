@@ -1532,7 +1532,7 @@ describe('O171: the note editor’s text box against the iOS zoom floor', () => 
  * only move focus into the frame, and the ring would start one press late. A
  * reader who has just opened the page has focus on `<body>` instead, which
  * the ring treats as the page too; `App.test.tsx`'s walks start from there;
- * `docs/notes.md`, §3, has a fresh load walked in a real browser.
+ * the project notes, §3, have a fresh load walked in a real browser.
  */
 async function readerFocused(
   width: number,

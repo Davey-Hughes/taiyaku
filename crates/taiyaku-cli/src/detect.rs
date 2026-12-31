@@ -10,7 +10,7 @@
 //! **the measured failure is in the scale**, not in the smear it feeds.
 //!
 //! **Why this is tractable at all without a model:** manga is very nearly
-//! bilevel already. That is the same property `notes.md` records from the other
+//! bilevel already. That is the same property the project notes record from the other
 //! direction — the dhash is invariant to text *substitution* and not to text
 //! *presence*, because a text cell is dark marks on white at comparable density
 //! in either language.
@@ -19,14 +19,14 @@
 //! it, is a defect, and so is one that names a distribution it was not
 //! actually read off.** `scripts/region-survey.sh` could not settle the smear
 //! and filter constants by tuning, not because a value is wrong but because
-//! the failure it found is upstream of every one of them: see `docs/notes.md`,
+//! the failure it found is upstream of every one of them: see the notes,
 //! "The text-block detector, measured against four works, and why it does not
 //! work yet", and the reproducible measurement behind that section in
 //! `region_experiment.rs`. Each constant says where it stands where it is
 //! defined, in short:
 //!
 //! - **`MIN_STROKES` and `MIN_INK` cite a measurement** of hand-drawn truth
-//!   boxes (`truth_population.rs`; `docs/notes.md`, "What text is made of,
+//!   boxes (`truth_population.rs`; the notes, "What text is made of,
 //!   measured against 480 hand-drawn boxes").
 //! - **`MAX_BLOCK_AREA` cites the labels too**, as a ceiling checked against
 //!   them rather than derived from them; see its own comment.
@@ -259,7 +259,7 @@ pub fn stroke_scale(strokes: &[Bounds]) -> Option<u32> {
 /// A noise floor for component sizes, derived from the page's own
 /// distribution of longer sides rather than a fixed pixel count.
 ///
-/// `docs/notes.md` measured that a fixed floor would be wrong at one end of
+/// The project notes measured that a fixed floor would be wrong at one end of
 /// this corpus or the other: page widths here run 685 to 5343 pixels for
 /// editions of the same work, the same fact `stroke_scale`'s own doc comment
 /// gives for why the smear gap is page-relative rather than absolute.
@@ -354,7 +354,7 @@ fn size_floor(strokes: &[Bounds]) -> Option<u32> {
 /// above [`size_floor`] — a candidate for `stroke_scale`'s "median over
 /// everything," measured against it (and against [`stroke_scale_modal`]) by
 /// `region_experiment.rs` rather than assumed.
-/// **Not called by `detect_page`**; see `docs/notes.md`.
+/// **Not called by `detect_page`**; see the project notes.
 ///
 /// Falls back to `stroke_scale` itself — the same components, unfiltered —
 /// when nothing clears the floor: a page whose components are one
@@ -379,7 +379,7 @@ pub(crate) fn stroke_scale_above_floor(strokes: &[Bounds]) -> Option<u32> {
 /// The page's own glyph scale, as the mode of the component-size
 /// distribution rather than `stroke_scale`'s median — a candidate that
 /// `region_experiment.rs` measures beside `stroke_scale_above_floor` and
-/// `stroke_scale` itself. **Not called by `detect_page`**; see `docs/notes.md`.
+/// `stroke_scale` itself. **Not called by `detect_page`**; see the project notes.
 ///
 /// The mode of the exact pixel sizes, not a bucketed histogram: no bin width
 /// to justify, and unlike `stroke_scale_above_floor` this candidate does not
@@ -545,7 +545,7 @@ pub(crate) type Block = (Bounds, Axis);
 /// dropped block's container is later rejected. It is the most likely
 /// mechanism behind the one movement in `region_experiment.rs`'s sample that
 /// is recorded without an explanation, under that file's entry in
-/// `docs/superpowers/notes/2026-11-01-code-history-cli-scripts.md`. Reordering
+/// the code history `2026-11-01-code-history-cli-scripts.md`. Reordering
 /// the pipeline would be a behaviour change and is not made here.
 ///
 /// **The tie-break is the part that is easy to get wrong**, and is why this is
@@ -595,14 +595,14 @@ pub(crate) fn uncontained(blocks: &[Block]) -> Vec<Block> {
 /// `stroke_scale` itself is dominated by sub-5px noise — screentone dots, JPEG
 /// ringing, antialiasing fragments — rather than glyph size, so no value of
 /// `SMEAR_K` fixes a gap built on a scale that was never measuring type. See
-/// `docs/notes.md`, "The text-block detector, measured against four works, and
+/// the notes, "The text-block detector, measured against four works, and
 /// why it does not work yet", and `region_experiment.rs`, which reproduces the
 /// measurement in-tree.
 ///
 /// **The measured gaps are not in this unit**, so they do not settle this
 /// either; they are cited because they are the nearest thing to evidence
 /// about `SMEAR_K` that exists. The merge gaps measured over hand-drawn truth
-/// boxes are in pixels (`docs/notes.md`, "What text is made of, measured
+/// boxes are in pixels (the notes, "What text is made of, measured
 /// against 480 hand-drawn boxes"); this constant is a multiple of the page's
 /// own `stroke_scale`, and the ratio between them is exactly what the
 /// paragraph above says is not measuring type. Converting one into the other
@@ -617,7 +617,7 @@ pub(crate) const SMEAR_K: u32 = 2;
 /// One stroke is a speck of dust, a screentone dot, or the tail of a balloon.
 ///
 /// **Measured.** Over hand-drawn truth boxes the component count has a p05 of
-/// **4** (`docs/notes.md`, "What text is made of, measured against 480
+/// **4** (the notes, "What text is made of, measured against 480
 /// hand-drawn boxes"). The filter admits a block at `>= 4`, so it excludes at
 /// most the bottom 5% of real text boxes.
 ///
@@ -655,7 +655,7 @@ pub(crate) const MIN_STROKES: usize = 4;
 /// **O32: it also makes `median_area` vacuous as an acceptance rule**, because
 /// every region is clamped under 0.15 before the median is taken. That is why
 /// the promotion rule is stated in 1:1 matches and spurious-per-page instead;
-/// see `docs/superpowers/specs/2026-08-11-l2-detector-design.md` §1.
+/// see the spec `2026-08-11-l2-detector-design.md` §1.
 pub(crate) const MAX_BLOCK_AREA: f32 = 0.15;
 
 /// Least ink a block may contain, as a fraction of its own area.
@@ -664,7 +664,7 @@ pub(crate) const MAX_BLOCK_AREA: f32 = 0.15;
 /// pixels at the page's own Otsu threshold, over the block's own pixel area —
 /// which is exactly the quantity `truth_population.rs::ink_fraction` measured
 /// inside hand-drawn boxes, at the same threshold from the same `otsu`. That
-/// distribution is p05 **0.054**, median 0.127, p95 0.303 (`docs/notes.md`,
+/// distribution is p05 **0.054**, median 0.127, p95 0.303 (the notes,
 /// "What text is made of, measured against 480 hand-drawn boxes"), so 0.05
 /// sits just *below* the measured p05 and the floor excludes slightly fewer
 /// than 5% of real text boxes. Summing the strokes' bounding boxes would
@@ -729,7 +729,7 @@ pub(crate) struct Band {
 /// that clear the rule's ceiling on spurious blocks per page (the dev set's
 /// own truth-boxes-per-page). `lo = 32` scores higher on 1:1 and is refused
 /// at that ceiling. The whole table, losing rows included, is in
-/// `docs/notes.md`, under this heading:
+/// the notes, under this heading:
 /// "Where the band goes, measured at eight bands over 478 hand-drawn boxes".
 ///
 /// **What this value is and is not.** It is the value that scored best under a
@@ -752,7 +752,7 @@ pub(crate) const BAND: Band = Band { lo: 64, hi: 2000 };
 /// The band that filters nothing: what `detect_page_with` does with no band.
 ///
 /// Two callers, both of which need that band-free detector rather than a
-/// nearly-off band. `region_experiment.rs` reproduces `docs/notes.md`'s
+/// nearly-off band. `region_experiment.rs` reproduces the project notes'
 /// diagnosis of the band-free detector and cross-checks its staged copy
 /// against this; the band sweep uses it as the control arm, so "the band did
 /// not help" is an outcome the sweep can actually report.
@@ -775,13 +775,13 @@ pub(crate) const NO_BAND: Band = Band {
 /// population inside a box has a median longer side of 2px — **identical to
 /// the population outside one** — because a glyph shatters into stroke
 /// fragments and ringing at the Otsu threshold, and a whole glyph is rare even
-/// inside a box. No threshold separates the two. See `docs/notes.md`, "What
+/// inside a box. No threshold separates the two. See the notes, "What
 /// text is made of, measured against 480 hand-drawn boxes".
 ///
 /// What it does is **thin the field**: the shipped cut discards most of the
 /// population a person's own boxes contain, as `BAND`'s doc comment says. What
 /// has been measured about it is its outcome, not its selectivity:
-/// `docs/notes.md`, "Where the band goes, measured at eight bands over 478
+/// the notes, "Where the band goes, measured at eight bands over 478
 /// hand-drawn boxes", and `band_sweep.rs`. Nothing has re-counted the two
 /// populations at 64.
 ///

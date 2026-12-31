@@ -6,7 +6,7 @@ import { preloadReaderForPath } from './routeChunks'
  * How long the pointer rests on a link to a reader before the reader's chunk
  * is fetched. A wheel or a pointer sweeping a row of covers crosses each in
  * less and fetches nothing; a pointer that lands on one fetches it
- * (`docs/notes.md`, "The reader link's hover dwell").
+ * (the notes, "The reader link's hover dwell").
  */
 export const READER_LINK_DWELL_MS = 120
 

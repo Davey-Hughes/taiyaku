@@ -1612,7 +1612,7 @@ function App({
   // through `swapQueue` and presents through this, so the halves of a turn
   // become visible in one frame instead of one at a time. `cohort.ts` says why
   // one shared instance is right rather than one per group, and its entry in
-  // `docs/superpowers/notes/2026-10-29-code-history-web-src.md` holds the
+  // the code history `2026-10-29-code-history-web-src.md` holds the
   // measurement that put it here. Built once and never rebuilt: unlike the
   // queues above it has no setting to track, since a cohort's membership is
   // decided by when its members join, not by any number a reader can tune.
@@ -1750,7 +1750,7 @@ function App({
   // `leave-bars` also moves focus onto it.
   //
   // The annotation overlay measures the `<img>` it sits over, not the area
-  // around it, as `notes.md` records under "The annotation overlay was placed
+  // around it, as the project notes record under "The annotation overlay was placed
   // on the page area, not on the page" (O27). The region drag reads its
   // geometry off the `<img>` via `draftImage`/`pointOn`. What this ref is for
   // is the box zoom is expressed in fractions *of*, which is the page area and
@@ -3396,7 +3396,7 @@ function App({
   // Measures the pairs around the place once the reader rests there, so a
   // flip or a compared page usually finds its pair measured and is drawn lined
   // up without waiting on it: "Ahead of time" in
-  // `docs/superpowers/specs/2026-12-21-page-matching-design.md`. Declared ahead
+  // the spec `2026-12-21-page-matching-design.md`. Declared ahead
   // of the `if (!session) return null` below for the prefetch effect's reason.
   // biome-ignore lint/correctness/useExhaustiveDependencies: the three `session?.state.*` deps and `session?.previous` are triggers, not closure reads — this effect reads `sessionRef.current` and plans a new window when the place or the edition Space goes to changes. Removing them, which is what this rule suggests, would measure around the first place and never again.
   useEffect(() => {
@@ -4027,8 +4027,8 @@ function App({
   // Resets both halves: the stored slice (`resetPrefs`, so a reload does not
   // resurrect the old value) and the in-memory state (so the panel reflects
   // the defaults immediately, rather than only after the next load).
-  // `resetPrefs` alone would satisfy only the second `docs/notes.md`-style
-  // check ("reload, confirm it persisted") and silently fail the first
+  // `resetPrefs` alone would satisfy only the second of the project notes'
+  // checks ("reload, confirm it persisted") and silently fail the first
   // ("change a setting, confirm it takes effect") for exactly one direction
   // of change — a reset the reader could see do nothing until they reloaded.
   // Generic for the same reason `handleSettingChange` above is.
@@ -4134,7 +4134,7 @@ function App({
     : EMPTY_SLOTS
   // Where this edition has to restart its pairing so the pairs it draws are the
   // hub's, mapped across — see `alignedPairs.ts` for the solo groups it costs,
-  // and `docs/notes.md` ("off by 1") for the measurement. Cached through a ref
+  // and the notes ("off by 1") for the measurement. Cached through a ref
   // rather than `useMemo` because every hook in this component has to sit above
   // the `if (!session) return null` far above, and all four of these are bound
   // below it; `alignedBreaksCached` is that memo written out, with tests.
@@ -4518,7 +4518,7 @@ function App({
   // flicker on the page turn itself. `prefetchPrefs.enabled` gates it too:
   // disabling the module must revert `PageView` to exactly its behaviour
   // without decode-gating, since that reversion is what makes the flicker
-  // measurement in `docs/notes.md` a comparison rather than a memory.
+  // measurement in the project notes a comparison rather than a memory.
   const buffered = mode !== 'scroll' && prefetchPrefs.enabled
 
   // Drag on the page, while the editor is open, to mark a region.

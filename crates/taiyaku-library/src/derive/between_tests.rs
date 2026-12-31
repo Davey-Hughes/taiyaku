@@ -1,6 +1,6 @@
 //! Between-volume works: unplaced extras and chapter ranges split out of
 //! their series' chapter entry to sit before or after a volume
-//! (`docs/superpowers/specs/2026-12-02-content-matching-chapters-design.md`, §6).
+//! (the spec `2026-12-02-content-matching-chapters-design.md`, §6).
 
 use std::collections::BTreeSet;
 use std::path::Path;

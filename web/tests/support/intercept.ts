@@ -40,7 +40,7 @@ export async function intercept(
   return async () => {
     // Chromium loses a request it is still pausing when `Fetch.disable`
     // arrives, and later images of its address wait on it for ever
-    // (docs/notes.md, "A request lost as a test ends, and other browser
+    // (the notes, "A request lost as a test ends, and other browser
     // tests"). So no more are taken but one, and once that one is held, so is
     // every request made before it.
     try {

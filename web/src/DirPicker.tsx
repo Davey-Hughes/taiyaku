@@ -307,7 +307,7 @@ export function DirPicker({
       aria-busy={reading}
       // `styles/admin.css` mutes the listing being left by this mark, as a
       // `:has()` of its reading line would restyle the whole document on every
-      // insertion (`docs/notes.md`, "Reader streaming, part 1"). `slow`, not
+      // insertion (the notes, "Reader streaming, part 1"). `slow`, not
       // `reading`: the listing is muted only once that line says why.
       data-slow={slow ? '' : undefined}
     >

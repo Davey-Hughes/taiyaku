@@ -1042,7 +1042,7 @@ pub(crate) fn record_use(path: &Path) -> std::io::Result<std::time::SystemTime> 
 /// inside it.** O111: a page that fits never queues; see
 /// `cached_or_generated_page`.
 ///
-/// Unbounded is dangerous at `MAX_DECODE_ALLOC`'s ceiling: `notes.md`
+/// Unbounded is dangerous at `MAX_DECODE_ALLOC`'s ceiling: the project notes
 /// measured four concurrent art-book decodes peaking at 3.0 GB, and the
 /// `image` crate's 512 MB *default* is precisely what protected the aligner
 /// from exactly this — a cover request raises that ceiling to 3 GiB (above)

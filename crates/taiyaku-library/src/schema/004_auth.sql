@@ -1,6 +1,6 @@
 -- Spec A2's schema: accounts that can log in, the two token kinds, per-root
 -- sharing, and the rate limiter's window.
--- See docs/superpowers/specs/2026-08-14-library-auth-design.md §3.
+-- See the spec 2026-08-14-library-auth-design.md §3.
 --
 -- **This migration rebuilds `user`, and that is why `migrate_with` turns
 -- foreign keys off around the whole run rather than this file turning them off
@@ -11,7 +11,7 @@
 -- and `note` are the two tables referencing `user(id)`. They hold every note
 -- and every reading position in the library. Written the obvious way, inside
 -- the transaction, this migration copies the `user` rows correctly and deletes
--- all of them. See `docs/notes.md`,
+-- all of them. See the project notes,
 -- and `schema::tests::migration_4_rebuilds_user_without_taking_the_notes_with_it`,
 -- which fails the moment that wrapper is removed.
 

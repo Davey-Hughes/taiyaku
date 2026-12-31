@@ -18,7 +18,7 @@ line:
                                     "{path}: "
 
 The served sizes are worked out here from the size rule in
-`docs/superpowers/specs/2026-12-09-pdf-reading-design.md` §2, by a second
+the spec `2026-12-09-pdf-reading-design.md` §2, by a second
 hand, so a test holds `pdf.rs` to the spec rather than to itself.
 """
 

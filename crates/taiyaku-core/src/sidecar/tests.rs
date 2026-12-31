@@ -993,7 +993,7 @@ fn a_hand_run_whose_target_precedes_a_piece_does_not_evict_it() {
 /// Unhandled, slot `a` 10 would keep `b` 9 from the fresh solve's offset
 /// though the hand run at `a` 5 claims it, the collision `correct_runs`
 /// exists to prevent, and `b` 9 would answer `a` 5 one way and `a` 10 the
-/// other: the silent page move of `notes.md`'s "swapping must not
+/// other: the silent page move of the project notes' "swapping must not
 /// round-trip through the alignment".
 #[test]
 fn carrying_hand_runs_across_a_reshaped_solve_evicts_the_collision() {

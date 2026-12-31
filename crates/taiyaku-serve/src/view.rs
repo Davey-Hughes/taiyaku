@@ -1,6 +1,6 @@
 //! An account's view of a work: the one shared sidecar, cut to what the
 //! account's grant reaches (spec §3.8 of
-//! `docs/superpowers/specs/2026-11-02-overlapping-libraries-design.md`).
+//! `2026-11-02-overlapping-libraries-design.md`).
 //!
 //! Built per request from the in-memory sidecar every account shares, because
 //! what an account sees depends on its grant: an edition with no visible

@@ -6,9 +6,9 @@
 //!
 //! `today` is the shipped print, the one the server makes, and that is C′, so
 //! `today` and `c2` print alike, and the control is made only by a checkout
-//! before O776's server change. `c2` keeps its name because the frozen files
-//! name the chosen print by it, and the results and cache entries filed under
-//! it are C′'s.
+//! before O776's server change. `c2` keeps its name because the measurement's
+//! recorded results and the cache entries are filed under it, and they are
+//! C′'s.
 //!
 //! C′ is assembled from `taiyaku_serve::fingerprint`'s join and flat border,
 //! the server's own print, so what was measured is what the server prints.

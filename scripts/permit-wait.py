@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The permit wait: how long a reading page waits behind a cold filmstrip.
 
-`docs/notes.md`, "O111". Run it through `scripts/permit-wait.sh`, which
+The notes, "O111". Run it through `scripts/permit-wait.sh`, which
 starts the server this talks to.
 
 Each run wipes the tile cache and, on a `y` run, requests all 187 `en-mono`

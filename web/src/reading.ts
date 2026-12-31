@@ -4,7 +4,7 @@ import type { Landed, Resolver } from './resolver'
 /**
  * One authority, not a per-edition cursor.
  *
- * `notes.md` records the trap: swap onto a page with no counterpart, land on
+ * The project notes record the trap: swap onto a page with no counterpart, land on
  * the nearest, swap back, and you have silently moved one page — compounding
  * on every swap. A swap here never writes position, so there is nothing to
  * drift, and round-tripping is lossless by construction rather than by care.

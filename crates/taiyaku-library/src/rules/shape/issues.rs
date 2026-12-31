@@ -1,6 +1,6 @@
 //! Which books of a root are comic issues, and what only the directory
 //! around one can say of it
-//! (`docs/superpowers/specs/2026-12-25-comics-issues-design.md`).
+//! (the spec `2026-12-25-comics-issues-design.md`).
 //!
 //! [`read_issue_name`] reads one name. Here a doubtful number is settled by a
 //! certain one of its title in the same directory, and words after a `vN` by

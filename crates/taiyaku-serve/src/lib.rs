@@ -2,7 +2,7 @@
 //!
 //! Everything above `PageSource` is indifferent to where pages come from, which
 //! is what lets taiyaku run beside Stump or replace it without a
-//! redesign. See `docs/superpowers/specs/2026-07-30-reader-design.md`.
+//! redesign. See the spec `2026-07-30-reader-design.md`.
 
 mod about;
 mod alignments;
@@ -48,8 +48,8 @@ mod metadata;
 /// too vague to sit beside `load_works`. The module path says what they load.
 pub mod notes;
 mod opds;
-/// A range pack's lookup and stretch search, public for the CLI's pack
-/// harness.
+/// A range pack's lookup and stretch search, public so that a measurement can
+/// run them from outside this crate.
 pub mod pack_match;
 mod progress;
 mod proposal_apply;
@@ -68,8 +68,8 @@ mod transfer;
 mod truth;
 mod users_api;
 mod view;
-/// O340's volume scorer, public so the CLI's test can hold it equal to the
-/// copy the bar was frozen with.
+/// O340's volume scorer, public because the CLI numbers slots by archive entry
+/// with it, and so that a measurement can score from outside this crate.
 pub mod volume_match;
 mod web;
 mod web_renderer;
