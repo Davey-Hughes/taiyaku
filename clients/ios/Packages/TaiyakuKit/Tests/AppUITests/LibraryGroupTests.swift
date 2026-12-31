@@ -138,6 +138,12 @@ private final class MangaGroupServer: Sendable {
         var pageRequestsInFlight = 0
         var mostPageRequestsInFlight = 0
         var markRequests = 0
+        /// The server refuses every mark otherwise.
+        var takesMarks = false
+        /// Runs before a mark is answered.
+        var beforeMarkAnswer: (@Sendable () -> Void)?
+        /// Runs once the answer for the series' page is settled, so what it waits for is missing from the answer.
+        var afterPageRead: (@Sendable () -> Void)?
         /// The query of each request for the series' page, `nil` for one narrowed to nothing.
         var pageQueries: [String?] = []
         var searchQueries: [String] = []
@@ -191,9 +197,9 @@ private final class MangaGroupServer: Sendable {
                 // Series 20 is a match that this device has never listed in the group.
                 return answer(#"{ "series": [\#(Self.card(20, "Shared Poems", [4], now)), \#(Self.card(10, "Shared", [1, 2, 3], now))], "unfiled": [], "searchVersion": 2 }"#)
             case "/api/library/marks":
-                // The server refuses every mark.
                 state.modify { $0.markRequests += 1 }
-                return answer("", code: 409)
+                now.beforeMarkAnswer?()
+                return answer("", code: now.takesMarks ? 204 : 409)
             case "/api/library/series/10":
                 state.modify {
                     $0.pageQueries.append(url.query)
@@ -201,6 +207,7 @@ private final class MangaGroupServer: Sendable {
                     $0.mostPageRequestsInFlight = max($0.mostPageRequestsInFlight, $0.pageRequestsInFlight)
                 }
                 defer { state.modify { $0.pageRequestsInFlight -= 1 } }
+                now.afterPageRead?()
                 if !now.emptyLibraries.isEmpty {
                     // Held until six are in flight, and then long enough for any sent beyond them to join.
                     let deadline = Date().addingTimeInterval(10)
@@ -1306,6 +1313,100 @@ struct LibraryGroupTests {
 
         #expect(fixture.server.state.get().markRequests == 2)
         #expect(try fixture.tile(fixture.sharedID, in: fixture.scope).unreadCount == 1)
+    }
+
+    @Test @MainActor func aGroupsAnswersFromBeforeAMarkDoNotUndoIt() async throws {
+        let fixture = try await MangaFixture()
+        try await fixture.load(inGroup: true)
+        let volume = try #require(
+            try fixture.env.catalogStore.fetchVolume(id: fixture.volumeID(1), includeEPUB: true)
+        )
+        let gate = CatalogServer.Gate()
+        fixture.server.state.modify {
+            $0.takesMarks = true
+            $0.pageQueries = []
+            $0.afterPageRead = { gate.pass() }
+        }
+        let load = Task { try await fixture.load(inGroup: true) }
+        await gate.reached()
+
+        fixture.env.markVolume(volume, completed: true)
+        await fixture.env.waitForPendingProgressSyncs()
+        #expect(try !fixture.env.catalogStore.hasPendingLibraryMark(volumeID: volume.id))
+        gate.open()
+        try await load.value
+
+        #expect(try fixture.env.catalogStore.fetchVolume(id: volume.id, includeEPUB: true)?.serverReadState == .finished)
+        #expect(fixture.env.continueReading.map(\.id) == [fixture.volumeID(2)])
+        // One for each library that holds the series, Volumes and Raw.
+        #expect(fixture.server.state.get().pageQueries.count == 2)
+    }
+
+    @Test @MainActor func aMarkConfirmedWhileAGroupsAnswersAreStoredStays() async throws {
+        let fixture = try await MangaFixture()
+        try await fixture.load(inGroup: true)
+        let volume = try #require(
+            try fixture.env.catalogStore.fetchVolume(id: fixture.volumeID(1), includeEPUB: true)
+        )
+        let answerGate = CatalogServer.Gate(), sendGate = CatalogServer.Gate()
+        fixture.server.state.modify {
+            $0.takesMarks = true
+            $0.pageQueries = []
+            $0.afterPageRead = { answerGate.pass() }
+            $0.beforeMarkAnswer = { sendGate.pass() }
+        }
+        let load = Task { try await fixture.load(inGroup: true) }
+        await answerGate.reached()
+
+        fixture.env.markVolume(volume, completed: true)
+        await sendGate.reached()
+        let write = HeldVolumeWrite()
+        fixture.env.database.dbQueue.add(transactionObserver: write, extent: .databaseLifetime)
+        answerGate.open()
+        await write.reached()
+        fixture.server.state.modify { $0.finishedVolumes = [1] }
+        sendGate.open()
+        try await load.value
+        await fixture.env.waitForPendingProgressSyncs()
+
+        #expect(try fixture.env.catalogStore.fetchVolume(id: volume.id, includeEPUB: true)?.serverReadState == .finished)
+        #expect(fixture.env.continueReading.map(\.id) == [fixture.volumeID(2)])
+        #expect(fixture.server.state.get().pageQueries.count == 2)
+
+        try await fixture.load(inGroup: true)
+        #expect(fixture.env.continueReading.map(\.id) == [fixture.volumeID(2)])
+    }
+
+    @Test @MainActor func aGroupsAnswersFromBeforeAMarkAreShown() async throws {
+        let fixture = try await MangaFixture()
+        try await fixture.load(inGroup: true)
+        let volume = try #require(
+            try fixture.env.catalogStore.fetchVolume(id: fixture.volumeID(3), includeEPUB: true)
+        )
+        let answerGate = CatalogServer.Gate(), sendGate = CatalogServer.Gate()
+        fixture.server.state.modify {
+            $0.takesMarks = true
+            $0.addedToRaw = [5]
+            $0.pageQueries = []
+            $0.afterPageRead = { answerGate.pass() }
+            $0.beforeMarkAnswer = { sendGate.pass() }
+        }
+        let load = Task { try await fixture.load(inGroup: true) }
+        await answerGate.reached()
+
+        fixture.env.markVolume(volume, completed: true)
+        await sendGate.reached()
+        #expect(fixture.env.continueReading.isEmpty)
+        let write = HeldVolumeWrite()
+        fixture.env.database.dbQueue.add(transactionObserver: write, extent: .databaseLifetime)
+        answerGate.open()
+        await write.reached()
+        sendGate.open()
+        try await load.value
+        await fixture.env.waitForPendingProgressSyncs()
+
+        #expect(fixture.server.state.get().pageQueries.count == 2)
+        #expect(fixture.env.continueReading.map(\.id) == [fixture.volumeID(5)])
     }
 
     @Test @MainActor func aGroupLoadSendsSixRequestsAtOnce() async throws {

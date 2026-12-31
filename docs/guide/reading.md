@@ -415,29 +415,43 @@ narrow screen.
 The iOS app draws the same line on part-read covers as the web app, in
 Continue, the library grid, search results and a series page's grid and list.
 Series tiles count finished volumes the same way, and Continue's caption reads
-the same, such as "Vol. 4 · 62%" or "Vol. 3 · page 19". A file you imported
-into the app says only "45%" or "page 19", because its volume number is only
-the order in which the app imported it.
+the same, such as "Vol. 4 · 62%", "Vol. 3 · page 19" or "Vol. 2 · Up next". A
+file you imported into the app says only "45%", "page 19" or "Up next", because
+its volume number is only the order in which the app imported it.
 
 Two settings in **Settings**, under **Library**, control this. Both are stored
 on the device, apart from the web app's. **Continue** is Off, Covers (without
-the line and your page or percent) or Progress (the default). **Reading
-Progress** is on by default. Turning it off hides the lines in the library
-grid, search results and series pages, the series tiles' "· N read", and on
-series pages the finished checkmarks, "Completed" and your page or percent. It
-does not change Continue.
+the line, your page or percent and "Up next") or Progress (the default).
+**Reading Progress** is on by default. Turning it off hides the lines in the
+library grid, search results and series pages, the series tiles' "· N read",
+and on series pages the finished checkmarks, "Completed" and your page or
+percent. It does not change Continue.
 
-Continue lists only volumes you have read on this device. It does not suggest
-the next volume, so no card says "Up next" (O955 in
-[the status page](../status.md)).
+Continue shows the volumes you are part-way through on this device, and the
+next volume of a series once you finish a volume of it or mark one as read.
+The card of the next volume says "Up next" and has no line. What comes up is
+the volume after the furthest one you have read, so a volume you skipped stays
+skipped. To go past the suggested volume without reading it, press and hold its
+card and choose **Mark as Read**: the volume after it comes up, if there is
+one.
+
+Continue goes only by series that you have read, or marked as read, on this
+device. A series you have read only elsewhere, such as in the web app, does not
+come up yet, though the web app's Continue has it (O1081 in
+[the status page](../status.md)). In a series that you have read here too, what
+you read elsewhere counts once the app has refreshed from your Taiyaku server:
+Continue moves on past the volumes you finished there, also one that you began
+here, and a later volume that you began there comes up at the place where you
+stopped. Each refresh does this for the 20 series you read last on this device.
+The one you have open waits for the next refresh.
 
 A part-read volume you have only read elsewhere shows the server's place: as a
 line on a standalone book or comic in the library grid, and as a line and a
-page or percent on a series page. The grid never shows a page or percent, and
-a series tile never has a line. Once you open the volume on this device, it
-shows this device's position. A book the server has not scanned since the
-server gained reading progress has no server place, so it shows no line for
-reading done elsewhere until it is scanned again.
+page or percent in Continue and on a series page. The grid never shows a page
+or percent, and a series tile never has a line. Once you open the volume on
+this device, it shows this device's position. A book the server has not scanned
+since the server gained reading progress has no server place, so it shows no
+line for reading done elsewhere until it is scanned again.
 
 ## Running the web app from a clone
 

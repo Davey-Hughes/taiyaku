@@ -1276,7 +1276,8 @@ public struct ProgressStore: Sendable {
     /// read states without fabricating synthetic `reading_progress` rows.
     ///
     /// Volumes with a queued row in `pending_library_marks` are skipped so unsent local marks win
-    /// over stale server cards. Checked-save state (`position_known_saves` and
+    /// over stale server cards. A finished volume keeps the date of the places it loses in
+    /// `readHereAt`, and an unread one loses that date too. Checked-save state (`position_known_saves` and
     /// `pending_position_offers`) is cleared only when zero `needsSync = 1` rows remain so O916
     /// conflict detection keeps its `knew` ledger for unsent local turns.
     public func reconcileServerReadStates(
@@ -1311,6 +1312,7 @@ public struct ProgressStore: Sendable {
                         arguments: [volumeID]
                     )
                     if !deletedKeys.isEmpty {
+                        try Self.keepReadDate(ofEditions: deletedKeys, volumeID: volumeID, db: db)
                         try db.execute(
                             sql: """
                             DELETE FROM reading_progress
@@ -1320,6 +1322,10 @@ public struct ProgressStore: Sendable {
                         )
                     }
                 } else {
+                    try db.execute(
+                        sql: "UPDATE volumes SET readHereAt = NULL WHERE id = ? AND readHereAt IS NOT NULL",
+                        arguments: [volumeID]
+                    )
                     deletedKeys = try String.fetchAll(
                         db,
                         sql: """
@@ -1373,7 +1379,8 @@ public struct ProgressStore: Sendable {
     }
 
     /// Removes synced (`needsSync = 0`) progress rows for editions known to the sidecar that are no
-    /// longer present in the server's `GET /api/works/{slug}/progress` response.
+    /// longer present in the server's `GET /api/works/{slug}/progress` response. The volume keeps their
+    /// date in `readHereAt`.
     @discardableResult
     public func pruneSyncedEditions(
         volumeID: String,
@@ -1397,6 +1404,7 @@ public struct ProgressStore: Sendable {
                 arguments: [volumeID, encodedKeys]
             )
             if !deletedKeys.isEmpty {
+                try Self.keepReadDate(ofEditions: deletedKeys, volumeID: volumeID, db: db)
                 try db.execute(
                     sql: """
                     DELETE FROM reading_progress
@@ -1409,6 +1417,24 @@ public struct ProgressStore: Sendable {
             }
             return deletedKeys
         }
+    }
+
+    /// Dates the volume by the places in `editionKeys`, which the caller is about to delete: Continue Reading
+    /// orders by the last read here, and the date would go with them.
+    private static func keepReadDate(ofEditions editionKeys: [String], volumeID: String, db: Database) throws {
+        let encodedKeys = String(decoding: try JSONEncoder().encode(editionKeys), as: UTF8.self)
+        try db.execute(
+            sql: """
+            UPDATE volumes
+            SET readHereAt = MAX(IFNULL(readHereAt, 0), (
+                SELECT MAX(updatedAt)
+                FROM reading_progress
+                WHERE volumeID = volumes.id AND editionKey IN (SELECT value FROM json_each(?))
+            ))
+            WHERE id = ?
+            """,
+            arguments: [encodedKeys, volumeID]
+        )
     }
 
     // MARK: - Source lifecycle cleanup

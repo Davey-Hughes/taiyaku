@@ -559,6 +559,61 @@ struct AdoptedFinishNoticeTests {
         }
     }
 
+    /// An answer from before the finish can be stored over the read state that the finish left.
+    @Test("A volume finished here shows no banner, whatever read state is stored")
+    func aVolumeFinishedHereShowsNoBannerUnderAnOlderReadState() async throws {
+        let fix = try await makeFixture(checkedSaves: true, serverReadState: .inProgress)
+        defer { fix.cleanup() }
+        let baseTime = Date(timeIntervalSince1970: 1_797_100_000)
+        try fix.env.progressStore.saveProgress(
+            ReadingProgress(
+                volumeID: fix.volume.id, editionKey: "raw", pageIndex: 199, totalPages: 200, isCompleted: true,
+                updatedAt: baseTime
+            ),
+            needsSync: false
+        )
+        fix.server.hold(
+            slug: "vol-1", edition: "en", slot: 199, updated: baseTime.addingTimeInterval(60), isCompleted: true,
+            save: "fin-en"
+        )
+        let prepared = try await fix.env.prepareTaiyakuReader(
+            for: fix.volume, currentEditions: fix.editions, explicitEditionKey: "raw"
+        )
+        #expect(prepared.adoptedProgress["en"]?.isCompleted == true)
+        #expect(prepared.priorWasFinished)
+        #expect(prepared.adoptedFinishPosition == nil)
+        #expect(prepared.adoptedFinishOffer == nil)
+    }
+
+    /// A sync takes over a newer place for a turn from before checked saves, and nobody has seen it yet.
+    @Test("A finish on another device that a sync took over still shows the banner")
+    func aFinishTakenOverByASyncStillShowsTheBanner() async throws {
+        let fix = try await makeFixture(checkedSaves: true, serverReadState: .inProgress)
+        defer { fix.cleanup() }
+        let baseTime = Date(timeIntervalSince1970: 1_797_100_000)
+        try fix.env.progressStore.saveProgress(
+            ReadingProgress(
+                volumeID: fix.volume.id, editionKey: "raw", pageIndex: 20, totalPages: 200, updatedAt: baseTime
+            ),
+            needsSync: true
+        )
+        fix.server.hold(
+            slug: "vol-1", edition: "raw", slot: 199, updated: baseTime.addingTimeInterval(60), isCompleted: true,
+            save: "fin-other"
+        )
+        await fix.env.syncPendingProgress()
+        #expect(try fix.env.progressStore.fetchUnsyncedProgress().isEmpty)
+        let stored = try #require(try fix.env.catalogStore.fetchVolume(id: fix.volume.id, includeEPUB: true))
+        #expect(stored.progress?.isCompleted == true)
+
+        let prepared = try await fix.env.prepareTaiyakuReader(
+            for: fix.volume, currentEditions: fix.editions, explicitEditionKey: "raw"
+        )
+        #expect(!prepared.priorWasFinished)
+        #expect(prepared.adoptedFinishPosition?.isCompleted == true)
+        #expect(prepared.adoptedFinishOffer?.offeredSaveID == "fin-other")
+    }
+
     @Test("Landing at end on finished edition shows no banner")
     func testLandAtEndOnFinishedEditionShowsNoBanner() async throws {
         let fix = try await makeFixture(checkedSaves: true, serverReadState: .inProgress)

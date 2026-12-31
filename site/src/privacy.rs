@@ -91,7 +91,7 @@ fn IosApp() -> impl IntoView {
                     "Your sign-in details for those servers, in the iOS Keychain. They stay on this device and do not sync through iCloud Keychain. When you sign in to a Taiyaku server with a user name and password, the app asks the server for a key and keeps the key, not the password. For an OPDS server it keeps the user name and password. If a key or password is part of the address itself, as some OPDS servers give you, it is kept with the address, outside the Keychain."
                 </li>
                 <li>
-                    "The list of titles in your libraries, your reading positions and your settings."
+                    "The list of titles in your libraries, your reading positions, the date you last read a volume, and your settings."
                 </li>
                 <li>
                     "Books and comics you download or import."
@@ -168,7 +168,7 @@ fn IosApp() -> impl IntoView {
                 </li>
                 <li>
                     <strong>"A server: "</strong>
-                    "delete the source, and the app removes its sign-in details, downloads, reading positions and cached covers and books from your device. Nothing on the server is deleted. A key the app got from a Taiyaku server stays valid until you remove it on that server."
+                    "delete the source, and the app removes its sign-in details, downloads, reading positions and dates, and cached covers and books from your device. Nothing on the server is deleted. A key the app got from a Taiyaku server stays valid until you remove it on that server."
                 </li>
                 <li><strong>"The cache: "</strong> "Settings > Clear Cache."</li>
                 <li>

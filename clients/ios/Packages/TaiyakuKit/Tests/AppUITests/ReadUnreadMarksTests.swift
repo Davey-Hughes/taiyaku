@@ -1,11 +1,12 @@
 import Foundation
+import GRDB
 import Testing
 @testable import AppUI
 import CoreModels
 import Storage
 import TaiyakuAPI
 
-private final class LibraryMarksServerStub: @unchecked Sendable {
+final class LibraryMarksServerStub: @unchecked Sendable {
     struct RecordedMark: Equatable, Sendable {
         let action: LibraryMarkAction
         let works: [Int64]
@@ -27,6 +28,9 @@ private final class LibraryMarksServerStub: @unchecked Sendable {
         var unread: Bool = true
         var finished: Bool? = false
         var cleared: String? = nil
+        var place: ServerPlace? = nil
+        /// As a work is that was imported by hand: an answer for a library leaves it out.
+        var isInNoLibrary = false
     }
 
     let host = "taiyaku-marks-\(UUID().uuidString.lowercased()).local"
@@ -44,11 +48,22 @@ private final class LibraryMarksServerStub: @unchecked Sendable {
     private var seriesTitle: String = "Test Series"
     private var seriesWorks: [WorkFixture] = []
     private var seriesFinishedOverride: Int?
+    /// By their ID on the server, beside series 1, which `seriesWorks` has.
+    private var otherSeries: [Int: [WorkFixture]] = [:]
+    /// Each holds every series, with all works but those in no library.
+    private var libraryIDs: [Int] = []
+    private var seriesDetailStatus = 200
+    private var recordedSeriesDetailQueries: [String?] = []
+    private var seriesDetailsUnderWay = 0
+    private var highestSeriesDetailsUnderWay = 0
     private var unfiledWorks: [WorkFixture] = []
     private var positionsBySlug: [String: [TaiyakuPositionDTO]] = [:]
     private var clearedBySlug: [String: String] = [:]
     private var beforeMarkResponse: (@Sendable (RecordedMark) -> Void)?
     private var beforeSeriesDetailResponse: (@Sendable () -> Void)?
+    private var afterSeriesDetailRead: (@Sendable () -> Void)?
+    private var afterLibraryRead: (@Sendable () -> Void)?
+    private var seriesDetailTransportError: URLError.Code?
     private var beforeProgressGetResponse: (@Sendable () -> Void)?
     private var beforePutResponse: (@Sendable () -> Void)?
 
@@ -72,6 +87,7 @@ private final class LibraryMarksServerStub: @unchecked Sendable {
     func resetLogs() {
         lock.withLock {
             requestLog.removeAll()
+            recordedSeriesDetailQueries.removeAll()
             recordedMarks.removeAll()
             recordedPuts.removeAll()
             recordedPutStatuses.removeAll()
@@ -168,6 +184,20 @@ private final class LibraryMarksServerStub: @unchecked Sendable {
         lock.withLock { beforeSeriesDetailResponse = hook }
     }
 
+    /// The hook runs once the answer is settled, so what it waits for is missing from the answer.
+    func setAfterSeriesDetailRead(_ hook: (@Sendable () -> Void)?) {
+        lock.withLock { afterSeriesDetailRead = hook }
+    }
+
+    /// As `setAfterSeriesDetailRead`, for the list of series and books.
+    func setAfterLibraryRead(_ hook: (@Sendable () -> Void)?) {
+        lock.withLock { afterLibraryRead = hook }
+    }
+
+    func setSeriesDetailTransportError(_ code: URLError.Code?) {
+        lock.withLock { seriesDetailTransportError = code }
+    }
+
     func setBeforeProgressGetResponse(_ hook: (@Sendable () -> Void)?) {
         lock.withLock { beforeProgressGetResponse = hook }
     }
@@ -182,6 +212,28 @@ private final class LibraryMarksServerStub: @unchecked Sendable {
             seriesFinishedOverride = finishedOverride
         }
     }
+
+    func setWorks(_ works: [WorkFixture], ofSeries id: Int) {
+        if id == 1 {
+            setSeriesWorks(works)
+        } else {
+            lock.withLock { otherSeries[id] = works }
+        }
+    }
+
+    func setLibraries(_ ids: [Int]) {
+        lock.withLock { libraryIDs = ids }
+    }
+
+    func setSeriesDetailStatus(_ status: Int) {
+        lock.withLock { seriesDetailStatus = status }
+    }
+
+    /// What each request for a series named beside its ID, so for which library it asked.
+    var seriesDetailQueries: [String?] { lock.withLock { recordedSeriesDetailQueries } }
+
+    /// How many series were asked for at once, at most.
+    var mostSeriesDetailsAtOnce: Int { lock.withLock { highestSeriesDetailsUnderWay } }
 
     func setUnfiledWorks(_ works: [WorkFixture]) {
         lock.withLock { unfiledWorks = works }
@@ -221,6 +273,14 @@ private final class LibraryMarksServerStub: @unchecked Sendable {
             switch status {
             case 204:
                 responseBody = Data()
+                if mark.action == .read {
+                    lock.withLock {
+                        for idx in seriesWorks.indices where mark.works.contains(seriesWorks[idx].id) {
+                            seriesWorks[idx].unread = false
+                            seriesWorks[idx].finished = true
+                        }
+                    }
+                }
                 if mark.action == .unread, !mark.works.isEmpty {
                     let clearID = PositionSaveID.generate()
                     lock.withLock {
@@ -257,62 +317,53 @@ private final class LibraryMarksServerStub: @unchecked Sendable {
         }
 
         if method == "GET", path == "/api/library/status" {
-            let json = #"{"libraries":[],"restricted":false}"#
-            return jsonResponse(url: url, body: json)
+            let libraries = lock.withLock { libraryIDs }
+                .map { #"{"id":\#($0),"name":"Library \#($0)","scanned":true}"# }
+                .joined(separator: ",")
+            return jsonResponse(url: url, body: #"{"libraries":[\#(libraries)],"restricted":false}"#)
         }
 
         if method == "GET", path == "/api/library/series" {
-            let snapshot = lock.withLock { (seriesTitle, seriesWorks, seriesFinishedOverride, unfiledWorks) }
-            let seriesJSON: String
-            if snapshot.1.isEmpty {
-                seriesJSON = "[]"
-            } else {
-                let unreadCount = snapshot.1.filter(\.unread).count
-                let finishedCount = snapshot.2 ?? snapshot.1.filter { $0.finished == true }.count
-                let hasFinished = snapshot.1.contains { $0.finished != nil } || snapshot.2 != nil
-                let finishedField = hasFinished ? #","finished":\#(finishedCount)"# : ""
-                seriesJSON = """
-                [{
-                  "id": 1,
-                  "title": "\(snapshot.0)",
-                  "works": \(snapshot.1.count),
-                  "editions": \(snapshot.1.reduce(0) { $0 + $1.editions.count }),
-                  "aligned": 0,
-                  "added": 100,
-                  "unread": \(unreadCount)\(finishedField),
-                  "cover": null
-                }]
-                """
-            }
+            let snapshot = lock.withLock { (seriesTitle, seriesWorks, seriesFinishedOverride, unfiledWorks, otherSeries) }
+            var cards = snapshot.1.isEmpty
+                ? []
+                : [seriesCardJSON(id: 1, title: snapshot.0, works: listed(snapshot.1, for: url), finishedOverride: snapshot.2)]
+            cards += snapshot.4.sorted { $0.key < $1.key }
+                .map { seriesCardJSON(id: $0.key, works: listed($0.value, for: url)) }
+            let seriesJSON = "[" + cards.joined(separator: ",") + "]"
             let unfiledJSON = "[" + snapshot.3.map(workCardJSON).joined(separator: ",") + "]"
+            lock.withLock { afterLibraryRead }?()
             return jsonResponse(url: url, body: #"{"series":\#(seriesJSON),"unfiled":\#(unfiledJSON)}"#)
         }
 
-        if method == "GET", path == "/api/library/series/1" {
+        let seriesPath = "/api/library/series/"
+        if method == "GET", path.hasPrefix(seriesPath), let id = Int(path.dropFirst(seriesPath.count)) {
+            lock.withLock {
+                recordedSeriesDetailQueries.append(url.query)
+                seriesDetailsUnderWay += 1
+                highestSeriesDetailsUnderWay = max(highestSeriesDetailsUnderWay, seriesDetailsUnderWay)
+            }
+            defer { lock.withLock { seriesDetailsUnderWay -= 1 } }
             let hook = lock.withLock { beforeSeriesDetailResponse }
             hook?()
-            let snapshot = lock.withLock { (seriesTitle, seriesWorks, seriesFinishedOverride) }
-            let unreadCount = snapshot.1.filter(\.unread).count
-            let finishedCount = snapshot.2 ?? snapshot.1.filter { $0.finished == true }.count
-            let hasFinished = snapshot.1.contains { $0.finished != nil } || snapshot.2 != nil
-            let finishedField = hasFinished ? #","finished":\#(finishedCount)"# : ""
-            let worksJSON = "[" + snapshot.1.map(workCardJSON).joined(separator: ",") + "]"
-            let body = """
-            {
-              "series": {
-                "id": 1,
-                "title": "\(snapshot.0)",
-                "works": \(snapshot.1.count),
-                "editions": \(snapshot.1.reduce(0) { $0 + $1.editions.count }),
-                "aligned": 0,
-                "added": 100,
-                "unread": \(unreadCount)\(finishedField),
-                "cover": null
-              },
-              "works": \(worksJSON)
+            if let code = lock.withLock({ seriesDetailTransportError }) {
+                throw URLError(code)
             }
-            """
-            return jsonResponse(url: url, body: body)
+            let (snapshot, hookAfterRead, status) = lock.withLock {
+                (
+                    id == 1 ? (seriesTitle, seriesWorks, seriesFinishedOverride) : ("Series \(id)", otherSeries[id] ?? [], nil),
+                    afterSeriesDetailRead,
+                    seriesDetailStatus
+                )
+            }
+            hookAfterRead?()
+            guard status == 200 else {
+                return (HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            let works = listed(snapshot.1, for: url)
+            let card = seriesCardJSON(id: id, title: snapshot.0, works: works, finishedOverride: snapshot.2)
+            let worksJSON = "[" + works.map(workCardJSON).joined(separator: ",") + "]"
+            return jsonResponse(url: url, body: #"{"series":\#(card),"works":\#(worksJSON)}"#)
         }
 
         if path.hasPrefix("/api/works/") {
@@ -443,10 +494,35 @@ private final class LibraryMarksServerStub: @unchecked Sendable {
         )
     }
 
+    private func listed(_ works: [WorkFixture], for url: URL) -> [WorkFixture] {
+        url.query?.contains("library=") == true ? works.filter { !$0.isInNoLibrary } : works
+    }
+
+    private func seriesCardJSON(
+        id: Int, title: String? = nil, works: [WorkFixture], finishedOverride: Int? = nil
+    ) -> String {
+        let finishedCount = finishedOverride ?? works.filter { $0.finished == true }.count
+        let hasFinished = works.contains { $0.finished != nil } || finishedOverride != nil
+        let finishedField = hasFinished ? #","finished":\#(finishedCount)"# : ""
+        return """
+        {
+          "id": \(id),
+          "title": "\(title ?? "Series \(id)")",
+          "works": \(works.count),
+          "editions": \(works.reduce(0) { $0 + $1.editions.count }),
+          "aligned": 0,
+          "added": 100,
+          "unread": \(works.filter(\.unread).count)\(finishedField),
+          "cover": null
+        }
+        """
+    }
+
     private func workCardJSON(_ work: WorkFixture) -> String {
         let volumeJSON = work.volume.map { String($0) } ?? "null"
         let finishedField = work.finished.map { #","finished":\#($0)"# } ?? ""
         let clearedField = (work.cleared ?? lock.withLock { clearedBySlug[work.slug] }).map { #","cleared":"\#($0)""# } ?? ""
+        let placeField = work.place.map { #","place":{"page":\#($0.page),"percent":\#($0.percent)}"# } ?? ""
         let opens = work.editions.first?.key ?? "raw"
         let editionsJSON = work.editions.map { ed in
             """
@@ -471,7 +547,7 @@ private final class LibraryMarksServerStub: @unchecked Sendable {
           "aligned": false,
           "pages": \(work.pages),
           "opens": "\(opens)",
-          "unread": \(work.unread)\(finishedField)\(clearedField),
+          "unread": \(work.unread)\(finishedField)\(clearedField)\(placeField),
           "editions": [\(editionsJSON)]
         }
         """
@@ -594,6 +670,7 @@ struct ReadUnreadMarksTests {
         defer { cleanup() }
 
         let (series, volume) = try seedSeriesAndVolume(in: env, source: source)
+        server.setSeriesWorks([.init(id: 42, slug: "vol-1", title: "vol-1", volume: 1)])
         let now = Date()
         try env.progressStore.saveProgress(
             ReadingProgress(volumeID: volume.id, editionKey: "raw", pageIndex: 12, totalPages: 200, isCompleted: false, updatedAt: now),
@@ -1003,6 +1080,69 @@ struct ReadUnreadMarksTests {
             left.remove(source.id)
             #expect(Set(env.scopedContinueReading(for: .all, statusFilter: .all).map(\.sourceID)) == left)
         }
+    }
+
+    /// Stores a series of volumes 1 to 3, of which a Taiyaku server has finished those in `finishedElsewhere`.
+    private func seedThreeVolumes(
+        in env: AppEnvironment,
+        source: Source,
+        finishedElsewhere: Set<Int> = []
+    ) throws -> [Volume] {
+        let series = Series(id: "\(source.id):series:1", sourceID: source.id, title: "Series", volumeCount: 3, unreadCount: 3)
+        let isTaiyaku = source.kind == .taiyaku
+        let volumes = (1...3).map { number in
+            let id = TaiyakuClient.volumeID(sourceID: source.id, slug: "vol-\(number)")
+            return Volume(
+                id: id,
+                sourceID: source.id,
+                seriesID: series.id,
+                title: "Vol \(number)",
+                volumeNumber: Double(number),
+                editions: [
+                    Edition(id: "\(id):raw", key: "raw", label: "Raw", pageCount: 200, isDefault: true, mediaKind: .comic, volumeID: id),
+                ],
+                remoteWorkID: isTaiyaku ? Int64(number) : nil,
+                serverReadState: isTaiyaku ? (finishedElsewhere.contains(number) ? .finished : .unread) : nil
+            )
+        }
+        try env.catalogStore.upsertCatalog(sourceID: source.id, series: [series], volumes: volumes)
+        env.reloadFromStore()
+        return volumes
+    }
+
+    @Test("Marking a volume unread again takes its series out of Continue Reading, whatever was read elsewhere")
+    func markingUnreadForgetsThatTheSeriesWasReadHere() async throws {
+        let (env, source, cleanup) = try await makeEnv(server: nil)
+        defer { cleanup() }
+        let volumes = try seedThreeVolumes(in: env, source: source, finishedElsewhere: [2])
+
+        env.markVolume(volumes[0], completed: true)
+        #expect(env.continueReading.map(\.id) == [volumes[2].id])
+        env.markVolume(volumes[0], completed: false)
+        #expect(env.continueReading.isEmpty)
+    }
+
+    @Test("Marking a volume read brings up the next one, also offline", arguments: [SourceKind.taiyaku, .opds, .local])
+    func markingReadBringsUpTheNextVolume(kind: SourceKind) async throws {
+        let (env, taiyaku, cleanup) = try await makeEnv(server: nil)
+        defer { cleanup() }
+        let source = switch kind {
+        case .taiyaku: taiyaku
+        case .opds: Source(id: "opds-1", kind: .opds, name: "OPDS", baseURL: URL(string: "https://offline.local"))
+        case .local: Source(id: "local-1", kind: .local, name: "Local", baseURL: nil)
+        }
+        try env.catalogStore.upsertSources([source])
+        let volumes = try seedThreeVolumes(in: env, source: source)
+        #expect(env.continueReading.isEmpty)
+
+        for (volume, next) in zip(volumes, [[volumes[1].id], [volumes[2].id], []]) {
+            env.markVolume(volume, completed: true)
+            #expect(env.continueReading.map(\.id) == next)
+        }
+        for volume in volumes {
+            env.markVolume(volume, completed: false)
+        }
+        #expect(env.continueReading.isEmpty)
     }
 
     @Test("Series and catalog refresh flushes marks first, reconciles web Read/Unread without breaking O916, and preserves pending local marks")
@@ -1462,6 +1602,7 @@ struct ReadUnreadMarksTests {
     // MARK: - Server clear tracking (O928)
 
     private func makeClearTrackingFixture(
+        checkedSaves: Bool = true,
         works: [LibraryMarksServerStub.WorkFixture] = [
             .init(id: 1, slug: "vol-1", title: "Vol 1", volume: 1)
         ],
@@ -1474,7 +1615,7 @@ struct ReadUnreadMarksTests {
         volumes: [Volume],
         cleanup: () -> Void
     ) {
-        let server = LibraryMarksServerStub(checkedSaves: true)
+        let server = LibraryMarksServerStub(checkedSaves: checkedSaves)
         server.setSeriesWorks(works)
         server.setUnfiledWorks(unfiled)
         let suiteName = "taiyaku.clears.\(UUID().uuidString)"
@@ -1535,6 +1676,36 @@ struct ReadUnreadMarksTests {
         #expect(try fix.env.progressStore.fetchUnsyncedProgress().isEmpty)
         #expect(try fix.env.catalogStore.fetchVolume(id: volume.id, includeEPUB: true)?.serverReadState == .unread)
         #expect(try fix.env.progressStore.fetchKnownClear(volumeID: volume.id) == clearID)
+    }
+
+    @Test("A volume that the server says was marked unread no longer counts as read here")
+    func anUnreadMarkThatRefusesATurnClearsTheDate() async throws {
+        // With volume 2 finished elsewhere, a date left on volume 1 would bring up volume 3.
+        let fix = try await makeClearTrackingFixture(works: [
+            .init(id: 1, slug: "vol-1", title: "Vol 1", volume: 1),
+            .init(id: 2, slug: "vol-2", title: "Vol 2", volume: 2, unread: false, finished: true),
+            .init(id: 3, slug: "vol-3", title: "Vol 3", volume: 3),
+        ])
+        defer { fix.cleanup() }
+        let volume = try #require(fix.volumes.first)
+        try fix.env.catalogStore.setReadHere(Date(), forVolumeID: volume.id)
+        fix.env.reloadFromStore()
+        #expect(fix.env.continueReading.map(\.id) == [fix.volumes[2].id])
+
+        fix.server.setPutTransportError(.notConnectedToInternet)
+        fix.env.saveProgress(
+            ReadingProgress(volumeID: volume.id, editionKey: "raw", pageIndex: 199, totalPages: 200, isCompleted: true, updatedAt: Date()),
+            sourceID: fix.source.id,
+            seriesID: volume.seriesID,
+            debounceSync: false
+        )
+        await fix.env.waitForPendingProgressSyncs()
+        _ = fix.server.markUnreadOnServer(slug: "vol-1", clearID: "c1")
+        fix.server.setPutTransportError(nil)
+        await fix.env.syncPendingProgress()
+
+        #expect(try fix.env.progressStore.fetchProgress(volumeID: volume.id).isEmpty)
+        #expect(try fix.env.catalogStore.fetchContinueReading(includeEPUB: true).isEmpty)
     }
 
     @Test("Offline finish does not overwrite post-clear reread on another device")
@@ -1898,6 +2069,441 @@ struct ReadUnreadMarksTests {
         #expect(try fix.env.progressStore.fetchKnownClear(volumeID: volume.id) == newerClear)
     }
 
+    @Test(
+        "A series answer from before a volume was finished here does not take the finish back",
+        arguments: [true, false]
+    )
+    func aSeriesAnswerFromBeforeAFinishDoesNotUndoIt(byMark: Bool) async throws {
+        let fix = try await makeClearTrackingFixture(works: (1...3).map {
+            .init(id: Int64($0), slug: "vol-\($0)", title: "Vol \($0)", volume: Double($0))
+        })
+        defer { fix.cleanup() }
+        let volume = fix.volumes[0]
+        fix.server.resetLogs()
+
+        let gate = CatalogServer.Gate()
+        fix.server.setAfterSeriesDetailRead { gate.pass() }
+        let refresh = Task {
+            await fix.env.refreshSeriesDetail(series: fix.series, taiyakuLibraryID: nil, userInitiated: true)
+        }
+        await gate.reached()
+
+        if byMark {
+            fix.env.markVolume(volume, completed: true)
+        } else {
+            fix.env.saveProgress(
+                ReadingProgress(volumeID: volume.id, editionKey: "raw", pageIndex: 199, totalPages: 200, isCompleted: true, updatedAt: Date()),
+                sourceID: fix.source.id,
+                seriesID: volume.seriesID,
+                debounceSync: false
+            )
+        }
+        await fix.env.waitForPendingProgressSyncs()
+        // The server has the finish, so nothing that waits here protects it from the older answer.
+        #expect(fix.server.marks.count == (byMark ? 1 : 0))
+        #expect(fix.server.putStatuses == (byMark ? [] : [204]))
+        #expect(try !fix.env.catalogStore.hasPendingLibraryMark(volumeID: volume.id))
+        #expect(try fix.env.progressStore.fetchUnsyncedProgress().isEmpty)
+        gate.open()
+        await refresh.value
+
+        #expect(try fix.env.catalogStore.fetchVolume(id: volume.id, includeEPUB: true)?.isFinished == true)
+        #expect(fix.env.continueReading.map(\.id) == [fix.volumes[1].id])
+        // The answer counts volume 1 as unread.
+        #expect(fix.env.series.first?.unreadCount == 2)
+        #expect(fix.server.requests.filter { $0 == "GET /api/library/series/1" }.count == 1)
+    }
+
+    @Test(
+        "A finish that the server confirms while an older series answer is stored is not taken back",
+        arguments: [true, false]
+    )
+    func aFinishConfirmedWhileASeriesIsStoredStays(byMark: Bool) async throws {
+        let fix = try await makeClearTrackingFixture(works: (1...3).map {
+            .init(id: Int64($0), slug: "vol-\($0)", title: "Vol \($0)", volume: Double($0))
+        })
+        defer { fix.cleanup() }
+        let volume = fix.volumes[0]
+        fix.server.resetLogs()
+
+        let answerGate = CatalogServer.Gate(), sendGate = CatalogServer.Gate()
+        fix.server.setAfterSeriesDetailRead { answerGate.pass() }
+        fix.server.setBeforeMarkResponse { _ in sendGate.pass() }
+        fix.server.setBeforePutResponse { sendGate.pass() }
+        let refresh = Task {
+            await fix.env.refreshSeriesDetail(series: fix.series, taiyakuLibraryID: nil, userInitiated: true)
+        }
+        await answerGate.reached()
+
+        if byMark {
+            fix.env.markVolume(volume, completed: true)
+        } else {
+            fix.env.saveProgress(
+                ReadingProgress(volumeID: volume.id, editionKey: "raw", pageIndex: 199, totalPages: 200, isCompleted: true, updatedAt: Date()),
+                sourceID: fix.source.id,
+                seriesID: volume.seriesID,
+                debounceSync: false
+            )
+        }
+        await sendGate.reached()
+        let write = HeldVolumeWrite()
+        fix.env.database.dbQueue.add(transactionObserver: write, extent: .databaseLifetime)
+        answerGate.open()
+        await write.reached()
+        fix.server.setServerPosition(slug: "vol-1", slot: 199, isCompleted: true)
+        sendGate.open()
+        await refresh.value
+        await fix.env.waitForPendingProgressSyncs()
+
+        #expect(try fix.env.catalogStore.fetchVolume(id: volume.id, includeEPUB: true)?.isFinished == true)
+        #expect(fix.env.continueReading.map(\.id) == [fix.volumes[1].id])
+        #expect(fix.server.requests.filter { $0 == "GET /api/library/series/1" }.count == 1)
+
+        // A later answer says finished, but cannot say when the volume was read here.
+        await fix.env.refreshSeriesDetail(series: fix.series, taiyakuLibraryID: nil, userInitiated: true)
+        #expect(fix.env.continueReading.map(\.id) == [fix.volumes[1].id])
+    }
+
+    @Test("What else an older series answer brings is shown")
+    func aSeriesAnswerFromBeforeAMarkIsShown() async throws {
+        func works(_ count: Int) -> [LibraryMarksServerStub.WorkFixture] {
+            (1...count).map { .init(id: Int64($0), slug: "vol-\($0)", title: "Vol \($0)", volume: Double($0)) }
+        }
+        let fix = try await makeClearTrackingFixture(works: works(2))
+        defer { fix.cleanup() }
+        fix.server.setSeriesWorks(works(3))
+
+        let answerGate = CatalogServer.Gate(), sendGate = CatalogServer.Gate()
+        fix.server.setAfterSeriesDetailRead { answerGate.pass() }
+        fix.server.setBeforeMarkResponse { _ in sendGate.pass() }
+        let refresh = Task {
+            await fix.env.refreshSeriesDetail(series: fix.series, taiyakuLibraryID: nil, userInitiated: true)
+        }
+        await answerGate.reached()
+        fix.env.markVolume(fix.volumes[1], completed: true)
+        await sendGate.reached()
+        #expect(fix.env.continueReading.isEmpty)
+        let write = HeldVolumeWrite()
+        fix.env.database.dbQueue.add(transactionObserver: write, extent: .databaseLifetime)
+        answerGate.open()
+        await write.reached()
+        sendGate.open()
+        await refresh.value
+        await fix.env.waitForPendingProgressSyncs()
+
+        #expect(fix.env.continueReading.map(\.title) == ["Vol 3"])
+        // The answer that was stored is from before volume 2 was finished.
+        #expect(fix.env.series.first?.unreadCount == 2)
+        #expect(fix.env.lastErrorMessage == nil)
+    }
+
+    /// The server can take a mark in the moment between the answer and its write, which then finds no mark that waits and
+    /// brings the state from before it.
+    @Test("A mark stays when an older series answer is stored over it", arguments: [true, false])
+    func aMarkStaysUnderAnOlderSeriesAnswer(asRead: Bool) async throws {
+        let fix = try await makeClearTrackingFixture(works: (1...2).map {
+            .init(id: Int64($0), slug: "vol-\($0)", title: "Vol \($0)", volume: Double($0), unread: asRead, finished: !asRead)
+        })
+        defer { fix.cleanup() }
+        let volume = fix.volumes[0]
+        let answerGate = CatalogServer.Gate(), sendGate = CatalogServer.Gate()
+        fix.server.setAfterSeriesDetailRead { answerGate.pass() }
+        fix.server.setBeforeMarkResponse { _ in sendGate.pass() }
+        let refresh = Task {
+            await fix.env.refreshSeriesDetail(series: fix.series, taiyakuLibraryID: nil, userInitiated: true)
+        }
+        await answerGate.reached()
+        fix.env.markVolume(volume, completed: asRead)
+        await sendGate.reached()
+        // As the store is in that moment, which no test can hold.
+        let mark = try #require(try fix.env.catalogStore.fetchPendingLibraryMark(volumeID: volume.id))
+        _ = try fix.env.catalogStore.deletePendingLibraryMark(
+            volumeID: volume.id, ifUpdatedAtAtMost: mark.updatedAt, onlyAction: mark.action
+        )
+        let write = HeldVolumeWrite()
+        fix.env.database.dbQueue.add(transactionObserver: write, extent: .databaseLifetime)
+        answerGate.open()
+        await write.reached()
+        sendGate.open()
+        await refresh.value
+        await fix.env.waitForPendingProgressSyncs()
+
+        #expect(try fix.env.catalogStore.fetchVolume(id: volume.id, includeEPUB: true)?.isFinished == asRead)
+        #expect(fix.env.series.first?.unreadCount == 1)
+        #expect(fix.server.marks.count == 1)
+    }
+
+    /// Every edit of a source ends the work on it. A new name leaves the read states, so the older ones would stay.
+    @Test("A mark stays when the source is renamed after an older answer was stored over it", arguments: [true, false])
+    func aMarkStaysWhenTheSourceIsRenamed(asRead: Bool) async throws {
+        let fix = try await makeClearTrackingFixture(works: (1...2).map {
+            .init(
+                id: Int64($0), slug: "vol-\($0)", title: "Vol \($0)", volume: Double($0), unread: asRead,
+                finished: !asRead
+            )
+        })
+        defer { fix.cleanup() }
+        let volume = fix.volumes[0]
+        let gate = CatalogServer.Gate()
+        fix.server.setAfterSeriesDetailRead { gate.pass() }
+        let refresh = Task {
+            await fix.env.refreshSeriesDetail(series: fix.series, taiyakuLibraryID: nil, userInitiated: true)
+        }
+        await gate.reached()
+        fix.env.markVolume(volume, completed: asRead)
+        await fix.env.waitForPendingProgressSyncs()
+        let write = HeldVolumeWrite(untilCommitted: true)
+        fix.env.database.dbQueue.add(transactionObserver: write, extent: .databaseLifetime)
+        gate.open()
+        await write.reached()
+        // The edit waits for the database, and the answer is committed by then.
+        _ = try await fix.env.saveSource(
+            existingID: fix.source.id, kind: .taiyaku, name: "Renamed", baseURL: fix.source.baseURL,
+            sourceCredentials: nil
+        )
+        await refresh.value
+
+        #expect(try fix.env.catalogStore.fetchVolume(id: volume.id, includeEPUB: true)?.isFinished == asRead)
+        #expect(fix.env.series.first?.unreadCount == 1)
+        #expect(fix.server.marks.count == 1)
+    }
+
+    /// A new password can be that of another reader, who has marked nothing.
+    @Test("A mark is not put back once an edit has cleared the read states")
+    func aMarkIsNotPutBackAfterANewPassword() async throws {
+        let fix = try await makeClearTrackingFixture(works: (1...2).map {
+            .init(id: Int64($0), slug: "vol-\($0)", title: "Vol \($0)", volume: Double($0))
+        })
+        defer { fix.cleanup() }
+        let volume = fix.volumes[0]
+        let gate = CatalogServer.Gate()
+        fix.server.setAfterSeriesDetailRead { gate.pass() }
+        let refresh = Task {
+            await fix.env.refreshSeriesDetail(series: fix.series, taiyakuLibraryID: nil, userInitiated: true)
+        }
+        await gate.reached()
+        fix.env.markVolume(volume, completed: true)
+        await fix.env.waitForPendingProgressSyncs()
+        let write = HeldVolumeWrite(untilCommitted: true)
+        fix.env.database.dbQueue.add(transactionObserver: write, extent: .databaseLifetime)
+        gate.open()
+        await write.reached()
+        _ = try await fix.env.saveSource(
+            existingID: fix.source.id, kind: .taiyaku, name: "Home", baseURL: fix.source.baseURL,
+            sourceCredentials: .basic(username: "reader", password: UUID().uuidString), replaceCredentials: true
+        )
+        await refresh.value
+        #expect(try fix.env.catalogStore.fetchVolume(id: volume.id, includeEPUB: true)?.serverReadState == nil)
+    }
+
+    @Test("A mark that still waits is not taken back with the one before it")
+    func aWaitingMarkStaysUnderAnOlderSeriesAnswer() async throws {
+        let fix = try await makeClearTrackingFixture(works: [
+            .init(id: 1, slug: "vol-1", title: "Vol 1", volume: 1, unread: false, finished: true),
+        ])
+        defer { fix.cleanup() }
+        let volume = fix.volumes[0]
+        let answerGate = CatalogServer.Gate(), unreadGate = CatalogServer.Gate(), readGate = CatalogServer.Gate()
+        fix.server.setAfterSeriesDetailRead { answerGate.pass() }
+        fix.server.setBeforeMarkResponse { ($0.action == .read ? readGate : unreadGate).pass() }
+        let refresh = Task {
+            await fix.env.refreshSeriesDetail(series: fix.series, taiyakuLibraryID: nil, userInitiated: true)
+        }
+        await answerGate.reached()
+        fix.env.markVolume(volume, completed: false)
+        await unreadGate.reached()
+        fix.env.markVolume(volume, completed: true)
+        let write = HeldVolumeWrite()
+        fix.env.database.dbQueue.add(transactionObserver: write, extent: .databaseLifetime)
+        answerGate.open()
+        await write.reached()
+        unreadGate.open()
+        await refresh.value
+
+        #expect(try fix.env.catalogStore.fetchVolume(id: volume.id, includeEPUB: true)?.isFinished == true)
+        readGate.open()
+        await fix.env.waitForPendingProgressSyncs()
+        #expect(fix.server.marks.map(\.action) == [.unread, .read])
+    }
+
+    /// The place that the server took last is newer than the mark, and the answer can already be from after it.
+    @Test("A mark is not put back over a position that was sent after it")
+    func aMarkIsNotPutBackOverANewerPosition() async throws {
+        let work = LibraryMarksServerStub.WorkFixture(id: 1, slug: "vol-1", title: "Vol 1", volume: 1)
+        // With a second volume known, the mark asks for nothing, and the answer that is held back is the only one.
+        let next = LibraryMarksServerStub.WorkFixture(id: 2, slug: "vol-2", title: "Vol 2", volume: 2)
+        let fix = try await makeClearTrackingFixture(works: [work, next])
+        defer { fix.cleanup() }
+        let volume = fix.volumes[0]
+        var partRead = work
+        partRead.unread = false
+        partRead.place = ServerPlace(page: 50, percent: 25)
+        fix.server.setSeriesWorks([partRead, next])
+        let gate = CatalogServer.Gate()
+        fix.server.setAfterSeriesDetailRead { gate.pass() }
+        let refresh = Task {
+            await fix.env.refreshSeriesDetail(series: fix.series, taiyakuLibraryID: nil, userInitiated: true)
+        }
+        await gate.reached()
+        fix.env.markVolume(volume, completed: true)
+        await fix.env.waitForPendingProgressSyncs()
+        fix.env.saveProgress(
+            ReadingProgress(volumeID: volume.id, editionKey: "raw", pageIndex: 49, totalPages: 200, isCompleted: false, updatedAt: Date()),
+            sourceID: fix.source.id,
+            seriesID: volume.seriesID,
+            debounceSync: false
+        )
+        await fix.env.waitForPendingProgressSyncs()
+        #expect(fix.server.marks.count == 1)
+        #expect(fix.server.putStatuses == [204])
+        gate.open()
+        await refresh.value
+
+        let stored = try #require(try fix.env.catalogStore.fetchVolume(id: volume.id, includeEPUB: true))
+        #expect(stored.serverReadState == .inProgress)
+        #expect(stored.progress?.pageIndex == 49)
+    }
+
+    /// To know of the mark that cleared the volume would let the next turn go out over it, while the place that the mark
+    /// took back is still shown here.
+    @Test("What cleared a volume is learned only with the read state it left")
+    func aClearIsNotLearnedFromAnAnswerThatIsNotReconciled() async throws {
+        let fix = try await makeClearTrackingFixture()
+        defer { fix.cleanup() }
+        let volume = fix.volumes[0]
+        let gate = CatalogServer.Gate()
+        fix.server.setAfterSeriesDetailRead { gate.pass() }
+        let refresh = Task {
+            await fix.env.refreshSeriesDetail(series: fix.series, taiyakuLibraryID: nil, userInitiated: true)
+        }
+        await gate.reached()
+        fix.env.saveProgress(
+            ReadingProgress(volumeID: volume.id, editionKey: "raw", pageIndex: 199, totalPages: 200, isCompleted: true, updatedAt: Date()),
+            sourceID: fix.source.id,
+            seriesID: volume.seriesID,
+            debounceSync: false
+        )
+        await fix.env.waitForPendingProgressSyncs()
+        #expect(fix.server.putStatuses == [204])
+        let clearID = fix.server.markUnreadOnServer(slug: "vol-1")
+        gate.open()
+        await refresh.value
+        #expect(try fix.env.catalogStore.fetchVolume(id: volume.id, includeEPUB: true)?.isFinished == true)
+        #expect(try fix.env.progressStore.fetchKnownClear(volumeID: volume.id) == nil)
+
+        // The next answer brings both.
+        await fix.env.refreshSeriesDetail(series: fix.series, taiyakuLibraryID: nil, userInitiated: true)
+        #expect(try fix.env.catalogStore.fetchVolume(id: volume.id, includeEPUB: true)?.isFinished == false)
+        #expect(try fix.env.progressStore.fetchKnownClear(volumeID: volume.id) == clearID)
+    }
+
+    @Test("A list of books from before one was finished here does not take the finish back", arguments: [true, false])
+    func aLibraryAnswerFromBeforeAFinishDoesNotUndoIt(byMark: Bool) async throws {
+        let server = LibraryMarksServerStub()
+        server.setUnfiledWorks([.init(id: 9, slug: "book-1", title: "Book 1", volume: nil)])
+        let (env, source, cleanup) = try await makeEnv(server: server)
+        defer { cleanup() }
+        try await env.refreshSource(source)
+        let book = try #require(env.series.first)
+        #expect(book.itemKind == .book)
+        let volumeID = try #require(book.standaloneVolumeID)
+        let volume = try #require(try env.catalogStore.fetchVolume(id: volumeID, includeEPUB: true))
+
+        let gate = CatalogServer.Gate()
+        server.setAfterLibraryRead { gate.pass() }
+        let refresh = RefreshUnderWay { try await env.refreshSource(source) }
+        await gate.reached()
+        if byMark {
+            env.markVolume(volume, completed: true)
+        } else {
+            env.saveProgress(
+                ReadingProgress(volumeID: volume.id, editionKey: "raw", pageIndex: 199, totalPages: 200, isCompleted: true, updatedAt: Date()),
+                sourceID: source.id,
+                seriesID: volume.seriesID,
+                debounceSync: false
+            )
+        }
+        await env.waitForPendingProgressSyncs()
+        #expect(server.marks.count == (byMark ? 1 : 0))
+        #expect(server.putStatuses == (byMark ? [] : [204]))
+        gate.open()
+        try await refresh.end().get()
+
+        #expect(try env.catalogStore.fetchVolume(id: volume.id, includeEPUB: true)?.isFinished == true)
+        #expect(env.series.first?.unreadCount == 0)
+        #expect(try env.catalogStore.fetchReadHere(volumeID: volume.id) != nil)
+    }
+
+    /// The server took the finish, but its answer was lost. Finding the place there settles the turn as an answer does,
+    /// and a series answer from before it is just as old.
+    @Test(
+        "A finish found on the server is not taken back by an older series answer",
+        arguments: [true, false]
+    )
+    func aFinishFoundOnTheServerCountsAsConfirmed(checkedSaves: Bool) async throws {
+        let fix = try await makeClearTrackingFixture(checkedSaves: checkedSaves, works: (1...3).map {
+            .init(id: Int64($0), slug: "vol-\($0)", title: "Vol \($0)", volume: Double($0))
+        })
+        defer { fix.cleanup() }
+        let volume = fix.volumes[0]
+        fix.server.resetLogs()
+        let gate = CatalogServer.Gate()
+        fix.server.setAfterSeriesDetailRead { gate.pass() }
+        let refresh = Task {
+            await fix.env.refreshSeriesDetail(series: fix.series, taiyakuLibraryID: nil, userInitiated: true)
+        }
+        await gate.reached()
+
+        fix.server.setLoseNextPutResponse(true)
+        fix.env.saveProgress(
+            // Older than the time that the server gives a place, by which it is known without a save ID.
+            ReadingProgress(
+                volumeID: volume.id, editionKey: "raw", pageIndex: 199, totalPages: 200, isCompleted: true,
+                updatedAt: Date(timeIntervalSince1970: 1_700_000_000)
+            ),
+            sourceID: fix.source.id,
+            seriesID: volume.seriesID,
+            debounceSync: false
+        )
+        await fix.env.waitForPendingProgressSyncs()
+        #expect(fix.server.puts.count == 1)
+        #expect(try fix.env.progressStore.fetchUnsyncedProgress().map(\.volumeID) == [volume.id])
+        // A server without checked saves drops the save ID, and the place itself has to tell.
+        let save = checkedSaves ? fix.server.positions(forSlug: "vol-1").first?.save : nil
+        fix.server.setServerPosition(slug: "vol-1", slot: 199, isCompleted: true, save: save)
+
+        _ = try await fix.env.prepareTaiyakuReader(for: volume, currentEditions: volume.editions)
+        #expect(try fix.env.progressStore.fetchUnsyncedProgress().isEmpty)
+        #expect(fix.server.puts.count == 1)
+        // Counting the finish does not make the opening read the places again.
+        #expect(fix.server.requests.filter { $0 == "GET /api/works/vol-1/progress" }.count == 1)
+        gate.open()
+        await refresh.value
+
+        #expect(try fix.env.catalogStore.fetchVolume(id: volume.id, includeEPUB: true)?.isFinished == true)
+        #expect(fix.env.continueReading.map(\.id) == [fix.volumes[1].id])
+        #expect(fix.server.requests.filter { $0 == "GET /api/library/series/1" }.count == 1)
+    }
+
+    @Test("Marking a volume unread on a server without marks forgets when it was read here")
+    func markingUnreadWithoutServerMarksForgetsTheDate() async throws {
+        let server = LibraryMarksServerStub()
+        server.setMarkStatus(404)
+        let (env, source, cleanup) = try await makeEnv(server: server)
+        defer { cleanup() }
+        // With volume 2 finished elsewhere, a date left on volume 1 would bring up volume 3.
+        let volumes = try seedThreeVolumes(in: env, source: source, finishedElsewhere: [2])
+        env.markVolume(volumes[0], completed: true)
+        await env.waitForPendingProgressSyncs()
+        #expect(env.continueReading.map(\.id) == [volumes[2].id])
+
+        env.markVolume(volumes[0], completed: false)
+        await env.waitForPendingProgressSyncs()
+        // The mark leaves a place at the start of the volume, which has a date of its own.
+        try env.progressStore.deleteAllProgress(volumeID: volumes[0].id)
+        #expect(try env.catalogStore.fetchContinueReading(includeEPUB: true).isEmpty)
+    }
+
     @Test("Delayed reader open and delayed offer draw do not regress a newer own unread clear")
     func delayedResponsesDoNotRegressOwnUnreadClear() async throws {
         // (a) Delayed recordOfferDrawn carrying an older clearID and pre-mark seqFloor must not overwrite own clear.
@@ -2187,5 +2793,75 @@ struct LiveServerReadUnreadMarksTests {
         let standaloneSlug = TaiyakuClient.workSlug(fromVolumeID: standaloneVolID, sourceID: source.id)
         #expect(try await webClient.fetchPositions(work: standaloneSlug).isEmpty)
         #expect(env.series.first(where: { $0.id == standaloneSeries.id })?.unreadCount == 1)
+    }
+}
+
+/// Holds the next write to `volumes` that is not made on the main actor, until the main actor waits as well: a send that
+/// is confirmed meanwhile stops there, at a write of its own, before the held one can go on.
+@MainActor
+final class HeldVolumeWrite: TransactionObserver {
+    private nonisolated let arrivals = AsyncStream<Void>.makeStream()
+    private nonisolated let hasHeld = AppUITestBox(false)
+    private nonisolated let hasChanged = AppUITestBox(false)
+    private nonisolated let untilCommitted: Bool
+    private nonisolated let mainThread = pthread_mach_thread_np(pthread_self())
+
+    /// With `untilCommitted` the write is held once nothing can undo it any more, but before its caller goes on.
+    init(untilCommitted: Bool = false) {
+        self.untilCommitted = untilCommitted
+    }
+
+    func reached() async {
+        for await _ in arrivals.stream { return }
+    }
+
+    nonisolated func observes(eventsOfKind eventKind: DatabaseEventKind) -> Bool {
+        eventKind.tableName == "volumes"
+    }
+
+    nonisolated func databaseDidChange(with _: DatabaseEvent) {
+        guard !Thread.isMainThread else { return }
+        if untilCommitted {
+            hasChanged.set(true)
+        } else {
+            hold()
+        }
+    }
+
+    nonisolated func databaseDidCommit(_: Database) {
+        if hasChanged.get() { hold() }
+    }
+
+    private nonisolated func hold() {
+        guard !hasHeld.get() else { return }
+        hasHeld.set(true)
+        arrivals.continuation.yield()
+        let deadline = ContinuousClock.now + .seconds(30)
+        while ContinuousClock.now < deadline {
+            let answer = DispatchSemaphore(value: 0)
+            DispatchQueue.main.async { answer.signal() }
+            // Work queued for the main thread makes it ready to run, however long a busy Mac leaves it there. One that
+            // sleeps all the same is held up by something else, which here is the database.
+            var samplesAsleep = 0
+            while ContinuousClock.now < deadline, answer.wait(timeout: .now() + .milliseconds(5)) == .timedOut {
+                samplesAsleep = isMainThreadAsleep() ? samplesAsleep + 1 : 0
+                if samplesAsleep == 100 { return }
+            }
+            Thread.sleep(forTimeInterval: 0.002)
+        }
+        Issue.record("Nothing on the main actor waited for the database")
+    }
+
+    nonisolated func databaseDidRollback(_: Database) { hasChanged.set(false) }
+
+    private nonisolated func isMainThreadAsleep() -> Bool {
+        var info = thread_basic_info()
+        var count = mach_msg_type_number_t(MemoryLayout<thread_basic_info>.size / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                thread_info(mainThread, thread_flavor_t(THREAD_BASIC_INFO), $0, &count)
+            }
+        }
+        return result == KERN_SUCCESS && info.run_state == TH_STATE_WAITING
     }
 }

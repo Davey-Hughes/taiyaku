@@ -804,6 +804,24 @@ public final class DatabaseManager: Sendable {
             )
         }
 
+        migrator.registerMigration("v22_volume_read_here") { db in
+            let volumeColumns = Set(try db.columns(in: "volumes").map(\.name))
+            if !volumeColumns.contains("readHereAt") {
+                try db.alter(table: "volumes") { t in
+                    // When the volume was last read on this device, kept for when its places are deleted.
+                    t.add(column: "readHereAt", .double)
+                }
+            }
+            // Few volumes have a date, and Continue Reading looks for those on the main actor.
+            try db.create(
+                index: "idx_volumes_readHere",
+                on: "volumes",
+                columns: ["seriesID"],
+                options: .ifNotExists,
+                condition: Column("readHereAt") != nil
+            )
+        }
+
         return migrator
     }
 }

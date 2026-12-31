@@ -3989,16 +3989,16 @@ struct AppUITests {
         #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: unplaced, editions: unplaced.editions, showProgress: true) == "48 pages")
 
         // The place counts only while the server calls the volume part-read.
-        let otherStates: [(state: ServerReadState?, subtitle: String)] = [
-            (nil, "48 pages"),
-            (.unread, "48 pages"),
-            (.finished, "Completed"),
+        let otherStates: [(state: ServerReadState?, caption: String, subtitle: String)] = [
+            (nil, "Vol. 3 · Up next", "48 pages"),
+            (.unread, "Vol. 3 · Up next", "48 pages"),
+            (.finished, "Vol. 3", "Completed"),
         ]
-        for (state, subtitle) in otherStates {
+        for (state, caption, subtitle) in otherStates {
             var other = comic
             other.serverReadState = state
             Self.expectLineFraction(nil, other)
-            #expect(Self.continueCaption(for: other) == "Vol. 3")
+            #expect(Self.continueCaption(for: other) == caption)
             #expect(VolumeProgressFormatter.seriesVolumeSubtitle(for: other, editions: other.editions, showProgress: true) == subtitle)
         }
     }
@@ -4087,6 +4087,25 @@ struct AppUITests {
         #expect(Self.continueCaption(for: volume) == "Vol. 1–3 · page 3")
         volume.volumeEnd = nil
         #expect(Self.continueCaption(for: volume) == "Vol. 1 · page 3")
+    }
+
+    @Test("A volume that Continue Reading suggests says Up next, and has no line")
+    func aSuggestedVolumeSaysUpNext() {
+        func captions(_ state: ServerReadState?, sourceKind: SourceKind = .taiyaku, showPlace: Bool = true) -> [String] {
+            var volume = Self.serverPlacedVolume(.comic, place: nil)
+            volume.volumeNumber = 2
+            volume.serverReadState = state
+            Self.expectLineFraction(nil, volume)
+            return VolumeProgressFormatter.continueCaptions(for: volume, sourceKind: sourceKind, showPlace: showPlace)
+        }
+
+        for state in [ServerReadState.unread, nil] {
+            #expect(captions(state) == ["Vol. 2 · Up next", "Up next"])
+            #expect(captions(state, sourceKind: .local) == ["Up next"])
+            #expect(captions(state, showPlace: false) == ["Vol. 2"])
+        }
+        // Part-read elsewhere, on a server that gives no place.
+        #expect(captions(.inProgress) == ["Vol. 2"])
     }
 
     @Test("Only a part-read volume with a known figure carries a line, as long as the share read")

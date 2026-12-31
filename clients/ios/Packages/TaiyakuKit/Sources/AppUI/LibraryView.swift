@@ -249,7 +249,9 @@ public enum VolumeProgressFormatter: Sendable {
 
     private static func continuePlaceWords(for volume: Volume) -> String? {
         guard let progress = volume.progress else {
+            // A volume that is part-read or finished elsewhere, without a place to name, is not the next one.
             return serverPlaceWords(for: volume, editions: volume.editions)
+                ?? placeWords(page: nil, percent: nil, isBook: false, upNext: !volume.isInProgress && !volume.isFinished)
         }
         let isBook = LibraryMediaClassifier.isBookProgress(volume: volume, progress: progress, editions: volume.editions)
         return placeWords(for: progress, isBook: isBook)
