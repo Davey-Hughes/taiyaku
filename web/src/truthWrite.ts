@@ -234,8 +234,7 @@ export interface SaveDispatch {
  * `truthWriteGate` then `saveTruth`, folded into the two setters
  * `Labeller.tsx`'s debounced writer calls through — the whole body of
  * `performSaveRef.current` moved here so the component holds only the ref
- * indirection `App.tsx`'s `writeNotesLatestRef` doc explains, not the policy
- * underneath it.
+ * indirection, not the policy underneath it.
  */
 export async function commitSave(
   work: string,

@@ -224,9 +224,10 @@ describe('a scroll of the reader’s while pages come', () => {
     // Longer than a key counts for with nothing moving.
     const until = performance.now() + 900
     let height = groups()[0].offsetHeight
+    let next = 0
     const come = () => {
       groups()[0].style.height = `${--height}px`
-      if (performance.now() < until) requestAnimationFrame(come)
+      if (performance.now() < until) next = requestAnimationFrame(come)
     }
     area().addEventListener(
       'scroll',
@@ -236,10 +237,15 @@ describe('a scroll of the reader’s while pages come', () => {
       },
       { once: true },
     )
-    await press('{End}')
-    await expect.poll(() => saved().length, ASKED_WITHIN).toBe(1)
-    expect(saved()[0].end).toBeDefined()
-    expect(toEnd()).toBeLessThan(2)
+    try {
+      await press('{End}')
+      await expect.poll(() => saved().length, ASKED_WITHIN).toBe(1)
+      expect(saved()[0].end).toBeDefined()
+      expect(toEnd()).toBeLessThan(2)
+    } finally {
+      // The strip is gone once the test ends, and a frame after that throws.
+      cancelAnimationFrame(next)
+    }
   })
 
   it.each([

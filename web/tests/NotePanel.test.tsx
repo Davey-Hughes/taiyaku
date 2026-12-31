@@ -40,6 +40,7 @@ function baseProps(overrides: Partial<NotePanelProps> = {}): NotePanelProps {
     work: 'gotoubun-v01',
     viewing: 'en-mono',
     busy: false,
+    saving: false,
     notice: undefined,
     onBody: () => {},
     onColour: () => {},
@@ -250,7 +251,9 @@ describe('NotePanel, editing', () => {
   })
 
   it('disables every exit while a write is in flight', () => {
-    const host = mount(<NotePanel {...baseProps({ busy: true })} />)
+    const host = mount(
+      <NotePanel {...baseProps({ busy: true, saving: true })} />,
+    )
     const swatch = host.querySelector(
       '[role="group"] button',
     ) as HTMLButtonElement

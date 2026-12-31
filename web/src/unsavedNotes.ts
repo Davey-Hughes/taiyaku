@@ -1,13 +1,20 @@
 /**
  * Notes changed and not yet saved, kept in this browser until they are, and
- * laid back when the work's notes are next read here (O1048).
+ * laid back when the work's notes are next read here (O1048, O1074).
  *
  * Kept as they change rather than as the page is left, since in WebKit a page
- * can close itself with neither `pagehide` nor `visibilitychange`. Not sent then
- * either: a write sent as the page hides holds the later ones back while it
- * hangs, and so loses words that the reader otherwise saves.
+ * can close itself with neither `pagehide` nor `visibilitychange`. The comic
+ * reader also sends them then (`useFlushOnHide`), but the browser may drop that
+ * request with the page. The book reader does not: a write that hangs holds the
+ * later ones back.
  */
-import { type Note, saysTheSame, withNote, withoutNote } from './notes'
+import {
+  type Note,
+  type Region,
+  saysTheSame,
+  withNote,
+  withoutNote,
+} from './notes'
 
 /**
  * One note's unsaved change. `was` is each copy of it the server may hold: as
@@ -27,13 +34,13 @@ export interface Sent {
   notes: Note[]
   tag: string
   at: number
-  /** Whether an opening before this one sent it. */
+  /** Whether an opening before this one sent it, or can still send it. */
   before?: boolean
 }
 
 /**
- * How long a write from a page since left may still land. A page still open
- * gives one up after `NOTES_ANSWER_MS`; this leaves room for a slow server.
+ * How long a write with no answer may still land. The page that sent it gives
+ * it up after `NOTES_ANSWER_MS`; this leaves room for a slow server.
  */
 export const LANDS_WITHIN_MS = 60_000
 
@@ -102,11 +109,32 @@ export function stillOut(
   })
 }
 
+/** What of a note is changed by hand, each apart from the others. */
+type Field = 'body' | 'color' | 'region'
+
+const sameRegion = (a: Region | undefined, b: Region | undefined) =>
+  a?.x === b?.x && a?.y === b?.y && a?.w === b?.w && a?.h === b?.h
+
+const agree = (field: Field, a: Note, b: Note) =>
+  field === 'region' ? sameRegion(a.region, b.region) : a[field] === b[field]
+
+/**
+ * `there` with the region `now` has. A note whose page is gone goes to the page
+ * the region was marked on, as it did when it was marked; any other is on that
+ * page already, by the server's own word for it, which is the fresher.
+ */
+function withRegion(there: Note, now: Note): Note {
+  if (!there.stale) return { ...there, region: now.region }
+  const { stale: _gone, ...kept } = there
+  return { ...kept, region: now.region, at: now.at }
+}
+
 /**
  * The notes as just read, with the unsaved changes laid over them. They can be
  * days old, so a note another device has changed since takes only what was
- * changed here: its words, its colour, or both. Where both devices changed the
- * same one, the later stands, and `overruled` says that words from here did not.
+ * changed here: its words, its colour, its region, or more than one. Where both
+ * devices changed the same one, the later stands, and `overruled` says that
+ * words from here did not.
  */
 export function layUnsaved(
   read: Note[],
@@ -128,18 +156,20 @@ export function layUnsaved(
     }
     if (saysTheSame(there, now)) continue
     const later = Date.parse(now.updated) >= Date.parse(there.updated)
-    const changed = (field: 'body' | 'color') =>
-      was.length === 0 || was.some((note) => note[field] !== now[field])
-    const here = (field: 'body' | 'color') => {
-      if (untouched || now[field] === there[field]) return true
+    const changed = (field: Field) =>
+      was.length === 0 || was.some((note) => !agree(field, note, now))
+    const here = (field: Field) => {
+      if (untouched || agree(field, now, there)) return true
       if (!changed(field)) return false
-      return later || was.some((note) => note[field] === there[field])
+      return later || was.some((note) => agree(field, note, there))
     }
-    const [body, color] = [here('body'), here('color')]
+    const [body, color, region] = [here('body'), here('color'), here('region')]
     if (!body && changed('body')) overruled = true
-    if (!body && !color) continue
+    if (!body && !color && !region) continue
     notes = withNote(notes, {
-      ...there,
+      ...(region && !agree('region', now, there)
+        ? withRegion(there, now)
+        : there),
       body: body ? now.body : there.body,
       color: color ? now.color : there.color,
       updated: untouched || later ? now.updated : there.updated,

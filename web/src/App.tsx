@@ -58,7 +58,7 @@ import {
 import { CorrectionBanner } from './CorrectionBanner'
 import { createCohort, type Cohort } from './cohort'
 import { decodeTo } from './decode'
-import { debounce, type Debounced } from './debounce'
+import { debounce } from './debounce'
 import {
   barsMounted,
   focusStop,
@@ -70,9 +70,7 @@ import {
   canRedo,
   canUndo,
   emptyHistory,
-  record,
   redo,
-  stepHistory,
   undo,
   type History,
 } from './history'
@@ -186,7 +184,6 @@ import {
   anchorFrom,
   anchorNote,
   changeShown,
-  editsToWrite,
   gestureFor,
   GRAB_SLOP,
   grabNote,
@@ -202,11 +199,9 @@ import {
   pressTakesPan,
   regionUnderDrag,
   reviewList,
-  sameNotes,
   shownNote,
   toggleReview,
   visibleNotes,
-  withoutNote,
   type DragStart,
   type Draft,
   type Note,
@@ -215,13 +210,12 @@ import {
   type Region,
   type ReviewEntry,
 } from './notes'
-import {
-  saveNotes as saveNotesDoc,
-  writeGate,
-  type NotesPorts,
-} from './notesWrite'
 import { NoteList } from './NoteList'
 import { NotePanel } from './NotePanel'
+import { KeptNotesNotice } from './KeptNotesNotice'
+import { type Asked, NOT_LAID, NOT_SAVED, OVERRULED } from './keptNotes'
+import { PageNotes, type SignalledPorts } from './pageNotes'
+import { readInTurn } from './notesTurns'
 import { work as workDetail, type WorkDetail } from './library'
 import type { PageMatch } from './pageMatch/draw'
 import { pageMeasurer } from './pageMatch/measurer'
@@ -250,7 +244,6 @@ import type { ReaderHostProps } from './ReaderSessionHost'
 import { ringStep } from './ring'
 import { Settings } from './Settings'
 import { lastCall, remember } from './lastCall'
-import { writesOut } from './writesOut'
 import {
   allSlots,
   type EditionKind,
@@ -358,10 +351,7 @@ const MAX_CONFLICT_RESENDS = 2
  * allocating one per render for a function called on a debounce would be
  * noise in every profile of the editor.
  */
-const NOTES_PORTS: NotesPorts = { put: putNotes, get: getNotes }
-
-/** This reader's notes writes still out, by work, for `STARTUP_PORTS.notes`. */
-const NOTES_WRITES = writesOut()
+const NOTES_PORTS: SignalledPorts = { put: putNotes, get: getNotes }
 
 const CORRECTION_PORTS: CorrectionPorts = {
   patch: patchAlignment,
@@ -377,7 +367,7 @@ const CORRECTION_PORTS: CorrectionPorts = {
  * rather than importing so that its own tests can run at all (Rule 1: nothing
  * but this file value-imports `resolver.ts`).
  */
-const STARTUP_PORTS: StartupPorts = {
+const STARTUP_PORTS: Omit<StartupPorts, 'notes'> = {
   sidecar: getSidecarWithEtag,
   warmWasm: ensureWasmInit,
   resolve: wasmResolver,
@@ -388,15 +378,6 @@ const STARTUP_PORTS: StartupPorts = {
   progress: async (slug) => {
     await progressSavedWithin(OPENING_SAVE_WAIT_MS)
     return getProgressState(slug)
-  },
-  // After this reader's notes writes for the work still out, for the same
-  // bound and the same reason: a reader closed with a note in its debounce
-  // sent it as it left, and a read that overtook that write would answer the
-  // document from before it, over which the next edit would merge a deleted
-  // note back (O657's case). The page does not wait for this read.
-  notes: async (slug) => {
-    await NOTES_WRITES.settledWithin(slug, OPENING_SAVE_WAIT_MS)
-    return getNotes(slug)
   },
 }
 
@@ -1369,32 +1350,34 @@ function App({
   // write like `putProgress`.
   const [correctionNotice, setCorrectionNotice] = useState<string>()
 
-  // The work's notes, and the validator a write has to be conditional on —
-  // held together for the same reason `etag` sits beside `session` rather than
-  // inside it: the two are set together on every read and every write, but
-  // neither is derived from the other.
+  // The work's notes as this reader has them, what is not saved among them.
+  // What a write sends, and the validator it goes against, are `PageNotes`'s,
+  // in the ref: this is its `drawn`, for the render.
   //
   // `undefined` until the notes read answers (`startup.ts`'s `notesReady`),
   // which the page does not wait for. It answers a document even for a work
   // nobody has annotated, and an empty one when it fails: never "absent".
   const [notesDoc, setNotesDoc] = useState<NotesDoc>()
-  const [notesEtag, setNotesEtag] = useState<string>()
+  const pageNotes = useRef<PageNotes | undefined>(undefined)
   // Why the notes read failed, where it did. `notesDoc` is then the empty
   // document a failed read answers, which would otherwise read as a reader
   // with no notes.
   const [notesFailure, setNotesFailure] = useState<string>()
-  // Whether a note write is on the wire — `submitting`'s role, for the same
-  // reasons: a second write would race the first against one validator, and
-  // an exit taken mid-write would tell the reader nothing had happened while
-  // it was still going to land.
-  const [notesBusy, setNotesBusy] = useState(false)
-  // Every state of the notes this session has written, and where the reader
-  // stands in it. Seeded on load, so the document as it arrived is the floor
-  // undo cannot go below.
+  // Whether a note write is on the wire — `submitting`'s role: an exit taken
+  // mid-write would tell the reader nothing had happened while it was still
+  // going to land — or only waits its turn, which is told and shuts nothing.
+  const [notesWrite, setNotesWrite] = useState<'waits' | 'out'>()
+  const notesBusy = notesWrite === 'out'
+  // `PageNotes`'s history, for the render: every state of the notes this session
+  // has written, down to the document as it arrived.
   const [notesHistory, setNotesHistory] = useState<History<Note[]>>(() =>
     emptyHistory<Note[]>([]),
   )
   const [notesNotice, setNotesNotice] = useState<string>()
+  // What laying back the notes this browser had kept has to say. Apart from
+  // `notesNotice`, which only the note panel shows, and which it drops as it
+  // opens: no panel is open as the notes are read.
+  const [keptNotice, setKeptNotice] = useState<string>()
   // Which surface the note panel is showing, every note this editing session
   // has changed, and which of them the panel is showing — one `useState`,
   // because they are one thing: `notes.ts`'s `Draft`, whose transitions hold
@@ -1410,6 +1393,81 @@ function App({
   // copy of every edit and no way for the shown note and the saved one to
   // disagree.
   const draft = shownNote(editing)
+
+  /**
+   * Write the notes, and show what came of it. What is sent, against what, and
+   * the history are `PageNotes`'s.
+   *
+   * The panel is shut from when the write goes until it answers, and not while
+   * it waits its turn: behind a write that hangs, it would stay shut for as
+   * long. Nor for what was `laidBack`, which nobody at the page did: its
+   * refusal is told on the page, since no panel is open to show it.
+   */
+  const writeNotes = useConstant(
+    () =>
+      async (notes: PageNotes, laidBack = false) => {
+        const draw = () => {
+          setNotesDoc({ work: notes.work, notes: notes.drawn })
+          setNotesHistory(notes.history)
+        }
+        if (!laidBack) setNotesWrite((now) => now ?? 'waits')
+        try {
+          const writing = notes.write(
+            NOTES_PORTS,
+            laidBack ? undefined : () => setNotesWrite('out'),
+          )
+          draw()
+          const outcome = await writing
+          // Neither told nor drawn over the notes of a work gone to since.
+          if (!outcome || pageNotes.current !== notes) return
+          if (outcome.kind === 'refused') {
+            // A failed re-read is logged rather than shown: the reader is told
+            // about the refusal that started it, which is the one they can do
+            // something about.
+            if (outcome.error !== undefined) console.error(outcome.error)
+            if (laidBack) setKeptNotice(NOT_SAVED + outcome.notice)
+            else setNotesNotice(outcome.notice)
+            return
+          }
+          draw()
+          setKeptNotice((said) =>
+            said?.startsWith(NOT_SAVED) ? undefined : said,
+          )
+          setNotesNotice(outcome.kind === 'merged' ? outcome.notice : undefined)
+        } finally {
+          // In `finally` for the reason `confirmCorrection` gives: a throw from
+          // the success path itself would otherwise leave every control disabled
+          // with no way out but a reload. The next write goes, and says so,
+          // after this.
+          setNotesWrite(undefined)
+        }
+      },
+  )
+
+  /**
+   * Notes reach the server on their own, a moment after the last change.
+   *
+   * There is no Save button. A reader writing a note has already decided to
+   * write it, and changing their mind is what undo is for. Until a write
+   * lands, `PageNotes` keeps the change in this browser (O1074).
+   *
+   * Debounced for the same reason the reading position is: typing a sentence
+   * is one write, not forty. Longer than the position's 400 ms, because a
+   * position is a number and a note is prose — a reader pauses mid-sentence
+   * and should not spend a round trip on it.
+   */
+  const saveNotes = useConstant(() =>
+    debounce<[PageNotes]>((notes) => void writeNotes(notes), NOTES_DEBOUNCE_MS),
+  )
+
+  /** Take a set of edits over the notes, and schedule the write. */
+  function scheduleSave(map: Record<string, Note>) {
+    const notes = pageNotes.current
+    if (!notes) return
+    notes.edit(map)
+    saveNotes(notes)
+  }
+
   /** Change the note on show, in place. */
   const editCurrent = (change: (note: Note) => Note) =>
     setEditing((open) => {
@@ -1733,11 +1791,6 @@ function App({
   const readerIntentRef = useRef<
     (intent: ReadingIntent, trigger: BoundaryTrigger) => void
   >(() => undefined)
-  // The notes writer, reachable from `closeEditor` above the point it is built:
-  // the debounce is built further down, so naming it directly there would be
-  // a use before its declaration.
-  const saveNotesRef = useRef<Debounced<[Note[]]> | null>(null)
-
   // Where a region drag started. Declared here with the other refs, ahead of
   // the `if (!session) return null` below, because hooks must run in the same
   // order on every render — the handlers that use it are defined further down,
@@ -1783,9 +1836,8 @@ function App({
    *
    * **The one thing an unmount does not cover on its own is the two debounced
    * writers**, which hold timers rather than state: `hooks.ts`'s
-   * `useFlushOnHide` cleanup flushes both at the unmount commit — before any
-   * next account can have signed in, and against a session the server has just
-   * ended. See that hook's doc for why flushing and not cancelling is the right
+   * `useFlushOnHide` cleanup flushes both at the unmount commit, before any
+   * next account can have signed in. See that hook's doc for why flushing and not cancelling is the right
    * answer there.
    */
   const gate = useGate()
@@ -1901,6 +1953,7 @@ function App({
   const openingAtEnd =
     !!handoff?.landAtEnd && session?.state === openingState.current
 
+  const account = gate?.who.user_id
   const onBookEditionRef = useRef(onBookEdition)
   onBookEditionRef.current = onBookEdition
   // The four reads, what waits on which, and the notes read's own fallback
@@ -1921,25 +1974,49 @@ function App({
       if (!listed) return 'unknown'
       return listed.book ? 'book' : 'pages'
     }
-    openWork(STARTUP_PORTS, work, handoff, async (edition) =>
+    const notes = new PageNotes(work, account)
+    const letGo = notes.hold()
+    let asking: Promise<Asked> | undefined
+    const ports: StartupPorts = {
+      ...STARTUP_PORTS,
+      // After this reader's notes writes for the work still out, for as long as
+      // the places wait: a reader closed with a note in its debounce sent it as
+      // it left, and a read that overtook that write would answer the document
+      // from before it (O657's case). The page does not wait for this read. The
+      // other tabs are asked as it goes and no sooner, or one opened during the
+      // wait would be taken for closed, and the words being typed there saved.
+      notes: (slug) =>
+        readInTurn(slug, () => {
+          asking = notes.ask()
+          return getNotes(slug)
+        }),
+    }
+    openWork(ports, work, handoff, async (edition) =>
       kindIn(await within(detailAsked, OPENING_SAVE_WAIT_MS), edition),
     )
       .then((opened) => {
         // The page is drawn without waiting for this; `n` does wait for it
         // (`notesReadRef`).
-        void opened.notesReady.then((read) => {
+        void opened.notesReady.then(async (read) => {
           // Logged whether or not this load was superseded: a notes read that
           // failed did so, and a teardown racing it does not make that untrue.
           if (read.notesError !== undefined) console.error(read.notesError)
+          const failed = read.notesError !== undefined
+          const asked = failed ? undefined : await asking
           if (cancelled) return
-          setNotesDoc(read.notes)
-          setNotesEtag(read.notesEtag)
+          const laid = notes.read(read.notes, read.notesEtag, asked)
+          pageNotes.current = notes
+          setNotesDoc({ work: notes.work, notes: laid.notes })
+          setKeptNotice(
+            laid.overruled ? OVERRULED : laid.waits ? NOT_LAID : undefined,
+          )
           setNotesFailure(
             read.notesError === undefined
               ? undefined
               : messageOf(read.notesError),
           )
-          setNotesHistory(emptyHistory(read.notes.notes))
+          setNotesHistory(notes.history)
+          if (canUndo(notes.history)) void writeNotes(notes, true)
         })
         if (cancelled) return
         const asked = handoff?.startEdition
@@ -2044,8 +2121,9 @@ function App({
       })
     return () => {
       cancelled = true
+      letGo()
     }
-  }, [work, handoff, clearConflictBanner, sessionRef])
+  }, [work, account, handoff, clearConflictBanner, sessionRef, writeNotes])
 
   // Depends on `resolver`/`editions` rather than `session` itself, so this
   // subscribes once after load rather than on every keypress — the handler
@@ -2842,31 +2920,6 @@ function App({
       finishedEdition.current = undefined
       writeProgress(work, { edition, slot, at })
     },
-  )
-
-  /**
-   * Notes reach the server on their own, a moment after the last change.
-   *
-   * There is no Save button. A reader writing a note has already decided to
-   * write it, and changing their mind is what undo is for.
-   *
-   * Debounced for the same reason the reading position is: typing a sentence
-   * is one write, not forty. Longer than the position's 400 ms, because a
-   * position is a number and a note is prose — a reader pauses mid-sentence
-   * and should not spend a round trip on it.
-   */
-  const saveNotes = useConstant(() =>
-    debounce<[Note[]]>((notes) => {
-      void writeNotesLatestRef.current?.(notes)
-    }, NOTES_DEBOUNCE_MS),
-  )
-  saveNotesRef.current = saveNotes
-  // `debounce` holds the callback it was built with for the life of the
-  // component, and `writeNotes` closes over state that changes every render —
-  // so the debounce calls through this ref to reach the current one rather
-  // than the one that existed at first render.
-  const writeNotesLatestRef = useRef<((notes: Note[]) => Promise<void>) | null>(
-    null,
   )
 
   // A pending write must survive the tab going away, not just the session
@@ -3920,10 +3973,6 @@ function App({
     }
   }
 
-  // The debounce built once at first render calls through here, so it always
-  // reaches the current closure rather than the one that existed then.
-  writeNotesLatestRef.current = (notes: Note[]) => writeNotes(notes)
-
   /**
    * Finish editing: send anything still pending, and put the page back.
    *
@@ -3932,64 +3981,9 @@ function App({
    * close — and "finished" has to mean the same thing whichever was used.
    */
   function closeEditor() {
-    saveNotesRef.current?.flush()
+    saveNotes.flush()
     setEditing(nothingOpen())
     setNotesNotice(undefined)
-  }
-
-  /** Apply a set of edits over the stored notes and schedule the write. */
-  function scheduleSave(map: Record<string, Note>) {
-    saveNotes(editsToWrite(allNotes, map))
-  }
-
-  /**
-   * Write a notes document, and remember it as a step a reader can come back
-   * to.
-   *
-   * The write itself — including the stale-validator re-read and merge — is
-   * `notesWrite.ts`'s `saveNotes`, which takes its two calls as ports so that
-   * its 412 path can be tested at all. Whether there is anything to write at
-   * all is that module's `writeGate`. What is left is what only a component
-   * can do: the busy flag, and turning one outcome into the five pieces of
-   * state a reader sees.
-   *
-   * **`notesBusy` is set once around the whole call.**
-   */
-  async function writeNotes(notes: Note[]): Promise<void> {
-    const gate = writeGate(notesDoc, notesEtag)
-    // A validator that never arrived, or one a write's response did not carry
-    // back, is the end of saving for this session, and the reader has to be
-    // told, or they would go on typing into an editor that could no longer
-    // save a word of it. `writeGate` is where that decision and its wording
-    // live and are tested.
-    if (gate.kind === 'refuse') return setNotesNotice(gate.notice)
-    if (gate.kind !== 'write') return
-    setNotesBusy(true)
-    try {
-      const outcome = await NOTES_WRITES.track(
-        work,
-        saveNotesDoc(work, gate.etag, gate.doc, notes, NOTES_PORTS),
-      )
-      if (outcome.kind === 'refused') {
-        // A failed re-read is logged rather than shown: the reader is told
-        // about the refusal that started it, which is the one they can do
-        // something about.
-        if (outcome.error !== undefined) console.error(outcome.error)
-        setNotesNotice(outcome.notice)
-        return
-      }
-      setNotesDoc(outcome.doc)
-      setNotesEtag(outcome.etag)
-      // `written` and `merged` both mean this document is what the server
-      // holds now, so both are a step a reader can come back to.
-      setNotesHistory((h) => record(h, outcome.doc.notes, sameNotes))
-      setNotesNotice(outcome.kind === 'merged' ? outcome.notice : undefined)
-    } finally {
-      // In `finally` for the reason `confirmCorrection` gives: a throw from
-      // the success path itself would otherwise leave every control disabled
-      // with no way out but a reload.
-      setNotesBusy(false)
-    }
   }
 
   // `Settings.tsx`'s two callbacks, generic over every registered module
@@ -4033,22 +4027,21 @@ function App({
    * on the server *is* the document, so an undo that only changed the screen
    * would be undone again by the next keystroke. Any open edits are dropped —
    * a reader stepping back does not want the thing they just stepped back
-   * from laid on top of it — and the debounce is cancelled for the same
-   * reason.
+   * from laid on top of it — and the debounce is cancelled, since the step is
+   * written at once.
    */
-  function stepTo(next: History<Note[]>) {
-    const step = stepHistory(notesHistory, next)
-    if (!step) return
+  function stepTo(to: (history: History<Note[]>) => History<Note[]>) {
+    const notes = pageNotes.current
+    if (!notes?.step(to)) return
     saveNotes.cancel()
     // The edits go, the panel stays. A reader stepping back does not want the
     // thing they just stepped back from laid on top of it; they have not asked
     // for the panel they are standing in to close.
     setEditing((open) => ({ ...NOTHING_OPEN, panel: open.panel }))
-    setNotesHistory(step.history)
-    void writeNotes(step.write)
+    void writeNotes(notes)
   }
-  const stepBack = () => stepTo(undo(notesHistory))
-  const stepForward = () => stepTo(redo(notesHistory))
+  const stepBack = () => stepTo(undo)
+  const stepForward = () => stepTo(redo)
   stepBackRef.current = stepBack
   stepForwardRef.current = stepForward
   closeEditorRef.current = closeEditor
@@ -4244,20 +4237,6 @@ function App({
     at && mode === 'scroll'
       ? notesBySlot(notesForHere, at.edition, resolver)
       : new Map<number, NoteHere[]>()
-
-  /**
-   * Every stored note with this session's edits applied — what a write sends.
-   *
-   * A note this session invented and never filled in is dropped rather than
-   * written: pressing `n` and then going off to move another box leaves one
-   * behind, and saving it would put an empty marker on the page for a
-   * keystroke the reader had already moved on from. A note that *existed* and
-   * has been emptied is kept, because emptying one is an edit and deleting one
-   * is a button.
-   */
-  function applyEdits(): Note[] {
-    return editsToWrite(allNotes, edits)
-  }
 
   // Opening a note from its margin tab, shared by every mode's overlay.
   /**
@@ -5493,6 +5472,13 @@ function App({
           }}
         />
       )}
+      {!staged && !conflictBanner && keptNotice && (
+        <KeptNotesNotice
+          said={keptNotice}
+          chromeVisible={chromeVisible}
+          onDismiss={() => setKeptNotice(undefined)}
+        />
+      )}
       {/*
         One panel, both states. `'edit'` is unreachable in a gap by two guards.
 
@@ -5524,6 +5510,7 @@ function App({
         work={work}
         viewing={shown.edition}
         busy={notesBusy}
+        saving={notesWrite !== undefined}
         notice={notesNotice}
         onBody={(body) =>
           editCurrent((current) =>
@@ -5547,11 +5534,14 @@ function App({
         // silently drop the other two.
         onDelete={(id) => {
           // Deleting is deliberate and irreversible-looking, so it goes now
-          // rather than in 700 ms — and it cancels whatever the debounce was
-          // about to write, which would otherwise put the note straight back.
+          // rather than in 700 ms, with whatever the debounce was about to
+          // write.
           saveNotes.cancel()
           setEditing((open) => afterDelete(open, id))
-          void writeNotes(withoutNote(applyEdits(), id))
+          const notes = pageNotes.current
+          if (!notes) return
+          notes.remove(id, edits)
+          void writeNotes(notes)
         }}
         onClose={() => {
           // Flush rather than drop: with no Save button, closing the editor is

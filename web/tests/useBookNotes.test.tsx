@@ -13,13 +13,9 @@ import { getJson, OPENING_SAVE_WAIT_MS } from '../src/api'
 import { Gate } from '../src/Gate.tsx'
 import { useGate } from '../src/gate'
 import type { Note } from '../src/notes'
+import { forgetNotesWrites, NOTES_ANSWER_MS } from '../src/notesTurns'
 import { HELD_ANSWER_MS, LANDS_WITHIN_MS } from '../src/unsavedNotes'
-import {
-  type BookNotes,
-  forgetNotesWrites,
-  NOTES_ANSWER_MS,
-  useBookNotes,
-} from '../src/useBookNotes'
+import { type BookNotes, useBookNotes } from '../src/useBookNotes'
 import { deferred, land } from './support/async'
 import { mount, rerender } from './support/mount'
 
@@ -1322,6 +1318,59 @@ describe('useBookNotes, what is not saved as the page is left (O1048)', () => {
       expect(keptHere()).toEqual([])
     },
   )
+
+  /** A book closed with a change waiting behind a save held out, and opened again. */
+  async function closedWaiting(stored: Note[], sent: Note[], waiting: Note[]) {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const server = conditional(stored)
+    const hook = probe('w', 1)
+    await land()
+    const release = server.hold()
+    act(() => hook.last().change(sent))
+    await waitOut()
+    act(() => hook.last().change(waiting))
+    rerender(null)
+    const again = await openedAgain()
+    await waitOut(OPENING_SAVE_WAIT_MS)
+    await waitOut(HELD_ANSWER_MS)
+    expect(ids(again.last().notes)).toEqual(ids(waiting))
+    return { server, release, again }
+  }
+
+  it('leaves a note deleted that the closed book sends after, and tells of no other device', async () => {
+    const { server, release, again } = await closedWaiting(
+      [note('kept')],
+      [note('kept'), note('A')],
+      [note('kept'), note('A'), note('B')],
+    )
+    act(() => again.last().change([note('kept'), note('A')]))
+    await waitOut()
+    await release()
+    await waitOut()
+    expect(server.puts.map((p) => ids(p.notes))).toContainEqual([
+      'kept',
+      'A',
+      'B',
+    ])
+    expect(ids(server.notes)).toEqual(['kept', 'A'])
+    expect(again.last().notice).toBeUndefined()
+  })
+
+  it('keeps a note whose deletion was undone before the closed book sent it', async () => {
+    const { server, release, again } = await closedWaiting(
+      [note('kept'), note('x')],
+      [note('kept'), note('x'), note('A')],
+      [note('kept'), note('A')],
+    )
+    act(() => again.last().undo())
+    // Its answer held too, so that the page is left before the undo is sent.
+    server.hold()
+    await release()
+    expect(ids(server.notes)).toEqual(['kept', 'A'])
+    tabGone()
+    const third = await openedAgain()
+    expect(ids(third.last().notes)).toContain('x')
+  })
 
   it('leaves alone a note another device added, where the page is left with its merge unanswered', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })

@@ -49,7 +49,7 @@ import { emptyReads } from './reads'
 import { resetScanFeed } from './scanFeed'
 import { forgetScroll } from './scrollKeeper'
 import { forgetArrangementSaves } from './useArrangementSaves'
-import { forgetNotesWrites } from './useBookNotes'
+import { forgetNotesWrites } from './notesTurns'
 
 export interface GateProps {
   children?: ReactNode

@@ -42,7 +42,7 @@ export interface NotePanelProps {
   draft: Note | undefined
   /** Every note on the work, with where each lands here — `notes.ts`'s `reviewList`. */
   entries: ReviewEntry[]
-  /** What export writes out: the server's document, less what a read adds. */
+  /** What export writes out: the notes as this reader has them, less what a read adds. */
   doc: NotesDoc
   /**
    * Whether the notes read is still out (`startup.ts`'s `notesReady`): the
@@ -62,6 +62,8 @@ export interface NotePanelProps {
   viewing: string
   /** Whether a write is on the wire. Every exit is disabled for the duration. */
   busy: boolean
+  /** Whether a change is not saved yet: its write is on the wire, or waits its turn. */
+  saving: boolean
   notice: string | undefined
   onBody: (body: string) => void
   onColour: (colour: string) => void
@@ -91,7 +93,7 @@ export interface NotePanelProps {
  * Disabled rather than clickable-and-inert, so the reason is visible before
  * the click rather than discovered by nothing happening after it.
  *
- * Export is a download of the server's document less each note's `at` and
+ * Export is a download of the notes as they stand here less each note's `at` and
  * `stale` (`notesJson`), from an object URL revoked at once. A note is a
  * reader's own writing, and getting it out must not require this tool.
  */
@@ -105,6 +107,7 @@ export function NotePanel({
   work,
   viewing,
   busy,
+  saving,
   notice,
   onBody,
   onColour,
@@ -231,7 +234,7 @@ export function NotePanel({
               Delete
             </button>
             <span className="reader-meta" style={{ marginLeft: 'auto' }}>
-              {busy ? 'saving…' : 'saved'}
+              {saving ? 'saving…' : 'saved'}
             </span>
             <button
               type="button"

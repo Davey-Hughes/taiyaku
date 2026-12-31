@@ -161,6 +161,68 @@ describe('layUnsaved', () => {
     })
   })
 
+  describe('a region', () => {
+    const box = (x: number) => ({ x, y: 0.1, w: 0.2, h: 0.2 })
+    const was = note('n', 'old', 0, { region: box(0.1) })
+    const now = note('n', 'old', 5, { region: box(0.5) })
+
+    it('moved here goes on the note where the server now has it', () => {
+      const there = { ...was, slot: 7, at: { sha256: 'a', nth: 0, page: 7 } }
+      expect(laidOver([there], [{ was: [was], now }])).toEqual([
+        { ...there, region: box(0.5), updated: at(5) },
+      ])
+    })
+
+    it('stays with words another device changed since', () => {
+      const theirs = note('n', 'theirs', 9, { region: box(0.1) })
+      expect(layUnsaved([theirs], [{ was: [was], now }])).toEqual({
+        notes: [{ ...theirs, region: box(0.5) }],
+        overruled: false,
+      })
+    })
+
+    it('goes on alone where another device changed all else since', () => {
+      const theirs = note('n', 'theirs', 9, {
+        color: 'rose',
+        region: box(0.1),
+      })
+      expect(laidOver([theirs], [{ was: [was], now }])).toEqual([
+        { ...theirs, region: box(0.5) },
+      ])
+    })
+
+    it('another device moved later stays, beside words from here', () => {
+      const theirs = note('n', 'old', 9, { region: box(0.9) })
+      const both = { ...now, body: 'mine' }
+      expect(laidOver([theirs], [{ was: [was], now: both }])).toEqual([
+        { ...theirs, body: 'mine' },
+      ])
+      const earlier = { ...theirs, updated: at(3) }
+      const [laid] = laidOver([earlier], [{ was: [was], now }])
+      expect(laid.region).toEqual(box(0.5))
+    })
+
+    it('another device moved stays where only the words changed here', () => {
+      const theirs = note('n', 'old', 3, { region: box(0.9) })
+      const words = note('n', 'mine', 5, { region: box(0.1) })
+      const [laid] = laidOver([theirs], [{ was: [was], now: words }])
+      expect(laid).toEqual({ ...theirs, body: 'mine', updated: at(5) })
+    })
+
+    it('marked here takes a note whose page is gone onto the page it was marked on', () => {
+      const lost = note('n', 'old', 0, {
+        stale: true,
+        at: { sha256: 'gone', nth: 0, page: 1 },
+      })
+      const marked = { ...now, at: { sha256: 'here', nth: 0, page: 2 } }
+      const [laid] = laidOver([lost], [{ was: [lost], now: marked }])
+      expect(laid).toEqual(marked)
+      // Words alone leave it as it is.
+      const words = { ...lost, body: 'mine', updated: at(5) }
+      expect(laidOver([lost], [{ was: [lost], now: words }])).toEqual([words])
+    })
+  })
+
   it('tells of words that another device’s later ones were kept over', () => {
     const change = { was: [note('n', 'old')], now: note('n', 'mine', 5) }
     expect(layUnsaved([note('n', 'theirs', 6)], [change]).overruled).toBe(true)

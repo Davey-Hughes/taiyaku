@@ -317,19 +317,18 @@ interface Flushable {
  * previous reader's work under whoever had signed in by then. Flushing here
  * closes that without a separate list of writers to keep complete, because the
  * flush happens *at* the unmount commit — the account cannot have changed
- * yet, and the session the write goes out under is the one that just ended.
+ * yet. The place goes out under the session that just ended; the note is not
+ * sent, and stays kept for its account in this browser (`notesTurns.ts`).
  *
  * **Flush and not cancel, at both call sites, for two different reasons.** For
  * the position, cancelling would drop the last turn a reader made and reopen
  * them a page or two back — small, but a loss with nothing bought for it,
  * where flushing costs one `PUT` the tab was going to send anyway (and
  * `putProgress` carries `keepalive: true` precisely so it lands). For the
- * note, cancelling would destroy up to 700 ms of prose that exists in no other
- * place: not on the server, not in `notesHistory`, which only records what a
- * write returned. That is the same ranking this hook's parameter order already
- * states, and it is why `cancel` — which `notesWrite`'s own callers do use, for
- * undo and delete, where the pending write is *stale* — is wrong here, where
- * it is the freshest thing anyone has.
+ * note, cancelling would leave up to 700 ms of prose in this browser alone
+ * (`keptNotes.ts`), or nowhere where the account is not known or the browser
+ * refuses its storage. `cancel` is for undo and delete, which write at once
+ * what the pending write would have.
  *
  * Flushing also stays correct if this cleanup ever runs for something other
  * than an unmount. It does not today: both arguments come from `useConstant`,

@@ -71,11 +71,19 @@ import {
   WorkNotFound,
 } from '../src/api'
 import type { SeriesDetail, WorkDetail } from '../src/library'
-import type { NotesDoc } from '../src/notes'
+import { NOT_LAID, NOT_SAVED, OVERRULED } from '../src/keptNotes'
+import type { Note, NotesDoc } from '../src/notes'
 import { groups } from '../src/pairing'
 import type { Resolver } from '../src/resolver'
 import { forgetPositionSaves } from '../src/positionSaves'
 import { allSlots } from '../src/startup'
+import {
+  HELD_ANSWER_MS,
+  heldUnsaved,
+  holdUnsaved,
+  keepUnsaved,
+  unsavedKey,
+} from '../src/unsavedNotes'
 import type { VolumeTransitionRequest } from '../src/useVolumeBoundary'
 import { focused } from './support/focused'
 import { mount, rerender, unmount } from './support/mount'
@@ -92,9 +100,8 @@ const ports = vi.hoisted(() => ({
   putNotes: vi.fn(),
   putProgress: vi.fn(),
   patchAlignment: vi.fn(),
-  // Spec A2's `me()`. `App` does not call it: `Gate.tsx` does, once per page
-  // load, above the router, so only the tests that mount a real `<Gate>`
-  // (`openGated`) reach this. Defaulted to "signed in" rather than set per
+  // Spec A2's `me()`. `Gate.tsx` calls it once per page load, above the router
+  // (`openGated`), and `keptNotes.ts` before it lays back what was kept. Defaulted to "signed in" rather than set per
   // test, so that gate mounts without every test in this file having to care.
   me: vi.fn(),
   // The account panel's own calls. `App` renders `<Account>` unconditionally,
@@ -3014,7 +3021,7 @@ describe('the note editor', () => {
     expect(writeAt(2)[2].notes).toHaveLength(1)
   })
 
-  it('a refused write is shown, and is not recorded as a step', async () => {
+  it('a refused write is shown, and what it held can be undone', async () => {
     const logged = vi.spyOn(console, 'error').mockImplementation(() => {})
     ports.putNotes.mockRejectedValue(new Error('writing notes: 500 disk full'))
     const host = await open()
@@ -3026,11 +3033,11 @@ describe('the note editor', () => {
     expect(dialog(host, 'Note')?.textContent).toContain('500 disk full')
     press('Escape')
     press('a')
-    // Nothing landed, so there is nothing for a step to point at.
+    // The note stays on the page, so it is a step to take back.
     const undo = [...host.querySelectorAll('button')].find(
       (b) => b.getAttribute('title') === 'Undo (z)',
     ) as HTMLButtonElement
-    expect(undo.disabled).toBe(true)
+    expect(undo.disabled).toBe(false)
     logged.mockRestore()
   })
 
@@ -6233,6 +6240,7 @@ describe('notes that arrive after the first page — O564', () => {
           expect.objectContaining({ body: 'a new note' }),
         ]),
       }),
+      expect.any(AbortSignal),
     )
   })
 
@@ -6377,6 +6385,343 @@ describe('a reader opened again while its notes write is out — O657', () => {
     await act(async () => {
       write.resolve({ doc: emptyNotes(), etag: 'n2' })
     })
+  })
+})
+
+// ---- notes the page was left with -------------------------------------------
+
+describe('notes not saved as the page was left — O1074', () => {
+  const box = (host: HTMLElement) =>
+    host.querySelector('textarea') as HTMLTextAreaElement
+  const notice = (host: HTMLElement) =>
+    host.querySelector<HTMLElement>('.position-conflict-banner')
+  const stored = (body: string, updated: string): Note => ({
+    id: 'note-1',
+    edition: 'raw',
+    slot: 2,
+    body,
+    created: '2026-01-01T00:00:00.000Z',
+    updated,
+  })
+
+  type Held = ReturnType<typeof deferred<{ doc: NotesDoc; etag: string }>>
+
+  /** How many openings have something kept in this browser. */
+  const kept = () =>
+    Array.from({ length: localStorage.length }, (_, i) =>
+      localStorage.key(i),
+    ).filter((key) => key?.startsWith('taiyaku.unsaved-notes')).length
+
+  /** Take the reader away with every write it sends lost, as with its page. */
+  async function lose() {
+    ports.putNotes.mockRejectedValue(new Error('writing notes: page gone'))
+    rerender(null)
+    await settle()
+    ports.putNotes.mockReset().mockImplementation(saved)
+  }
+  const saved = async (_w: string, _e: string, doc: NotesDoc) => ({
+    doc,
+    etag: 'n2',
+  })
+
+  /** Open the reader again, once the open tabs have had their time to answer. */
+  async function reopen() {
+    const host = await open()
+    await advance(HELD_ANSWER_MS)
+    return host
+  }
+
+  it('come back when the work is next opened, and are saved', async () => {
+    const host = await open()
+    press('n')
+    type(box(host), 'half a thought')
+    await lose()
+    const again = await reopen()
+    expect(ports.putNotes).toHaveBeenCalledTimes(1)
+    expect(writeAt(0)[2].notes).toEqual([
+      expect.objectContaining({ body: 'half a thought', slot: 2 }),
+    ])
+    press('a')
+    expect(dialog(again, 'All notes')?.textContent).toContain('half a thought')
+    // One step, which an undo takes back.
+    press('z')
+    await settle()
+    expect(writeAt(1)[2].notes).toEqual([])
+    expect(kept()).toBe(0)
+  })
+
+  it('are answered for to the browser’s other tabs while the reader is open', async () => {
+    /** What another tab is told is held, once the answers have had their time. */
+    const answers = async () => {
+      const held = heldUnsaved()
+      await settle()
+      await advance(HELD_ANSWER_MS)
+      return (await held).size
+    }
+    await open()
+    expect(await answers()).toBe(1)
+    rerender(null)
+    expect(await answers()).toBe(0)
+  })
+
+  it('leave a note deleted as the page was left deleted', async () => {
+    const doc = { work: WORK, notes: [stored('old', '2026-01-01T00:00:00Z')] }
+    ports.getNotes.mockResolvedValue({ doc, etag: 'n1' })
+    const host = await open()
+    press('r')
+    click(
+      host.querySelector('[aria-label="Notes on this page"] button') as Element,
+    )
+    ports.putNotes.mockRejectedValue(new Error('writing notes: page gone'))
+    click(button(host, 'Delete'))
+    await lose()
+    await reopen()
+    expect(writeAt(0)[2].notes).toEqual([])
+  })
+
+  it('tell on the page of words another device changed later, until closed', async () => {
+    const read = (body: string, updated: string) =>
+      ports.getNotes.mockResolvedValue({
+        doc: { work: WORK, notes: [stored(body, updated)] },
+        etag: 'n1',
+      })
+    read('old', '2026-01-01T00:00:00Z')
+    const host = await open()
+    press('r')
+    click(
+      host.querySelector('[aria-label="Notes on this page"] button') as Element,
+    )
+    type(box(host), 'mine')
+    await lose()
+    read('theirs', '2999-01-01T00:00:00Z')
+    const again = await reopen()
+    expect(notice(again)?.textContent).toContain(OVERRULED)
+    expect(ports.putNotes).not.toHaveBeenCalled()
+    press('n')
+    type(box(again), 'more')
+    await advance(700)
+    expect(notice(again)?.textContent).toContain(OVERRULED)
+    click(notice(again)?.querySelector('button') as Element)
+    expect(notice(again)).toBeNull()
+  })
+
+  it('stay kept, and say so, where the server does not say whose notes these are', async () => {
+    const host = await open()
+    press('n')
+    type(box(host), 'mine')
+    await lose()
+    ports.me.mockRejectedValue(new Error('no answer'))
+    const again = await reopen()
+    expect(notice(again)?.textContent).toContain(NOT_LAID)
+    expect(ports.putNotes).not.toHaveBeenCalled()
+    expect(kept()).toBe(1)
+  })
+
+  it('stay kept as they were where the notes cannot be read', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const doc = { work: WORK, notes: [stored('old', '2026-01-01T00:00:00Z')] }
+    ports.getNotes.mockResolvedValue({ doc, etag: 'n1' })
+    const host = await open()
+    press('r')
+    click(
+      host.querySelector('[aria-label="Notes on this page"] button') as Element,
+    )
+    ports.putNotes.mockRejectedValue(new Error('writing notes: page gone'))
+    click(button(host, 'Delete'))
+    await lose()
+    ports.getNotes.mockRejectedValueOnce(new Error('reading notes: 500'))
+    await reopen()
+    rerender(null)
+    // Laid over the empty document of the failed read, the deletion would
+    // have found nothing to delete, and been dropped.
+    await reopen()
+    expect(ports.putNotes).toHaveBeenCalledTimes(1)
+    expect(writeAt(0)[2].notes).toEqual([])
+  })
+
+  it('are not drawn in the next work, where their write answers there', async () => {
+    const write = deferred<{ doc: NotesDoc; etag: string }>()
+    onTestFinished(async () => {
+      write.resolve({ doc: emptyNotes(), etag: 'n2' })
+      await settle()
+    })
+    const host = await open()
+    press('n')
+    type(box(host), 'of the first')
+    ports.putNotes.mockReturnValueOnce(write.promise)
+    await advance(700)
+    rerender(
+      <GateContext value={administrator}>
+        <App work="vol-02" onLeave={noop} />
+      </GateContext>,
+    )
+    await settle()
+    await act(async () => write.resolve({ doc: writeAt(0)[2], etag: 'n2' }))
+    await settle()
+    // The editor stays open while a write is out.
+    press('Escape')
+    press('a')
+    const list = dialog(host, 'All notes') as HTMLElement
+    expect(list.textContent).toContain('0 notes')
+    const undo = [...list.querySelectorAll('button')].find(
+      (b) => b.title === 'Undo (z)',
+    )
+    expect(undo?.disabled).toBe(true)
+  })
+
+  it('are told of on the page where the server refuses them, until a write lands', async () => {
+    const host = await open()
+    press('n')
+    type(box(host), 'mine')
+    await lose()
+    ports.putNotes.mockRejectedValueOnce(new Error('writing notes: 500 full'))
+    const again = await reopen()
+    expect(notice(again)?.textContent).toContain(
+      `${NOT_SAVED}writing notes: 500`,
+    )
+    expect(kept()).toBe(1)
+    press('n')
+    type(box(again), 'more')
+    await advance(700)
+    expect(writeAt(1)[2].notes).toHaveLength(2)
+    expect(notice(again)).toBeNull()
+    expect(kept()).toBe(0)
+  })
+
+  it('leave the panel free while the write that saves them is out', async () => {
+    const host = await open()
+    press('n')
+    type(box(host), 'mine')
+    await lose()
+    const [write, next] = [0, 1].map(() =>
+      deferred<{ doc: NotesDoc; etag: string }>(),
+    ) as [Held, Held]
+    onTestFinished(async () => {
+      write.resolve({ doc: emptyNotes(), etag: 'n2' })
+      next.resolve({ doc: emptyNotes(), etag: 'n3' })
+      await settle()
+    })
+    ports.putNotes.mockReturnValueOnce(write.promise)
+    const again = await reopen()
+    expect(ports.putNotes).toHaveBeenCalledTimes(1)
+    press('a')
+    expect(dialog(again, 'All notes')).not.toBeNull()
+    press('a')
+    expect(dialog(again, 'All notes')).toBeNull()
+    // Words typed meanwhile wait behind it: not saved, and shutting nothing.
+    press('n')
+    type(box(again), 'more')
+    await advance(700)
+    expect(ports.putNotes).toHaveBeenCalledTimes(1)
+    expect(dialog(again, 'Note')?.textContent).toContain('saving…')
+    expect(button(again, 'Close').disabled).toBe(false)
+    ports.putNotes.mockReturnValueOnce(next.promise)
+    await act(async () => write.resolve({ doc: writeAt(0)[2], etag: 'n2' }))
+    await settle()
+    expect(ports.putNotes).toHaveBeenCalledTimes(2)
+    expect(button(again, 'Close').disabled).toBe(true)
+    await act(async () => next.resolve({ doc: writeAt(1)[2], etag: 'n3' }))
+    await settle()
+    expect(dialog(again, 'Note')?.textContent).not.toContain('saving…')
+  })
+
+  it('are said to be saving while a second write is out', async () => {
+    const answers = [0, 1].map(() =>
+      deferred<{ doc: NotesDoc; etag: string }>(),
+    )
+    for (const { promise } of answers)
+      ports.putNotes.mockReturnValueOnce(promise)
+    const answer = async (i: number) => {
+      await act(async () =>
+        answers[i]?.resolve({ doc: writeAt(i)[2], etag: `n${i + 2}` }),
+      )
+      await settle()
+    }
+    const host = await open()
+    press('n')
+    type(box(host), 'one')
+    await advance(700)
+    type(box(host), 'one two')
+    await advance(700)
+    expect(ports.putNotes).toHaveBeenCalledTimes(1)
+    expect(button(host, 'Close').disabled).toBe(true)
+    await answer(0)
+    expect(ports.putNotes).toHaveBeenCalledTimes(2)
+    expect(dialog(host, 'Note')?.textContent).toContain('saving…')
+    await answer(1)
+    expect(dialog(host, 'Note')?.textContent).not.toContain('saving…')
+  })
+
+  it('are left to a tab that opened while the read waited for a write', async () => {
+    const other = unsavedKey(1, 'other', WORK)
+    const write = deferred<{ doc: NotesDoc; etag: string }>()
+    const host = await open()
+    press('n')
+    type(box(host), 'landed')
+    ports.putNotes.mockReturnValueOnce(write.promise)
+    rerender(null)
+    await open()
+    await advance(HELD_ANSWER_MS)
+    const letGo = holdUnsaved(other)
+    onTestFinished(letGo)
+    keepUnsaved(other, [{ now: stored('half typed', '2026-01-02T00:00:00Z') }])
+    await act(async () => write.resolve({ doc: writeAt(0)[2], etag: 'n2' }))
+    await settle()
+    await advance(HELD_ANSWER_MS)
+    const bodies = ports.putNotes.mock.calls.flatMap(([, , doc]) =>
+      (doc as NotesDoc).notes.map((n) => n.body),
+    )
+    expect(bodies).not.toContain('half typed')
+  })
+
+  it('say nothing on a reader not yet shown', async () => {
+    const host = await open()
+    press('n')
+    type(box(host), 'mine')
+    await lose()
+    ports.me.mockRejectedValue(new Error('no answer'))
+    const staged = await open({ staged: true })
+    await advance(HELD_ANSWER_MS)
+    expect(notice(staged)).toBeNull()
+  })
+
+  it('draw another device’s notes that a write met, and tell of them', async () => {
+    const host = await open()
+    press('n')
+    type(box(host), 'mine')
+    ports.putNotes.mockRejectedValueOnce(
+      new Error('412 these notes have changed since you read them'),
+    )
+    ports.getNotes.mockResolvedValue({
+      doc: { work: WORK, notes: [stored('theirs', '2026-01-01T00:00:00Z')] },
+      etag: 'n5',
+    })
+    await advance(700)
+    expect(dialog(host, 'Note')?.textContent).toContain('another device')
+    press('Escape')
+    press('a')
+    expect(dialog(host, 'All notes')?.textContent).toContain('theirs')
+  })
+
+  it('keep a note on the page once a write of it was refused, as one step to undo', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const host = await open()
+    press('n')
+    type(box(host), 'landed')
+    await advance(700)
+    press('Escape')
+    ports.putNotes.mockRejectedValueOnce(new Error('writing notes: 500'))
+    press('n')
+    type(box(host), 'refused')
+    press('Escape')
+    await settle()
+    press('a')
+    const list = () => dialog(host, 'All notes')?.textContent
+    expect(list()).toContain('refused')
+    press('z')
+    await settle()
+    expect(list()).not.toContain('refused')
+    expect(list()).toContain('landed')
   })
 })
 

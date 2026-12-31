@@ -334,7 +334,7 @@ export function Labeller({
 
   // `debounce` keeps the callback it was built with, and a save closes over
   // `ports`, which changes, so it calls through this ref to reach the current
-  // save, as `App.tsx`'s `writeNotesLatestRef` does.
+  // save.
   //
   // The reading is an **argument**, since it describes the edit and not the
   // moment of the write: read off the latest render, it would send one work's

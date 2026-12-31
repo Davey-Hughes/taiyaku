@@ -67,8 +67,8 @@ const NO_VALIDATOR =
   'to write against. Reload the page.'
 
 /**
- * The guard `App.tsx`'s `writeNotes` opens with, as a rule rather than an
- * `if` inside a component.
+ * The guard a notes write opens with, as a rule rather than an `if` inside a
+ * component.
  *
  * Here rather than inline for the reason `saveNotes` below takes ports: what
  * this decides is what a reader sees when their notes stop reaching the
@@ -82,7 +82,7 @@ const NO_VALIDATOR =
  * `ETag` (`startup.ts`'s `NotesRead.notesEtag`, absent by design so that a
  * failed read can never become an unconditional write), and a write whose
  * response carried none — `api.ts`'s `putNotes` reports that as
- * `etag: undefined` and `App.tsx` stores it. Each one would kill every later
+ * `etag: undefined` and `pageNotes.ts` stores it. Each one would kill every later
  * write for the rest of the session with nothing to say so: the editor, which
  * a failed read alone keeps shut, would go on accepting keystrokes.
  *
