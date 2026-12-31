@@ -483,12 +483,13 @@ else
   run node scripts/status-test-count.mjs target/nextest/default/junit.xml docs/status.md
 fi
 
-# --- the coverage script's tests ---
-# A step of CI's `test` job, mirrored here. Node alone, on reports the tests make.
+# --- the coverage scripts' tests ---
+# A step of CI's `test` job, mirrored here. Node alone, on reports the tests make and stand-ins for
+# Apple's programs, so it runs on any machine and starts no simulator.
 if ! command -v node >/dev/null 2>&1; then
-  note_skip "the coverage script's tests (node not on PATH)"
+  note_skip "the coverage scripts' tests (node not on PATH)"
 else
-  run node --test scripts/coverage-floor.test.mjs
+  run node --test scripts/coverage-floor.test.mjs scripts/ios-simulator-coverage.test.mjs
 fi
 
 # --- the commit-message script's tests ---

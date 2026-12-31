@@ -42,6 +42,10 @@ comes next. This file adds the conventions and traps they leave out.
   gate") and makes an XcodeGen iOS Simulator app build, on an optional macOS
   runner; it does not gate merges or `ci.yml`. Simulator tests
   (`clients/ios/README.md`) and the loopback tests (docs/ci.md) stay local.
+- Before merging a change to code that only an iOS build compiles, or to its
+  tests, run `scripts/ios-simulator-coverage.mjs`, which takes about an hour and
+  which no CI job runs ([clients/ios/README.md](clients/ios/README.md#unit-tests-swiftpm);
+  its floor is in docs/ci.md, "The iOS gate").
 - A pull request runs only the CI jobs that read what it changed
   (`scripts/ci-changes.mjs`; docs/ci.md, "What a pull request runs"). A test
   that starts reading a file outside its own tree needs a rule there.

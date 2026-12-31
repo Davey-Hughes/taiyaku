@@ -265,33 +265,37 @@ TAIYAKU_SKIP_LOOPBACK_TESTS=1 swift test --no-parallel --enable-code-coverage --
 
 `TAIYAKU_SKIP_LOOPBACK_TESTS=1` leaves out the tests that CI cannot run, so that the figure is CI's.
 
-Run these UIKit tests on an iPhone simulator from the package directory:
+`swift test` makes a macOS build, which leaves out the code inside `#if canImport(UIKit)` or `#if os(iOS)` and the tests of it. Before merging a change to such code or its tests, run the package's tests on an iPhone simulator, from the repository's root:
+
+```bash
+caffeinate -i scripts/ios-simulator-coverage.mjs
+```
+
+It prints how much of the iOS-only code the tests cover, in total, by module and by file, lowest first, with how many tests passed and how many were skipped. It fails when the total is under its floor (docs/ci.md, "The iOS gate"). No CI job runs it.
+
+- **Node:** the version in `.node-version`. The command refuses one that is too old for it.
+- **Simulator:** an iPhone 17 Pro, whose run the floor was set from; that run was on iOS 26.5. Another iPhone's name or UDID can follow the command, but its figure may differ. Of several simulators with one name it takes the one with the newest iOS. An iPad is refused.
+- **Time:** about an hour. Keep the Mac awake for the whole run, with its lid open: a test that is waiting when the Mac goes to sleep can fail. `caffeinate -i` stops idle sleep, not the sleep of a closed lid.
+- **One run at a time in a worktree:** a second start is refused, exits with 2 and names the process it has to wait for. A run that was killed does not block the next one, but `kill -9` can leave its `xcodebuild` running: stop that before you start again.
+- **Settings for the tests:** variables that start with `TEST_RUNNER_` do not reach them, because they change which tests run.
+- **Log:** `clients/ios/Packages/TaiyakuKit/.build/ios-simulator-coverage/xcodebuild.log`, with the result bundle `tests.xcresult` beside it. The next run replaces both. The figures are only printed, so save the output if you want to compare a later run with it.
+- **Space:** the build stays in that directory, about 1.7 GB in each worktree. You can remove the directory when no run is using it; the next run then builds everything again.
+- **A failed test:** the command still prints the figure, says that it does not count, names the test and exits with 1. A figure that counts needs a whole run with no failure. It exits with 1 too when the total is under the floor or a source file with iOS-only code is missing from the report, and with 2 when nothing was measured.
+
+While you work on one suite, run it alone from the package directory:
 
 ```bash
 cd clients/ios/Packages/TaiyakuKit
 xcodebuild test -scheme TaiyakuKit-Package \
   -destination 'platform=iOS Simulator,name=iPhone 17 Pro' \
   -parallel-testing-enabled NO \
-  -only-testing:AppUITests/ArrangeLibrariesListTests \
-  -only-testing:AppUITests/AuthenticatedCoverImageTests \
   -only-testing:AppUITests/ChipStripTests \
-  -only-testing:AppUITests/ContinueReadLineLayoutTests \
-  -only-testing:AppUITests/CoverCaptionLayoutTests \
-  -only-testing:AppUITests/DownloadFailureLabelTests \
-  -only-testing:AppUITests/LibraryGroupChipTests \
-  -only-testing:AppUITests/LibraryGroupRowTests \
-  -only-testing:AppUITests/LibrarySearchWindowTests \
-  -only-testing:AppUITests/PullReturnTests \
-  -only-testing:AppUITests/ReadingProgressSettingTests \
-  -only-testing:AppUITests/ScrolledDownWindowTests \
-  -only-testing:AppUITests/SourceEditorFieldTests \
-  -only-testing:AppUITests/VolumeMenuViewTests \
-  -only-testing:ReaderEngineTests/BookSearchWayBackBarTests \
-  -only-testing:ReaderEngineTests/SearchPanelFieldTests \
   CODE_SIGNING_ALLOWED=NO
 ```
 
-`ReaderOnScreenTests` lays out the comic and book readers, and `ReaderEngineTests/BookPlaceOnScreenTests` checks that a book keeps its place; `swift test` skips both on macOS. Run them the same way with `-only-testing:ReaderOnScreenTests` and `-only-testing:ReaderEngineTests/BookPlaceOnScreenTests`, on an iPhone simulator and on an iPad one (`-destination 'platform=iOS Simulator,name=iPad Pro 13-inch (M5)'`). A test's window is not the same on both: an iPhone gives it the screen's safe area wherever it stands and whatever its size, and a wide window there changes its size class after the first layout. A new test has to allow for that.
+A filter that matches no test still ends with `** TEST SUCCEEDED **`, so check that the log says `Test run with` and the number of tests. The suites of `ReaderOnScreenTests` stand inside a type of the same name, so one of them needs that name twice, as in `-only-testing:ReaderOnScreenTests/ReaderOnScreenTests/BookLastPageTests`.
+
+`ReaderOnScreenTests` lays out the comic and book readers, and `ReaderEngineTests/BookPlaceOnScreenTests` checks that a book keeps its place. After a change to a reader's layout, run both on an iPad simulator too: the same `xcodebuild` command with `-only-testing:ReaderOnScreenTests`, `-only-testing:ReaderEngineTests/BookPlaceOnScreenTests` and `-destination 'platform=iOS Simulator,name=iPad Pro 13-inch (M5)'`. A test's window is not the same on both: an iPhone gives it the screen's safe area wherever it stands and whatever its size, and a wide window there changes its size class after the first layout. The book reader also takes every window on an iPhone for a full screen, so without a camera cutout above it the text starts 16 points down, not 40 as in an iPad window smaller than its screen. A new test has to allow for that.
 
 When a change touches reading-progress sync, `ReaderProgressSession`, `ProgressStore`, or server `saves.rs`, run the checked-save probe suites locally in addition to `swift test` (which always runs `CheckedPositionSaveProbeTests`, and `ProgressServerStubContractTests` against every `"server"` verdict in `docs/contracts/position-saves.json`):
 

@@ -254,6 +254,13 @@ extension ReaderOnScreenTests {
                 controller.onProgressChange = { [weak self] progress, _ in
                     self?.reports.append(progress)
                 }
+                // The books are made for an iPad's page. An iPhone takes every window for a full screen, which starts the
+                // text higher, and gives each one a safe area.
+                controller.traitOverrides.userInterfaceIdiom = .pad
+                let given = ReaderOnScreenTests.safeArea(ofWindowWith: window.frame)
+                controller.additionalSafeAreaInsets = UIEdgeInsets(
+                    top: -given.top, left: -given.left, bottom: -given.bottom, right: -given.right
+                )
                 window.rootViewController = controller
                 window.makeKeyAndVisible()
                 controller.view.layoutIfNeeded()
@@ -276,6 +283,7 @@ extension ReaderOnScreenTests {
                     try await Task.sleep(for: .milliseconds(25))
                 }
                 try #require(controller.isDocumentReadyForTesting)
+                try #require(controller.view.safeAreaInsets == .zero)
                 // The scroll view can report an older offset for a moment after the page has scrolled.
                 try await Task.sleep(for: .milliseconds(500))
             }
@@ -345,6 +353,7 @@ extension ReaderOnScreenTests {
                     try await Task.sleep(for: .milliseconds(25))
                 }
                 try await rest()
+                try #require(controller.view.safeAreaInsets == .zero)
             }
 
             func swap() async throws {

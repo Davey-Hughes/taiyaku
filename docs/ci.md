@@ -12,7 +12,7 @@ repository's mirror there, and publishes the public image: see "The public image
 | --- | ---- |
 | `changes` | picks the jobs below that a pull request's changes need, with `scripts/ci-changes.mjs` after that script's own tests, then runs the comment guard, `scripts/check-comments.mjs`, and the tests of the release workflow's parts, `scripts/release-tags.test.mjs` — see "What a pull request runs", "The comment guard" and "The public image" |
 | `lint` | `cargo fmt --check`, then installs `libarchive-dev` and `libdav1d-dev` by apt for `cargo clippy -D warnings` and `cargo doc --document-private-items -D rustdoc::broken_intra_doc_links`, both `--all-features`, then `cargo check --workspace --all-targets --all-features --locked` at the `rust-version` the root `Cargo.toml` declares — see "Toolchain note" — and last `cargo clippy --lib --bins` with `-W clippy::pedantic -A clippy::too_many_lines -D warnings` — see "The pedantic lints, and why they block" |
-| `test` | installs `strace`, `libarchive-dev` and `libdav1d-dev` by apt, then `cargo llvm-cov nextest --workspace --all-features` — runs the tests under nextest's per-test timeout *and* gates their aggregate coverage — then installs node and runs `scripts/coverage-floor.mjs` over a re-rendered JSON report for the per-file half, `scripts/status-test-count.mjs`, and last the tests of the coverage script, of the commit-message script and of the try server, its proxy and the try apps |
+| `test` | installs `strace`, `libarchive-dev` and `libdav1d-dev` by apt, then `cargo llvm-cov nextest --workspace --all-features` — runs the tests under nextest's per-test timeout *and* gates their aggregate coverage — then installs node and runs `scripts/coverage-floor.mjs` over a re-rendered JSON report for the per-file half, `scripts/status-test-count.mjs`, and last the tests of the two coverage scripts, of the commit-message script and of the try server, its proxy and the try apps |
 | `default-features` | the build a plain `cargo build` makes, with no libarchive or libdav1d installed: fails if the default dependency graph reaches `compress-tools`, any `hayro` crate or any `dav1d` crate, then `cargo clippy -D warnings`, `cargo clippy --lib --bins` with `-W clippy::pedantic -A clippy::too_many_lines -D warnings`, the doc-link check and `cargo nextest run --workspace`, all without features — see "The default-features job, and why RAR and PDF are features" and "The pedantic lints, and why they block" |
 | `wasm` | builds `taiyaku-core` and `taiyaku-wasm` for `wasm32-unknown-unknown`, builds the browser package with `wasm-pack`, and runs `scripts/smoke-wasm.mjs` against the compiled module |
 | `web` | `pnpm install --frozen-lockfile`, `biome check` (formatting **and** lint), `tsc -b` typecheck, `vitest run --coverage` in `web/`, then `scripts/coverage-floor.mjs` for the per-file half |
@@ -29,8 +29,8 @@ script read from git: HEAD, with `dirty` true when tracked files differed from
 it, or `null` and `false` where it read no commit.
 
 The `test` job installs node for its five node steps: the per-file floor, the
-test count, and the tests of the coverage script, of the commit-message script
-and of the try server, its proxy and the try apps. `rust:1-trixie` carries none,
+test count, and the tests of the two coverage scripts, of the commit-message
+script and of the try server, its proxy and the try apps. `rust:1-trixie` carries none,
 and the per-file floor is a node script because it is the *same* script the `web` job runs — see "The other half" below
 for why one file rather than two.
 
@@ -299,10 +299,11 @@ Use `FUZZ_SKEW`, `FUZZ_RANGE`, `FUZZ_SEEDS`, `FUZZ_LOG`, `Y_KIND`, `Y_SKEW`,
 `Y_RANGE`, `Y_SEQ`, `Y_LOG`, or `TAIYAKU_PROBE_SUMMARY=1` to narrow or log a
 run (`clients/ios/README.md`). iOS Simulator tests
 are not run in CI because the runner's sandbox blocks `CoreSimulatorService`;
-they remain a local check. `ios.yml` is its own workflow, and never a required
-status on `main`, so an offline macOS runner never blocks pull requests or
-`ci.yml`'s `docker` job. `concurrency` cancels superseded runs on the same pull
-request or branch so pushes made while the Mac is offline do not pile up.
+they remain a local check, for which "The iOS gate" below has a command.
+`ios.yml` is its own workflow, and never a required status on `main`, so an
+offline macOS runner never blocks pull requests or `ci.yml`'s `docker` job.
+`concurrency` cancels superseded runs on the same pull request or branch so
+pushes made while the Mac is offline do not pile up.
 
 `--no-parallel` runs one test at a time. `swift test --help` calls it the
 default, but without the flag Swift Testing starts every test of a target that
@@ -711,15 +712,17 @@ than leaving a silent skip to speak for itself.
 
 ## The coverage gates
 
-Three gates, for web, Rust and the iOS package, and **five CI steps** — web and
+Three gates in CI, for web, Rust and the iOS package, and **five CI steps** — web and
 Rust each run an aggregate check and then a per-file one, and iOS runs both in
 one step. They are gates rather than reports: each fails its job rather than
 filing a number somewhere, though a red `ios` job does not hold a merge ("The
-iOS gate" below). Every one was **proven
+iOS gate" below). A fourth gate, for the code that only an iOS build compiles, is
+local: no CI job runs it. Every one in CI was **proven
 by regression** before being written up — see "Proving the gate gates" below —
 because an unproven gate is indistinguishable from no gate. For iOS that holds
 for the floor of one file; its total, its file count and its module check were
-proven on made-up reports, in `scripts/coverage-floor.test.mjs`.
+proven on made-up reports, in `scripts/coverage-floor.test.mjs`. So were the
+checks of the local one, in `scripts/ios-simulator-coverage.test.mjs`.
 
 The home page in `site/` has a floor of its own, on its total alone: see "The
 site's jobs".
@@ -729,6 +732,7 @@ site's jobs".
 | web | four thresholds — `statements`/`branches`/`functions`/`lines` | four floors, and ≥161 files in the report | `web/vite.config.ts`; `scripts/coverage-floor.mjs` |
 | Rust | `--fail-under-lines 91` | one floor, on lines, ≥72 files in the report, and a file for every workspace crate | `ci.yml` and `check-all.sh`; `scripts/coverage-floor.mjs` |
 | iOS | 94, on lines | one floor, 65, on lines, ≥121 files in the report, and a file for every module of the package | `scripts/coverage-floor.mjs`, for both |
+| iOS-only code, **local** | 68, on lines | no floor; every source file with such code is in the report | `scripts/ios-simulator-coverage.mjs`, for both |
 
 Five steps, but **three kinds of failure**, and it is worth being plain about
 which catches what, because each is invisible to the others:
@@ -918,9 +922,10 @@ and a module that leaves the report whole is caught by name.
   stops nothing, and with the Mac offline there is no run. `check-all.sh` does
   not run it either; `clients/ios/README.md` has the commands.
 - **Its figure leaves code out.** `swift test` makes a macOS build, so code for
-  iOS alone is not compiled and is in no figure (O1055). What only the loopback
-  tests reach counts as not covered: with them, `DownloadManager.swift` was at
-  93.08% on 2026-12-28, before #636 changed that file.
+  iOS alone is not compiled and is not in this figure. It has one of its own,
+  at the end of this section. What only the loopback tests reach counts as not
+  covered: with them, `DownloadManager.swift` was at 93.08% on 2026-12-28, before
+  #636 changed that file.
 
 The floor is a step of its own, after the tests, so that a red run says which of
 the two failed, and the app build still runs after a red floor. A missing report,
@@ -959,6 +964,45 @@ Three tests also depend on the Mac that runs them: on its fonts
 (`BookReaderPreferencesEdgeTests`), its SF Symbols (`MangaReaderViewEdgeTests`)
 and the height of a line of text (`SteadyTextFieldHeightTests`). A macOS update on
 the runner can turn them red with no change in the repository.
+
+**The code for iOS alone has a floor that only a local run checks.** The runner's
+sandbox blocks the simulator, so no CI job can. `scripts/ios-simulator-coverage.mjs`
+runs the package's tests on an iPhone simulator, the loopback tests among them, and
+counts the lines whose `#if` conditions hold in an iOS build and not in a macOS
+one. It fails when a test failed, when the total is under its floor, and when a
+source file with such lines is missing from the report. **Run it before merging a
+change to such code or its tests**; `clients/ios/README.md`, "Unit Tests (SwiftPM)",
+says how.
+
+Measured on 2026-12-30 on an iPhone 17 Pro simulator with iOS 26.5: 70.42% of the
+iOS-only lines, 21,108 of 29,974, in 64 files, with 4,129 tests passed and 4 skipped.
+
+| Module | Covered | Lines |
+| ------ | ------- | ----- |
+| `ReaderEngine` | 84.64% | 16,267 of 19,219 |
+| `TaiyakuDesign` | 61.90% | 65 of 105 |
+| `DownloadEngine` | 52.05% | 38 of 73 |
+| `AppUI` | 44.79% | 4,738 of 10,577 |
+
+The floor is 68, for the total alone: two points under the 70.42%, rounded down.
+Another model of iPhone may give another figure; none was measured. A file has no
+floor of its own yet. Nine files are at 0% and `SettingsView.swift` is at 1.12%, so
+one number for every file could only be 0. The 68 goes up with new tests of such
+code, in the pull request that adds them, and never goes down to let one pass.
+
+**This floor sees only a large loss.** By arithmetic on that run, not by a run with
+tests taken out, 725 covered lines can go before the total is under 68%, which is
+3% of them. Seven files have more covered lines than that:
+`MangaReaderViewController.swift` (3,151), `BookReaderViewController.swift` (3,143),
+`TaiyakuBookReaderViewController.swift` (2,766), `TaiyakuBookReaderView.swift`
+(1,448), `LibraryView.swift` (1,237), `BookReaderView.swift` (1,136) and
+`MangaReaderView.swift` (816). If no test reached one of these any more, the
+command would fail. It would pass if that happened to any other file alone. So it
+does not see one small file lose its tests: with none of the 100 lines of `ChipStrip.swift` covered, the total is still 70.08%.
+Nor does it see 1,067 new lines that no test reaches. How many lines each suite alone
+reaches was not measured. The command prints the figure of every file and how many
+tests passed and were skipped, and only comparing those with an earlier run's shows
+such a loss. Nothing keeps them, so save the output of a run.
 
 ### Why the branches margin narrowed, and what was actually under it
 
@@ -1526,12 +1570,13 @@ what a run keeps").
 
 ## The other half: `scripts/coverage-floor.mjs`
 
-**One script, and it runs in all three gates.** It is the per-file half of the web
+**One script, and it runs in all three CI gates.** It is the per-file half of the web
 gate *and* the per-file half of the Rust gate, and the whole of the iOS one — the
 same file, invoked with different arguments: by `ci.yml`'s `web` job over
 `web/coverage/coverage-summary.json`, by its `test` job over
 `target/rust-coverage.json`, and by `ios.yml` over SwiftPM's report. The iOS
-floors are under "The iOS gate" above.
+floors are under "The iOS gate" above, and so is the local gate for iOS-only code,
+which has a script of its own.
 
 An earlier draft of the section above rejected a per-file threshold "at the cost
 of 57 numbers to maintain". That objection is right about per-file *values* and
