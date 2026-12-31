@@ -478,8 +478,12 @@ export const SCROLL_KEYS = new Set([
 export interface StripHold {
   /** The box the strip scrolls in. */
   area: RefObject<HTMLElement | null>
-  /** Kept true until the reader moves the strip: a scroll till then is not theirs. */
-  held: RefObject<boolean>
+  /**
+   * Kept until the reader moves the strip: a scroll till then is not theirs.
+   * Puts the strip back at once, for what asks where it stands: a page above
+   * can have moved it since the last frame.
+   */
+  putBack: RefObject<(() => void) | undefined>
   /** Rest at the strip's end, not at the current group: a volume entered from its end. */
   atEnd: boolean
 }
@@ -569,35 +573,41 @@ export function useScrollToCurrent(
       }
     }
     let put = measure()
-    const resized = new ResizeObserver(() => {
+    const putBack = () => {
       scroll(atEnd ? toEnd : toCurrent)
       put = measure()
-    })
+    }
+    const resized = new ResizeObserver(putBack)
     const stop = () => {
-      hold.held.current = false
+      hold.putBack.current = undefined
       resized.disconnect()
       host.style.overflowAnchor = ''
+      // WebKit picks the page to hold on to as it next lays the strip out. If
+      // that is for a page above that came, it picks too late and lets go of
+      // the reader's. Asking for the offset lays it out now.
+      void host.scrollTop
       host.removeEventListener('wheel', onWheel, true)
       host.removeEventListener('touchmove', release)
       host.removeEventListener('pointerdown', onPress)
       host.removeEventListener('scroll', onScroll, true)
       document.removeEventListener('keydown', onKey)
     }
+    // What the reader has scrolled is theirs to keep, unless the strip ends
+    // sooner than it did and the browser moved it to its new end.
+    const scrolled = ({ top, room, view }: ReturnType<typeof measure>) => {
+      const end = room - view
+      return end < put.room - put.view && top >= end - 1 ? 0 : top - put.top
+    }
     // A page can have come since the strip was last put back, too late for the
-    // browser to anchor. What the reader has scrolled by now is theirs to keep,
-    // unless the strip got shorter and the browser moved it to its new end.
+    // browser to anchor.
     const release = () => {
       const now = measure()
       stop()
       if (Math.abs(now.place - put.place) < 1) return false
-      const shortened =
-        now.room < put.room && now.top >= now.room - now.view - 1
-      const theirs = shortened ? 0 : now.top - put.top
-      scroll(() => {
-        if (atEnd) toEnd()
-        else toCurrent()
-        if (theirs) host.scrollTop += theirs
-      })
+      const theirs = scrolled(now)
+      putBack()
+      // Not by `scroll`, whose moves are the app's own.
+      if (theirs) host.scrollTop += theirs
       return host.scrollTop !== now.top
     }
     const onWheel = (event: WheelEvent) => {
@@ -647,7 +657,11 @@ export function useScrollToCurrent(
       )
         stop()
     }
-    hold.held.current = true
+    hold.putBack.current = () => {
+      // The reader can have scrolled with no event of it yet.
+      if (Math.abs(scrolled(measure())) > 1) release()
+      else putBack()
+    }
     host.style.overflowAnchor = 'none'
     resized.observe(column)
     resized.observe(host)

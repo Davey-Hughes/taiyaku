@@ -1050,12 +1050,14 @@ describe('what a strip whose pages are still to come saves', () => {
       let started = 0
       let ended = false
       let early = 0
-      // Longer than an input counts for by itself, and past the scroll's end.
+      // Longer than an input counts for by itself, and past the scroll's end. In
+      // every frame: after one with no page coming, a finish is rightly taken
+      // where the last page is in view.
       const come = () => {
         started ||= performance.now()
         early += saved().length
         group(0).style.height = `${700 + ++changes}px`
-        if (performance.now() - started < 600) setTimeout(come)
+        if (performance.now() - started < 600) requestAnimationFrame(come)
       }
       area().addEventListener('scroll', come, { once: true })
       // Ahead of the reader’s own listener, which would find nothing changed.
@@ -1072,6 +1074,45 @@ describe('what a strip whose pages are still to come saves', () => {
       expect(saved()[0].end).toBeDefined()
     },
   )
+
+  it('takes a wheel for a finish where the strip changes size last after its last scroll event', async () => {
+    await serveComicArtwork()
+    await open({
+      places: [{ edition: 'raw', slot: 10, updated: 'now' }],
+      width: 400,
+      height: 500,
+    })
+    await comes(...images().keys())
+    await wait(300)
+    let { height } = group(PAGES - 1).getBoundingClientRect()
+    let after = 0
+    let ended = false
+    let scrolls = 0
+    // The last page grows at its foot, which makes no scroll: in every frame,
+    // and ahead of the reader's own listener.
+    const grow = () => {
+      group(PAGES - 1).style.height = `${++height}px`
+    }
+    const come = () => {
+      grow()
+      if (ended) after += 1
+      if (after < 12) requestAnimationFrame(come)
+    }
+    area().addEventListener('scroll', come, { once: true })
+    window.addEventListener('scroll', grow, true)
+    onTestFinished(() => window.removeEventListener('scroll', grow, true))
+    area().addEventListener('scroll', () => {
+      if (after > 0) scrolls += 1
+    })
+    area().addEventListener('scrollend', () => {
+      ended = true
+    })
+    await wheel(600)
+    await expect.poll(() => after).toBe(12)
+    await expect.poll(() => saved().length, ARTWORK_WITHIN).toBe(1)
+    expect(saved()[0].end).toBeDefined()
+    expect(scrolls).toBe(0)
+  })
 
   it('takes a short wheel for no finish where the strip gets shorter under it and so is at its end', async () => {
     await serveComicArtwork()

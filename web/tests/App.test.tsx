@@ -7879,6 +7879,74 @@ describe('the last pages on screen write the last slot — O809', () => {
       )
     })
 
+    it('counts End and Home until the strip is there, in a window that loses the focus too', async () => {
+      const reader = await openScroll()
+      reader.artwork()
+      const key = (key: string) =>
+        native(
+          new KeyboardEvent('keydown', {
+            key,
+            bubbles: true,
+            cancelable: true,
+          }),
+          reader.area,
+        )
+      const blur = () => act(() => window.dispatchEvent(new Event('blur')))
+      key('End')
+      blur()
+      await reader.scroll(3100)
+      flush()
+      expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(
+        WORK,
+        expect.objectContaining(finished),
+      )
+      key('Home')
+      blur()
+      await reader.scroll(2450)
+      flush()
+      expect(ports.putProgress).toHaveBeenCalledTimes(2)
+      expect(ports.putProgress.mock.lastCall?.[1].end).toBeUndefined()
+    })
+
+    it.each([
+      ['before', 0],
+      ['after', 400],
+    ])(
+      'counts End for no finish where the reader has let it go %s the window lost the focus',
+      async (when, later) => {
+        const reader = await openScroll()
+        reader.artwork()
+        let now = performance.now()
+        const clock = vi.spyOn(performance, 'now').mockImplementation(() => now)
+        onTestFinished(() => clock.mockRestore())
+        const blur = () => act(() => window.dispatchEvent(new Event('blur')))
+        native(
+          new KeyboardEvent('keydown', {
+            key: 'End',
+            bubbles: true,
+            cancelable: true,
+          }),
+          reader.area,
+        )
+        await reader.scroll(2460)
+        if (when === 'after') blur()
+        native(
+          new PointerEvent('pointerdown', {
+            bubbles: true,
+            pointerType: 'mouse',
+            clientX: 400,
+          }),
+          reader.area,
+        )
+        if (when === 'before') blur()
+        now += later
+        // Something else has moved the strip there.
+        await reader.scroll(3100)
+        flush()
+        expect(ports.putProgress).not.toHaveBeenCalled()
+      },
+    )
+
     it.each([
       ['takes its finish back by the rest of a scroll back', 0, 2],
       ['keeps its finish where the browser moves the strip back', 400, 1],
@@ -9393,10 +9461,13 @@ describe('checked position saves and conflict banner', () => {
     await settle()
     expect(statusBanner(host)).not.toBeNull()
 
-    scrollTop = 1 * step
-    act(() => area.dispatchEvent(new Event('scroll')))
-    await settle()
-    expect(statusBanner(host)).toBeNull()
+    // Its last step, of less than a pixel, takes slot 0 out of view.
+    for (const short of [1.4, 0.5]) {
+      scrollTop = step - short
+      act(() => area.dispatchEvent(new Event('scroll')))
+      await settle()
+      expect(statusBanner(host)).toBeNull()
+    }
     await advance(400)
     expect(ports.putProgress).toHaveBeenCalledTimes(2)
     expect(ports.putProgress.mock.calls[1][1]).toMatchObject({

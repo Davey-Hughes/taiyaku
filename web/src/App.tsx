@@ -1098,6 +1098,10 @@ function ComicEndProgress({
       }
     }
     const onBlur = () => {
+      // The strip goes on to its end by End, or to its top by Home, without the
+      // focus as well.
+      const gesture = scrollInput.current?.gesture
+      if (gesture?.kind === 'input' && gesture.event === goal.current) return
       scrollInput.current = undefined
     }
     const onWheel = (event: WheelEvent) => {
@@ -2658,6 +2662,7 @@ function App({
     if (shown.kind !== 'at') return false
     if (p.edition === shown.edition) {
       if (modeRef.current === 'scroll' && pageAreaRef.current) {
+        putStripBack.current?.()
         const { slots: visible } = scrollVisibleSlots(
           pageAreaRef.current,
           groupedRef.current ?? [],
@@ -2686,6 +2691,7 @@ function App({
         const area = pageAreaRef.current
         if (modeRef.current === 'scroll' && shown.kind === 'at' && area) {
           const edition = shown.edition
+          putStripBack.current?.()
           const { primary, atEnd } = scrollVisibleSlots(
             area,
             groupedRef.current ?? [],
@@ -2713,7 +2719,7 @@ function App({
           // At its end the strip can't bring a short page to the top, so the
           // one before is the first in view of a reader put on it.
           const slot =
-            stripHeld.current &&
+            putStripBack.current &&
             edition === current.state.authority &&
             scrollEdges(area).atEnd
               ? current.state.slot
@@ -2960,8 +2966,8 @@ function App({
     }
   }, [])
 
-  // Whether the strip still stands where the reader's place put it.
-  const stripHeld = useRef(false)
+  // Set while the strip stands where the reader's place put it.
+  const putStripBack = useRef<() => void>(undefined)
   // End or Home, while the strip is on its way there.
   const stripGoal = useRef<KeyboardEvent>(undefined)
   const programmaticScroll = useConstant(() => (run: () => void) => {
@@ -2980,6 +2986,9 @@ function App({
     ) {
       placedAt.current = { left: area.scrollLeft, top: area.scrollTop }
     }
+    // Where the app puts the strip is no answer of the reader's, and it is put
+    // to another part of a pixel each time.
+    if (area && conflictBannerRef.current) bannerMark.current = markStrip(area)
   })
 
   // Ignore a scroll gesture that was already running when the conflict banner
@@ -2998,55 +3007,91 @@ function App({
       scrollDismissPendingRef.current = false
       scrollDismissEndRetryRef.current = false
     }
+    // The app and the browser end the moves they make in a `scrollend` too,
+    // which can be heard while the scroll that answered the banner goes on.
+    const onScrollEnd = () => {
+      if (!scrollDismissPendingRef.current) settleScroll()
+    }
+    /**
+     * End and Home can stop on the way, to go on as pages come. Where they go
+     * the strip is at rest, though the page there may still be out.
+     */
+    const onItsWay = () => {
+      const goal = stripGoal.current
+      if (!goal) return false
+      return goal.key === 'End' ? !atStripBottom(area) : area.scrollTop > 1
+    }
+    let resting = 0
+    const settleSoon = () => {
+      clearTimeout(scrollSettleTimerRef.current)
+      cancelAnimationFrame(resting)
+      scrollSettleTimerRef.current = setTimeout(() => {
+        if (!scrollDismissPendingRef.current) return settleScroll()
+        // On a busy page the time can be over before the scroll's next step
+        // is heard of, so it has to stand still for some frames as well.
+        let still = 0
+        const look = () => {
+          if (onItsWay()) settleSoon()
+          else if (++still < STOPPED) resting = requestAnimationFrame(look)
+          else settleScroll()
+        }
+        resting = requestAnimationFrame(look)
+      }, SCROLL_SETTLE_MS)
+    }
     let frame = 0
     /**
      * A scroll the reader made is their answer to the banner: they read on.
-     * The browser's own, as a page above comes, is not.
+     * The page it comes to is saved, so it is followed till it rests. The
+     * browser's own, as a page above comes, is no answer and no reading on.
      */
     const answerByScroll = () => {
+      // Here and not where a scroll is heard, since a frame asked for before
+      // the banner opened can still come.
+      if (ignoreScrollForBannerRef.current) return
       const banner = conflictBannerRef.current
-      if (!banner || !bannerMark.current || stripHeld.current) return
+      if (!banner && !scrollDismissPendingRef.current) return
+      if (!bannerMark.current || putStripBack.current) return
       if (
         // Taken on pages no longer drawn.
         !bannerMark.current.page?.isConnected ||
         // Still the scroll of a key from before the banner, which can go on
         // long after it came to rest, as the last page comes.
-        (banner.during && banner.during === stripGoal.current)
+        (banner?.during && banner.during === stripGoal.current)
       ) {
         bannerMark.current = markStrip(area)
         return
       }
       const moved = readerMoved(area, bannerMark.current)
       if (moved === undefined) {
+        if (!banner) settleSoon()
         cancelAnimationFrame(frame)
         // A page further on makes no scroll that would ask again.
         frame = requestAnimationFrame(answerByScroll)
         return
       }
-      if (Math.abs(moved) < 1) return
-      const fromEnd = banner.fromEnd
-      clearConflictBanner()
-      scrollDismissPendingRef.current = true
-      scrollDismissEndRetryRef.current = fromEnd
-      const position = currentOnScreenPosition(fromEnd)
+      // The last part of a pixel can still take a page out of view.
+      if (banner ? Math.abs(moved) < 1 : moved === 0) return
+      if (banner) {
+        clearConflictBanner()
+        scrollDismissPendingRef.current = true
+        scrollDismissEndRetryRef.current = banner.fromEnd
+      }
+      bannerMark.current = markStrip(area)
+      settleSoon()
+      const position = currentOnScreenPosition(banner?.fromEnd)
       if (position) {
         writeProgress(
           work,
           position,
-          fromEnd && position.end !== undefined ? { isRetry: true } : undefined,
+          scrollDismissEndRetryRef.current && position.end !== undefined
+            ? { isRetry: true }
+            : undefined,
         )
       }
     }
-    const onWheel = (event: WheelEvent) => {
-      // The wheel can move the page by exactly what the correction took
-      // off the offset, leaving no net change to compare with the banner.
-      if (!conflictBannerRef.current) return
-      const start = correctedWheelStart(event)
-      if (start) bannerMark.current = start
-    }
     const onScroll = () => {
       if (placingSync.current) return
-      if (stripHeld.current) {
+      if (putStripBack.current) {
         placedAt.current = undefined
         return
       }
@@ -3061,40 +3106,21 @@ function App({
       }
       placedAt.current = undefined
       scrollingNowRef.current = true
-      if (scrollSettleTimerRef.current !== undefined) {
-        clearTimeout(scrollSettleTimerRef.current)
-      }
-      scrollSettleTimerRef.current = setTimeout(settleScroll, SCROLL_SETTLE_MS)
+      settleSoon()
       if (modeRef.current !== 'scroll') return
-      if (conflictBannerRef.current) {
-        if (!ignoreScrollForBannerRef.current) answerByScroll()
-        return
-      }
-      if (scrollDismissPendingRef.current) {
-        const position = currentOnScreenPosition()
-        if (position) {
-          writeProgress(
-            work,
-            position,
-            scrollDismissEndRetryRef.current && position.end !== undefined
-              ? { isRetry: true }
-              : undefined,
-          )
-        }
-      }
+      answerByScroll()
     }
-    area.addEventListener('wheel', onWheel, { passive: true })
     area.addEventListener('scroll', onScroll, { passive: true })
-    area.addEventListener('scrollend', settleScroll)
+    area.addEventListener('scrollend', onScrollEnd)
     return () => {
       cancelAnimationFrame(frame)
+      cancelAnimationFrame(resting)
       if (scrollSettleTimerRef.current !== undefined) {
         clearTimeout(scrollSettleTimerRef.current)
         scrollSettleTimerRef.current = undefined
       }
-      area.removeEventListener('wheel', onWheel)
       area.removeEventListener('scroll', onScroll)
-      area.removeEventListener('scrollend', settleScroll)
+      area.removeEventListener('scrollend', onScrollEnd)
     }
   }, [
     loaded,
@@ -3195,7 +3221,7 @@ function App({
     session?.state.slot,
     session?.state.viewing,
     programmaticScroll,
-    { area: pageAreaRef, held: stripHeld, atEnd: openingAtEnd },
+    { area: pageAreaRef, putBack: putStripBack, atEnd: openingAtEnd },
   )
   // A banner opened in another layout has no strip to count from yet.
   // biome-ignore lint/correctness/useExhaustiveDependencies: `mode` is the trigger

@@ -6,7 +6,8 @@ import '../src/index.css'
 import type { ServerPosition } from '../src/api'
 import { deferred } from './support/async'
 import { fakeResolver, whole } from './support/fixtures'
-import { mount } from './support/mount'
+import { frames, scrollNeverEnds, sizeFrame } from './support/motion'
+import { mount, unmount } from './support/mount'
 import { ASKED_WITHIN, servedImages } from './support/servedImages'
 
 /**
@@ -138,7 +139,7 @@ async function open({
   onTestFinished(() => servedImages.stop(run))
   ports.getProgressPositions.mockResolvedValue(places)
   await page.viewport(width, height)
-  mount(
+  const host = mount(
     <MemoryRouter>
       <div style={{ position: 'fixed', inset: 0 }}>
         <App
@@ -153,6 +154,7 @@ async function open({
   await expect.poll(() => images().length, ASKED_WITHIN).toBe(PAGES)
   return {
     run,
+    leave: () => unmount(host),
     release: (...pages: number[]) =>
       Promise.all(pages.map((at) => servedImages.release(run, at))),
   }
@@ -553,15 +555,70 @@ describe('a scroll with the position banner up', () => {
     await expect.poll(() => saved().length, ASKED_WITHIN).toBe(2)
     expect(saved()[1]).toMatchObject({ edition: 'en', slot: 12 })
   })
+
+  // As a screen reader scrolls: by no input, and here told of by no event yet.
+  it('answers by what was scrolled before a wheel at the end, in whose frame a page above came', async () => {
+    await refused(22, { next: true, size: () => [600, 900] })
+    await comes(...from(0))
+    window.addEventListener(
+      'wheel',
+      () => {
+        area().scrollTop += toEnd()
+      },
+      { capture: true, once: true },
+    )
+    const moved = await wheelAsPageComes(22, 300, 0, 740)
+    expect(moved).toBeGreaterThan(100)
+    expect(toEnd()).toBeLessThan(2)
+    expect(banner()).toBeNull()
+  })
+
+  it('saves the page a scroll comes to that goes on from a wheel in whose frame a page above came', async () => {
+    await refused(8, { size: () => [600, 900] })
+    await comes(...from(0))
+    area().addEventListener(
+      'scroll',
+      async () => {
+        // Of the strip put back for that page.
+        area().dispatchEvent(new Event('scrollend'))
+        for (let i = 0; i < 10; i += 1) {
+          await frames(1)
+          area().scrollTop += 100
+        }
+      },
+      { once: true },
+    )
+    await wheelAsPageComes(8, 300)
+    await expect.poll(() => saved().at(-1)?.slot, ASKED_WITHIN).toBe(10)
+  })
 })
 
 it('takes End for a finish in a window turned on the way', async () => {
   await open({ slot: 5 })
   await comes(...from(0))
   await wait(400)
+  // Asked of the runner, the turn could come once the strip is at its end.
+  area().addEventListener(
+    'scroll',
+    () => sizeFrame({ width: 800, height: 400 }),
+    { once: true },
+  )
   await press('{End}')
-  await expect.poll(() => below(5), { interval: 5 }).toBeLessThan(-100)
-  await page.viewport(800, 400)
+  await expect.poll(() => saved().at(-1)?.end, ASKED_WITHIN).toBeDefined()
+  expect([innerWidth, innerHeight]).toEqual([800, 400])
+  expect(toEnd()).toBeLessThan(2)
+})
+
+it('takes End for a finish in a window that loses the focus on the way', async () => {
+  await open({ slot: 5 })
+  await comes(...from(0))
+  await wait(400)
+  area().addEventListener(
+    'scroll',
+    () => window.dispatchEvent(new Event('blur')),
+    { once: true },
+  )
+  await press('{End}')
   await expect.poll(() => saved().at(-1)?.end, ASKED_WITHIN).toBeDefined()
   expect(toEnd()).toBeLessThan(2)
 })
@@ -617,8 +674,11 @@ describe('an input that scrolls nothing', () => {
       })
       await userEvent.keyboard('{ArrowRight}')
       await expect.poll(banner, ASKED_WITHIN).not.toBeNull()
-      await comes(read)
+      // A page above moves this one till the strip is put back, later in the
+      // same frame: read in between, it stands where it is never drawn.
+      await comes(...from(0).filter((slot) => slot !== read - 1))
       await wait(500)
+      await frames(2)
       // Never short of it, not by a part of a pixel.
       expect(below(read)).toBeLessThan(0.01)
       expect(below(read)).toBeGreaterThan(-1.01)
@@ -633,6 +693,444 @@ describe('an input that scrolls nothing', () => {
     },
   )
 })
+
+describe('a page above that comes just before the next frame', () => {
+  const READ = 8
+  const banner = () => document.querySelector('.position-conflict-banner')
+  const place = (edition: string, slot: number, save: string) =>
+    ({ edition, slot, updated: save, save }) satisfies ServerPosition
+
+  const raw = place('raw', 2, 's-raw')
+
+  /** Turned to the page `READ`, every page but `held` there and the turn's save not yet answered. */
+  async function turned(other: ServerPosition, held: number[] = []) {
+    const own = place('en', READ - 1, 's-en')
+    const positions = [other, own]
+    const answer = deferred<unknown>()
+    ports.putProgress.mockReturnValueOnce(answer.promise)
+    const { leave } = await open({ places: [own], edition: 'en', held })
+    await comes(...from(0).filter((slot) => !held.includes(slot)))
+    await userEvent.keyboard('{ArrowRight}')
+    await expect.poll(saved, ASKED_WITHIN).toHaveLength(1)
+    await frames(2)
+    return {
+      leave,
+      /** The answer, all that follows from it done before another frame. */
+      refuse: async (told = positions) => {
+        answer.resolve({ kind: 'conflict', positions: told })
+        for (let i = 0; i < 50; i += 1) await Promise.resolve()
+      },
+    }
+  }
+
+  /** What a page above does to the strip as it comes, not laid out yet. */
+  const grows = (slot: number, by = 260) => {
+    const { height } = groups()[slot].getBoundingClientRect()
+    return () => {
+      groups()[slot].style.height = `${height + by}px`
+    }
+  }
+
+  const finger = () =>
+    images()[READ].dispatchEvent(new Event('touchmove', { bubbles: true }))
+
+  /** One more page above, once the hold has ended: the browser makes up for it. */
+  async function another() {
+    const moved = new Promise<void>((resolve) => {
+      area().addEventListener('scroll', () => resolve(), { once: true })
+    })
+    grows(1)()
+    await moved
+    await frames(5)
+  }
+
+  const close = () =>
+    page.getByRole('button', { name: 'Close' }).element() as HTMLElement
+
+  it.each([
+    ['a sideways wheel', 'wheel', () => wheel(0, 60)],
+    ['a finger', 'touchmove', async () => finger()],
+  ] as const)(
+    'leaves the reader’s page where it is after %s, and Close saves it',
+    async (_, type, input) => {
+      const { refuse } = await turned(raw)
+      await refuse()
+      await expect.poll(banner).not.toBeNull()
+      const comesNow = grows(3)
+      // Heard at the window after the strip's own listeners.
+      window.addEventListener(type, comesNow, { once: true, passive: true })
+      await input()
+      await expect.poll(() => groups()[3].style.height).not.toBe('')
+      await frames(3)
+      expect(Math.abs(below(READ))).toBeLessThan(2)
+      expect(banner()).not.toBeNull()
+      close().click()
+      await expect.poll(saved, ASKED_WITHIN).toHaveLength(2)
+      expect(saved()[1].slot).toBe(READ)
+    },
+  )
+
+  it.each([
+    ['later', () => frames(3)],
+    ['in the same frame', async () => {}],
+  ] as const)(
+    'answers no banner that opens then, with an input that scrolls nothing %s',
+    async (_, between) => {
+      const { refuse } = await turned(raw)
+      grows(3)()
+      // No place of the edition read, so nothing asks what is on screen.
+      await refuse([raw])
+      await between()
+      finger()
+      await expect.poll(banner).not.toBeNull()
+      await frames(3)
+      await another()
+      expect(Math.abs(below(READ))).toBeLessThan(2)
+      expect(banner()).not.toBeNull()
+      expect(saved()).toHaveLength(1)
+    },
+  )
+
+  it('hides no scroll of the reader’s own from the banner', async () => {
+    const { refuse } = await turned(raw)
+    await refuse()
+    await expect.poll(banner).not.toBeNull()
+    grows(3)()
+    area().scrollTop += 40
+    finger()
+    await expect.poll(banner).toBeNull()
+    expect(below(READ)).toBeGreaterThan(-42)
+    expect(below(READ)).toBeLessThan(-39)
+    await expect.poll(saved, ASKED_WITHIN).toHaveLength(2)
+    expect(saved()[1].slot).toBe(READ)
+  })
+
+  it('is not saved by Close for the page being read', async () => {
+    const { refuse } = await turned(raw)
+    await refuse()
+    await expect.poll(banner).not.toBeNull()
+    const button = close()
+    grows(3, 900)()
+    button.click()
+    await expect.poll(saved, ASKED_WITHIN).toHaveLength(2)
+    expect(saved()[1].slot).toBe(READ)
+  })
+
+  it('is not taken for the page on screen as another device’s place is offered', async () => {
+    const { refuse } = await turned(place('en', READ - 2, 's-other'))
+    grows(3, 900)()
+    await refuse()
+    await expect.poll(banner).not.toBeNull()
+  })
+
+  it('counts for no scroll of the reader’s once the strip was put back for that offer', async () => {
+    const { refuse } = await turned(place('en', READ - 2, 's-other'))
+    grows(3)()
+    await refuse()
+    finger()
+    await expect.poll(banner).not.toBeNull()
+    await frames(4)
+    expect(Math.abs(below(READ))).toBeLessThan(2)
+    expect(banner()).not.toBeNull()
+  })
+
+  // By script, so with no input: as a screen reader scrolls.
+  it.each([
+    ['', () => {}],
+    [', with a page above come too', () => grows(3)()],
+  ] as const)(
+    'leaves a scroll with no event yet to the reader as they close the banner%s',
+    async (_, comesNow) => {
+      const { refuse } = await turned(raw)
+      await refuse()
+      await expect.poll(banner).not.toBeNull()
+      const button = close()
+      comesNow()
+      area().scrollTop += 900
+      button.click()
+      await expect.poll(saved, ASKED_WITHIN).toHaveLength(2)
+      expect(saved()[1].slot).toBe(READ + 1)
+      await frames(3)
+      expect(Math.abs(below(READ) + 900)).toBeLessThan(2)
+    },
+  )
+
+  it('leaves a scroll with no event yet to the reader as a save is answered', async () => {
+    const { refuse } = await turned(place('en', READ - 2, 's-other'))
+    area().scrollTop += 300
+    await refuse()
+    await expect.poll(banner).not.toBeNull()
+    await frames(3)
+    expect(Math.abs(below(READ) + 300)).toBeLessThan(2)
+  })
+
+  describe('and a scroll that answers the banner', () => {
+    /** The banner up, over the page `READ`. */
+    async function asked(...held: number[]) {
+      const { refuse, leave } = await turned(raw, held)
+      await refuse()
+      await expect.poll(banner).not.toBeNull()
+      return { leave }
+    }
+    /** 900 pixels on, a tenth in each frame. */
+    const steps = async () => {
+      for (let i = 0; i < 10; i += 1) {
+        area().scrollTop += 90
+        await frames(1)
+      }
+    }
+    const drag = async () => {
+      finger()
+      await steps()
+    }
+    /** `run` once the reader's own listeners have heard the next scroll. */
+    const onceScrolled = (run: () => void) =>
+      area().addEventListener('scroll', run, { once: true })
+    const lastSaved = () =>
+      expect.poll(() => saved().slice(1).at(-1)?.slot, ASKED_WITHIN)
+
+    const scrolls = [
+      ['Home', 'keydown', () => press('{Home}'), 0],
+      ['Page Up', 'keydown', () => press('{PageUp}'), 6],
+      ['Page Down', 'keydown', () => press('{PageDown}'), 9],
+      ['a wheel', 'wheel', () => wheel(900), 9],
+      ['a wheel back', 'wheel', () => wheel(-900), 6],
+      ['a drag', 'touchmove', drag, 9],
+    ] as const
+
+    it.each(scrolls)(
+      'saves the page %s comes to, from the frame of that page on',
+      async (_, type, scroll, slot) => {
+        await asked()
+        // Ahead of the strip's own listeners.
+        window.addEventListener(type, grows(3), { capture: true, once: true })
+        await scroll()
+        await lastSaved().toBe(slot)
+      },
+    )
+
+    it.each(scrolls)(
+      'saves the page %s comes to, with moves of the browser’s own ending all the way',
+      async (_type, _name, scroll, slot) => {
+        await asked()
+        area().addEventListener('scroll', () => {
+          area().dispatchEvent(new Event('scrollend'))
+        })
+        await scroll()
+        await lastSaved().toBe(slot)
+      },
+    )
+
+    it.each([0, 2])(
+      'follows it on where its next steps are late by its timer and %i frames',
+      async (late) => {
+        await asked()
+        // In the timer's own task, or a frame between could tell of the step.
+        const timer = window.setTimeout
+        const timers = vi.spyOn(window, 'setTimeout')
+        const ran = new Promise<void>((resolve) => {
+          timers.mockImplementation(((run: () => void, ms?: number) =>
+            timer(() => {
+              run()
+              if (ms !== 150) return
+              timers.mockRestore()
+              void frames(late).then(steps)
+              resolve()
+            }, ms)) as typeof setTimeout)
+        })
+        finger()
+        area().scrollTop += 40
+        await ran
+        await lastSaved().toBe(9)
+      },
+    )
+
+    /**
+     * A page below grows for `ms` or till told to stop, which makes no scroll:
+     * in every frame, and before the reader hears of a scroll.
+     */
+    const growBelow = (ms: number) => {
+      let until = performance.now() + ms
+      const below = groups()[20]
+      let { height } = below.getBoundingClientRect()
+      const grow = () => {
+        below.style.height = `${++height}px`
+      }
+      const each = () => {
+        grow()
+        if (performance.now() < until) requestAnimationFrame(each)
+        else window.removeEventListener('scroll', grow, true)
+      }
+      window.addEventListener('scroll', grow, true)
+      each()
+      return () => {
+        until = 0
+      }
+    }
+
+    it('answers no banner that opens during it, and the next scroll does', async () => {
+      // A step by script ends in a `scrollend`, and a hand's scroll does not
+      // till it is over.
+      scrollNeverEnds()
+      await asked()
+      const second = deferred<unknown>()
+      ports.putProgress.mockReturnValueOnce(second.promise)
+      finger()
+      area().scrollTop += 40
+      await expect.poll(banner).toBeNull()
+      const step = async () => {
+        area().scrollTop += 20
+        await frames(1)
+      }
+      // Followed for as long as this goes on, past the save of the first step.
+      const stop = growBelow(30_000)
+      await step()
+      await expect.poll(saved, ASKED_WITHIN).toHaveLength(2)
+      await step()
+      second.resolve({
+        kind: 'conflict',
+        positions: [place('raw', 4, 's-raw-4'), place('en', READ - 1, 's-en')],
+      })
+      for (let i = 0; i < 50; i += 1) await Promise.resolve()
+      await step()
+      stop()
+      for (let i = 0; i < 10; i += 1) await step()
+      expect(banner()).not.toBeNull()
+      await wait(600)
+      expect(banner()).not.toBeNull()
+      expect(saved()).toHaveLength(2)
+      finger()
+      area().scrollTop += 900
+      await expect.poll(banner).toBeNull()
+      await lastSaved().toBe(10)
+    })
+
+    it('follows it on past its end where pages come all the while', async () => {
+      await asked()
+      onceScrolled(() => growBelow(1000))
+      await drag()
+      await lastSaved().toBe(9)
+    })
+
+    // The other engines take a key's scroll on through this.
+    it.runIf(server.browser === 'webkit')(
+      'follows Home on where it stops on the way until pages have come',
+      async () => {
+        await asked()
+        onceScrolled(() => {
+          area().scrollTo({ top: area().scrollTop, behavior: 'instant' })
+          // Once the scroll event of that has been heard.
+          void frames(2).then(() => growBelow(700))
+        })
+        await press('{Home}')
+        await lastSaved().toBe(0)
+        expect(area().scrollTop).toBe(0)
+      },
+    )
+
+    it.each([
+      ['Home', 0, () => press('{Home}'), () => area().scrollTop, 900],
+      ['End', PAGES - 1, () => press('{End}'), toEnd, -1500],
+    ] as const)(
+      'saves nothing more once %s is where it goes, though the page there is out',
+      async (_, out, go, left, back) => {
+        await asked(out)
+        await go()
+        await expect.poll(left, ASKED_WITHIN).toBeLessThan(2)
+        await wait(600)
+        await frames(10)
+        const before = saved().length
+        expect(before).toBeGreaterThan(1)
+        await wheel(back)
+        await expect.poll(left).toBeGreaterThan(500)
+        // Longer than the rest of the wheel and the wait before a save.
+        await wait(1200)
+        expect(came(out)).toBe(false)
+        expect(saved()).toHaveLength(before)
+      },
+    )
+
+    it('saves no finish as the browser moves the strip just after it', async () => {
+      await asked()
+      onceScrolled(() => {
+        grows(3)()
+        for (const slot of from(9, 22)) groups()[slot].style.height = '10px'
+      })
+      finger()
+      area().scrollTop += 40
+      await expect.poll(saved, ASKED_WITHIN).toHaveLength(2)
+      expect(below(PAGES - 1)).toBeLessThan(800)
+      expect(saved()[1].slot).toBe(READ)
+      expect(saved()[1].end).toBeUndefined()
+    })
+
+    it.each([
+      ['hides the tab', () => window.dispatchEvent(new Event('pagehide'))],
+      ['leaves the volume', undefined],
+    ] as const)('saves the place where the reader %s in it', async (_, go) => {
+      const { leave } = await asked()
+      const left = new Promise<unknown[]>((resolve) => {
+        onceScrolled(() => {
+          ;(go ?? leave)()
+          resolve(saved().slice(1))
+        })
+      })
+      finger()
+      area().scrollTop += 900
+      expect(await left).toMatchObject([{ slot: 9 }])
+    })
+
+    it.each([
+      ['', 0],
+      [', where pages came till after its end', 1000],
+    ])('saves nothing more once it has come to rest%s', async (_, ms) => {
+      await asked()
+      if (ms) growBelow(ms)
+      await drag()
+      await lastSaved().toBe(9)
+      await frames(10)
+      const before = saved().length
+      // After the other case WebKit makes up for no page above, by no scroll.
+      if (!ms) await another()
+      area().dispatchEvent(new Event('scrollend'))
+      area().scrollTop -= 900
+      await wait(700)
+      expect(saved()).toHaveLength(before)
+    })
+  })
+})
+
+// The strip rests on whole pixels, and so on another part of one each time.
+it.each([
+  [0.713, 0.813],
+  [0.013, 0.513],
+])(
+  'answers no banner as the strip is put back from a part of %f to one of %f of a pixel',
+  async (first, then) => {
+    const places = [
+      { edition: 'raw', slot: 2, updated: 't2', save: 's-raw' },
+      { edition: 'en', slot: 7, updated: 't1', save: 's-en' },
+    ] satisfies ServerPosition[]
+    const answer = deferred<unknown>()
+    ports.putProgress.mockReturnValueOnce(answer.promise)
+    await open({ slot: 7, places, edition: 'en' })
+    await comes(...from(0))
+    await userEvent.keyboard('{ArrowRight}')
+    await expect.poll(saved, ASKED_WITHIN).toHaveLength(1)
+    const banner = () => document.querySelector('.position-conflict-banner')
+    groups()[3].style.height = `${600 + first}px`
+    await frames(3)
+    answer.resolve({ kind: 'conflict', positions: places })
+    await expect.poll(banner).not.toBeNull()
+    groups()[3].style.height = `${700 + then}px`
+    await frames(3)
+    images()[8].dispatchEvent(new Event('touchmove', { bubbles: true }))
+    await frames(2)
+    groups()[2].style.height = '900px'
+    await frames(6)
+    expect(banner()).not.toBeNull()
+  },
+)
 
 // What the strip is put back by is seldom a whole number of pixels.
 it.each([500.2, 500.4, 500.6, 500.8])(

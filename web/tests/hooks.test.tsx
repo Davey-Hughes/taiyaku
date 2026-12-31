@@ -15,6 +15,7 @@ import {
   useScrollToCurrent,
   useWindowWidth,
   WAIT_DRAWN_AFTER_MS,
+  type StripHold,
 } from '../src/hooks'
 import type { Mode } from '../src/pairing'
 import type { ReaderModule } from '../src/module'
@@ -795,7 +796,7 @@ describe('useScrollToCurrent, holding the strip', () => {
     onTestFinished(() => {
       vi.unstubAllGlobals()
     })
-    const held = { current: false }
+    const putBack: StripHold['putBack'] = { current: undefined }
     const area = { current: s.host }
     const p = probe(
       (at: { slot: number; mode?: Mode; atEnd?: boolean }) => {
@@ -805,7 +806,7 @@ describe('useScrollToCurrent, holding the strip', () => {
           at.slot,
           'ja',
           undefined,
-          { area, held, atEnd: at.atEnd ?? false },
+          { area, putBack, atEnd: at.atEnd ?? false },
         )
         ref.current = s.groups[at.slot] as HTMLDivElement
         return ref
@@ -814,7 +815,7 @@ describe('useScrollToCurrent, holding the strip', () => {
     )
     return {
       ...p,
-      held,
+      putBack,
       observers,
       /** What a browser does once the strip or a page in it has a new size. */
       resized: () => {
@@ -827,7 +828,7 @@ describe('useScrollToCurrent, holding the strip', () => {
     const s = strip([600, 600, 600, 600, 600])
     const p = hold(s)
     expect(s.host.scrollTop).toBe(1200)
-    expect(p.held.current).toBe(true)
+    expect(p.putBack.current).toBeDefined()
     expect(p.observers[0].seen).toEqual([s.column, s.host])
     s.heights[0] = 900
     p.resized()
@@ -835,7 +836,7 @@ describe('useScrollToCurrent, holding the strip', () => {
     s.heights[1] = 100
     p.resized()
     expect(s.host.scrollTop).toBe(1000)
-    expect(p.held.current).toBe(true)
+    expect(p.putBack.current).toBeDefined()
   })
 
   it('is in place before the strip is painted', () => {
@@ -914,7 +915,7 @@ describe('useScrollToCurrent, holding the strip', () => {
     const s = strip([600, 600, 600, 600, 600])
     const p = hold(s)
     move(s)
-    expect(p.held.current).toBe(false)
+    expect(p.putBack.current).toBeUndefined()
     const { scrollTop } = s.host
     s.heights[0] = 900
     p.resized()
@@ -960,7 +961,7 @@ describe('useScrollToCurrent, holding the strip', () => {
     const s = strip([600, 600, 600, 600, 600])
     const p = hold(s)
     happens(s)
-    expect(p.held.current).toBe(true)
+    expect(p.putBack.current).toBeDefined()
     s.heights[0] = 900
     p.resized()
     expect(s.host.scrollTop).toBe(1500)
@@ -973,7 +974,7 @@ describe('useScrollToCurrent, holding the strip', () => {
     s.heights[0] = 100
     // Heard before the observer: whatever lays the page out first does this.
     s.host.dispatchEvent(new Event('scroll'))
-    expect(p.held.current).toBe(true)
+    expect(p.putBack.current).toBeDefined()
     p.resized()
     expect(s.host.scrollTop).toBe(1300)
   })
@@ -984,7 +985,7 @@ describe('useScrollToCurrent, holding the strip', () => {
     s.heights[0] = 900
     s.host.scrollTop += 40
     s.host.dispatchEvent(new Event('wheel'))
-    expect(p.held.current).toBe(false)
+    expect(p.putBack.current).toBeUndefined()
     expect(s.host.scrollTop).toBe(1540)
   })
 
@@ -994,7 +995,7 @@ describe('useScrollToCurrent, holding the strip', () => {
     s.heights[0] = 900
     s.host.scrollTop -= 40
     s.host.dispatchEvent(new Event('wheel'))
-    expect(p.held.current).toBe(false)
+    expect(p.putBack.current).toBeUndefined()
     expect(s.host.scrollTop).toBe(1560)
   })
 
@@ -1007,11 +1008,50 @@ describe('useScrollToCurrent, holding the strip', () => {
     expect(s.host.scrollTop).toBe(1300)
   })
 
+  it('has nothing left to put back for a page above once asked to', () => {
+    const s = strip([600, 600, 600, 600, 600])
+    const p = hold(s)
+    s.heights[0] = 900
+    p.putBack.current?.()
+    expect(s.host.scrollTop).toBe(1500)
+    s.host.dispatchEvent(new Event('wheel'))
+    expect(s.host.scrollTop).toBe(1500)
+  })
+
+  it.each([
+    [600, 1500],
+    [900, 1800],
+  ])(
+    'keeps what the reader scrolled with no event yet as it is asked to put the strip back, page above %i tall',
+    (height, to) => {
+      const s = strip([600, 600, 600, 600, 600])
+      const p = hold(s)
+      s.heights[0] = height
+      s.host.scrollTop += 300
+      p.putBack.current?.()
+      expect(s.host.scrollTop).toBe(to)
+      expect(p.putBack.current).toBeUndefined()
+    },
+  )
+
+  it('takes the browser’s move in a box that got taller for none of the reader’s', () => {
+    const s = strip([600, 600, 600, 600], 600)
+    const p = hold(s, { slot: 3 })
+    expect(s.host.scrollTop).toBe(1800)
+    s.box.view = 900
+    expect(s.host.scrollTop).toBe(1500)
+    p.putBack.current?.()
+    expect(p.putBack.current).toBeDefined()
+    s.box.view = 600
+    p.resized()
+    expect(s.host.scrollTop).toBe(1800)
+  })
+
   it('stops with the strip', () => {
     const s = strip([600, 600, 600, 600, 600])
     const p = hold(s)
     p.render({ slot: 2, mode: 'single' })
-    expect(p.held.current).toBe(false)
+    expect(p.putBack.current).toBeUndefined()
     expect(p.observers.map((o) => o.on)).toEqual([false])
   })
 })
