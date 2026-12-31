@@ -38,6 +38,7 @@ public struct TaiyakuBookSnapshot: Sendable, Equatable {
     public let isActiveJapanese: Bool
     public let showsFuriganaToggle: Bool
     public let canGoBack: Bool
+    public let canReturnToSearchStart: Bool
     public let hasHighlightedSentencePair: Bool
     public let isHighlightMatchModeOn: Bool
 
@@ -63,7 +64,8 @@ public struct TaiyakuBookSnapshot: Sendable, Equatable {
         showsFuriganaToggle: Bool,
         canGoBack: Bool,
         hasHighlightedSentencePair: Bool,
-        isHighlightMatchModeOn: Bool
+        isHighlightMatchModeOn: Bool,
+        canReturnToSearchStart: Bool = false
     ) {
         self.bookTitle = bookTitle
         self.activeEditionKey = activeEditionKey
@@ -85,6 +87,7 @@ public struct TaiyakuBookSnapshot: Sendable, Equatable {
         self.isActiveJapanese = isActiveJapanese
         self.showsFuriganaToggle = showsFuriganaToggle
         self.canGoBack = canGoBack
+        self.canReturnToSearchStart = canReturnToSearchStart
         self.hasHighlightedSentencePair = hasHighlightedSentencePair
         self.isHighlightMatchModeOn = isHighlightMatchModeOn
     }
@@ -303,7 +306,6 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     private static let scrollFollowWait: TimeInterval = 1
     /// How far apart a swipe's page turn and a tap can be and still come from one touch.
     private static let oneTouchWindow: TimeInterval = 0.05
-    private static let maxBackStackDepth = 20
 
     private final class WeakScriptMessageProxy: NSObject, WKScriptMessageHandler {
         weak var target: TaiyakuBookReaderViewController?
@@ -374,7 +376,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     /// Goes up with every Highlight match, every search result that opens and every end of the mode by its ✕, so that the
     /// web page's answer to a Highlight match is dropped when one of them has come since.
     private var highlightMatchRequest: UInt64 = 0
-    private var backStack: [TaiyakuBookAnchor] = []
+    private var savedPlaces = BookWayBack<TaiyakuBookAnchor>()
     private var progressReportGate = BookProgressReportGate()
     private let openedUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
     /// Nil until the reader has moved the book.
@@ -574,9 +576,10 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             isVertical: isVertical,
             isActiveJapanese: isActiveJapanese,
             showsFuriganaToggle: showsFurigana,
-            canGoBack: !backStack.isEmpty,
+            canGoBack: !savedPlaces.places.isEmpty,
             hasHighlightedSentencePair: currentSentenceHighlight != nil,
-            isHighlightMatchModeOn: isHighlightMatchModeOn
+            isHighlightMatchModeOn: isHighlightMatchModeOn,
+            canReturnToSearchStart: savedPlaces.searchStart != nil
         )
     }
 
@@ -1334,7 +1337,24 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     }
 
     public func navigateBack() {
-        guard let previous = backStack.popLast() else { return }
+        guard let previous = savedPlaces.pop() else { return }
+        goBack(to: previous)
+    }
+
+    /// Returns to where the reader was before the first search result.
+    public func returnToSearchStart() {
+        guard let start = savedPlaces.returnToSearchStart() else { return }
+        goBack(to: start)
+    }
+
+    /// Lets go of the place where the search began. The places that Back leads to stay.
+    public func forgetSearchStart() {
+        guard savedPlaces.searchStart != nil else { return }
+        savedPlaces.forgetSearchStart()
+        emitSnapshot()
+    }
+
+    private func goBack(to previous: TaiyakuBookAnchor) {
         markUserNavigationBegan()
         if previous.editionKey != activeEditionKey {
             if book.editions[previous.editionKey] != nil,
@@ -1395,6 +1415,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             leaveHighlightMatchMode()
             dropWaitingScrub()
             wayBack = nil
+            savedPlaces.noteSearchStart(currentAnchor)
             if recordBackStack {
                 pushBackStack(currentAnchor)
             }
@@ -1423,6 +1444,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         leaveHighlightMatchMode()
         dropWaitingScrub()
         wayBack = nil
+        savedPlaces.noteSearchStart(currentAnchor)
         if recordBackStack {
             pushBackStack(currentAnchor)
         }
@@ -3405,11 +3427,8 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     }
 
     private func pushBackStack(_ anchor: TaiyakuBookAnchor) {
-        if backStack.last == anchor { return }
-        backStack.append(anchor)
-        if backStack.count > Self.maxBackStackDepth {
-            backStack.removeFirst(backStack.count - Self.maxBackStackDepth)
-        }
+        if savedPlaces.places.last == anchor { return }
+        savedPlaces.push(anchor)
     }
 
     /// Reads the place where a step of a scrolling book has ended. It is otherwise read a moment after the step, and the

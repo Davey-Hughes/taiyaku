@@ -44,6 +44,11 @@ private final class BookReaderBridge {
         if newSnapshot == snapshot && !hadPendingCommit {
             return
         }
+        // Saved places alone are told while a chapter loads, and are not the page that the slider waits for.
+        guard newSnapshot == snapshot || !newSnapshot.isSamePage(as: snapshot) else {
+            snapshot = newSnapshot
+            return
+        }
         snapshot = newSnapshot
         pendingScrubCommitProgress = nil
         if !isScrubbing {
@@ -253,6 +258,7 @@ public struct BookReaderView: View {
     @State private var showEditionSheet = false
     @State private var shouldFocusSearchOnOpen = false
     @State private var searchFocusTrigger = 0
+    @State private var searchChoiceCount = 0
 
     private var usesSidePanel: Bool {
         TaiyakuChromeMetrics.usesPadLayout(
@@ -269,6 +275,16 @@ public struct BookReaderView: View {
     private var showSearchPanel: Bool {
         get { bridge.showSearchPanel }
         nonmutating set { bridge.showSearchPanel = newValue }
+    }
+
+    /// The panel is open, or a result is still marked on the page.
+    private var isSearchInUse: Bool {
+        showSearchPanel || searchController.hasActiveHighlight
+    }
+
+    /// Reading on into another chapter unmarks a result, and the way back that it brought stays all the same.
+    private var keepsWayBack: Bool {
+        isSearchInUse || searchController.isMatchLeftBehind
     }
 
     private var showSearchStepperPill: Bool {
@@ -442,12 +458,14 @@ public struct BookReaderView: View {
         }
         .onChange(of: archive.fileURL) { _, _ in
             takeArchive()
+            bridge.controller?.forgetSearchStart()
             endOfVolume.disarm()
         }
         .onChange(of: activeEditionKey) { _, _ in
             takeArchive()
             searchController.clearActiveMatch()
             bridge.controller?.clearSearchHighlight()
+            bridge.controller?.forgetSearchStart()
             endOfVolume.disarm()
         }
         .onChange(of: nextVolumeHint) { _, _ in
@@ -463,7 +481,7 @@ public struct BookReaderView: View {
                results.allLocators.indices.contains(activeIndex),
                results.allLocators[activeIndex].spineIndex != newChapterIndex
             {
-                searchController.clearActiveMatch()
+                searchController.leaveActiveMatch()
             }
         }
         .onChange(of: bridge.snapshot.pageInChapter) { _, _ in
@@ -503,6 +521,11 @@ public struct BookReaderView: View {
                         bridge.showHUD = false
                     }
                 }
+            }
+        }
+        .onChange(of: keepsWayBack) { _, isKept in
+            if !isKept {
+                bridge.controller?.forgetSearchStart()
             }
         }
         .modifier(BookSearchClosesMenu(
@@ -611,7 +634,9 @@ public struct BookReaderView: View {
                 bridge: bridge,
                 onProgressChange: onProgressChange,
                 onSearchHighlightCleared: { [weak activeSearchController] in
-                    activeSearchController?.clearActiveMatch()
+                    // Called for a page turn into another chapter, a link, and a result that is not found on the page
+                    // or whose chapter does not load. A control that gives the match up clears it itself.
+                    activeSearchController?.leaveActiveMatch()
                 },
                 onReachVolumeBoundary: { direction, anchor, interaction in
                     guard !showTOCSheet,
@@ -821,11 +846,16 @@ public struct BookReaderView: View {
             focusOnAppear: shouldFocusSearchOnOpen,
             focusTrigger: searchFocusTrigger,
             isDocked: isDocked,
+            choiceCount: searchChoiceCount,
+            canReturnToStart: bridge.snapshot.canReturnToSearchStart,
             onSelectMatch: { index in
                 selectSearchMatch(at: index)
             },
             onSubmitSearch: {
                 submitSearch()
+            },
+            onReturnToStart: {
+                returnToSearchStart()
             },
             onClose: {
                 closeSearchPanel()
@@ -901,12 +931,29 @@ public struct BookReaderView: View {
         }
     }
 
+    private func returnToSearchStart() {
+        bridge.controller?.beginTurn()
+        bridge.controller?.returnToSearchStart()
+        searchController.clearActiveMatch()
+        closeSearchSheet()
+    }
+
+    /// The sheet covers the page that the reader has just been led to. A panel beside the page stays.
+    private func closeSearchSheet() {
+        guard !usesSidePanel else { return }
+        withAnimation(.easeOut(duration: 0.18)) {
+            showSearchPanel = false
+            bridge.showHUD = false
+        }
+    }
+
     private func applySearchJump(
         _ jump: (locator: EPUBSearchLocator, query: String, shouldRecordBackStack: Bool)?,
         dismissCompactSheet: Bool,
         began: TimeInterval = ProcessInfo.processInfo.systemUptime
     ) {
         guard let jump else { return }
+        searchChoiceCount &+= 1
         endOfVolume.disarm()
         bridge.controller?.beginTurn(at: began)
         bridge.controller?.navigateToSearchLocator(
@@ -914,11 +961,8 @@ public struct BookReaderView: View {
             query: jump.query,
             recordBackStack: jump.shouldRecordBackStack
         )
-        if dismissCompactSheet && !usesSidePanel {
-            withAnimation(.easeOut(duration: 0.18)) {
-                showSearchPanel = false
-                bridge.showHUD = false
-            }
+        if dismissCompactSheet {
+            closeSearchSheet()
         }
     }
 
@@ -989,7 +1033,6 @@ public struct BookReaderView: View {
         let controlSpacing: CGFloat = isCompact ? 6 : 10
         let buttonDiameter: CGFloat = isCompact ? 36 : 40
         let iconFontSize: CGFloat = isCompact ? 14 : 15
-        let isSearchHighlighted = showSearchPanel || searchController.hasActiveHighlight
 
         return TaiyakuGlassGroup(spacing: controlSpacing) {
             HStack(spacing: controlSpacing) {
@@ -1067,7 +1110,7 @@ public struct BookReaderView: View {
                 } label: {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: iconFontSize, weight: .semibold))
-                        .foregroundStyle(isSearchHighlighted ? .white : .primary)
+                        .foregroundStyle(isSearchInUse ? .white : .primary)
                         .frame(width: buttonDiameter, height: buttonDiameter)
                         .contentShape(Circle())
                 }
@@ -1075,7 +1118,7 @@ public struct BookReaderView: View {
                     in: Circle(),
                     role: .regularChrome,
                     interactive: true,
-                    tint: isSearchHighlighted ? TaiyakuTheme.accent : nil
+                    tint: isSearchInUse ? TaiyakuTheme.accent : nil
                 )
                 .accessibilityLabel("Search Book")
 

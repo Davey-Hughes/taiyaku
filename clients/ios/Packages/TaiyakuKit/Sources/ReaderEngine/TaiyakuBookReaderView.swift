@@ -324,6 +324,7 @@ public struct TaiyakuBookReaderView: View {
     @State private var showTOCSheet = false
     @State private var shouldFocusSearchOnOpen = false
     @State private var searchFocusTrigger = 0
+    @State private var searchChoiceCount = 0
 
     public init(
         volume: Volume,
@@ -478,6 +479,11 @@ public struct TaiyakuBookReaderView: View {
         nonmutating set { bridge.showSearchPanel = newValue }
     }
 
+    /// The panel is open, or a result is still marked on the page.
+    private var isSearchInUse: Bool {
+        showSearchPanel || searchController.hasActiveHighlight
+    }
+
     private var bottomPill: BookBottomPill? {
         TaiyakuBookPolicy.bottomPill(
             isMenuOpen: bridge.showHUD,
@@ -601,6 +607,7 @@ public struct TaiyakuBookReaderView: View {
                 editionKey: newKey,
                 blocks: book.editions[newKey]?.blocks ?? []
             )
+            bridge.controller?.forgetSearchStart()
             endOfVolume.disarm()
         }
         .onChange(of: book) { _, newBook in
@@ -654,6 +661,11 @@ public struct TaiyakuBookReaderView: View {
                         bridge.showHUD = false
                     }
                 }
+            }
+        }
+        .onChange(of: isSearchInUse) { _, isInUse in
+            if !isInUse {
+                bridge.controller?.forgetSearchStart()
             }
         }
         .modifier(BookSearchClosesMenu(
@@ -1033,11 +1045,16 @@ public struct TaiyakuBookReaderView: View {
             focusOnAppear: shouldFocusSearchOnOpen,
             focusTrigger: searchFocusTrigger,
             isDocked: isDocked,
+            choiceCount: searchChoiceCount,
+            canReturnToStart: bridge.snapshot.canReturnToSearchStart,
             onSelectHit: { index in
                 selectSearchHit(at: index)
             },
             onSubmitSearch: {
                 submitSearch()
+            },
+            onReturnToStart: {
+                returnToSearchStart()
             },
             onClose: {
                 closeSearchPanel()
@@ -1101,38 +1118,46 @@ public struct TaiyakuBookReaderView: View {
         }
     }
 
+    private func returnToSearchStart() {
+        bridge.controller?.returnToSearchStart()
+        searchController.clearActiveHit()
+        closeSearchSheet()
+    }
+
+    /// The sheet covers the page that the reader has just been led to. A panel beside the page stays.
+    private func closeSearchSheet() {
+        guard !usesSidePanel else { return }
+        withAnimation(.easeOut(duration: 0.18)) {
+            showSearchPanel = false
+            bridge.showHUD = false
+        }
+    }
+
     private func selectSearchHit(at index: Int) {
         let shouldRecord = !searchController.hasRecordedBackStackForSession
         guard let hit = searchController.selectHit(at: index) else { return }
+        showSearchHit(hit, recordBackStack: shouldRecord)
+        closeSearchSheet()
+    }
+
+    private func showSearchHit(_ hit: TaiyakuBookSearchHit, recordBackStack: Bool) {
+        searchChoiceCount &+= 1
         endOfVolume.disarm()
-        bridge.controller?.navigateToSearchHit(hit, recordBackStack: shouldRecord)
-        if !usesSidePanel {
-            withAnimation(.easeOut(duration: 0.18)) {
-                showSearchPanel = false
-                bridge.showHUD = false
-            }
-        }
+        bridge.controller?.navigateToSearchHit(hit, recordBackStack: recordBackStack)
     }
 
     private func stepSearchHit(delta: Int) {
         let shouldRecord = !searchController.hasRecordedBackStackForSession
         guard let hit = searchController.step(delta: delta) else { return }
-        endOfVolume.disarm()
-        bridge.controller?.navigateToSearchHit(hit, recordBackStack: shouldRecord)
+        showSearchHit(hit, recordBackStack: shouldRecord)
     }
 
     private func submitSearch() {
         searchController.searchImmediately()
         let shouldRecord = !searchController.hasRecordedBackStackForSession
         guard let hit = searchController.step(delta: 1) else { return }
-        endOfVolume.disarm()
-        bridge.controller?.navigateToSearchHit(hit, recordBackStack: shouldRecord)
-        if !usesSidePanel {
-            withAnimation(.easeOut(duration: 0.18)) {
-                showSearchPanel = false
-                bridge.showHUD = false
-            }
-        }
+        showSearchHit(hit, recordBackStack: shouldRecord)
+        closeSearchSheet()
     }
 
     private func navigateToBookTarget(editionKey: String, blockIndex: Int) {
@@ -1217,7 +1242,6 @@ public struct TaiyakuBookReaderView: View {
         let controlSpacing: CGFloat = isCompact ? 6 : 10
         let buttonDiameter: CGFloat = isCompact ? 36 : 40
         let iconFontSize: CGFloat = isCompact ? 14 : 15
-        let isSearchHighlighted = showSearchPanel || searchController.hasActiveHighlight
 
         return TaiyakuGlassGroup(spacing: controlSpacing) {
             ReaderTopBar(
@@ -1287,7 +1311,7 @@ public struct TaiyakuBookReaderView: View {
                 } label: {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: iconFontSize, weight: .semibold))
-                        .foregroundStyle(isSearchHighlighted ? .white : .primary)
+                        .foregroundStyle(isSearchInUse ? .white : .primary)
                         .frame(width: buttonDiameter, height: buttonDiameter)
                         .contentShape(Circle())
                 }
@@ -1295,7 +1319,7 @@ public struct TaiyakuBookReaderView: View {
                     in: Circle(),
                     role: .regularChrome,
                     interactive: true,
-                    tint: isSearchHighlighted ? TaiyakuTheme.accent : nil
+                    tint: isSearchInUse ? TaiyakuTheme.accent : nil
                 )
                 .accessibilityLabel("Search Book")
 
@@ -1650,11 +1674,16 @@ struct TaiyakuBookSearchPanelView: View {
     let focusOnAppear: Bool
     let focusTrigger: Int
     let isDocked: Bool
+    /// Goes up with every result chosen, also with the one that is current already.
+    let choiceCount: Int
+    let canReturnToStart: Bool
     let onSelectHit: (Int) -> Void
     let onSubmitSearch: () -> Void
+    let onReturnToStart: () -> Void
     let onClose: () -> Void
 
     @FocusState private var isSearchFieldFocused: Bool
+    @State private var scroll = SearchListScroll()
 
     private struct HitSection: Identifiable {
         let id: String
@@ -1686,11 +1715,20 @@ struct TaiyakuBookSearchPanelView: View {
         VStack(spacing: 0) {
             searchHeader
             Divider()
-            if !controller.hits.isEmpty {
-                resultsList(activeHitID: activeHitID)
-            } else {
-                emptyStateView
+            Group {
+                if !controller.hits.isEmpty {
+                    resultsList(activeHitID: activeHitID)
+                } else {
+                    emptyStateView
+                }
             }
+            .searchWayBack(
+                isOffered: canReturnToStart,
+                scroll: scroll,
+                hasResults: !controller.hits.isEmpty,
+                choiceCount: choiceCount,
+                action: onReturnToStart
+            )
         }
         .background(TaiyakuTheme.surfaceGrouped)
         .onAppear {
@@ -1783,6 +1821,7 @@ struct TaiyakuBookSearchPanelView: View {
                         ForEach(section.items, id: \.hit.id) { item in
                             hitRow(item.hit, index: item.index, isActive: item.hit.id == activeHitID)
                                 .id(item.hit.id)
+                                .tellsScroll(scroll)
                         }
                     } header: {
                         HStack(spacing: 8) {
@@ -1827,21 +1866,13 @@ struct TaiyakuBookSearchPanelView: View {
         Button {
             onSelectHit(index)
         } label: {
-            HStack(spacing: 10) {
-                Text(highlightedExcerpt(for: hit, isActive: isActive))
-                    .font(.subheadline)
-                    .lineLimit(3)
-                    .multilineTextAlignment(.leading)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                if isActive {
-                    Image(systemName: "arrow.right.circle.fill")
-                        .font(.subheadline)
-                        .foregroundStyle(TaiyakuTheme.accent)
-                }
-            }
-            .padding(.vertical, 2)
-            .contentShape(Rectangle())
+            Text(highlightedExcerpt(for: hit, isActive: isActive))
+                .font(.subheadline)
+                .lineLimit(3)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .listRowBackground(

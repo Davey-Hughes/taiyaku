@@ -28,7 +28,8 @@ struct SearchPanelFieldTests {
         controller.scheduleSearch(query: query, debounceNanoseconds: 0)
         return BookSearchPanelView(
             controller: controller, focusOnAppear: false, focusTrigger: 0, isDocked: true,
-            onSelectMatch: { _ in }, onSubmitSearch: {}, onClose: {}
+            choiceCount: 0, canReturnToStart: false,
+            onSelectMatch: { _ in }, onSubmitSearch: {}, onReturnToStart: {}, onClose: {}
         )
     }
 
@@ -37,7 +38,8 @@ struct SearchPanelFieldTests {
         controller.setQuery(query)
         return TaiyakuBookSearchPanelView(
             controller: controller, tocEntries: [], focusOnAppear: false, focusTrigger: 0, isDocked: true,
-            onSelectHit: { _ in }, onSubmitSearch: {}, onClose: {}
+            choiceCount: 0, canReturnToStart: false,
+            onSelectHit: { _ in }, onSubmitSearch: {}, onReturnToStart: {}, onClose: {}
         )
     }
 

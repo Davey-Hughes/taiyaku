@@ -257,23 +257,29 @@ extension ReaderOnScreenTests {
 
         // MARK: - Books
 
-        /// A book of two long chapters.
+        /// A book of long chapters, two unless asked for more.
         ///
         /// - Parameters:
-        ///   - contents: Names chapters, 1 or 2, in a table of contents. Without one the reader numbers them.
+        ///   - contents: Names chapters, by their number from 1, in a table of contents. Without one the reader numbers
+        ///     them.
         ///   - endings: What the last paragraph of a chapter says.
         static func archive(
             title: String = "Book",
             contents: [Int: String] = [:],
             language: String? = nil,
             lineCount: Int = 150,
-            endings: [Int: String] = [:]
+            endings: [Int: String] = [:],
+            chapterCount: Int = 2,
+            sentencesPerLine: Int = 1
         ) throws -> EPUBArchive {
             let directory = FileManager.default.temporaryDirectory
                 .appendingPathComponent("taiyaku-turn-epub-\(UUID().uuidString)", isDirectory: true)
             try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
             let url = directory.appendingPathComponent("test.epub")
-            let paragraphs = (1...lineCount).map { "<p>Line \($0) of a chapter long enough to scroll.</p>" }.joined()
+            let paragraphs = (1...lineCount).map { line in
+                let sentences = Array(repeating: "Line \(line) of a chapter long enough to scroll.", count: sentencesPerLine)
+                return "<p>\(sentences.joined(separator: " "))</p>"
+            }.joined()
             func chapter(_ number: Int) -> (String, Data) {
                 let ending = endings[number].map { "<p>\($0)</p>" } ?? ""
                 return ("OEBPS/ch\(number).xhtml", Data("""
@@ -292,6 +298,10 @@ extension ReaderOnScreenTests {
             let navItem = contents.isEmpty
                 ? ""
                 : #"<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>"#
+            let numbers = 1...chapterCount
+            let manifest = numbers
+                .map { "<item id=\"ch\($0)\" href=\"ch\($0).xhtml\" media-type=\"application/xhtml+xml\"/>" }.joined()
+            let spine = numbers.map { "<itemref idref=\"ch\($0)\"/>" }.joined()
             let entries: [(String, Data)] = [
                 ("META-INF/container.xml", Data("""
                 <?xml version="1.0" encoding="UTF-8"?>
@@ -307,16 +317,13 @@ extension ReaderOnScreenTests {
                     \(language.map { "<dc:language>\($0)</dc:language>" } ?? "")
                   </metadata>
                   <manifest>
-                    <item id="ch1" href="ch1.xhtml" media-type="application/xhtml+xml"/>
-                    <item id="ch2" href="ch2.xhtml" media-type="application/xhtml+xml"/>
+                    \(manifest)
                     \(navItem)
                   </manifest>
-                  <spine><itemref idref="ch1"/><itemref idref="ch2"/></spine>
+                  <spine>\(spine)</spine>
                 </package>
                 """.utf8)),
-                chapter(1),
-                chapter(2),
-            ] + (contents.isEmpty ? [] : [nav])
+            ] + numbers.map(chapter) + (contents.isEmpty ? [] : [nav])
             let zip = try Archive(url: url, accessMode: .create)
             for (path, data) in entries {
                 try zip.addEntry(with: path, type: .file, uncompressedSize: Int64(data.count)) { position, size in

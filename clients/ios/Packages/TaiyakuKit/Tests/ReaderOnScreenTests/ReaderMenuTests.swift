@@ -105,19 +105,22 @@ extension ReaderOnScreenTests {
             var hidesStatusBar: Bool?
             /// How often the reader has reported a place to be saved.
             var reports = 0
+            /// When the movement that led to the last of them began.
+            var began: TimeInterval?
         }
 
         @Observable
         final class Shelf {
             var archive: EPUBArchive
-            init(_ archive: EPUBArchive) { self.archive = archive }
+            var editionKey: String
+            init(_ archive: EPUBArchive, editionKey: String) { (self.archive, self.editionKey) = (archive, editionKey) }
         }
 
         /// Gives one reader whatever the shelf holds, as the app gives it another edition's archive.
         private struct Shelved: View {
             let shelf: Shelf
-            let reader: (EPUBArchive) -> BookReaderView
-            var body: some View { reader(shelf.archive) }
+            let reader: (EPUBArchive, String) -> BookReaderView
+            var body: some View { reader(shelf.archive, shelf.editionKey) }
         }
 
         private struct Shown {
@@ -2307,6 +2310,519 @@ extension ReaderOnScreenTests {
             #expect(done.minY > buttonFrame.maxY, "done=\(done) button=\(buttonFrame)")
         }
 
+        // MARK: - The way back in the search panel
+
+        @Test("A chosen result brings a way back in the panel, which leads to the page from before it",
+              arguments: Reader.allCases)
+        func theWayBackComesWithAResult(reader: Reader) async throws {
+            let automation = try AccessibilityAutomation()
+            defer { automation.end() }
+            let word = "Lighthouse"
+            let shown = try await openWithMenu(reader, lastWord: word)
+            defer { shown.close() }
+            let first = try await search(for: word, fromTheMiddleOf: reader, in: shown)
+            let labels = rows(in: shown).map(\.accessibilityLabel)
+            #expect(wayBack(in: shown) == nil)
+
+            try await choose(word, in: shown)
+            #expect(rows(in: shown).contains { $0.accessibilityTraits.contains(.selected) })
+            let (reports, tapped) = (shown.log.reports, ProcessInfo.processInfo.systemUptime)
+            try activate(wayBackLabel, in: shown.window)
+            try await expectReturn(to: first, in: shown)
+            #expect(shown.log.reports > reports)
+            #expect(try #require(shown.log.began) >= tapped, "reported with the time of an earlier movement")
+            #expect(wayBack(in: shown) == nil)
+            #expect(searchField(in: shown)?.text == word)
+            #expect(rows(in: shown).map(\.accessibilityLabel) == labels)
+            #expect(!rows(in: shown).contains { $0.accessibilityTraits.contains(.selected) })
+        }
+
+        /// Back in the menu leads to the first result here, from which the /book reader began its second search.
+        @Test("The way back in the panel outlasts new words", arguments: Reader.allCases)
+        func theWayBackOutlastsNewWords(reader: Reader) async throws {
+            let automation = try AccessibilityAutomation()
+            defer { automation.end() }
+            let (word, another) = ("Lighthouse", "Harbour")
+            let shown = try await openWithMenu(reader, lastWord: word, otherWord: another)
+            defer { shown.close() }
+            let first = try await search(for: word, fromTheMiddleOf: reader, in: shown)
+            try await choose(word, in: shown)
+            let field = try #require(searchField(in: shown))
+            field.text = ""
+            type(another, into: field)
+            try await choose(another, in: shown)
+            try activate(wayBackLabel, in: shown.window)
+            try await expectReturn(to: first, in: shown)
+        }
+
+        @Test("The way back goes once the panel is closed and no result is marked", arguments: Reader.allCases)
+        func theWayBackGoesWithTheSearch(reader: Reader) async throws {
+            let automation = try AccessibilityAutomation()
+            defer { automation.end() }
+            let word = "Lighthouse"
+            let shown = try await openWithMenu(reader, lastWord: word)
+            defer { shown.close() }
+            _ = try await search(for: word, fromTheMiddleOf: reader, in: shown)
+            try await choose(word, in: shown)
+            try activate("Close Search", in: shown.window)
+            _ = try await followTheCover(in: shown)
+            try activate("Clear Search", in: shown.window)
+            try await wait { !elements(in: shown.window).contains { $0.label == "Next Match" } }
+
+            _ = try await openSearch(in: shown)
+            try await wait { result(of: word, in: shown) != nil }
+            #expect(wayBack(in: shown) == nil)
+            try await choose(word, in: shown)
+        }
+
+        @Test("The way back is still there when the panel is opened again with a result marked",
+              arguments: Reader.allCases)
+        func theWayBackStaysWithTheMatch(reader: Reader) async throws {
+            let automation = try AccessibilityAutomation()
+            defer { automation.end() }
+            let word = "Lighthouse"
+            let shown = try await openWithMenu(reader, lastWord: word)
+            defer { shown.close() }
+            let first = try await search(for: word, fromTheMiddleOf: reader, in: shown)
+            try await choose(word, in: shown)
+            try activate("Close Search", in: shown.window)
+            _ = try await followTheCover(in: shown)
+            try activate("Search Book", in: shown.window)
+            _ = try await followTheCover(in: shown)
+            try activate(wayBackLabel, in: shown.window)
+            try await expectReturn(to: first, in: shown)
+        }
+
+        enum Passage: CaseIterable, Sendable { case pages, button, slider, draggedSlider, link }
+
+        /// Chooses a result on the last page of an EPUB's first chapter, closes the panel, and goes on into the second.
+        private func readOn(by passage: Passage, from word: String, in shown: Shown) async throws -> Place {
+            let first = try await search(for: word, fromTheMiddleOf: .epub, in: shown)
+            try await choose(word, in: shown)
+            try activate("Close Search", in: shown.window)
+            _ = try await followTheCover(in: shown)
+            let controller = try #require(child(BookReaderViewController.self, of: shown.hosting))
+            #expect(controller.currentSnapshot.chapterIndex == 0)
+            switch passage {
+            case .pages:
+                for _ in 0..<5 where controller.currentSnapshot.chapterIndex == 0 {
+                    controller.turnPage()
+                    try await Task.sleep(for: .milliseconds(600))
+                }
+            case .button, .slider, .draggedSlider:
+                shown.toggleMenu()
+                try await wait { hasMenu(shown) }
+                try await Task.sleep(for: .milliseconds(300))
+                if passage == .button {
+                    try activate("Next Chapter", in: shown.window)
+                } else {
+                    try moveSlider(to: 0.9, isDragged: passage == .draggedSlider, in: shown)
+                }
+            case .link:
+                controller.navigateToTOCItem(EPUBTOCItem(id: "", title: "", href: "", fragment: nil, spineIndex: 1))
+            }
+            try await wait { controller.currentSnapshot.chapterIndex == 1 }
+            try await Task.sleep(for: .milliseconds(400))
+            #expect(!elements(in: shown.window).contains { $0.label == "Next Match" })
+            return first
+        }
+
+        private func moveSlider(to value: Float, isDragged: Bool, in shown: Shown) throws {
+            let slider = try #require(all(UISlider.self, in: shown.hosting.view).first)
+            if isDragged {
+                report(.touchDown, of: slider)
+                slider.value = (slider.value + value) / 2
+                report(.valueChanged, of: slider)
+            }
+            slider.value = value
+            report(.valueChanged, of: slider)
+            report(.touchUpInside, of: slider)
+        }
+
+        @Test("Reading on into another chapter of an EPUB unmarks the result and keeps the way back",
+              arguments: [Passage.pages, .link])
+        func theWayBackOutlastsAChapter(passage: Passage) async throws {
+            let automation = try AccessibilityAutomation()
+            defer { automation.end() }
+            let word = "Lighthouse"
+            let shown = try await openWithMenu(.epub, lastWord: word)
+            defer { shown.close() }
+            let first = try await readOn(by: passage, from: word, in: shown)
+            // Opened and closed without using it.
+            _ = try await openSearch(in: shown)
+            try await wait { wayBack(in: shown) != nil }
+            #expect(!rows(in: shown).contains { $0.accessibilityTraits.contains(.selected) })
+            try activate("Close Search", in: shown.window)
+            _ = try await followTheCover(in: shown)
+
+            _ = try await openSearch(in: shown)
+            try await wait { result(of: word, in: shown) != nil && cover(in: shown) == nil }
+            try activate(wayBackLabel, in: shown.window)
+            try await expectReturn(to: first, in: shown)
+        }
+
+        @Test("The slider and the chapter button let go of the way back, into another chapter of an EPUB too",
+              arguments: [Passage.button, .slider, .draggedSlider])
+        func theControlsTakeTheWayBack(passage: Passage) async throws {
+            let automation = try AccessibilityAutomation()
+            defer { automation.end() }
+            let word = "Lighthouse"
+            let shown = try await openWithMenu(.epub, lastWord: word)
+            defer { shown.close() }
+            _ = try await readOn(by: passage, from: word, in: shown)
+            _ = try await openSearch(in: shown)
+            try await wait { result(of: word, in: shown) != nil }
+            #expect(wayBack(in: shown) == nil)
+        }
+
+        @Test("A result that is not found on an EPUB's page is unmarked and leaves the way back")
+        func aMissingResultLeavesTheWayBack() async throws {
+            let automation = try AccessibilityAutomation()
+            defer { automation.end() }
+            let word = "Lighthouse"
+            let shown = try await openWithMenu(.epub, lastWord: word)
+            defer { shown.close() }
+            _ = try await search(for: word, fromTheMiddleOf: .epub, in: shown)
+            try await choose(word, in: shown)
+            try activate("Close Search", in: shown.window)
+            _ = try await followTheCover(in: shown)
+            try await wait { elements(in: shown.window).contains { $0.label == "Next Match" } }
+            let controller = try #require(child(BookReaderViewController.self, of: shown.hosting))
+            controller.navigateToSearchLocator(firstResult(for: word), query: "Nowhere", recordBackStack: false)
+            try await wait { !elements(in: shown.window).contains { $0.label == "Next Match" } }
+            try await Task.sleep(for: .milliseconds(200))
+            #expect(controller.currentSnapshot.canReturnToSearchStart)
+        }
+
+        enum Farewell: CaseIterable, Sendable { case emptied, otherWords, back, slider }
+
+        @Test("In another chapter of an EPUB the way back still goes with the search", arguments: Farewell.allCases)
+        func theWayBackGoesInAnotherChapterToo(farewell: Farewell) async throws {
+            let automation = try AccessibilityAutomation()
+            defer { automation.end() }
+            let word = "Lighthouse"
+            let shown = try await openWithMenu(.epub, lastWord: word)
+            defer { shown.close() }
+            _ = try await readOn(by: .pages, from: word, in: shown)
+            let controller = try #require(child(BookReaderViewController.self, of: shown.hosting))
+            #expect(controller.currentSnapshot.canReturnToSearchStart)
+            switch farewell {
+            case .emptied, .otherWords:
+                let field = try await openSearch(in: shown)
+                try await wait { wayBack(in: shown) != nil }
+                field.text = ""
+                if farewell == .emptied { reportEditing(field) } else { type("chapter", into: field) }
+                try await Task.sleep(for: .milliseconds(600))
+                #expect(controller.currentSnapshot.canReturnToSearchStart)
+                try activate("Close Search", in: shown.window)
+            case .back:
+                // Follows a link first, so that Back leads there and not to the place from before the search.
+                controller.navigateToTOCItem(EPUBTOCItem(id: "", title: "", href: "", fragment: nil, spineIndex: 0))
+                try await wait { controller.currentSnapshot.chapterIndex == 0 }
+                #expect(controller.currentSnapshot.canReturnToSearchStart)
+                shown.toggleMenu()
+                try await wait { hasMenu(shown) }
+                try await Task.sleep(for: .milliseconds(300))
+                try activate("Return to Previous Location", in: shown.window)
+            case .slider:
+                shown.toggleMenu()
+                try await wait { hasMenu(shown) }
+                try await Task.sleep(for: .milliseconds(300))
+                try moveSlider(to: 0.9, isDragged: true, in: shown)
+            }
+            try await wait { !controller.currentSnapshot.canReturnToSearchStart }
+        }
+
+        enum EditionChange: CaseIterable, Sendable { case book, epub, epubOfTheSameArchive, archiveOfTheSameEpub }
+
+        @Test("Another edition takes the way back with it", arguments: EditionChange.allCases)
+        func anotherEditionTakesTheWayBack(change: EditionChange) async throws {
+            let reader: Reader = change == .book ? .book : .epub
+            let automation = try AccessibilityAutomation()
+            defer { automation.end() }
+            let word = "Lighthouse"
+            let editions = [english, german].map {
+                TestEdition(key: $0.key, label: $0.label, chapters: [59: word], blockCount: 60)
+            }
+            let shown = try await openWithMenu(reader, lastWord: word, editions: editions)
+            defer { shown.close() }
+            _ = try await search(for: word, fromTheMiddleOf: reader, in: shown)
+            try await choose(word, in: shown)
+            switch change {
+            case .book:
+                let controller = try #require(child(TaiyakuBookReaderViewController.self, of: shown.hosting))
+                controller.selectActiveEdition(german.key)
+                try await wait { controller.currentSnapshot.activeEditionKey == german.key }
+            case .epubOfTheSameArchive:
+                let controller = try #require(child(BookReaderViewController.self, of: shown.hosting))
+                let noted = noteSnapshots(of: controller)
+                try #require(shown.shelf).editionKey = german.key
+                try await wait { noted.snapshots.last?.activeEditionKey == german.key }
+                let told = try #require(noted.snapshots.first)
+                #expect(!told.canReturnToSearchStart)
+                #expect(told.activeEditionKey == english.key, "told only once the other edition has loaded")
+            case .archiveOfTheSameEpub:
+                let controller = try #require(child(BookReaderViewController.self, of: shown.hosting))
+                // With the menu open the search panel stays, though the other archive empties it.
+                shown.toggleMenu()
+                try await wait { hasMenu(shown) }
+                let page = controller.pageNumber
+                try #require(page > 0)
+                let noted = noteSnapshots(of: controller)
+                try #require(shown.shelf).archive = try ReaderTurnReportTests.archive(lineCount: 40)
+                try await wait { !noted.snapshots.isEmpty }
+                let told = try #require(noted.snapshots.first)
+                #expect(!told.canReturnToSearchStart)
+                #expect(told.pageInChapter == page, "told only once the other archive has loaded")
+                try await wait { wayBack(in: shown) == nil }
+                return
+            case .epub:
+                let shelf = try #require(shown.shelf)
+                shelf.archive = try ReaderTurnReportTests.archive(lineCount: 400, endings: [1: word])
+                shelf.editionKey = german.key
+                // Emptied by the other archive, the search closes.
+                try await wait { searchField(in: shown) == nil }
+                type(word, into: try await openSearch(in: shown))
+            }
+            try await wait { result(of: word, in: shown) != nil }
+            try await Task.sleep(for: .milliseconds(400))
+            #expect(searchField(in: shown)?.text == word)
+            #expect(wayBack(in: shown) == nil)
+        }
+
+        @Test("The way back used under the cover leads to the page that shows once the cover has gone",
+              arguments: Reader.allCases)
+        func theWayBackUnderTheCover(reader: Reader) async throws {
+            let automation = try AccessibilityAutomation()
+            defer { automation.end() }
+            let word = "Lighthouse"
+            let shown = try await openWithMenu(reader, lastWord: word)
+            defer { shown.close() }
+            let first = try await search(for: word, fromTheMiddleOf: reader, in: shown)
+            try await choose(word, in: shown)
+            try activate("Close Search", in: shown.window)
+            _ = try await followTheCover(in: shown)
+            try #require(try await place(in: shown).text > first.text)
+
+            try pressFind(in: shown)
+            _ = try await followTheCover(in: shown, at: 0.1) { try activate(wayBackLabel, in: shown.window) }
+            #expect(try await place(in: shown) == first)
+        }
+
+        /// The panel makes the page narrower, and the page there that holds the start of the wide one can begin before it.
+        @Test("Used beside the page, the way back leads to the same page also once the panel is closed",
+              arguments: [1, 2], [false, true])
+        func theWayBackLeadsToTheWidePage(chapter: Int, isMenusBack: Bool) async throws {
+            let automation = try AccessibilityAutomation()
+            defer { automation.end() }
+            let word = "Lighthouse"
+            // Paragraphs of many lines, which break elsewhere on the narrower page.
+            let shown = try await openWithMenu(.epub, lastWord: word, ofChapter: chapter, sentencesPerLine: 3)
+            defer { shown.close() }
+            let controller = try #require(child(BookReaderViewController.self, of: shown.hosting))
+            for page in 1...6 {
+                controller.turnPage()
+                try await wait { controller.pageNumber == page }
+                try await Task.sleep(for: .milliseconds(400))
+                let field = try await openSearch(in: shown)
+                field.text = ""
+                type(word, into: field)
+                try await wait { result(of: word, in: shown) != nil && cover(in: shown) == nil }
+                #expect(try #require(result(of: word, in: shown)).accessibilityActivate())
+                try await wait { wayBack(in: shown) != nil && controller.pageNumber > 12 }
+                #expect(controller.currentSnapshot.chapterIndex == chapter - 1)
+                try await Task.sleep(for: .milliseconds(400))
+                if isMenusBack { controller.navigateBack() } else { try activate(wayBackLabel, in: shown.window) }
+                try await wait { wayBack(in: shown) == nil }
+                try await Task.sleep(for: .milliseconds(600))
+                try activate("Close Search", in: shown.window)
+                _ = try await followTheCover(in: shown)
+                #expect(controller.currentSnapshot.chapterIndex == 0)
+                let after = controller.pageNumber
+                #expect(after == page)
+                if after < page { controller.turnPage() }
+            }
+        }
+
+        /// With the panel closed, the slider unmarks the result and so lets go of the way back. That is told before the
+        /// chapter is there.
+        @Test("The EPUB reader's slider stays where it was put while the chapter there loads")
+        func theSliderWaitsForItsChapter() async throws {
+            let automation = try AccessibilityAutomation()
+            defer { automation.end() }
+            let word = "Lighthouse"
+            let shown = try await openWithMenu(.epub, lastWord: word)
+            defer { shown.close() }
+            _ = try await search(for: word, fromTheMiddleOf: .epub, in: shown)
+            try await choose(word, in: shown)
+            try activate("Close Search", in: shown.window)
+            _ = try await followTheCover(in: shown)
+            shown.toggleMenu()
+            try await wait { !all(UISlider.self, in: shown.hosting.view).isEmpty }
+            try await Task.sleep(for: .milliseconds(300))
+            let slider = try #require(all(UISlider.self, in: shown.hosting.view).first)
+            let controller = try #require(child(BookReaderViewController.self, of: shown.hosting))
+            let noted = noteSnapshots(of: controller)
+            func readsOut(_ share: String) -> Bool { elements(in: shown.window).contains { $0.label.contains(share) } }
+
+            // So that the chapter takes its time.
+            holdUp(try #require(all(WKWebView.self, in: shown.page).last { $0.isUserInteractionEnabled })) {}
+            // In one step, as VoiceOver moves it.
+            slider.value = 0.9
+            report(.valueChanged, of: slider)
+            report(.touchUpInside, of: slider)
+            try await wait { !noted.snapshots.isEmpty }
+            try await Task.sleep(for: .milliseconds(200))
+            #expect(noted.snapshots.map(\.canReturnToSearchStart) == [false])
+            #expect(noted.snapshots.map(\.chapterIndex) == [0], "told only once the chapter has loaded")
+            #expect(abs(slider.value - 0.9) < 0.01, "\(slider.value)")
+            #expect(readsOut("90%"))
+
+            try await wait { noted.snapshots.last?.chapterIndex == 1 }
+            try await Task.sleep(for: .milliseconds(400))
+            let progress = try #require(noted.snapshots.last).bookProgress
+            #expect(abs(Double(slider.value) - progress) < 0.01, "slider=\(slider.value) book=\(progress)")
+        }
+
+        /// The panel opens without results, and they come in the place of what stands there then.
+        @Test("The results stand still when the way back is used far down in them", arguments: Reader.allCases)
+        func theResultsStandStill(reader: Reader) async throws {
+            let automation = try AccessibilityAutomation()
+            defer { automation.end() }
+            let word = reader == .book ? "Readable" : "Line"
+            let shown = try await openWithMenu(reader)
+            defer { shown.close() }
+            _ = try await goToTheMiddle(reader, in: shown)
+            type(word, into: try await openSearch(in: shown))
+            try await choose(word, in: shown)
+            try await Task.sleep(for: .milliseconds(400))
+            let list = try #require(results(in: shown))
+            HandOnAList.put(on: list)
+            for offset in [600, 560] as [CGFloat] {
+                list.contentOffset.y = offset
+                list.layoutIfNeeded()
+            }
+            HandOnAList.takeAway()
+            try await wait { wayBack(in: shown) != nil }
+            try await Task.sleep(for: .milliseconds(400))
+            let row = try #require(list.visibleCells.first { $0.frame.minY > list.contentOffset.y + 200 })
+            let before = row.convert(row.bounds, to: nil).minY
+
+            try activate(wayBackLabel, in: shown.window)
+            try await wait { wayBack(in: shown) == nil }
+            try await Task.sleep(for: .milliseconds(400))
+            let after = row.convert(row.bounds, to: nil).minY
+            #expect(abs(after - before) <= 0.5, "after=\(after) before=\(before)")
+        }
+
+        @Test("The current result is marked without an image", arguments: Reader.allCases)
+        func theCurrentResultHasNoArrow(reader: Reader) async throws {
+            let automation = try AccessibilityAutomation()
+            defer { automation.end() }
+            let word = "Lighthouse"
+            let shown = try await openWithMenu(reader, lastWord: word)
+            defer { shown.close() }
+            _ = try await search(for: word, fromTheMiddleOf: reader, in: shown)
+            let parts = try drawnParts(ofTheRowOf: word, in: shown)
+            #expect(try #require(result(of: word, in: shown)).accessibilityActivate())
+            try await wait { result(of: word, in: shown)?.accessibilityTraits.contains(.selected) == true }
+            try await Task.sleep(for: .milliseconds(400))
+            #expect(try drawnParts(ofTheRowOf: word, in: shown) == parts)
+        }
+
+        @Test("Return and the shortcut for the next match bring the way back too",
+              arguments: Reader.allCases, [Choice.returnKey, .shortcut])
+        func anyChoiceBringsTheWayBack(reader: Reader, by choice: Choice) async throws {
+            let automation = try AccessibilityAutomation()
+            defer { automation.end() }
+            let word = "Lighthouse"
+            let shown = try await openWithMenu(reader, lastWord: word)
+            defer { shown.close() }
+            let first = try await search(for: word, fromTheMiddleOf: reader, in: shown)
+            #expect(wayBack(in: shown) == nil)
+            try await choose(word, by: choice, in: shown)
+            try activate(wayBackLabel, in: shown.window)
+            try await expectReturn(to: first, in: shown)
+        }
+
+        /// The panel is closed and no result marked before the shortcut, and that alone forgets nothing after it.
+        @Test("A result chosen by the shortcut with the panel closed brings the way back", arguments: Reader.allCases)
+        func aChoiceWithoutThePanelBringsTheWayBack(reader: Reader) async throws {
+            let automation = try AccessibilityAutomation()
+            defer { automation.end() }
+            let word = "Lighthouse"
+            let shown = try await openWithMenu(reader, lastWord: word)
+            defer { shown.close() }
+            _ = try await search(for: word, fromTheMiddleOf: reader, in: shown)
+            try activate("Close Search", in: shown.window)
+            _ = try await followTheCover(in: shown)
+            let first = try await place(in: shown)
+
+            try press("g", in: shown)
+            try await waitForPage(of: word, in: shown)
+            try activate("Search Book", in: shown.window)
+            _ = try await followTheCover(in: shown)
+            try activate(wayBackLabel, in: shown.window)
+            try await wait { wayBack(in: shown) == nil }
+            try activate("Close Search", in: shown.window)
+            _ = try await followTheCover(in: shown)
+            #expect(try await place(in: shown) == first)
+        }
+
+        enum Choice: CaseIterable, Sendable { case tap, returnKey, shortcut }
+
+        /// The list of results sees no change then, so the reader has to tell of the choice.
+        @Test("The current result chosen again brings back a hidden way back",
+              arguments: Reader.allCases, Choice.allCases)
+        func theCurrentResultShowsTheWayBack(reader: Reader, again: Choice) async throws {
+            let automation = try AccessibilityAutomation()
+            defer { automation.end() }
+            let word = "Lighthouse"
+            let shown = try await openWithMenu(reader, lastWord: word)
+            defer { shown.close() }
+            _ = try await search(for: word, fromTheMiddleOf: reader, in: shown)
+            try await choose(word, in: shown)
+            let list = try #require(results(in: shown))
+            // So low that a list of one result scrolls.
+            shown.window.frame.size.height -= list.bounds.height - list.contentSize.height
+            shown.window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(600))
+            try #require(results(in: shown) === list && list.adjustedContentInset.top > 30)
+            HandOnAList.put(on: list)
+            list.contentOffset.y = 30 - list.adjustedContentInset.top
+            HandOnAList.takeAway()
+            try await wait { wayBack(in: shown) == nil }
+
+            try makeChoice(of: word, by: again, in: shown)
+            try await wait { wayBack(in: shown) != nil }
+        }
+
+        /// The panel is opened beside the page, because the sheet's field cannot be reached in a test's window.
+        @Test("The way back closes the sheet and leaves the menu closed", arguments: Reader.allCases)
+        func theWayBackClosesTheSheet(reader: Reader) async throws {
+            let automation = try AccessibilityAutomation()
+            defer { automation.end() }
+            let word = "Lighthouse"
+            let shown = try await openWithMenu(reader, lastWord: word)
+            defer { shown.close() }
+            let first = try await search(for: word, fromTheMiddleOf: reader, in: shown)
+            try await choose(word, in: shown)
+            shown.hosting.traitOverrides.horizontalSizeClass = .compact
+            try await wait { shown.hosting.presentedViewController != nil && shown.log.hidesStatusBar == false }
+            try await Task.sleep(for: .milliseconds(300))
+            let sheet = try #require(shown.hosting.presentedViewController?.view)
+            try activate(wayBackLabel, in: sheet)
+            // The reader's word for it: an open sheet or menu shows the status bar.
+            try await wait { shown.log.hidesStatusBar == true }
+            #expect(!hasMenu(shown))
+            // Beside the panel again, the page is as wide as it was for the first place.
+            shown.hosting.traitOverrides.horizontalSizeClass = .regular
+            try await Task.sleep(for: .milliseconds(600))
+            try pressFind(in: shown)
+            _ = try await followTheCover(in: shown)
+            #expect(try await place(in: shown) == first)
+        }
+
         // MARK: - Helpers
 
         /// Has the reader's safe area begin `height` below the window's top, whatever the window keeps clear itself.
@@ -2473,7 +2989,88 @@ extension ReaderOnScreenTests {
             return field
         }
 
+        private let wayBackLabel = "Back to where you were"
+
+        /// The panel's button, as VoiceOver finds it.
+        private func wayBack(in shown: Shown) -> NSObject? {
+            AccessibilityAutomation.elements(in: shown.window).first { $0.accessibilityLabel == wayBackLabel }
+        }
+
+        private func rows(in shown: Shown) -> [NSObject] {
+            results(in: shown).map(AccessibilityAutomation.elements) ?? []
+        }
+
+        /// The layers of the row, one of which SwiftUI gives to each image and text. Accessibility does not tell of an
+        /// image in a button.
+        private func drawnParts(ofTheRowOf word: String, in shown: Shown) throws -> [String] {
+            func parts(of layer: CALayer) -> [String] {
+                let owner = layer.delegate as Any? ?? layer
+                return [String(describing: Swift.type(of: owner))] + (layer.sublayers ?? []).flatMap(parts)
+            }
+            let row = try #require(results(in: shown)?.visibleCells.first { cell in
+                AccessibilityAutomation.elements(in: cell).contains { $0.accessibilityLabel?.contains(word) == true }
+            })
+            return parts(of: row.layer)
+        }
+
+        /// Turns a few pages, searches for `word` and returns the place that the book stands at beside the panel.
+        private func search(for word: String, fromTheMiddleOf reader: Reader, in shown: Shown) async throws -> Place {
+            _ = try await goToTheMiddle(reader, in: shown)
+            type(word, into: try await openSearch(in: shown))
+            try await wait { result(of: word, in: shown) != nil && cover(in: shown) == nil }
+            let place = try await place(in: shown)
+            try #require(place.page > 0 && place.text > 0, "\(place)")
+            try #require(try await !isOnPage(word, in: shown))
+            return place
+        }
+
+        private func makeChoice(
+            of word: String, by choice: Choice, in shown: Shown, sourceLocation: SourceLocation = #_sourceLocation
+        ) throws {
+            switch choice {
+            case .tap:
+                #expect(result(of: word, in: shown)?.accessibilityActivate() == true, sourceLocation: sourceLocation)
+            case .returnKey:
+                let field = try #require(searchField(in: shown), sourceLocation: sourceLocation)
+                report(.primaryActionTriggered, of: field)
+            case .shortcut:
+                try press("g", in: shown)
+            }
+        }
+
+        private func waitForPage(
+            of word: String, in shown: Shown, sourceLocation: SourceLocation = #_sourceLocation
+        ) async throws {
+            for _ in 0..<200 where try await !isOnPage(word, in: shown) {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            try #require(try await isOnPage(word, in: shown), sourceLocation: sourceLocation)
+        }
+
+        /// Chooses the result and waits for its page and for the way back.
+        private func choose(
+            _ word: String, by choice: Choice = .tap, in shown: Shown, sourceLocation: SourceLocation = #_sourceLocation
+        ) async throws {
+            try await wait(sourceLocation: sourceLocation) { result(of: word, in: shown) != nil }
+            try makeChoice(of: word, by: choice, in: shown, sourceLocation: sourceLocation)
+            try await waitForPage(of: word, in: shown, sourceLocation: sourceLocation)
+            try await wait(sourceLocation: sourceLocation) { wayBack(in: shown) != nil }
+        }
+
+        private func expectReturn(
+            to place: Place, in shown: Shown, sourceLocation: SourceLocation = #_sourceLocation
+        ) async throws {
+            for _ in 0..<200 where try await self.place(in: shown) != place {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            try await Task.sleep(for: .milliseconds(400))
+            #expect(try await self.place(in: shown) == place, sourceLocation: sourceLocation)
+        }
+
         /// A book of many pages on an iPad, with the menu open.
+        ///
+        /// - Parameter otherWord: Stands far before `lastWord` in a /book document, and at the end of an EPUB's other
+        ///   chapter.
         private func openWithMenu(
             _ reader: Reader,
             isComparing: Bool = false,
@@ -2481,14 +3078,16 @@ extension ReaderOnScreenTests {
             layoutMode: BookLayoutMode = .paged,
             lastWord: String? = nil,
             ofChapter chapter: Int = 1,
+            otherWord: String? = nil,
+            sentencesPerLine: Int = 1,
             editions: [TestEdition]? = nil
         ) async throws -> Shown {
             let blockCount = 60
+            var (chapters, endings): ([Int: String], [Int: String]) = ([:], [:])
+            (chapters[blockCount - 1], endings[chapter]) = (lastWord, lastWord)
+            if let otherWord { (chapters[blockCount / 2], endings[3 - chapter]) = (otherWord, otherWord) }
             let one = TestEdition(
-                key: isVertical ? "ja" : "en",
-                label: "Edition",
-                chapters: lastWord.map { [blockCount - 1: $0] } ?? [:],
-                blockCount: blockCount
+                key: isVertical ? "ja" : "en", label: "Edition", chapters: chapters, blockCount: blockCount
             )
             let shown = try await open(
                 reader,
@@ -2499,7 +3098,8 @@ extension ReaderOnScreenTests {
                     ? try ReaderTurnReportTests.archive(
                         language: isVertical ? "ja" : nil,
                         lineCount: 400,
-                        endings: lastWord.map { [chapter: $0] } ?? [:]
+                        endings: endings,
+                        sentencesPerLine: sentencesPerLine
                     )
                     : nil,
                 size: Screen.pad.size,
@@ -2626,7 +3226,9 @@ extension ReaderOnScreenTests {
         }
 
         private func place(in shown: Shown) async throws -> Place {
-            let answer = try await shown.web.evaluateJavaScript("""
+            // Another chapter can come in a web view of its own, where it was loaded ahead.
+            let web = all(WKWebView.self, in: shown.page).last { $0.isUserInteractionEnabled } ?? shown.web
+            let answer = try await web.evaluateJavaScript("""
                 (function() {
                     var texts = Array.from(document.querySelectorAll('p, h1, h2'));
                     var first = texts.findIndex(function(text) {
@@ -2903,10 +3505,12 @@ extension ReaderOnScreenTests {
             reportEditing(field)
         }
 
-        private func reportEditing(_ field: UITextField) {
-            for target in field.allTargets {
-                for action in field.actions(forTarget: target, forControlEvent: .editingChanged) ?? [] {
-                    _ = (target.base as? NSObject)?.perform(NSSelectorFromString(action), with: field)
+        private func reportEditing(_ field: UITextField) { report(.editingChanged, of: field) }
+
+        private func report(_ event: UIControl.Event, of control: UIControl) {
+            for target in control.allTargets {
+                for action in control.actions(forTarget: target, forControlEvent: event) ?? [] {
+                    _ = (target.base as? NSObject)?.perform(NSSelectorFromString(action), with: control)
                 }
             }
         }
@@ -2935,22 +3539,25 @@ extension ReaderOnScreenTests {
             }
         }
 
-        /// ⌘F. Its button is hidden from accessibility, and SwiftUI hands the shortcut to UIKit as a key command.
-        private func pressFind(in shown: Shown) throws {
+        private func pressFind(in shown: Shown) throws { try press("f", in: shown) }
+
+        /// A letter with ⌘. Its button is hidden from accessibility, and SwiftUI hands the shortcut to UIKit as a key
+        /// command.
+        private func press(_ letter: String, in shown: Shown) throws {
             let responders: [UIResponder] = [shown.hosting, shown.hosting.view, shown.window]
             for responder in responders {
                 let commands = responder.keyCommands ?? []
-                if let find = commands.first(where: { $0.input == "f" && $0.modifierFlags == .command }),
-                   let action = find.action {
+                if let command = commands.first(where: { $0.input == letter && $0.modifierFlags == .command }),
+                   let action = command.action {
                     // Sent by hand: a test has no application to do it.
                     let chain = sequence(first: responder, next: \.next)
-                    let target = responder.target(forAction: action, withSender: find) as? NSObject
+                    let target = responder.target(forAction: action, withSender: command) as? NSObject
                         ?? chain.first { $0.responds(to: action) }
-                    _ = try #require(target, "\(action)").perform(action, with: find)
+                    _ = try #require(target, "\(action)").perform(action, with: command)
                     return
                 }
             }
-            Issue.record("No ⌘F among the key commands")
+            Issue.record("No ⌘\(letter) among the key commands")
             throw CancellationError()
         }
 
@@ -2983,7 +3590,10 @@ extension ReaderOnScreenTests {
             var isReady = false
             let onReady: @MainActor () -> Void = { isReady = true }
             let onChrome: @MainActor (Bool) -> Void = { log.hidesStatusBar = !$0 }
-            let onProgress: @MainActor (ReadingProgress, TimeInterval?) -> Void = { _, _ in log.reports += 1 }
+            let onProgress: @MainActor (ReadingProgress, TimeInterval?) -> Void = { _, began in
+                log.reports += 1
+                log.began = began
+            }
             let testEditions = testEditions ?? (isComparing
                 ? [
                     TestEdition(key: "en", label: "English, Second Printing"),
@@ -3035,14 +3645,14 @@ extension ReaderOnScreenTests {
                     onHUDVisibilityChange: onChrome
                 ))
             case .epub:
-                let held = Shelf(try archive ?? ReaderTurnReportTests.archive())
+                let held = Shelf(try archive ?? ReaderTurnReportTests.archive(), editionKey: firstKey)
                 shelf = held
-                view = AnyView(Shelved(shelf: held) { archive in
+                view = AnyView(Shelved(shelf: held) { archive, editionKey in
                     BookReaderView(
                         volume: volume,
                         archive: archive,
                         editions: editions,
-                        activeEditionKey: firstKey,
+                        activeEditionKey: editionKey,
                         initialPreferences: preferences,
                         onProgressChange: onProgress,
                         onFirstContentReady: onReady,

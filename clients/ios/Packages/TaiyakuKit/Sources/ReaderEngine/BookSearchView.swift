@@ -13,7 +13,13 @@ public final class BookSearchController: Sendable {
 
     public private(set) var query: String = ""
     public private(set) var results: EPUBSearchResults?
-    public private(set) var activeMatchIndex: Int?
+    public private(set) var activeMatchIndex: Int? {
+        didSet { isMatchLeftBehind = false }
+    }
+    /// Whether the marked match was unmarked without being given up: the reader went on to another chapter or by a
+    /// link, or the page does not hold it. Counts until another match is chosen, another search begins or the match
+    /// is cleared.
+    private(set) var isMatchLeftBehind = false
     public private(set) var isSearching: Bool = false
     public private(set) var hasRecordedBackStackForSession: Bool = false
     public private(set) var activeArchiveURL: URL
@@ -262,6 +268,13 @@ public final class BookSearchController: Sendable {
         hasRecordedBackStackForSession = false
     }
 
+    /// Clears the match as the reader goes on elsewhere in the book, which is not the reader's giving it up.
+    func leaveActiveMatch() {
+        guard activeMatchIndex != nil else { return }
+        clearActiveMatch()
+        isMatchLeftBehind = true
+    }
+
     private func resetState() {
         searchTask?.cancel()
         searchTask = nil
@@ -321,11 +334,16 @@ struct BookSearchPanelView: View {
     let focusOnAppear: Bool
     let focusTrigger: Int
     let isDocked: Bool
+    /// Goes up with every result chosen, also with the one that is current already.
+    let choiceCount: Int
+    let canReturnToStart: Bool
     let onSelectMatch: (Int) -> Void
     let onSubmitSearch: () -> Void
+    let onReturnToStart: () -> Void
     let onClose: () -> Void
 
     @FocusState private var isSearchFieldFocused: Bool
+    @State private var scroll = SearchListScroll()
 
     var body: some View {
         let activeLocatorID = controller.activeLocatorID
@@ -334,11 +352,20 @@ struct BookSearchPanelView: View {
 
             Divider()
 
-            if let results = controller.results, !results.groups.isEmpty {
-                resultsList(results: results, activeLocatorID: activeLocatorID)
-            } else {
-                emptyStateView
+            Group {
+                if let results = controller.results, !results.groups.isEmpty {
+                    resultsList(results: results, activeLocatorID: activeLocatorID)
+                } else {
+                    emptyStateView
+                }
             }
+            .searchWayBack(
+                isOffered: canReturnToStart,
+                scroll: scroll,
+                hasResults: controller.results?.groups.isEmpty == false,
+                choiceCount: choiceCount,
+                action: onReturnToStart
+            )
         }
         .background(TaiyakuTheme.surfaceGrouped)
         .onAppear {
@@ -441,6 +468,7 @@ struct BookSearchPanelView: View {
                                 isActive: match.id == activeLocatorID
                             )
                             .id(match.id)
+                            .tellsScroll(scroll)
                         }
                     } header: {
                         HStack(spacing: 8) {
@@ -490,21 +518,13 @@ struct BookSearchPanelView: View {
                 onSelectMatch(index)
             }
         } label: {
-            HStack(spacing: 10) {
-                Text(highlightedSnippet(for: match, isActive: isActive))
-                    .font(.subheadline)
-                    .lineLimit(3)
-                    .multilineTextAlignment(.leading)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                if isActive {
-                    Image(systemName: "arrow.right.circle.fill")
-                        .font(.subheadline)
-                        .foregroundStyle(TaiyakuTheme.accent)
-                }
-            }
-            .padding(.vertical, 2)
-            .contentShape(Rectangle())
+            Text(highlightedSnippet(for: match, isActive: isActive))
+                .font(.subheadline)
+                .lineLimit(3)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .listRowBackground(

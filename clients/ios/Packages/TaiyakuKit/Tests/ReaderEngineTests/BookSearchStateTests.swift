@@ -135,6 +135,47 @@ struct BookSearchStateTests {
         #expect(controller.hasRecordedBackStackForSession == true)
     }
 
+    @Test("A result left behind is unmarked, and counts until another result or search takes its place")
+    func aResultLeftBehind() async {
+        let locators = (0..<2).map {
+            EPUBSearchLocator(
+                spineIndex: $0, occurrenceInChapter: 0, chapterTitle: "", utf16Start: 10, utf16Length: 4,
+                chapterUTF16Length: 100
+            )
+        }
+        let controller = BookSearchController(
+            archiveURL: URL(fileURLWithPath: "/tmp/book-left.epub"),
+            searchProvider: { Self.makeResults(query: $0, locators: locators) }
+        )
+        await controller.runSearchImmediately(query: "hero")
+        controller.leaveActiveMatch()
+        #expect(!controller.isMatchLeftBehind, "there was none to leave")
+
+        func leaveAMatch() {
+            _ = controller.selectMatch(at: 0)
+            #expect(!controller.isMatchLeftBehind)
+            controller.leaveActiveMatch()
+            #expect(!controller.hasActiveHighlight)
+            #expect(controller.isMatchLeftBehind)
+            #expect(!controller.hasRecordedBackStackForSession)
+        }
+        leaveAMatch()
+        controller.leaveActiveMatch()
+        controller.cancelInFlightSearch()
+        #expect(controller.isMatchLeftBehind)
+        _ = controller.stepMatch(delta: 1, currentChapter: 1, currentProgress: 0)
+        #expect(!controller.isMatchLeftBehind)
+        leaveAMatch()
+        controller.clearActiveMatch()
+        #expect(!controller.isMatchLeftBehind)
+        leaveAMatch()
+        await controller.runSearchImmediately(query: "heroes")
+        #expect(!controller.isMatchLeftBehind)
+        leaveAMatch()
+        controller.scheduleSearch(query: "")
+        #expect(!controller.isMatchLeftBehind)
+    }
+
     @Test func testUpdateArchiveCancelsInFlightSearchAndResetsState() async {
         let tracker = AsyncSearchTracker()
         let firstURL = URL(fileURLWithPath: "/tmp/edition-1.epub")

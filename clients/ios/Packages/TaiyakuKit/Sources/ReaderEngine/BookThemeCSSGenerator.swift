@@ -815,8 +815,12 @@ public enum BookThemeCSSGenerator {
             });
           }
 
+          function allPictures() {
+            return document.body.querySelectorAll('img, svg, video');
+          }
+
           function firstPictureOnScreen(from, ax) {
-            var pictures = document.body.querySelectorAll('img, svg, video');
+            var pictures = allPictures();
             for (var i = 0; i < pictures.length; i++) {
               var extent = extentOf(pictures[i].getClientRects(), ax);
               if (!extent) { continue; }
@@ -847,15 +851,19 @@ public enum BookThemeCSSGenerator {
             return null;
           }
 
+          // Where the screen starts that the reader is at, or is on the way to: the number of a page, or an offset.
+          function screenStart(position, ax) {
+            if (typeof position === 'number') { return ax.isPaged ? position * ax.w : position; }
+            return ax.isPaged ? computeMetrics().currentPage * ax.w : ax.readingOffset();
+          }
+
           // What the reader is looking at: a search match, or the first thing on the screen. Text is known by
           // the number of characters before it, which holds when the marks of a search and upright numbers
           // split the text or join it, and which gives a paragraph longer than a page a place on each page.
           function captureAnchor(position) {
             var ax = makeAxis();
             var metrics = computeMetrics();
-            var from = typeof position === 'number'
-              ? (ax.isPaged ? position * ax.w : position)
-              : (ax.isPaged ? metrics.currentPage * ax.w : ax.readingOffset());
+            var from = screenStart(position, ax);
             var progress = metrics.progress;
             if (typeof position === 'number' && !ax.isPaged) {
               var maxScroll = ax.maxScroll();
@@ -879,8 +887,33 @@ public enum BookThemeCSSGenerator {
           // Notes what is on the screen, for every `applyStyle` until the reader moves. The start of a page
           // falls on other text in each layout, so taking the place from the last layout each time would
           // carry it further from where the reader stopped.
-          function rememberPlace(position) {
+          //
+          // `left` is what `rememberedPlace` gave when the reader went away from here. It counts, for the same
+          // reason, if it is back where it was then: on this page, or as far down the screen.
+          function rememberPlace(position, left) {
             place = captureAnchor(position);
+            if (!left || !document.body) { return; }
+            if (typeof left.picture === 'number') { left.picture = allPictures()[left.picture]; }
+            var ax = makeAxis();
+            var from = screenStart(position, ax);
+            var extent = anchorExtent(left, ax);
+            var isBack = extent && (ax.isPaged
+              ? startsOnScreen(extent.start, from, ax)
+              : Math.abs(extent.start - from - left.distance) <= 2);
+            if (isBack) { place = left; }
+          }
+
+          // The place as text that outlives the page, with a picture as its number in the chapter, or null for the
+          // start of the chapter. A picture that the top of a scrolling screen cuts does not count as back in
+          // `rememberPlace`, which then finds the same one on the screen.
+          function rememberedPlace() {
+            if (!place || (typeof place.character !== 'number' && !place.picture)) { return null; }
+            return JSON.stringify({
+              progress: place.progress,
+              character: place.character,
+              picture: place.picture ? Array.prototype.indexOf.call(allPictures(), place.picture) : undefined,
+              distance: place.distance
+            });
           }
 
           function anchorExtent(anchor, ax) {
@@ -1574,6 +1607,7 @@ public enum BookThemeCSSGenerator {
             computeMetrics: computeMetrics,
             prepare: prepare,
             rememberPlace: rememberPlace,
+            rememberedPlace: rememberedPlace,
             applyStyle: applyStyle,
             scrollToProgress: scrollToProgress,
             scrollToFragment: scrollToFragment,

@@ -17,7 +17,8 @@ public struct BookReaderSnapshot: Sendable, Equatable {
     public let chapterProgress: Double
     public let bookProgress: Double
     public let isRTL: Bool
-    public let canGoBack: Bool
+    public fileprivate(set) var canGoBack: Bool
+    public fileprivate(set) var canReturnToSearchStart: Bool
     public let activeEditionKey: String
     public let activeEditionLabel: String
     public let editions: [Edition]
@@ -39,7 +40,8 @@ public struct BookReaderSnapshot: Sendable, Equatable {
         activeEditionLabel: String,
         editions: [Edition],
         isVertical: Bool = false,
-        isJapanese: Bool = false
+        isJapanese: Bool = false,
+        canReturnToSearchStart: Bool = false
     ) {
         self.bookTitle = bookTitle
         self.chapterIndex = chapterIndex
@@ -56,6 +58,14 @@ public struct BookReaderSnapshot: Sendable, Equatable {
         self.editions = editions
         self.isVertical = isVertical
         self.isJapanese = isJapanese
+        self.canReturnToSearchStart = canReturnToSearchStart
+    }
+
+    /// Whether `other` is of the same page, though other places may be saved.
+    func isSamePage(as other: Self) -> Bool {
+        var other = other
+        (other.canGoBack, other.canReturnToSearchStart) = (canGoBack, canReturnToSearchStart)
+        return other == self
     }
 }
 
@@ -351,7 +361,9 @@ public final class BookReaderViewController: UIViewController {
     internal var resizeDebounceInterval: TimeInterval = 0.08
     /// How often a chapter has been given another style or size; tests read it to count the layouts.
     internal private(set) var liveStyleUpdateCount: Int = 0
-    private var backStack: [BookLocator] = []
+    private var savedPlaces = BookWayBack<SavedPlace>()
+    /// What the view holds. While a chapter loads, only what is known already may change in it.
+    private var toldSnapshot: BookReaderSnapshot?
     private var progressReportGate = BookProgressReportGate()
     private var turnClock = ReaderTurnClock()
     private let touchDownRecorder = TouchDownRecorder()
@@ -364,6 +376,10 @@ public final class BookReaderViewController: UIViewController {
     /// generation or clears this, and a change of style takes it along, so a place is kept for as long as
     /// the reader stays there.
     private var rememberedPlaceGeneration: UInt64?
+    /// What is known of the place that Back or the search panel has led to, and the `liveStyleGeneration` there. It
+    /// counts until the reader's next move, which raises the generation or clears this, or until a new layout, from
+    /// which on the bridge knows the place.
+    private var returnedPlace: (known: KnownPlace, generation: UInt64)?
     /// Where a step is taking a scrolling book, and the `liveStyleGeneration` of that step. What moves the reader
     /// elsewhere raises the generation.
     private var unfinishedStep: (offset: CGPoint, generation: UInt64)?
@@ -371,7 +387,7 @@ public final class BookReaderViewController: UIViewController {
     /// chapter.
     private var layoutUnderWay: (number: Int, load: UInt64)?
     /// A jump asked for while `isPlaceUnsettled`, until it is made.
-    private var heldJump: (progress: Double, emitsProgress: Bool)?
+    private var heldJump: (progress: Double, emitsProgress: Bool, known: KnownPlace?)?
     private var scrollDragStartWasAtBottom = false
     private var scrollDragStartWasAtTop = false
     private var lastDragTouchPointInView: CGPoint?
@@ -432,12 +448,13 @@ public final class BookReaderViewController: UIViewController {
             chapterProgress: currentChapterProgress,
             bookProgress: bookProgress,
             isRTL: isRTL,
-            canGoBack: !backStack.isEmpty,
+            canGoBack: !savedPlaces.places.isEmpty,
             activeEditionKey: activeEditionKey,
             activeEditionLabel: activeEdition?.label ?? activeEditionKey,
             editions: editions,
             isVertical: isVerticalMode,
-            isJapanese: isJapaneseBook
+            isJapanese: isJapaneseBook,
+            canReturnToSearchStart: savedPlaces.searchStart != nil
         )
     }
 
@@ -701,7 +718,7 @@ public final class BookReaderViewController: UIViewController {
     private func makeHeldJump() {
         guard let jump = heldJump, !isPlaceUnsettled else { return }
         heldJump = nil
-        jumpWithinCurrentChapter(toProgress: jump.progress, emitProgress: jump.emitsProgress)
+        jumpWithinCurrentChapter(toProgress: jump.progress, emitProgress: jump.emitsProgress, returningTo: jump.known)
         // The layout has left its number of pages for the jump to tell, and a jump to the page that shows tells
         // nothing.
         emitSnapshot()
@@ -948,7 +965,7 @@ public final class BookReaderViewController: UIViewController {
         self.editions = updatedEditions
         self.activeEditionKey = editionKey
         self.activeEditionTotalBlocks = updatedEditions.first(where: { $0.key == editionKey })?.pageCount ?? 0
-        self.backStack.removeAll()
+        self.savedPlaces.removeAll()
 
         self.layoutMetadataDetectionTask?.cancel()
         self.layoutMetadataDetectionTask = nil
@@ -1085,6 +1102,10 @@ public final class BookReaderViewController: UIViewController {
             fallbackUTF16Offset: locator.utf16Start
         )
 
+        // Also before the first chapter is loaded: the reader stands where the book is about to open.
+        let left = placeLeftForSearch()
+        savedPlaces.noteSearchStart(left)
+
         if !hasLoadedInitialChapter {
             currentChapterIndex = locator.spineIndex
             pendingTargetFragment = nil
@@ -1094,13 +1115,15 @@ public final class BookReaderViewController: UIViewController {
             return
         }
 
+        if recordBackStack {
+            savedPlaces.push(left)
+        }
+
         if locator.spineIndex == currentChapterIndex {
-            if recordBackStack {
-                pushCurrentLocationToBackStack()
-            }
             if isChapterReady {
                 pendingSearchHighlight = nil
                 applySearchHighlightInCurrentChapter(target)
+                emitSavedPlaces()
                 return
             }
             searchHighlightGeneration &+= 1
@@ -1120,11 +1143,12 @@ public final class BookReaderViewController: UIViewController {
             targetProgress: estimatedProgress,
             fragment: nil,
             transition: .fade,
-            recordBackStack: recordBackStack
+            recordBackStack: false
         )
         pendingTargetFragment = nil
         pendingTargetProgress = nil
         pendingSearchHighlight = target
+        emitSavedPlaces()
     }
 
     /// Removes any active or pending transient search highlight from the reader.
@@ -1152,10 +1176,7 @@ public final class BookReaderViewController: UIViewController {
         let loc = archive.location(forBookProgress: fraction)
         let target = BookScrubTarget(chapterIndex: loc.chapterIndex, chapterProgress: loc.chapterProgress)
         guard hasLoadedInitialChapter else {
-            currentChapterIndex = target.chapterIndex
-            currentChapterProgress = target.chapterProgress
-            pendingTargetProgress = target.chapterProgress
-            emitSnapshot()
+            openFirst(at: target)
             return
         }
         let action = scrubCoordinator.preview(
@@ -1173,10 +1194,7 @@ public final class BookReaderViewController: UIViewController {
         let loc = archive.location(forBookProgress: fraction)
         let target = BookScrubTarget(chapterIndex: loc.chapterIndex, chapterProgress: loc.chapterProgress)
         guard hasLoadedInitialChapter else {
-            currentChapterIndex = target.chapterIndex
-            currentChapterProgress = target.chapterProgress
-            pendingTargetProgress = target.chapterProgress
-            emitSnapshot()
+            openFirst(at: target)
             return
         }
         let action = scrubCoordinator.commit(
@@ -1185,6 +1203,14 @@ public final class BookReaderViewController: UIViewController {
             isChapterReady: isChapterReady
         )
         applyScrubAction(action)
+    }
+
+    /// Has the book open there, once the reader has a size to lay a chapter out for.
+    private func openFirst(at target: BookScrubTarget) {
+        currentChapterIndex = target.chapterIndex
+        currentChapterProgress = target.chapterProgress
+        pendingTargetProgress = target.chapterProgress
+        emitSnapshot()
     }
 
     /// Goes to a position the server already holds, without reporting it back as a new turn.
@@ -1417,10 +1443,35 @@ public final class BookReaderViewController: UIViewController {
     /// Returns to the location saved before the last TOC or internal link jump.
     public func navigateBack() {
         resetScrubCoordinator()
-        guard let previous = backStack.popLast() else { return }
+        guard let previous = savedPlaces.pop() else { return }
+        goBack(to: previous)
+    }
+
+    /// Returns to where the reader was before the first search result.
+    public func returnToSearchStart() {
+        guard let start = savedPlaces.returnToSearchStart() else { return }
+        resetScrubCoordinator()
+        goBack(to: start)
+    }
+
+    /// Lets go of the place where the search began. The places that Back leads to stay.
+    public func forgetSearchStart() {
+        savedPlaces.forgetSearchStart()
+        // Also when another archive has taken it already, which tells nothing before it has loaded.
+        emitSavedPlaces()
+    }
+
+    private func goBack(to place: SavedPlace) {
+        let previous = place.location
         clearSearchHighlight()
+        guard hasLoadedInitialChapter else {
+            openFirst(at: BookScrubTarget(
+                chapterIndex: previous.chapterIndex, chapterProgress: previous.chapterProgress
+            ))
+            return
+        }
         if previous.chapterIndex == currentChapterIndex, isChapterReady {
-            jumpWithinCurrentChapter(toProgress: previous.chapterProgress)
+            jumpWithinCurrentChapter(toProgress: previous.chapterProgress, returningTo: place.known)
             emitSnapshot()
         } else {
             loadChapter(
@@ -1428,8 +1479,10 @@ public final class BookReaderViewController: UIViewController {
                 targetProgress: previous.chapterProgress,
                 fragment: nil,
                 transition: .none,
-                recordBackStack: false
+                recordBackStack: false,
+                returningTo: place.known
             )
+            emitSavedPlaces()
         }
     }
 
@@ -1554,7 +1607,8 @@ public final class BookReaderViewController: UIViewController {
         transition: ChapterTransitionDirection,
         recordBackStack: Bool,
         suppressProgressOnReady: Bool = false,
-        preserveScrubQueue: Bool = false
+        preserveScrubQueue: Bool = false,
+        returningTo known: KnownPlace? = nil
     ) {
         guard archive.spine.indices.contains(index) else {
             notifyFirstContentReadyOnce()
@@ -1600,6 +1654,7 @@ public final class BookReaderViewController: UIViewController {
         chapterLoadGeneration &+= 1
         searchHighlightGeneration &+= 1
         liveStyleGeneration &+= 1
+        returnedPlace = known.map { ($0, liveStyleGeneration) }
         suppressProgressEmit = suppressProgressOnReady
         isChapterReady = false
         if index != currentChapterIndex {
@@ -1930,12 +1985,13 @@ public final class BookReaderViewController: UIViewController {
             } else {
                 scrollOffset = max(0.0, Double(webView.scrollView.contentOffset.y))
             }
-            position = scrollOffset.isFinite ? "\(scrollOffset)" : ""
+            position = scrollOffset.isFinite ? "\(scrollOffset)" : "undefined"
         } else {
-            position = ""
+            position = "undefined"
         }
+        let left = knownOfReturn?.script ?? "undefined"
         webView.evaluateJavaScript(
-            "window.__taiyakuReader && window.__taiyakuReader.rememberPlace(\(position))",
+            "window.__taiyakuReader && window.__taiyakuReader.rememberPlace(\(position), \(left))",
             completionHandler: nil
         )
     }
@@ -2109,14 +2165,19 @@ public final class BookReaderViewController: UIViewController {
         return false
     }
 
-    private func jumpWithinCurrentChapter(toProgress fraction: Double, emitProgress: Bool = true) {
+    private func jumpWithinCurrentChapter(
+        toProgress fraction: Double,
+        emitProgress: Bool = true,
+        returningTo known: KnownPlace? = nil
+    ) {
         // The layout would take the reader back.
         guard !isPlaceUnsettled else {
-            heldJump = (fraction, emitProgress)
+            heldJump = (fraction, emitProgress, known)
             return
         }
         settleActiveBoundaryAnimationImmediately()
         liveStyleGeneration &+= 1
+        returnedPlace = known.map { ($0, liveStyleGeneration) }
         if webView.scrollView.isDecelerating {
             webView.scrollView.setContentOffset(webView.scrollView.contentOffset, animated: false)
         }
@@ -2252,6 +2313,7 @@ public final class BookReaderViewController: UIViewController {
     }
 
     private func handleChapterReady(metricsDict: [String: Any]) {
+        let known = knownOfReturn
         liveStyleGeneration &+= 1
         let expectedGeneration = chapterLoadGeneration
         applyPageCount(from: metricsDict)
@@ -2298,6 +2360,8 @@ public final class BookReaderViewController: UIViewController {
                 if preReady.shouldCommit {
                     suppressProgressEmit = false
                 }
+            } else {
+                returnedPlace = known.map { ($0, liveStyleGeneration) }
             }
             if targetProgress <= 0.0001 && !isRTL {
                 // Fast path for forward LTR chapter loads: avoid an extra JS IPC round-trip when landing at start.
@@ -2636,6 +2700,7 @@ public final class BookReaderViewController: UIViewController {
 
     private func syncMetricsFromScrollOffset() {
         rememberedPlaceGeneration = nil
+        returnedPlace = nil
         unfinishedStep = nil
         guard isChapterReady else { return }
         if preferences.layoutMode == .paged {
@@ -2687,8 +2752,8 @@ public final class BookReaderViewController: UIViewController {
         }
     }
 
-    private func pushCurrentLocationToBackStack() {
-        let locator = BookLocator(
+    private var currentLocation: BookLocator {
+        BookLocator(
             chapterIndex: currentChapterIndex,
             chapterProgress: currentChapterProgress,
             bookProgress: archive.bookProgress(
@@ -2696,14 +2761,45 @@ public final class BookReaderViewController: UIViewController {
                 chapterProgress: currentChapterProgress
             )
         )
-        backStack.append(locator)
-        if backStack.count > 20 {
-            backStack.removeFirst()
+    }
+
+    private func pushCurrentLocationToBackStack() {
+        savedPlaces.push(SavedPlace(location: currentLocation, known: nil))
+    }
+
+    private var knownOfReturn: KnownPlace? {
+        returnedPlace.flatMap { $0.generation == liveStyleGeneration ? $0.known : nil }
+    }
+
+    /// The place on screen, before a search result leads away from there, with what the bridge knows of it.
+    private func placeLeftForSearch() -> SavedPlace {
+        guard isChapterReady, rememberedPlaceGeneration == liveStyleGeneration else {
+            // The bridge hears of a return only when the page is laid out anew.
+            return SavedPlace(location: currentLocation, known: knownOfReturn)
         }
+        let known = KnownPlace()
+        webView.evaluateJavaScript("window.__taiyakuReader && window.__taiyakuReader.rememberedPlace()") { result, _ in
+            known.script = result as? String
+        }
+        return SavedPlace(location: currentLocation, known: known)
     }
 
     private func emitSnapshot() {
-        onStateChange?(currentSnapshot)
+        emit(currentSnapshot)
+    }
+
+    /// Tells at once which places are saved, and leaves the page as it was told last. While a chapter loads,
+    /// `currentSnapshot` is of a chapter that is not on the screen, and has no pages.
+    private func emitSavedPlaces() {
+        guard var snapshot = toldSnapshot else { return }
+        let current = currentSnapshot
+        (snapshot.canGoBack, snapshot.canReturnToSearchStart) = (current.canGoBack, current.canReturnToSearchStart)
+        if snapshot != toldSnapshot { emit(snapshot) }
+    }
+
+    private func emit(_ snapshot: BookReaderSnapshot) {
+        toldSnapshot = snapshot
+        onStateChange?(snapshot)
     }
 
     private func emitProgressUpdate() {
@@ -4181,6 +4277,28 @@ extension BookReaderViewController: UIScrollViewDelegate {
         let metrics = currentViewportMetrics()
         applyLiveStyleUpdate(metrics: metrics, wasVertical: wasVertical, withSnapshotReveal: true)
     }
+}
+
+// MARK: - Saved places
+
+/// A place that Back or the search panel leads to.
+private struct SavedPlace: Equatable {
+    let location: BookLocator
+    /// Beside the search panel the page is narrower, and its first words can be on the page before in the full width.
+    /// So `location` alone can lead one page too far back once the panel is closed.
+    let known: KnownPlace?
+
+    /// `known` says more of the same place, or nothing yet.
+    static func == (one: SavedPlace, other: SavedPlace) -> Bool {
+        one.location == other.location
+    }
+}
+
+/// What the bridge knew of a place when the reader left it, for its `rememberPlace` after a return.
+@MainActor
+private final class KnownPlace {
+    /// Nil until the page has answered, and where it knows nothing.
+    var script: String?
 }
 
 // MARK: - UIGestureRecognizerDelegate & Page Tap Recognizer

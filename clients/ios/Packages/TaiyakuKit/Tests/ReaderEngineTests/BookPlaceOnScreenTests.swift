@@ -1,4 +1,5 @@
 #if canImport(UIKit)
+import ArchiveReader
 import CoreModels
 import Testing
 import UIKit
@@ -258,6 +259,165 @@ struct BookPlaceOnScreenTests {
         #expect(try await Self.sentences(in: book) == next)
         turn { book.controller.turnToNextPage() }
         #expect(try await Self.sentences(in: book) == afterNext)
+    }
+
+    /// The page beside the search panel, and without it.
+    private static let narrow = CGSize(width: 400, height: 600)
+    private static let wide = CGSize(width: 640, height: 600)
+
+    /// Goes to a sentence of a chapter as to a search result.
+    @MainActor
+    private static func showResult(_ sentence: Int, chapter: Int = 0, _ layout: Layout, in book: OpenBook) {
+        book.controller.navigateToSearchLocator(
+            EPUBSearchLocator(
+                spineIndex: chapter, occurrenceInChapter: sentence - 1, chapterTitle: "", utf16Start: sentence,
+                utf16Length: 2, chapterUTF16Length: 500
+            ),
+            query: layout.isVertical ? "文章" : "sentence",
+            recordBackStack: true
+        )
+    }
+
+    @Test("Back from a search result beside the page, the full width shows again what it showed before",
+          arguments: Layout.all, [0, 1])
+    @MainActor
+    func returnFromASearch(layout: Layout, resultChapter: Int) async throws {
+        var preferences = layout.preferences
+        preferences.pageTransition = .instant
+        let chapter = Self.chapter(isVertical: layout.isVertical)
+        let book = try OpenBook([chapter, chapter], language: layout.isVertical ? "ja" : "en", preferences: preferences)
+        defer { book.close() }
+        try #require(try await BookContentPolicyTests.wait { book.isReady })
+        book.window.frame.size = Self.wide
+        _ = try await Self.sentences(in: book)
+        for page in 1...3 {
+            book.controller.turnToNextPage()
+            let before = try await Self.sentences(in: book)
+            book.window.frame.size = Self.narrow
+            let beside = try await Self.sentences(in: book)
+            // The second result is chosen from the place that the first way back has led to.
+            for goBack in [book.controller.returnToSearchStart, book.controller.navigateBack] {
+                Self.showResult(400, chapter: resultChapter, layout, in: book)
+                #expect(try await Self.sentences(in: book).contains(400))
+                #expect(book.controller.currentSnapshot.chapterIndex == resultChapter)
+                goBack()
+                #expect(try await Self.sentences(in: book) == beside)
+                #expect(book.controller.currentSnapshot.chapterIndex == 0)
+            }
+            book.window.frame.size = Self.wide
+            #expect(try await Self.sentences(in: book) == before, "page \(page)")
+        }
+    }
+
+    @Test("Back from a search result, a page begun by a picture is shown again in the full width too", arguments: Layout.all)
+    @MainActor
+    func returnToAPicture(layout: Layout) async throws {
+        let picture = "<p><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"120\" height=\"120\"><rect width=\"120\" height=\"120\"/></svg></p>"
+        let texts = (0..<60).map { paragraph in
+            (1...8).map { layout.isVertical ? "文章の\(paragraph * 8 + $0)番目にあたる長い一文がここにあります。" : "This is sentence \(paragraph * 8 + $0) of a long chapter. " }.joined()
+        }
+        var preferences = layout.preferences
+        preferences.pageTransition = .instant
+        let book = try OpenBook(
+            [BookContentPolicyTests.page(body: texts.map { "<p>\($0)</p>\(picture)" }.joined())],
+            language: layout.isVertical ? "ja" : "en",
+            preferences: preferences
+        )
+        defer { book.close() }
+        try #require(try await BookContentPolicyTests.wait { book.isReady })
+        book.window.frame.size = Self.wide
+        _ = try await Self.sentences(in: book)
+        // How far below the page's margin the first picture on it stands. The margin depends on the window's safe area.
+        let distance = """
+        Math.min.apply(null, Array.from(document.querySelectorAll('svg')).map(function(svg) {
+          var box = svg.getBoundingClientRect();
+          var style = getComputedStyle(document.body);
+          return \(layout.isVertical ? "innerWidth - box.right - parseFloat(style.paddingRight)" : "box.left < 0 || box.left >= innerWidth ? Infinity : box.top - parseFloat(style.paddingTop)");
+        }).filter(function(distance) { return distance > -1; }).concat(9999))
+        """
+        var picturesAmidText = 0
+        for page in 1...6 {
+            book.controller.turnToNextPage()
+            let before = try await Self.sentences(in: book)
+            let start = try #require(try await book.open?.evaluateJavaScript(distance) as? Double)
+            book.window.frame.size = Self.narrow
+            let beside = try await Self.sentences(in: book)
+            if start < 10, beside.lowerBound < before.lowerBound { picturesAmidText += 1 }
+            Self.showResult(400, layout, in: book)
+            #expect(try await Self.sentences(in: book).contains(400))
+            book.controller.returnToSearchStart()
+            #expect(try await Self.sentences(in: book) == beside)
+            book.window.frame.size = Self.wide
+            #expect(try await Self.sentences(in: book) == before, "page \(page)")
+        }
+        // Scrolled, the text beside the panel begins where it did before.
+        #expect(picturesAmidText > 0 || layout.mode == .scroll)
+    }
+
+    @Test("A place left for a search does not count once the reader has moved on",
+          arguments: [Layout(mode: .paged), Layout(mode: .paged, isVertical: true)], [false, true])
+    @MainActor
+    func returnAndTurn(layout: Layout, searchesAgain: Bool) async throws {
+        let book = try await Self.open(layout, at: 0, pageTransition: .instant)
+        defer { book.close() }
+        book.window.frame.size = Self.wide
+        _ = try await Self.sentences(in: book)
+        for _ in 1...12 {
+            book.controller.turnToNextPage()
+            let before = try await Self.sentences(in: book)
+            book.window.frame.size = Self.narrow
+            let beside = try await Self.sentences(in: book)
+            // Only where the narrower page begins well before the wide one do the two places differ.
+            guard beside.lowerBound + 1 < before.lowerBound else {
+                book.window.frame.size = Self.wide
+                #expect(try await Self.sentences(in: book) == before)
+                continue
+            }
+            Self.showResult(400, layout, in: book)
+            #expect(try await Self.sentences(in: book).contains(400))
+            book.controller.returnToSearchStart()
+            #expect(try await Self.sentences(in: book) == beside)
+            book.controller.turnToNextPage()
+            #expect(try await Self.sentences(in: book) != beside)
+            book.controller.turnToPreviousPage()
+            #expect(try await Self.sentences(in: book) == beside)
+            if searchesAgain {
+                Self.showResult(400, layout, in: book)
+                #expect(try await Self.sentences(in: book).contains(400))
+                book.controller.returnToSearchStart()
+                #expect(try await Self.sentences(in: book) == beside)
+            }
+            book.window.frame.size = Self.wide
+            let after = try await Self.sentences(in: book)
+            #expect(after.lowerBound < before.lowerBound, "\(before) to \(after)")
+            #expect(after.overlaps((beside.lowerBound - 1)...(beside.lowerBound + 1)), "\(beside) to \(after)")
+            return
+        }
+        Issue.record("No page begins earlier beside the panel")
+    }
+
+    @Test("The start of a chapter stays the start, also where a search result once was on its first page",
+          arguments: [Layout(mode: .paged), Layout(mode: .paged, isVertical: true)])
+    @MainActor
+    func chapterStartAfterASearch(layout: Layout) async throws {
+        let book = try await Self.open(layout, at: 0, pageTransition: .instant)
+        defer { book.close() }
+        let first = try await Self.sentences(in: book)
+        Self.showResult(first.upperBound - 1, layout, in: book)
+        #expect(try await Self.sentences(in: book) == first)
+        book.window.frame.size = Self.wide
+        #expect(try await Self.sentences(in: book).lowerBound == 1)
+        Self.showResult(400, layout, in: book)
+        #expect(try await Self.sentences(in: book).contains(400))
+        book.controller.navigateToTOCItem(EPUBTOCItem(id: "", title: "", href: "", fragment: nil, spineIndex: 0))
+        #expect(try await Self.sentences(in: book).lowerBound == 1)
+
+        var preferences = book.controller.preferences
+        preferences.fontSize = 30
+        book.controller.applyPreferences(preferences)
+        let now = try await Self.sentences(in: book)
+        #expect(now.lowerBound == 1, "\(first) to \(now)")
+        #expect(book.controller.currentSnapshot.chapterProgress == 0)
     }
 
     @Test("Toggling horizontal and vertical writing direction in Scroll layout keeps the text on screen")

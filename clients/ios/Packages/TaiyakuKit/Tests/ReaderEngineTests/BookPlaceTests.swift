@@ -300,6 +300,40 @@ struct BookPlaceTests {
         }
     }
 
+    @Test("Back on the narrower page where a place was left, the wider page is again the one it was taken from",
+          arguments: layouts)
+    func aPlaceLeftAndReturnedTo(page: Page) {
+        let chapter = Chapter(page, paragraphs: Self.paragraphs)
+        var narrow = page
+        if page.isVertical { narrow.height -= 170 } else { narrow.width -= 170 }
+        for place in Self.places(in: chapter) {
+            chapter.offset = place
+            chapter.apply(narrow, hasMoved: true)
+            let left = chapter.offset
+            let kept = chapter.run("window.__taiyakuReader.rememberedPlace()")
+            chapter.offset = 0
+            chapter.apply(narrow, hasMoved: true)
+            chapter.offset = left
+            chapter.run("window.__taiyakuReader.rememberPlace(undefined, \(kept.isNull ? "undefined" : kept.toString()!))")
+            chapter.apply(page, hasMoved: false)
+            #expect(chapter.offset == place)
+            chapter.apply(page, hasMoved: true)
+        }
+    }
+
+    @Test("A place left elsewhere in the chapter does not count for the page on the screen", arguments: layouts)
+    func aPlaceLeftElsewhere(page: Page) {
+        let chapter = Chapter(page, paragraphs: Self.paragraphs)
+        let places = Self.places(in: chapter)
+        chapter.offset = places[3]
+        chapter.run("window.__taiyakuReader.rememberPlace()")
+        let kept = chapter.run("window.__taiyakuReader.rememberedPlace()").toString() ?? ""
+        chapter.offset = places[1]
+        chapter.run("window.__taiyakuReader.rememberPlace(undefined, \(kept))")
+        chapter.apply(page, hasMoved: false)
+        #expect(chapter.offset == places[1])
+    }
+
     @Test("Turning the screen, over and over, keeps what was on it and ends where it began", arguments: layouts)
     func rotation(page: Page) {
         let chapter = Chapter(page, paragraphs: Self.paragraphs)
