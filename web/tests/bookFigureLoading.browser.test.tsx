@@ -12,6 +12,7 @@ import {
   topOf,
 } from '../src/bookPages'
 import '../src/index.css'
+import { saveBookLayout } from './support/bookLayout'
 import { intercept } from './support/intercept'
 import { mouse } from './support/mouse'
 import { mount, rerender } from './support/mount'
@@ -124,7 +125,7 @@ async function opened(
   addresses.run = crypto.randomUUID()
   addresses.tall = tall
   await page.viewport(1000, 700)
-  localStorage.setItem('taiyaku.prefs.book-layout', JSON.stringify({ paged }))
+  saveBookLayout({ paged })
   vi.stubGlobal(
     'fetch',
     vi.fn(async (url: string, init?: RequestInit) => {

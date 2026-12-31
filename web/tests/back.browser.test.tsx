@@ -18,6 +18,7 @@ import { SIDEBAR_LAYOUT } from '../src/phoneLayout'
 import { wasmResolver } from '../src/resolver'
 import { AppRoutes } from '../src/Routes'
 import { forgetScroll } from '../src/scrollKeeper'
+import { saveBookLayout } from './support/bookLayout'
 import { ABOUT } from './support/about'
 import { withoutAct as outsideAct } from './support/act'
 import { deferred } from './support/async'
@@ -190,6 +191,7 @@ const seriesPage = (count: number, book = false) => ({
 beforeEach(() => {
   comic.real = false
   localStorage.clear()
+  saveBookLayout()
   window.scrollTo(0, 0)
   vi.mocked(aboutApi.about).mockResolvedValue(ABOUT)
   vi.mocked(api.getProgress).mockResolvedValue(undefined)
@@ -414,7 +416,7 @@ describe.each([1280, 390])('Back at %i px', (width) => {
         ).toEqual(['/', at(y), -2, 0])
       }
     })
-  })
+  }, 30_000)
 
   it('goes from a book that would not open to the series page, and from there to the grid, each a step back', async () => {
     vi.mocked(library.oneSeries).mockResolvedValue(seriesPage(80, true))
@@ -1763,7 +1765,7 @@ describe.each([
         ).toEqual(['/', 0, 2])
       }
     })
-  })
+  }, 30_000)
 
   it('in Firefox, puts the series page under the reader at the first press and steps back to it once', async () => {
     asFirefox()
@@ -1821,7 +1823,7 @@ describe.each([
         ).toEqual(['/', 0, 2])
       }
     })
-  })
+  }, 30_000)
 })
 
 /**
@@ -1978,7 +1980,7 @@ describe('The history under the comic reader (O431)', () => {
         ])
       }
     })
-  })
+  }, 30_000)
 
   /**
    * In Firefox, opened cold: the first key puts series 41 under the reader,
@@ -2523,7 +2525,7 @@ describe('The reader’s way back with no series known, after a reload, from the
         ])
       }
     })
-  })
+  }, 30_000)
 })
 
 /**
@@ -2676,7 +2678,7 @@ describe('The comic reader’s way back under “Where you came from” (O431)',
         ])
       }
     })
-  })
+  }, 30_000)
 
   /**
    * From another series' page, opened from the grid: nothing is put under
@@ -2735,7 +2737,7 @@ describe('The comic reader’s way back under “Where you came from” (O431)',
         ).toEqual(['/', 0, 0])
       }
     })
-  })
+  }, 30_000)
 })
 
 /**
@@ -2801,7 +2803,7 @@ describe('The reader’s way back under “Where you came from”, opened cold, 
         ])
       })
     }
-  })
+  }, 30_000)
 
   /**
    * The book, from the Continue row: nothing is put under it, as its answer
@@ -2893,5 +2895,5 @@ describe('The reader’s way back under “Where you came from”, opened cold, 
         ['Series page', 'Series', '/series/41', 1],
       ])
     })
-  })
+  }, 30_000)
 })

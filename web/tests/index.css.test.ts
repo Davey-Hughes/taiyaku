@@ -4,7 +4,14 @@ import baseSource from '../src/styles/base.css?raw'
 import librarySource from '../src/styles/library.css?raw'
 import shellSource from '../src/styles/shell.css?raw'
 import tokensSource from '../src/styles/tokens.css?raw'
-import { rules, selectors, subject, withoutComments } from './support/css'
+import {
+  atRulesOf,
+  rules,
+  selectors,
+  subject,
+  valuesOf,
+  withoutComments,
+} from './support/css'
 
 /**
  * WCAG AA contrast, computed from the stylesheets' own text.
@@ -357,15 +364,18 @@ describe("spec 2026-10-18 §3's other rules for Ink", () => {
   // Ink's control border and its text on the accent: §2's floors, above.
 })
 
-/** `--name: rgb(r g b / a)` in `tokens.css`, as its channels and its alpha. */
+/**
+ * `--name: rgb(r g b / a)` in `tokens.css`, as its channels and its alpha,
+ * which is 1 where none is written.
+ */
 function readerToken(name: string): { rgb: Rgb; alpha: number } {
   const m = tokensSource.match(
-    new RegExp(`--${name}:\\s*rgb\\((\\d+) (\\d+) (\\d+) / ([\\d.]+)\\)`),
+    new RegExp(`--${name}:\\s*rgb\\((\\d+) (\\d+) (\\d+)(?: / ([\\d.]+))?\\)`),
   )
   if (!m) throw new Error(`tokens.css has no rgb() value for --${name}`)
   return {
     rgb: [Number(m[1]), Number(m[2]), Number(m[3])],
-    alpha: Number(m[4]),
+    alpha: Number(m[4] ?? 1),
   }
 }
 
@@ -497,12 +507,29 @@ const WHITE: Rgb = [255, 255, 255]
  * lifted pairs, which the reader never paints.
  */
 describe("the reader's tokens (spec §8.2)", () => {
-  it("are Ink's --bg and --text at §2's opacities, over a black ground", () => {
+  it("are Ink's --bg, opaque and part see-through, and --text, over a black ground", () => {
     expect(tokensSource).toMatch(/--reader-ground:\s*#000;/)
     expect(readerToken('reader-panel')).toEqual({
       rgb: token('bg', 'ink'),
-      alpha: 0.92,
+      alpha: 1,
     })
+    expect(readerToken('reader-glass')).toEqual({
+      rgb: token('bg', 'ink'),
+      alpha: 0.84,
+    })
+    // Opaque until the browser says it can blur, and see-through after that:
+    // the later of two rules of one weight wins.
+    expect(
+      atRulesOf(tokensSource, ':root').flatMap(({ at, body }) =>
+        valuesOf(body, '--reader-glass').map((value) => ({ at, value })),
+      ),
+    ).toEqual([
+      { at: '', value: 'var(--reader-panel)' },
+      {
+        at: '@supports (backdrop-filter: blur(1px))',
+        value: 'rgb(21 19 15 / 0.84)',
+      },
+    ])
     expect(readerToken('reader-hair')).toEqual({
       rgb: token('text', 'ink'),
       alpha: 0.14,
@@ -518,31 +545,79 @@ describe("the reader's tokens (spec §8.2)", () => {
     })
   })
 
-  it('reproduce two ratios the spec computed outside this file', () => {
-    const { rgb, alpha } = readerToken('reader-panel')
-    expect(
-      contrast(inReader('text', 'ink'), composite(rgb, BLACK, alpha)),
-    ).toBeCloseTo(14.86, 2)
-    expect(
-      contrast(inReader('muted', 'ink'), composite(rgb, WHITE, alpha)),
-    ).toBeCloseTo(5.52, 2)
+  /** What a blurred panel draws with: each colour's floor, and its ratio over white and over black. */
+  const ON_GLASS = [
+    ['--text', () => inReader('text', 'ink'), 4.5, 9.15, 15.04],
+    ['--danger', () => inReader('danger', 'ink'), 4.5, 4.92, 8.09],
+    [
+      '--reader-glass-muted',
+      () => readerToken('reader-glass-muted').rgb,
+      4.5,
+      4.58,
+      7.53,
+    ],
+    [
+      '--reader-glass-accent',
+      () => readerToken('reader-glass-accent').rgb,
+      4.5,
+      4.56,
+      7.5,
+    ],
+    [
+      '--reader-glass-line-strong',
+      () => readerToken('reader-glass-line-strong').rgb,
+      3,
+      3.07,
+      5.05,
+    ],
+    // The edge of a filmstrip tile, which stands on the bottom bar.
+    ['--warning', () => inReader('warning', 'ink'), 3, 6.06, 9.96],
+  ] as const
+
+  /** A blurred panel over a page all of one colour, which a blur leaves as it is. */
+  const glassOver = (ground: Rgb) => {
+    const { rgb, alpha } = readerToken('reader-glass')
+    return composite(rgb, ground, alpha)
+  }
+
+  // The accent's 4.5 is the higher of its two floors: it is words as well as
+  // the fill of a control.
+  it('keeps text on a blurred panel at 4.5:1 and controls at 3:1, over white and over black', () => {
+    const failures = ON_GLASS.flatMap(([name, colour, floor]) =>
+      (
+        [
+          ['white', WHITE],
+          ['black', BLACK],
+        ] as const
+      ).flatMap(([under, ground]) => {
+        const ratio = contrast(colour(), glassOver(ground))
+        return ratio < floor
+          ? [`${name} over ${under}: ${ratio.toFixed(2)}`]
+          : []
+      }),
+    )
+    expect(failures).toEqual([])
   })
 
-  for (const [under, ground] of [
-    ['black', BLACK],
-    ['white artwork', WHITE],
-  ] as const) {
-    it(`keep every Ink text colour above 4.5:1 on a panel over ${under}`, () => {
-      const { rgb, alpha } = readerToken('reader-panel')
-      const panel = composite(rgb, ground, alpha)
-      const failures = TEXT_TOKENS.map(
-        (text) => [text, contrast(inReader(text, 'ink'), panel)] as const,
-      )
-        .filter(([, ratio]) => ratio < 4.5)
-        .map(([text, ratio]) => `--${text}: ${ratio.toFixed(2)}`)
-      expect(failures).toEqual([])
-    })
-  }
+  it.each(ON_GLASS)(
+    'reproduces the recorded ratios for %s',
+    (_, colour, _floor, white, black) => {
+      expect(contrast(colour(), glassOver(WHITE))).toBeCloseTo(white, 2)
+      expect(contrast(colour(), glassOver(BLACK))).toBeCloseTo(black, 2)
+    },
+  )
+
+  // Opaque, so one ground is enough: no page shows through it.
+  it('keep every Ink text colour above 4.5:1 on the opaque --reader-panel', () => {
+    const { rgb, alpha } = readerToken('reader-panel')
+    expect(alpha).toBe(1)
+    const failures = TEXT_TOKENS.map(
+      (text) => [text, contrast(inReader(text, 'ink'), rgb)] as const,
+    )
+      .filter(([, ratio]) => ratio < 4.5)
+      .map(([text, ratio]) => `--${text}: ${ratio.toFixed(2)}`)
+    expect(failures).toEqual([])
+  })
 })
 
 describe('D2: `.alignment-panel .paired` clears WCAG AA in both themes', () => {

@@ -373,6 +373,17 @@ describe('TopBar', () => {
     expect(button(host, 'Settings').getAttribute('title')).toBe('Settings (s)')
   })
 
+  // One closed outline: rays, open strokes, would read as a sun.
+  it('draws Settings as a gear', () => {
+    const host = mount(<TopBar {...props()} />)
+    const icon = button(host, 'Settings').querySelector('svg') as SVGElement
+    expect(icon.querySelector('circle')?.getAttribute('r')).toBe('3')
+    const outlines = [...icon.querySelectorAll('path')].map((path) =>
+      path.getAttribute('d'),
+    )
+    expect(outlines).toEqual([expect.stringMatching(/^M[^Mm]*Z$/)])
+  })
+
   it('opens settings, and says whether they are open', () => {
     const onSettings = vi.fn()
     const host = mount(<TopBar {...props({ onSettings })} />)

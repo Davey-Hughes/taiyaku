@@ -186,11 +186,15 @@ describe('book.css', () => {
     expect(at1080.height).toBeGreaterThan(at900.height)
   })
 
-  it('vertically centres horizontal paged text including compared editions on desktop', async () => {
-    const was = [window.innerWidth, window.innerHeight] as const
-    onTestFinished(() => page.viewport(...was))
-    await page.viewport(1440, 900)
-    for (const compared of [false, true]) {
+  it.each([
+    { name: 'one page', compared: false },
+    { name: 'compared', compared: true },
+  ])(
+    'fills the reading area’s height with a horizontal page, $name',
+    async ({ compared }) => {
+      const was = [window.innerWidth, window.innerHeight] as const
+      onTestFinished(() => page.viewport(...was))
+      await page.viewport(1440, 1200)
       const host = mount(
         <div
           className="reader book-reader"
@@ -226,15 +230,10 @@ describe('book.css', () => {
       const text = host.querySelector('.book-text') as HTMLElement
       const areaBox = area.getBoundingClientRect()
       const textBox = text.getBoundingClientRect()
-      const topGap = textBox.top - areaBox.top
-      const bottomGap = areaBox.bottom - textBox.bottom
-      expect(topGap, `compared=${compared}`).toBeGreaterThan(20)
-      expect(
-        Math.abs(topGap - bottomGap),
-        `compared=${compared}`,
-      ).toBeLessThanOrEqual(1)
-    }
-  })
+      expect(Math.abs(textBox.top - areaBox.top)).toBeLessThanOrEqual(1)
+      expect(Math.abs(areaBox.bottom - textBox.bottom)).toBeLessThanOrEqual(1)
+    },
+  )
 
   it('styles compared column selects with appearance none', () => {
     const host = mount(

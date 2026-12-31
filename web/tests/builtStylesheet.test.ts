@@ -79,6 +79,20 @@ const PAIRING_RULES = new Map(
 const ROOT = ':root'
 const READER = '.reader-route, .reader'
 
+/**
+ * The reader's panels and bars (`tokens.css`), which lighten three tokens
+ * for everything inside them, so that it reads over a white page.
+ */
+const GLASS = [
+  '.reader-top-bar',
+  '.reader-bottom-bar',
+  '.reader-banner',
+  '.book-columns-bar',
+  '.docked-panel',
+  '.reader-dialog-panel',
+].join(', ')
+const LIGHTENED = ['--muted', '--accent', '--line-strong']
+
 /** Every token `:root` writes as a `light-dark()` pair. */
 const PAIRED = PAIRING_RULES.get(ROOT) ?? []
 
@@ -123,12 +137,13 @@ describe('the built stylesheet', () => {
   })
 
   it.each(PAIRED)(
-    'declares %s as the light-dark() pair it is written as, once in each rule that writes it',
+    'declares %s as the light-dark() pair it is written as, once in each rule that writes it, and lightens it nowhere but in the reader’s panels',
     (token) => {
       // Where the build put each declaration, against where the source
       // wrote one: a second declaration in one rule, or one in a rule the
-      // source does not pair it in, changes this list. The reader's pin is
-      // the one second rule allowed, and only for the tokens it writes.
+      // source does not pair it in, changes this list. Two more rules are
+      // allowed, each only for the tokens it writes: the reader's pin, and
+      // its panels' and bars', which names a colour rather than a pair.
       const found = declarations(token)
       // `rules()` reads only a block with no block inside it, so a
       // declaration in a rule that nests another is not in `found`. Every
@@ -138,10 +153,40 @@ describe('the built stylesheet', () => {
       const written = [...PAIRING_RULES]
         .filter(([, tokens]) => tokens.includes(token))
         .map(([where]) => where)
-      expect(found.map(({ where }) => where)).toEqual(written)
-      for (const { value } of found) expect(value).toMatch(/^light-dark\(/)
+      const lightened = LIGHTENED.includes(token)
+      expect(found.map(({ where }) => where)).toEqual(
+        lightened ? [...written, GLASS] : written,
+      )
+      for (const { where, value } of found) {
+        if (where === GLASS) {
+          expect(value).toBe(`var(--reader-glass-${token.slice(2)})`)
+        } else expect(value).toMatch(/^light-dark\(/)
+      }
     },
   )
+
+  // Safari 17.5, the oldest the build is for, knows the blur by its prefixed
+  // name alone, in a rule and in a condition both. Without either it would
+  // draw the panels opaque, or see-through and unblurred, as a later Safari
+  // can with a `var()` in the value (`tokens.css`).
+  it('blurs the panels under both of the property’s names, and asks for either', () => {
+    const drawn = rules(built).filter(({ prelude }) =>
+      selectors(prelude).includes('.docked-panel'),
+    )
+    const blur = (property: string) =>
+      drawn.flatMap(({ body }) => valuesOf(body, property))
+    expect(blur('-webkit-backdrop-filter')).toEqual(['blur(28px)saturate(1.2)'])
+    expect(blur('backdrop-filter')).toEqual(['blur(28px)saturate(1.2)'])
+    expect(built).not.toMatch(/backdrop-filter:[^;}]*var\(/)
+
+    const conditions = atRulesOf(built, ':root')
+      .filter(({ body }) => valuesOf(body, '--reader-glass').length > 0)
+      .map(({ at }) => at)
+      .filter((at) => at !== '')
+    expect(conditions).toHaveLength(1)
+    expect(conditions[0]).toMatch(/\(-webkit-backdrop-filter:\s*blur\(1px\)\)/)
+    expect(conditions[0]).toMatch(/\(backdrop-filter:\s*blur\(1px\)\)/)
+  })
 
   // O286. The line eases only while its number is registered, and the
   // build's targets include a Firefox without `@property`; it grows only

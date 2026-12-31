@@ -193,7 +193,9 @@ function readerBars(): HTMLElement {
 }
 
 describe('the reader under Ink', () => {
-  it('draws its bars as it did before the lift', async () => {
+  // Its quiet words are the bars' own lighter shade, not Ink's lifted one:
+  // the bars let the page through (`--reader-glass-muted`).
+  it('draws its bars in its own colours and weights, not the lifted ones', async () => {
     await under('ink', 'light')
     const host = readerBars()
     const drawn = (selector: string) => {
@@ -214,9 +216,9 @@ describe('the reader under Ink', () => {
       back: drawn('.reader-back'),
     }).toEqual({
       work: '600 rgb(236, 228, 212) 16px "Shippori Mincho B1"',
-      edition: '400 rgb(166, 155, 135) 12px "taiyaku marks"',
-      readout: '400 rgb(166, 155, 135) 12px "taiyaku marks"',
-      back: '400 rgb(166, 155, 135) 14px "taiyaku marks"',
+      edition: '400 rgb(172, 162, 143) 12px "taiyaku marks"',
+      readout: '400 rgb(172, 162, 143) 12px "taiyaku marks"',
+      back: '400 rgb(172, 162, 143) 14px "taiyaku marks"',
     })
   })
 })

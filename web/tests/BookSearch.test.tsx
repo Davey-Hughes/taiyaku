@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { show } from '../src/bookPages'
 import { context } from '../src/bookSearch'
 import { BookReader } from '../src/BookReader'
+import { saveBookLayout } from './support/bookLayout'
 import { land } from './support/async'
 import './support/dialog'
 import { typeInto } from './support/input'
@@ -243,6 +244,7 @@ function tap(host: HTMLElement) {
 
 beforeEach(() => {
   vi.stubGlobal('localStorage', fakeStorage())
+  saveBookLayout()
   vi.mocked(show).mockClear()
 })
 
@@ -534,10 +536,7 @@ describe('searching a book', () => {
   })
 
   it('searches the first column compared, and lights the match there', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'compare' }),
-    )
+    saveBookLayout({ mode: 'compare' })
     const host = await opened()
     press('/')
     await search(host, 'harry')
@@ -551,10 +550,7 @@ describe('searching a book', () => {
   })
 
   it('searches the main line, interlinear', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'interlinear' }),
-    )
+    saveBookLayout({ mode: 'interlinear' })
     const host = await opened()
     press('/')
     await search(host, 'harry')

@@ -4,6 +4,7 @@ import { selectionIn } from '../src/bookNotes'
 import { sizeFlows, turn, wordNodes } from '../src/bookPages'
 import { BookReader } from '../src/BookReader'
 import '../src/index.css'
+import { saveBookLayout } from './support/bookLayout'
 import { typeInto } from './support/input'
 import { numberBox } from './support/lineNumber'
 import { mount } from './support/mount'
@@ -283,15 +284,16 @@ const japanese = {
 }
 
 /**
- * The book reader, 400 by 300, on `sent`, its text set by `typeset`, its
- * notes `notes`. The stub is let go after every mount is torn down, since a
- * reader saves its place as it is unmounted.
+ * The book reader, 400 by 300, on `sent`, in scroll, its text set by
+ * `typeset`, its notes `notes`. The stub is let go after every mount is torn
+ * down, since a reader saves its place as it is unmounted.
  */
 async function reader(
   sent: unknown,
   typeset: object = { writingDirection: 'vertical' },
   notes: unknown[] = [],
 ): Promise<HTMLElement> {
+  saveBookLayout()
   localStorage.setItem('taiyaku.prefs.book-text', JSON.stringify(typeset))
   vi.stubGlobal(
     'fetch',
@@ -320,6 +322,7 @@ async function reader(
 }
 
 afterAll(() => {
+  localStorage.removeItem('taiyaku.prefs.book-layout')
   localStorage.removeItem('taiyaku.prefs.book-text')
   vi.unstubAllGlobals()
 })

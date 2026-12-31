@@ -9,6 +9,12 @@
  * That holds only while the build ships `light-dark()` as written, which
  * `vite.config.ts`'s `build.cssTarget` sees to (O218).
  *
+ * The bars and panels are blurred and part see-through (`--reader-glass`;
+ * the spec `2026-12-29-reader-layout-and-settings-design.md`, "Panels and
+ * bars"). What is small and drawn over artwork or the words being read, and
+ * what sits inside a bar, whose own blur would not see the page, is opaque:
+ * `--reader-panel`.
+ *
  * Geometry stays inline in the components, where their tests pin it (§4 rule
  * 3). What varies with the viewport — the strip's height, the safe areas,
  * where a panel docks — is a custom property here, which those inline styles
@@ -130,7 +136,8 @@
 /* The top bar (spec 2026-09-17 §8.3). Its geometry is `TopBar.tsx`'s. */
 .reader-top-bar {
   border-bottom: 1px solid var(--reader-hair);
-  background: var(--reader-panel);
+  background: var(--reader-glass);
+  backdrop-filter: blur(28px) saturate(1.2);
   color: var(--text);
 }
 
@@ -486,7 +493,8 @@
 /* The bottom bar (spec 2026-09-17 §8.4). Its geometry is `Chrome.tsx`'s. */
 .reader-bottom-bar {
   border-top: 1px solid var(--reader-hair);
-  background: var(--reader-panel);
+  background: var(--reader-glass);
+  backdrop-filter: blur(28px) saturate(1.2);
   color: var(--text);
 }
 
@@ -722,7 +730,8 @@
   overflow-y: auto;
   padding: var(--space-3);
   border: 1px solid var(--reader-hair);
-  background: var(--reader-panel);
+  background: var(--reader-glass);
+  backdrop-filter: blur(28px) saturate(1.2);
   color: var(--text);
   font-size: var(--text-ui);
 }
@@ -745,7 +754,8 @@
   overflow-y: auto;
   padding: var(--space-5);
   border: 1px solid var(--reader-hair);
-  background: var(--reader-panel);
+  background: var(--reader-glass);
+  backdrop-filter: blur(28px) saturate(1.2);
   color: var(--text);
   font-size: var(--text-ui);
 }
@@ -753,6 +763,22 @@
 .reader-dialog-panel :where(input, select) {
   font: inherit;
   accent-color: var(--accent);
+}
+
+/* The settings' words cannot be selected, so a press or a drag among the
+ * controls marks nothing. A field's own text can, by a rule of its own rather
+ * than by each engine's exception for fields inside a `none`. WebKit knows
+ * only the prefixed name, and the browser tests load this file as it is
+ * written, without the build's prefixes. */
+.reader-settings,
+.book-settings {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+:is(.reader-settings, .book-settings) :where(input, select, textarea) {
+  -webkit-user-select: text;
+  user-select: text;
 }
 
 .reader-panel-head {
@@ -1585,10 +1611,10 @@ button.reader-secret:hover {
  * because `.reader` sets `color-scheme: dark`.
  *
  * **The floor on this ground is already asserted**, by
- * `index.css.test.ts`'s *"keep every Ink text colour above 4.5:1 on a panel
- * over black"* and its white-artwork twin: both composite `--reader-panel`
- * over `--reader-ground` and run every one of `TEXT_TOKENS`, which includes
- * `--danger`. So nothing here needs a hand-checked number to be safe. */
+ * `index.css.test.ts`'s *"keeps text on a blurred panel at 4.5:1 and controls
+ * at 3:1, over white and over black"*, which composites `--reader-glass` over
+ * each and has `--danger` on its list. So nothing here needs a hand-checked
+ * number to be safe. */
 .reader-failure {
   color: var(--danger);
 }
@@ -1680,7 +1706,8 @@ button.reader-secret:hover {
 /* The correction banner, in the top bar's place (`CorrectionBanner.tsx`). */
 .reader-banner {
   border-bottom: 1px solid var(--reader-hair);
-  background: var(--reader-panel);
+  background: var(--reader-glass);
+  backdrop-filter: blur(28px) saturate(1.2);
   color: var(--text);
 }
 

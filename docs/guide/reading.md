@@ -212,6 +212,15 @@ results, and on its series page's grid layout. Only what applies is shown:
 unread, so a part-read volume has both. They need **Panel** set to show the
 `i`.
 
+A book opens in pages, two side by side if you have chosen that. A page is as
+tall as the window, or in vertical text as tall as its lines are long.
+**Page turning** in the reader's top bar changes to one long scroll and back,
+and so does **Reading** in the settings, which the gear opens. The browser
+keeps your choice for every book. A scroll it saved before books opened in
+pages is changed to pages once; choose scroll again and it stays. The bars are
+drawn over the page and can cover its first and last lines while they show.
+The text does not move.
+
 In vertical text, the reader keeps the selected Latin typeface and uses
 bundled Japanese glyphs where that face has none. Publisher Default and the
 serif choices use Shippori Mincho B1; the sans-serif and monospace choices use

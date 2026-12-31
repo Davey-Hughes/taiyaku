@@ -44,6 +44,7 @@ import type { Note } from '../src/notes'
 import { ReaderSessionHost } from '../src/ReaderSessionHost'
 import { forgetNotesWrites } from '../src/notesTurns'
 import type { VolumeTransitionRequest } from '../src/useVolumeBoundary'
+import { saveBookLayout } from './support/bookLayout'
 import { deferred, flush, land } from './support/async'
 import { ADA, MARA, NED, naming } from './support/characters'
 import './support/dialog'
@@ -331,10 +332,7 @@ describe('book volume handoffs', () => {
   ] as const)(
     '%s arms only after turning to the edge',
     async (_, twoPages, edition, forward, back) => {
-      localStorage.setItem(
-        'taiyaku.prefs.book-layout',
-        JSON.stringify({ paged: true, twoPages }),
-      )
+      saveBookLayout({ paged: true, twoPages })
       if (edition === 'ja') {
         localStorage.setItem(
           'taiyaku.prefs.book-text',
@@ -454,10 +452,7 @@ describe('book volume handoffs', () => {
         )
       }
       if (compare) {
-        localStorage.setItem(
-          'taiyaku.prefs.book-layout',
-          JSON.stringify({ mode: 'compare' }),
-        )
+        saveBookLayout({ mode: 'compare' })
       }
       const { host, transition, reader } = await handoffReader(
         {},
@@ -1384,11 +1379,7 @@ function paging(
   return () => left / 600
 }
 
-const paged = (mode = 'scroll') =>
-  localStorage.setItem(
-    'taiyaku.prefs.book-layout',
-    JSON.stringify({ mode, paged: true }),
-  )
+const paged = (mode = 'scroll') => saveBookLayout({ mode, paged: true })
 
 /** A note, `over` the parts a test cares about. */
 const note = (over: Partial<Note>): Note => ({
@@ -1667,6 +1658,7 @@ const litSentences = (host: HTMLElement) =>
 
 beforeEach(() => {
   vi.stubGlobal('localStorage', fakeStorage())
+  saveBookLayout()
 })
 
 afterEach(() => {
@@ -2092,10 +2084,7 @@ describe('BookReader', () => {
   })
 
   it('keeps the editions compared through a Reset in settings', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'compare', paged: false }),
-    )
+    saveBookLayout({ mode: 'compare', paged: false })
     const { host } = await opened()
     expect(host.querySelector('[data-compared]')).not.toBeNull()
     press('s')
@@ -2523,10 +2512,7 @@ describe('BookReader', () => {
   })
 
   it('sets each sentence’s translation straight after it, interlinear', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'interlinear' }),
-    )
+    saveBookLayout({ mode: 'interlinear' })
     const { host } = await opened(undefined, sentenced)
     const lines = [...host.querySelectorAll<HTMLElement>('.book-interlinear')]
     expect(
@@ -2547,10 +2533,7 @@ describe('BookReader', () => {
   })
 
   it('shows a translation two sentences share once, after the second', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'interlinear' }),
-    )
+    saveBookLayout({ mode: 'interlinear' })
     const joined = {
       ...sentenced,
       alignments: [
@@ -2572,10 +2555,7 @@ describe('BookReader', () => {
   })
 
   it('hides each translation until tapped, a tap there leaving the bars alone', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'interlinear', hideTranslation: true }),
-    )
+    saveBookLayout({ mode: 'interlinear', hideTranslation: true })
     const { host } = await opened(undefined, sentenced)
     const line = () =>
       host.querySelector<HTMLElement>('[data-interlinear="2"]') as HTMLElement
@@ -2766,10 +2746,7 @@ describe('BookReader', () => {
 
   it('moves nothing while reading aloud, compared or not, every sentence read being on the screen', async () => {
     for (const mode of ['scroll', 'compare']) {
-      localStorage.setItem(
-        'taiyaku.prefs.book-layout',
-        JSON.stringify({ mode }),
-      )
+      saveBookLayout({ mode })
       const speech = voices([{ lang: 'en-GB', name: 'Daniel' }])
       const { host } = await opened(undefined, sentenced)
       // The whole book on one screen, every character of it measured there.
@@ -2812,10 +2789,7 @@ describe('BookReader', () => {
   })
 
   it('moves the text, compared, to each sentence read aloud that is off the screen', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'compare' }),
-    )
+    saveBookLayout({ mode: 'compare' })
     const speech = voices([{ lang: 'en-GB', name: 'Daniel' }])
     const { host } = await opened(undefined, sentenced)
     // Every character measured below the screen, which ends at 800.
@@ -3026,10 +3000,7 @@ describe('BookReader', () => {
   })
 
   it('lights, compared, a sentence double-tapped and what the other side has for it, until Escape', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'compare' }),
-    )
+    saveBookLayout({ mode: 'compare' })
     const { host } = await opened(undefined, sentenced)
     const lit = () =>
       [...host.querySelectorAll('[data-sentence][data-lit]')].map(
@@ -3052,10 +3023,7 @@ describe('BookReader', () => {
   })
 
   it('finds, compared, what another column has for a sentence lit once a column, not once a block', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'compare' }),
-    )
+    saveBookLayout({ mode: 'compare' })
     localStorage.setItem('taiyaku.book-columns.w', '["ko","fr"]')
     const { host } = await opened(undefined, three)
     expect(
@@ -3138,10 +3106,7 @@ describe('BookReader', () => {
   })
 
   it('compares the edition read with the next, a row to each passage, each set in its language', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'compare' }),
-    )
+    saveBookLayout({ mode: 'compare' })
     const { host } = await opened()
     const rowsDrawn = [...host.querySelectorAll<HTMLElement>('.book-row')]
     expect(
@@ -3184,10 +3149,7 @@ describe('BookReader', () => {
   })
 
   it('reads the block at the top off the row it is in, and goes back to a block inside a row', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'compare' }),
-    )
+    saveBookLayout({ mode: 'compare' })
     const [link] = book.alignments
     const ending = [3, 6, 4, 5]
     const longer = {
@@ -3245,10 +3207,7 @@ describe('BookReader', () => {
   })
 
   it('offers a book of one edition only the paged switch, and scrolls it though compare was chosen', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'compare' }),
-    )
+    saveBookLayout({ mode: 'compare' })
     const plain = {
       label: 'Plain',
       language: null,
@@ -3383,10 +3342,7 @@ describe('BookReader', () => {
   })
 
   it('lights, compared and paged, the sentence a double tap on an outer third is on, turning nothing', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'compare', paged: true }),
-    )
+    saveBookLayout({ mode: 'compare', paged: true })
     const page = paging([0, 0, 0])
     const { host } = await opened(undefined, sentenced)
     const lit = () =>
@@ -3403,10 +3359,7 @@ describe('BookReader', () => {
   })
 
   it('turns a compared, paged book’s page when a tap’s wait on an outer third runs out, and a second tap then lights its sentence, the bars left down', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'compare', paged: true }),
-    )
+    saveBookLayout({ mode: 'compare', paged: true })
     const page = paging([0, 0, 1])
     const { host } = await opened(undefined, sentenced)
     const lit = () =>
@@ -3451,14 +3404,11 @@ describe('BookReader', () => {
   })
 
   it('shows a hidden translation, paged, on a tap on it in an outer third, turning nothing', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({
-        mode: 'interlinear',
-        hideTranslation: true,
-        paged: true,
-      }),
-    )
+    saveBookLayout({
+      mode: 'interlinear',
+      hideTranslation: true,
+      paged: true,
+    })
     const page = paging([0, 0, 0])
     const { host } = await opened(undefined, sentenced)
     const line = () =>
@@ -3509,6 +3459,7 @@ describe('BookReader', () => {
         chapterBreaks: true,
         hideTranslation: false,
         pageTransition: 'instant',
+        movedToPages: true,
       }),
     )
     act(() => switched().click())
@@ -3546,6 +3497,7 @@ describe('BookReader', () => {
         chapterBreaks: true,
         hideTranslation: false,
         pageTransition: 'instant',
+        movedToPages: true,
       })
       expect(spreadIn(host)).toBe('true')
       expect(switches()).toEqual([
@@ -3560,6 +3512,7 @@ describe('BookReader', () => {
         chapterBreaks: true,
         hideTranslation: false,
         pageTransition: 'instant',
+        movedToPages: true,
       })
       expect(spreadIn(host)).toBeUndefined()
     })
@@ -3578,10 +3531,7 @@ describe('BookReader', () => {
         edition = 'en',
         sent: unknown = book,
       ) => {
-        localStorage.setItem(
-          'taiyaku.prefs.book-layout',
-          JSON.stringify({ ...layout, twoPages: true }),
-        )
+        saveBookLayout({ ...layout, twoPages: true })
         localStorage.setItem('taiyaku.prefs.book-text', JSON.stringify(typeset))
         const { host } = await opened({ edition, slot: 0 }, sent)
         press('Tab')
@@ -3650,14 +3600,12 @@ describe('BookReader', () => {
         chapterBreaks: true,
         hideTranslation: false,
         pageTransition: 'instant',
+        movedToPages: true,
       })
     })
 
     it('holds Two pages in the bar and ignores F while comparing editions', async () => {
-      localStorage.setItem(
-        'taiyaku.prefs.book-layout',
-        JSON.stringify({ mode: 'compare', paged: true, twoPages: false }),
-      )
+      saveBookLayout({ mode: 'compare', paged: true, twoPages: false })
       paging([0, 0, 1, 1, 2, 2])
       const { host } = await opened()
       press('Tab')
@@ -3846,10 +3794,7 @@ describe('BookReader', () => {
         },
       }
       const coverOf = async (sent: unknown, twoPages = true) => {
-        localStorage.setItem(
-          'taiyaku.prefs.book-layout',
-          JSON.stringify({ paged: true, twoPages }),
-        )
+        saveBookLayout({ paged: true, twoPages })
         const { host } = await opened(undefined, sent)
         return host.querySelector<HTMLElement>('.book-text')?.dataset.cover
       }
@@ -4334,10 +4279,7 @@ describe('BookReader', () => {
 
   it('opens no note made on an edition the book does not hold, compared, interlinear or neither', async () => {
     for (const mode of ['scroll', 'compare', 'interlinear']) {
-      localStorage.setItem(
-        'taiyaku.prefs.book-layout',
-        JSON.stringify({ mode }),
-      )
+      saveBookLayout({ mode })
       const { host } = await opened(undefined, book, [
         note({ id: 'c', edition: 'scan', slot: 3, body: 'a page' }),
         note({ id: 'p', edition: 'en', slot: 2, body: 'end' }),
@@ -4967,10 +4909,7 @@ describe('BookReader', () => {
       'looks a word up from either outer third and the middle of a paged text on %s, turning no page',
       async (_, extra, spread) => {
         on()
-        localStorage.setItem(
-          'taiyaku.prefs.book-layout',
-          JSON.stringify({ mode: 'scroll', paged: true, ...extra }),
-        )
+        saveBookLayout({ mode: 'scroll', paged: true, ...extra })
         // The words run onto a second page, so a spread has one to turn to.
         const page = paging([0, [0, 1]])
         const { host, asked } = await reader(sentenced, () =>
@@ -5192,10 +5131,7 @@ describe('BookReader', () => {
 
     it('still waits on a tap on an outer third compared and paged with the mode on, turning after the wait and looking nothing up', async () => {
       on()
-      localStorage.setItem(
-        'taiyaku.prefs.book-layout',
-        JSON.stringify({ mode: 'compare', paged: true }),
-      )
+      saveBookLayout({ mode: 'compare', paged: true })
       const page = paging([0, 0, 1])
       const { host, asked } = await reader(sentenced)
       const second = host.querySelector(
@@ -5374,10 +5310,7 @@ describe('BookReader', () => {
 
     it('reveals a hidden interlinear line on a tap, and takes one on a peek as a tap', async () => {
       on()
-      localStorage.setItem(
-        'taiyaku.prefs.book-layout',
-        JSON.stringify({ mode: 'interlinear', hideTranslation: true }),
-      )
+      saveBookLayout({ mode: 'interlinear', hideTranslation: true })
       const { host, asked } = await reader(sentenced)
       const line = () =>
         host.querySelector<HTMLElement>('[data-interlinear="2"]') as HTMLElement
@@ -7201,6 +7134,7 @@ describe('BookReader', () => {
   })
 
   it('reads out how long has been read, and after a minute how long the chapter will take', async () => {
+    saveBookLayout()
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(new Date('2026-11-15T10:00:00Z'))
     const { host } = await opened()
@@ -7221,6 +7155,7 @@ describe('BookReader', () => {
   })
 
   it('starts the pace afresh on swapping to another edition', async () => {
+    saveBookLayout()
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(new Date('2026-11-15T10:00:00Z'))
     const { host } = await opened()
@@ -7238,31 +7173,89 @@ describe('BookReader', () => {
     vi.useRealTimers()
   })
 
-  it('does not count a jump as reading', async () => {
+  /** A book whose second block is `length` characters, its chapter going on after it. */
+  const holding = (length: number) => ({
+    ...book,
+    editions: {
+      ...book.editions,
+      en: {
+        ...book.editions.en,
+        blocks: [
+          { text: 'CHAPTER ONE', heading: true, sentences: [[0, 11]] },
+          {
+            text: 'x'.repeat(length),
+            heading: false,
+            sentences: [[0, length]],
+          },
+          { text: 'Nobody.', heading: false, sentences: [[0, 7]] },
+          { text: 'Somebody.', heading: false, sentences: [[0, 9]] },
+        ],
+      },
+    },
+  })
+
+  // The heading's 11 characters and the block's.
+  it.each([
+    ['counts a scroll of 3,000 characters as reading', 2989, true],
+    [
+      'does not count a scroll of more as reading, as a drag past chapters is not',
+      2990,
+      false,
+    ],
+  ])('%s', async (_, length, counted) => {
+    saveBookLayout()
     vi.useFakeTimers({ toFake: ['Date'] })
     vi.setSystemTime(new Date('2026-11-15T10:00:00Z'))
-    const long = {
-      ...book,
-      editions: {
-        ...book.editions,
-        en: {
-          ...book.editions.en,
-          blocks: [
-            { text: 'CHAPTER ONE', heading: true, sentences: [[0, 11]] },
-            { text: 'x'.repeat(4000), heading: false, sentences: [[0, 4000]] },
-            { text: 'Nobody.', heading: false, sentences: [[0, 7]] },
-          ],
-        },
-      },
-    }
-    const { host } = await opened(undefined, long)
+    const { host } = await opened(undefined, holding(length))
     press('Tab')
     vi.setSystemTime(new Date('2026-11-15T10:02:00Z'))
     scrolledPast(2)
     act(() => {
       host.querySelector('.book-text')?.dispatchEvent(new Event('scroll'))
     })
-    expect(readout(host)).toMatch(/^\d+% · 2m read · CHAPTER ONE/)
+    expect(readout(host)).toMatch(/^\d+% · 2m read · /)
+    expect(readout(host)?.includes('left in the chapter')).toBe(counted)
+    vi.useRealTimers()
+  })
+
+  it('counts what is read once as reading, where two scrolls are heard before the reader is drawn', async () => {
+    saveBookLayout()
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-11-15T10:00:00Z'))
+    const { host } = await opened()
+    press('Tab')
+    vi.setSystemTime(new Date('2026-11-15T10:02:00Z'))
+    scrolledPast(1)
+    const text = host.querySelector('.book-text')
+    act(() => {
+      text?.dispatchEvent(new Event('scroll'))
+      text?.dispatchEvent(new Event('scroll'))
+    })
+    // 11 characters read in two minutes, and 23 left in the chapter.
+    expect(readout(host)).toContain('~4m left in the chapter')
+    vi.useRealTimers()
+  })
+
+  it('counts a page turned as reading however much it holds, and no jump in pages', async () => {
+    paged()
+    const page = paging([0, 0, 1, 2])
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-11-15T10:00:00Z'))
+    const { host } = await opened(undefined, holding(4000))
+    const text = host.querySelector('.book-text') as HTMLElement
+    press('Tab')
+    vi.setSystemTime(new Date('2026-11-15T10:02:00Z'))
+    // The browser's own move of the text, as when it finds a word.
+    act(() => text.scrollTo({ left: 600 }))
+    expect(page()).toBe(1)
+    expect(readout(host)).not.toContain('left in the chapter')
+
+    press('PageUp')
+    expect(page()).toBe(0)
+    expect(readout(host)).not.toContain('left in the chapter')
+    press('PageDown')
+    expect(page()).toBe(1)
+    expect(readout(host)).toContain('left in the chapter')
     vi.useRealTimers()
   })
 
@@ -7631,10 +7624,7 @@ describe('BookReader', () => {
   ])(
     '$outcome preserves the pin refresh and preload rules',
     async ({ work, status, discarded }) => {
-      localStorage.setItem(
-        'taiyaku.prefs.book-layout',
-        JSON.stringify({ mode: 'compare' }),
-      )
+      saveBookLayout({ mode: 'compare' })
       const { host, pinned, fetch } = await opened(undefined, book, [], true)
       const response = deferred<Response>()
       let signal: AbortSignal | null | undefined
@@ -7687,10 +7677,7 @@ describe('BookReader', () => {
   )
 
   it('leaves the mousedown of a tap that picks a paragraph to the browser', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'compare' }),
-    )
+    saveBookLayout({ mode: 'compare' })
     const { host } = await opened(undefined, book, [], true)
     press('c')
     const pick = host.querySelector('[data-pick="left:1"]') as Element
@@ -7706,10 +7693,7 @@ describe('BookReader', () => {
   })
 
   it('waits for a paragraph on the left before a match on the right', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'compare' }),
-    )
+    saveBookLayout({ mode: 'compare' })
     const { host, pinned } = await opened(undefined, book, [], true)
     press('c')
     touch(host, { on: host.querySelector('[data-pick="right:2"]') })
@@ -7721,10 +7705,7 @@ describe('BookReader', () => {
   })
 
   it('unpins a pinned paragraph, and cancels on Escape', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'compare' }),
-    )
+    saveBookLayout({ mode: 'compare' })
     const held = {
       ...book,
       alignments: [{ ...book.alignments[0], pins: [[1, 1]] }],
@@ -7753,10 +7734,7 @@ describe('BookReader', () => {
   })
 
   it('keeps the edition swapped to while a pin was being kept, once it is', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'compare' }),
-    )
+    saveBookLayout({ mode: 'compare' })
     const { fetch, pinned } = server()
     const answer = fetch.getMockImplementation()
     const kept = deferred<Response>()
@@ -7794,10 +7772,7 @@ describe('BookReader', () => {
   })
 
   it('pins to the edition the second column shows, though another comes next', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'compare' }),
-    )
+    saveBookLayout({ mode: 'compare' })
     localStorage.setItem('taiyaku.book-columns.w', '["ko"]')
     const { host, pinned } = await opened(undefined, three, [], true)
     press('c')
@@ -7810,10 +7785,7 @@ describe('BookReader', () => {
   })
 
   it('offers to unpin, and unpins, only what the second column’s edition has pinned', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'compare' }),
-    )
+    saveBookLayout({ mode: 'compare' })
     localStorage.setItem('taiyaku.book-columns.w', '["ko"]')
     const held = {
       ...three,
@@ -7848,10 +7820,7 @@ describe('BookReader', () => {
   })
 
   it('pins nothing for a reader who is not an administrator', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'compare' }),
-    )
+    saveBookLayout({ mode: 'compare' })
     const { host } = await opened()
     press('c')
     expect(host.querySelector('.book-pinning')).toBeNull()
@@ -7870,10 +7839,7 @@ describe('BookReader', () => {
   })
 
   it('compares a third edition added from the columns’ bar, kept for the work', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'compare' }),
-    )
+    saveBookLayout({ mode: 'compare' })
     const { host } = await opened(undefined, three)
     const cells = () =>
       [...host.querySelectorAll<HTMLElement>('.book-row')].map((row) =>
@@ -7924,10 +7890,7 @@ describe('BookReader', () => {
   })
 
   it('draws a plain label rather than a dropdown when only two editions exist, only while bars are open', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'compare' }),
-    )
+    saveBookLayout({ mode: 'compare' })
     const { host } = await opened()
     expect(host.querySelector('.book-columns')).toBeNull()
     press('Tab')
@@ -7941,10 +7904,7 @@ describe('BookReader', () => {
   })
 
   it('changes a column’s edition from its choice in the bar', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'compare' }),
-    )
+    saveBookLayout({ mode: 'compare' })
     const { host } = await opened(undefined, three)
     press('Tab')
     const choice = host.querySelector<HTMLSelectElement>(
@@ -7966,10 +7926,7 @@ describe('BookReader', () => {
   })
 
   it('lights, across three columns, what each has for a sentence double-tapped in any', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'compare' }),
-    )
+    saveBookLayout({ mode: 'compare' })
     localStorage.setItem('taiyaku.book-columns.w', '["ko","fr"]')
     const { host } = await opened(undefined, three)
     const french = host.querySelector('[data-column="fr"] [data-sentence="2"]')
@@ -7983,10 +7940,7 @@ describe('BookReader', () => {
   })
 
   it('pins nothing with three columns, a pin joining two', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'compare' }),
-    )
+    saveBookLayout({ mode: 'compare' })
     localStorage.setItem('taiyaku.book-columns.w', '["ko","fr"]')
     const { host } = await opened(undefined, three, [], true)
     press('c')
@@ -7994,10 +7948,7 @@ describe('BookReader', () => {
   })
 
   it('puts the edition swapped to first, the one left taking its column', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'compare' }),
-    )
+    saveBookLayout({ mode: 'compare' })
     localStorage.setItem('taiyaku.book-columns.w', '["ko","fr"]')
     const { host } = await opened(undefined, three)
     press(' ')
@@ -8016,10 +7967,7 @@ describe('BookReader', () => {
    * block 4, past Korean's end.
    */
   async function atTheLastRow() {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'compare' }),
-    )
+    saveBookLayout({ mode: 'compare' })
     const opening = await opened({ edition: 'ko', slot: 0 })
     expect(
       [...opening.host.querySelectorAll<HTMLElement>('.book-row')].map(
@@ -8042,10 +7990,7 @@ describe('BookReader', () => {
   })
 
   it('swaps, compared, from the second of two last rows of only English to the English it shows', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'compare' }),
-    )
+    saveBookLayout({ mode: 'compare' })
     // English's blocks 3 and 4 to 5 are two rows, each beside none of
     // Korean's 4, so both are named Korean block 4.
     const split = {
@@ -8119,10 +8064,7 @@ describe('BookReader', () => {
   })
 
   it('puts the edition swapped to first and the one left beside it, with no columns ever chosen', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'compare' }),
-    )
+    saveBookLayout({ mode: 'compare' })
     const { host } = await opened(undefined, three)
     const shown = () =>
       [
@@ -8411,6 +8353,71 @@ describe('BookReader', () => {
     await land()
     tap(host)
     expect(host.querySelector('.reader-back')?.textContent).toBe('Series')
+  })
+})
+
+describe('pages by default (O853)', () => {
+  const KEY = 'taiyaku.prefs.book-layout'
+  const inPages = (host: HTMLElement) =>
+    host.querySelector('.book-text')?.hasAttribute('data-paged')
+  /** The top bar's Page turning pressed, the bars brought up for it. */
+  const pageTurningPressed = (host: HTMLElement) => {
+    press('Tab')
+    act(() => layoutButton(host, 'Page turning').click())
+  }
+
+  beforeEach(() => {
+    paging([0, 0, 1, 1, 2, 2])
+    // Written raw, without the mark `saveBookLayout` would add.
+    localStorage.setItem(KEY, JSON.stringify({ paged: false, twoPages: true }))
+  })
+
+  it('opens in pages once where scroll was saved, and keeps scroll chosen after that', async () => {
+    const first = await opened()
+    expect(inPages(first.host)).toBe(true)
+    expect(JSON.parse(localStorage.getItem(KEY) ?? '{}')).toMatchObject({
+      paged: true,
+      twoPages: true,
+      movedToPages: true,
+    })
+    pageTurningPressed(first.host)
+    expect(inPages(first.host)).toBe(false)
+    unmount(first.host)
+    const second = await opened()
+    expect(inPages(second.host)).toBe(false)
+  })
+
+  it('keeps scroll chosen after Reset to defaults', async () => {
+    const first = await opened()
+    press('s')
+    const settings = settingsOf(first.host) as HTMLElement
+    const reset = [...settings.querySelectorAll('button')].find(
+      (b) => b.textContent === 'Reset to defaults',
+    ) as HTMLElement
+    act(() => reset.click())
+    expect(inPages(first.host)).toBe(true)
+    const scroll = [...settings.querySelectorAll('input')].find((input) =>
+      [...(input.labels ?? [])].some((l) => l.textContent?.trim() === 'Scroll'),
+    ) as HTMLElement
+    act(() => scroll.click())
+    expect(inPages(first.host)).toBe(false)
+    unmount(first.host)
+    const second = await opened()
+    expect(inPages(second.host)).toBe(false)
+  })
+
+  it('keeps scroll for the session where nothing can be saved', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    vi.stubGlobal('localStorage', {
+      ...fakeStorage(),
+      setItem: () => {
+        throw new Error('the store is full')
+      },
+    })
+    const { host } = await opened()
+    expect(inPages(host)).toBe(true)
+    pageTurningPressed(host)
+    expect(inPages(host)).toBe(false)
   })
 })
 
@@ -8729,10 +8736,7 @@ const japaneseMarks = [
 
 describe('another edition’s marks beside the one read', () => {
   it('draws the ruby in the interlinear line under a sentence', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'interlinear' }),
-    )
+    saveBookLayout({ mode: 'interlinear' })
     const { host } = await opened(undefined, twoEditions(japaneseMarks))
     const line = host.querySelector('.book-interlinear') as HTMLElement
     expect(line.querySelector('ruby')?.outerHTML).toBe(
@@ -8749,10 +8753,7 @@ describe('another edition’s marks beside the one read', () => {
   })
 
   it('draws marks in a compare column', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'compare' }),
-    )
+    saveBookLayout({ mode: 'compare' })
     const { host } = await opened(undefined, twoEditions(japaneseMarks))
     const cell = host.querySelectorAll('.book-row')[0].children[1]
     expect(cell.querySelector('i')?.textContent).toBe('big')
@@ -8772,7 +8773,7 @@ describe('vertical Japanese', () => {
       'taiyaku.prefs.book-text',
       JSON.stringify({ writingDirection }),
     )
-    localStorage.setItem('taiyaku.prefs.book-layout', JSON.stringify(layout))
+    saveBookLayout(layout)
     // jsdom has no `scrollTo`, which placing a paged text calls.
     Element.prototype.scrollTo = vi.fn()
     const base = twoEditions(japaneseMarks)
@@ -9163,10 +9164,7 @@ describe('the flow a book’s text is drawn in', () => {
   ] as const)(
     'draws a book’s text inside one flow, scrolled and paged: %s',
     async (_, mode, paged, drawn) => {
-      localStorage.setItem(
-        'taiyaku.prefs.book-layout',
-        JSON.stringify({ mode, paged }),
-      )
+      saveBookLayout({ mode, paged })
       if (paged) paging([0])
       const { host } = await opened(undefined, figured)
       const text = host.querySelector('.book-text') as HTMLElement
@@ -9280,10 +9278,7 @@ describe('a book’s images between blocks', () => {
   })
 
   it('draws a figure, compared, only in its own edition’s column', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'compare' }),
-    )
+    saveBookLayout({ mode: 'compare' })
     const { host } = await opened(undefined, figured)
     const column = (key: string) =>
       [...host.querySelectorAll(`[data-column="${key}"]`)].flatMap(sources)
@@ -9531,10 +9526,7 @@ describe('a book’s images between blocks', () => {
   })
 
   it('opens a page image full size from a tap on its outer thirds when compared, where it is drawn as any figure', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'compare', paged: true }),
-    )
+    saveBookLayout({ mode: 'compare', paged: true })
     const page = paging([0, 0, 1, 1, 2, 2])
     const { host } = await opened(undefined, covered)
     expect(
@@ -10272,10 +10264,7 @@ describe('a book’s images, at their edition’s version', () => {
   })
 
   it('draws each compared column’s figures at that column’s version', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'compare' }),
-    )
+    saveBookLayout({ mode: 'compare' })
     const { host } = await opened(
       undefined,
       versioned(figured, { en: 'en-b1', ko: 'ko-b1' }),
@@ -10290,10 +10279,7 @@ describe('a book’s images, at their edition’s version', () => {
   })
 
   it('draws the next edition’s image in the interlinear line at that edition’s version', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'interlinear' }),
-    )
+    saveBookLayout({ mode: 'interlinear' })
     const { host } = await opened(
       undefined,
       versioned(twoEditions([pictured]), { en: 'en-b1', ja: 'ja-b1' }),
@@ -10586,10 +10572,7 @@ describe('a book’s links', () => {
   })
 
   it('opens a link’s note, compared, from its own column’s edition', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'compare' }),
-    )
+    saveBookLayout({ mode: 'compare' })
     const { host } = await opened(undefined, linked)
     touch(host, { on: host.querySelector('[data-column="ko"] a') })
     expect(

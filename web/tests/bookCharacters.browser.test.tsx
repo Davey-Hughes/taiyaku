@@ -5,6 +5,7 @@ import { CARDS_WAIT_MS, type CharacterCard } from '../src/book'
 import { readingArea } from '../src/bookPages'
 import { BookReader } from '../src/BookReader'
 import '../src/index.css'
+import { savedBookLayout } from './support/bookLayout'
 import { withoutAct as outsideAct } from './support/act'
 import { deferred, flush, settleUntil } from './support/async'
 import { ADA, MARA, NED, naming } from './support/characters'
@@ -175,8 +176,9 @@ async function windowOf(width: number, height: number) {
 
 /**
  * The book reader over the whole screen on `drawn`, the look-up mode on, in
- * a window `size`. The characters route answers `who` for the text asked
- * with, and the dictionary `entries` for every word.
+ * a window `size`, in scroll unless `prefs` page it. The characters route
+ * answers `who` for the text asked with, and the dictionary `entries` for
+ * every word.
  */
 async function openBook({
   size = DESK,
@@ -192,7 +194,11 @@ async function openBook({
   entries?: object[]
 } = {}) {
   await windowOf(...size)
-  const stored: Record<string, object> = { lookup: { on: true }, ...prefs }
+  const stored: Record<string, object> = {
+    lookup: { on: true },
+    ...prefs,
+    'book-layout': savedBookLayout(prefs['book-layout']),
+  }
   for (const [id, value] of Object.entries(stored)) {
     localStorage.setItem(`taiyaku.prefs.${id}`, JSON.stringify(value))
   }
@@ -1336,12 +1342,12 @@ const LOOKS: { name: string; holds: () => Promise<void> }[] = [
     },
   },
   {
-    name: 'an overturned fact is struck through and fainter, and a standing one is neither',
+    name: 'an overturned fact is struck through, a standing one is not, and neither is dimmed',
     holds: async () => {
       await showCard()
       const [taken, standing] = rowEls().map(noteOf)
       expect(css(taken).textDecorationLine).toBe('line-through')
-      expect(css(taken).opacity).toBe('0.7')
+      expect(css(taken).opacity).toBe('1')
       expect(css(standing).textDecorationLine).toBe('none')
       expect(css(standing).opacity).toBe('1')
     },

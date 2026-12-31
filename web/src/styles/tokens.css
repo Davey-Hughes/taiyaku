@@ -136,8 +136,8 @@
  * the lift. Written as `rgb()`, not hex: `index.css.test.ts` and
  * `AcceptForm.browser.test.tsx` take every `light-dark(#…, #…)` in this file
  * for the theme's own pair, and `index.css.test.ts` reads these as the
- * reader's. `builtStylesheet.test.ts` allows this rule, and no other, to
- * declare a token `:root` pairs. */
+ * reader's. `builtStylesheet.test.ts` allows this rule and the panels' below,
+ * and no other, to declare a token `:root` pairs. */
 .reader-route,
 .reader {
   --surface: light-dark(rgb(233 226 210), rgb(33 30 24));
@@ -190,16 +190,31 @@
   --box-hatch: rgba(74, 36, 0, 0.5);
 }
 
-/* The reader's own three (spec 2026-09-17 §2 and §8.2). Fixed, like the box
- * palette and unlike the pairs above: the reader is dark in both themes.
- * `--reader-ground` is black; the other two are Ink values from those pairs —
- * `--bg` #15130f and `--text` #ece4d4 — at the opacity §2 gives them, and
- * `index.css.test.ts` holds them to the pairs. */
+/* The reader's own (spec 2026-09-17 §2 and §8.2, and the spec
+ * `2026-12-29-reader-layout-and-settings-design.md`, "Panels and bars"). Fixed,
+ * like the box palette and unlike the pairs above: the reader is dark in both
+ * themes.
+ * `--reader-ground` is black; `--reader-panel` and `--reader-hair` are Ink
+ * values from those pairs, `--bg` #15130f whole and `--text` #ece4d4 at 14%,
+ * and `index.css.test.ts` holds them to the pairs. */
 :root {
   --reader-ground: #000;
-  --reader-panel: rgb(21 19 15 / 0.92);
+  --reader-panel: rgb(21 19 15);
+  /* The panels' and bars' ground, over the page blurred. Opaque where the
+   * browser cannot blur: the page's words would show through sharp. The blur
+   * is written out in each of the six rules that draw this ground, and held
+   * the same by `styles/reader.css.test.ts`: Safari 18 and 26 on macOS 14
+   * ignore a `backdrop-filter` whose value holds a `var()` (WebKit bug 297620). */
+  --reader-glass: var(--reader-panel);
+  /* Over a white page that ground is lighter than `--reader-panel`, too
+   * light for the reader's own `--muted`, `--accent` and `--line-strong`.
+   * `index.css.test.ts` holds each of these to its floor over white and over
+   * black. */
+  --reader-glass-muted: rgb(172 162 143);
+  --reader-glass-accent: rgb(236 135 115);
+  --reader-glass-line-strong: rgb(137 131 120);
   --reader-hair: rgb(236 228 212 / 0.14);
-  /* Beside those three, the mark on the progress line (O216): Ink `--text`
+  /* Beside those, the mark on the progress line (O216): Ink `--text`
    * again, part let through, so the line and its fill show under it. Held to
    * the pair by the same test. */
   --reader-mark: rgb(236 228 212 / 0.5);
@@ -253,6 +268,27 @@
  * system colour, as the handle it is drawn over is a button. */
 :root {
   --forced-grip: ButtonText;
+}
+
+/* Condition and value are both prefixed by the build, for Safari 17.5. */
+@supports (backdrop-filter: blur(1px)) {
+  :root {
+    --reader-glass: rgb(21 19 15 / 0.84);
+  }
+}
+
+/* Redeclared on the panels themselves, so that every rule inside them, focus
+ * rings and buttons included, draws with the lighter three and nothing on the
+ * page does. */
+.reader-top-bar,
+.reader-bottom-bar,
+.reader-banner,
+.book-columns-bar,
+.docked-panel,
+.reader-dialog-panel {
+  --muted: var(--reader-glass-muted);
+  --accent: var(--reader-glass-accent);
+  --line-strong: var(--reader-glass-line-strong);
 }
 
 /* One-time API key QR code: fixed white ground and black ink so cameras scan

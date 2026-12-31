@@ -5,6 +5,7 @@ import { offsetAtPoint } from '../src/bookNotes'
 import { bringIntoSight } from '../src/bookPages'
 import { BookReader } from '../src/BookReader'
 import '../src/index.css'
+import { savedBookLayout } from './support/bookLayout'
 import { mount } from './support/mount'
 import { swipeBetween, tapAt } from './support/touch'
 
@@ -95,7 +96,7 @@ async function openFlow(
   const prefs: Record<string, object> = {
     lookup: { on: true },
     'book-text': { writingDirection: vertical ? 'vertical' : 'horizontal' },
-    'book-layout': { mode: 'scroll', paged },
+    'book-layout': savedBookLayout({ mode: 'scroll', paged }),
   }
   for (const [id, value] of Object.entries(prefs)) {
     localStorage.setItem(`taiyaku.prefs.${id}`, JSON.stringify(value))

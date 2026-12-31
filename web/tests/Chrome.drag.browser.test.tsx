@@ -6,6 +6,8 @@ import { page } from 'vitest/browser'
 // through this.
 import '../src/index.css'
 import { Chrome, type ChromeProps } from '../src/Chrome'
+import { glideTravel } from '../src/tiles'
+import { settleUntil } from './support/async'
 import { mount, rerender } from './support/mount'
 import { mouse } from './support/mouse'
 import {
@@ -263,15 +265,21 @@ describe('the progress line under a mouse', () => {
       })
       const rail = railOf(host)
       await firstReportPast()
+      const letGo = rememberLetGo(rail)
       const { x, y } = tileMiddle(rail, 62)
       await flick(x, y, laterSide(rail))
+      const released = letGo.at(-1) as number
 
-      // THE STATE THIS TEST NAMES: the rail is gliding.
-      const read = rail.scrollLeft
-      await act(async () => {
-        await frame()
-      })
-      expect(rail.scrollLeft).not.toBe(read)
+      // THE STATE THIS TEST NAMES: the rail is gliding, by its own movement
+      // since it was let go. Waited for, not read off the next frame: a glide
+      // goes by the time a frame is stamped with, and a busy browser can stamp
+      // one with the time of the frame before, or with one before the release.
+      // The glide moves nothing in such a frame.
+      await settleUntil(
+        'the rail to glide on from where it was let go',
+        () => rail.scrollLeft !== released,
+        10_000,
+      )
 
       let held = Number.NaN
       await act(async () => {
@@ -281,6 +289,11 @@ describe('the progress line under a mouse', () => {
         await frame()
         held = rail.scrollLeft
       })
+      // And the press came with more of the glide to run than the 1 px allowed
+      // below. A glide all but over comes to rest there by itself, whatever
+      // the press does. `flick` lets go at 1 px a millisecond.
+      const whole = glideTravel(1, Number.POSITIVE_INFINITY)
+      expect(whole - Math.abs(held - released)).toBeGreaterThan(5)
       await untilAtRest()
       expect(Math.abs(rail.scrollLeft - held)).toBeLessThanOrEqual(1)
     })

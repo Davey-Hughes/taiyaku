@@ -8,6 +8,7 @@ import { readingFontFamily } from '../src/bookSettings'
 import { GateContext } from '../src/gate'
 import '../src/index.css'
 import type { Note } from '../src/notes'
+import { savedBookLayout } from './support/bookLayout'
 import { byHand, clickAt } from './support/byHand'
 import { typeInto } from './support/input'
 import { mount } from './support/mount'
@@ -124,11 +125,12 @@ const wait = (ms: number) =>
 /**
  * The book reader over the whole screen on `drawn`, with `notes`, the look-up
  * mode on unless `lookUp` is false, and `prefs` stored first under their
- * modules' ids. Its dictionary answers a longest-word search with `found`,
- * by default nothing at no length, so the look-up's title stays the character
- * tapped, and a word with `words`, by default no entries, or what `words` says
- * for its request's path, each with `status`; `asked` holds each request's
- * path, decoded. With `admin`, the reader is an administrator's, who can pin.
+ * modules' ids, the book in scroll unless they page it. Its dictionary
+ * answers a longest-word search with `found`, by default nothing at no
+ * length, so the look-up's title stays the character tapped, and a word with
+ * `words`, by default no entries, or what `words` says for its request's
+ * path, each with `status`; `asked` holds each request's path, decoded. With
+ * `admin`, the reader is an administrator's, who can pin.
  */
 async function openReader(
   drawn: object = book,
@@ -150,7 +152,11 @@ async function openReader(
     status?: number
   } = {},
 ): Promise<{ host: HTMLElement; asked: string[] }> {
-  const stored: Record<string, object> = { lookup: { on: lookUp }, ...prefs }
+  const stored: Record<string, object> = {
+    lookup: { on: lookUp },
+    ...prefs,
+    'book-layout': savedBookLayout(prefs['book-layout']),
+  }
   for (const [id, value] of Object.entries(stored)) {
     localStorage.setItem(`taiyaku.prefs.${id}`, JSON.stringify(value))
   }

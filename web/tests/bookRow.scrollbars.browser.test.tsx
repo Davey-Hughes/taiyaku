@@ -3,6 +3,7 @@ import { afterAll, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { page } from 'vitest/browser'
 import { BookReader } from '../src/BookReader'
 import '../src/index.css'
+import { saveBookLayout } from './support/bookLayout'
 import { mount } from './support/mount'
 import { pointerRulesAs } from './support/pointer'
 
@@ -59,8 +60,12 @@ async function settled() {
   }
 }
 
-/** The book at 320×568 with Back drawn by a jump from the keyboard; its readout row. */
+/**
+ * The book at 320×568, in scroll, with Back drawn by a jump from the
+ * keyboard; its readout row.
+ */
 async function rowWithBack(): Promise<HTMLElement> {
+  saveBookLayout()
   vi.stubGlobal(
     'fetch',
     vi.fn(async (url: string, init?: RequestInit) => {

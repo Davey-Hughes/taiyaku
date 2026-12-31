@@ -13,6 +13,7 @@ import { page, userEvent } from 'vitest/browser'
 import type { Book } from '../../src/book'
 import { BookReader } from '../../src/BookReader'
 import { withoutAct } from './act'
+import { saveBookLayout } from './bookLayout'
 import { pageImages } from './botchan'
 import { mount } from './mount'
 import { facing } from './spreads'
@@ -84,7 +85,7 @@ export async function opened(
 ): Promise<HTMLElement> {
   await page.viewport(view.width, view.height)
   await settled()
-  localStorage.setItem('taiyaku.prefs.book-layout', JSON.stringify(layout))
+  saveBookLayout(layout)
   localStorage.setItem('taiyaku.prefs.book-text', JSON.stringify(typeset))
   vi.stubGlobal('fetch', served(sent, edition, slot, fresh, notes))
   const host = mount(

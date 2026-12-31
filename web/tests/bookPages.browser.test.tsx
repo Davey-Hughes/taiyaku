@@ -36,11 +36,18 @@ import {
 } from '../src/bookPages'
 import { blocksNear } from '../src/bookMentions'
 import '../src/index.css'
+import { saveBookLayout } from './support/bookLayout'
 import { fontsLanded } from './support/fonts'
 import { typeInto } from './support/input'
 import { mount } from './support/mount'
 import { mouse } from './support/mouse'
-import { everyLine, everyPage } from './support/spreads'
+import {
+  boxAt,
+  everyLine,
+  everyPage,
+  expectOnPage,
+  rectPage,
+} from './support/spreads'
 
 vi.mock('../src/Account', () => ({ Account: () => null }))
 
@@ -1034,10 +1041,7 @@ const illustrated = {
 
 /** The book reader, 400 by 300, opened at block 5, scrolled or paged. */
 async function reader(paged: boolean): Promise<HTMLElement> {
-  localStorage.setItem(
-    'taiyaku.prefs.book-layout',
-    JSON.stringify({ mode: 'scroll', paged }),
-  )
+  saveBookLayout({ mode: 'scroll', paged })
   vi.stubGlobal(
     'fetch',
     vi.fn(async (url: string, init?: RequestInit) => {
@@ -1375,7 +1379,7 @@ async function opening(
   layout: object,
   typeset: object = {},
 ): Promise<HTMLElement> {
-  localStorage.setItem('taiyaku.prefs.book-layout', JSON.stringify(layout))
+  saveBookLayout(layout)
   localStorage.setItem('taiyaku.prefs.book-text', JSON.stringify(typeset))
   vi.stubGlobal(
     'fetch',
@@ -1550,7 +1554,7 @@ describe('the reader’s place, through a switch of how the text is set', () => 
     near(textOf(host), before)
   })
 
-  it('holds the line a reader scrolled back to as the text’s settings are reset', async () => {
+  it('shows the page the line a reader scrolled back to is on as the text’s settings are reset', async () => {
     const host = await opening(
       pair,
       { edition: 'ja', slot: 15 },
@@ -1558,15 +1562,23 @@ describe('the reader’s place, through a switch of how the text is set', () => 
       { writingDirection: 'vertical' },
     )
     await act(async () => {
-      textOf(host).scrollBy({ left: 150 })
+      textOf(host).scrollBy({ left: 60 })
     })
     await settled()
     const before = topOf(textOf(host))
     expect(before.block).toBe(14)
     expect(shows(textOf(host), { block: 15, at: 0 })).toBe(true)
     await resetText(host)
-    expect(textOf(host).dataset.vertical).toBeUndefined()
-    near(textOf(host), before)
+    const text = textOf(host)
+    expect(text.dataset.vertical).toBeUndefined()
+    expect(text.dataset.paged).toBeDefined()
+    const block = String(before.block)
+    const start = boxAt(text, { block, at: 0 }) as DOMRect
+    const line = boxAt(text, { block, at: before.at }) as DOMRect
+    // Its block starts a page earlier, so placed by the block alone the reader
+    // would be on the wrong page.
+    expect(rectPage(text, line)).toBe(rectPage(text, start) + 1)
+    expectOnPage(text, line)
   })
 
   it('holds the block at the top from vertical to interlinear and back', async () => {

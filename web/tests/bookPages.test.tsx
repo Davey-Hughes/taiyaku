@@ -22,6 +22,7 @@ import {
   topBlock,
   topOf,
   turn,
+  turning,
   turnWithResult,
   whole,
   wordNodes,
@@ -58,6 +59,54 @@ describe('turn outcomes', () => {
     expect(turnWithResult(text, 1)).toBe('moved')
     expect(text.scrollLeft).toBe(600)
     expect(turnWithResult(text, 1)).toBe('boundary')
+  })
+
+  it('takes a turn’s scrolls for its own until the text is there, and no scroll past it or after it', () => {
+    const text = turnable(true, 9)
+    expect(turning(text), 'before any turn').toBe(false)
+    turnWithResult(text, 1)
+    expect(turning(text), 'at the page turned to').toBe(true)
+    expect(turning(text), 'heard again').toBe(false)
+
+    turnWithResult(text, 1)
+    text.scrollLeft = 5 * 600
+    expect(turning(text), 'past the page turned to').toBe(false)
+
+    turnWithResult(text, 1)
+    show(text, 0)
+    expect(turning(text), 'placed since the turn').toBe(false)
+
+    text.scrollLeft = 0
+    turnWithResult(text, 1, 'slide')
+    text.scrollLeft = 200
+    expect(turning(text), 'sliding').toBe(true)
+    // A second turn cuts the slide short, a page past where it was going.
+    turnWithResult(text, 1, 'slide')
+    expect(text.scrollLeft).toBe(2 * 600)
+    expect(turning(text), 'two pages turned').toBe(true)
+
+    turnWithResult(text, 6, 'slide')
+    text.scrollLeft = 7 * 600
+    // At the last page, a repeat ends the slide there.
+    turnWithResult(text, 1, 'slide')
+    expect(text.scrollLeft).toBe(8 * 600)
+    expect(turning(text), 'the slide ended at the last page').toBe(true)
+
+    turnWithResult(text, -1)
+    expect(turning(text), 'back a page').toBe(true)
+    turnWithResult(text, 1)
+    // Pressed again before the scroll onto the last page is heard.
+    expect(turnWithResult(text, 1)).toBe('boundary')
+    expect(turning(text), 'pressed twice onto the last page').toBe(true)
+    expect(turnWithResult(text, 1)).toBe('boundary')
+    expect(turning(text), 'pressed at the last page').toBe(false)
+
+    // Vertical, one page after another, the text is turned downward.
+    const down = turnable(true, 9)
+    down.dataset.vertical = ''
+    turnWithResult(down, 1)
+    down.scrollTop = 5 * 600
+    expect(turning(down), 'past the page turned down to').toBe(false)
   })
 
   it('reports the forward edge on a single page', () => {

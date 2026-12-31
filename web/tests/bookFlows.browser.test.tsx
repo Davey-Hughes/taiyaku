@@ -69,6 +69,8 @@ afterAll(() => {
 
 /** A phone held upright. */
 const PHONE: View = { name: '390 by 844', width: 390, height: 844 }
+/** A desktop window whose two pages end a chapter where a peek takes it on to another page. */
+const SHORT_DESKTOP: View = { name: '1440 by 832', width: 1440, height: 832 }
 /** Paged, a page at a time. */
 const ONE_PAGE = { paged: true, twoPages: false }
 /** Paged, the editions compared. */
@@ -764,7 +766,7 @@ describe('a paged book in chapter flows', () => {
       const book = chapters({ compared: true })
       const x = headingsOf(book)[chapter - 1]
       const text = await opened(
-        DESKTOP,
+        SHORT_DESKTOP,
         book,
         SPREAD,
         { textSize },

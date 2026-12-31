@@ -173,7 +173,9 @@ describe('Settings', () => {
     const dialog = host.querySelector('[role="dialog"]') as HTMLElement
     expect(dialog.className).toBe('reader-dialog')
     expect(dialog.getAttribute('style')).toBeNull()
-    expect(dialog.firstElementChild?.className).toBe('reader-dialog-panel')
+    expect(dialog.firstElementChild?.className).toBe(
+      'reader-dialog-panel reader-settings',
+    )
   })
 
   it('renders a dialog with one section per module that has fields, skipping one that has none', () => {
@@ -303,7 +305,7 @@ describe('Settings', () => {
         ) ?? []),
       ].map((box) => [box.closest('label')?.textContent, box.checked]),
     ).toEqual([
-      ['Page turning', false],
+      ['Page turning', true],
       ['two pages', false],
       ['Start chapters on a new page', true],
       ['hide translation', false],

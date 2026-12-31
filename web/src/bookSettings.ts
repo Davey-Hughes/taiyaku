@@ -2,6 +2,7 @@ import type { Edition } from './book'
 import { isJapanese } from './bookSearch'
 import {
   bookLayoutModule,
+  MOVED_TO_PAGES,
   PAGE_TRANSITIONS,
   type PageTransition,
 } from './modules/bookLayout'
@@ -16,6 +17,7 @@ import {
   type WritingDirection,
 } from './modules/bookText'
 import { type MotionPrefs, motionModule } from './modules/motion'
+import { loadPrefs } from './prefs'
 
 export const TYPEFACES = [
   'publisher',
@@ -303,7 +305,23 @@ export function verticalIdle(
   return undefined
 }
 
-/** Layout fields the Aa panel shows; `mode` and `hideTranslation` are the edition view's. */
+/**
+ * `loadPrefs` for the book reader, which moves a saved layout to pages once,
+ * whatever it says (O853): the reader saves every slice as soon as a book is
+ * open, so a saved scroll does not show that anybody chose it.
+ *
+ * The mark is in the slice and not under a key of its own, so that the two are
+ * written together: a tab that loaded its slice without the mark saves over
+ * both, and the next open moves the slice again rather than take that tab's
+ * scroll for a choice. This only reads; the reader's own save writes the mark.
+ */
+export function loadBookPrefs(id: string, defaults: object): object {
+  const slice: Record<string, unknown> = { ...loadPrefs(id, defaults) }
+  if (id !== bookLayoutModule.id || slice[MOVED_TO_PAGES] === true) return slice
+  return { ...slice, paged: true, [MOVED_TO_PAGES]: true }
+}
+
+/** Layout fields the Settings panel shows; `mode` and `hideTranslation` are the edition view's. */
 const SHOWN_LAYOUT = [
   'paged',
   'twoPages',
@@ -312,9 +330,10 @@ const SHOWN_LAYOUT = [
 ] as const
 
 /**
- * `prefs` with every setting the Aa panel shows at its default. The edition
- * view (`mode`, `hideTranslation`) is chosen from the top bar, so a reset from
- * the panel must not switch the reader's editions out from under them.
+ * `prefs` with every setting the Settings panel shows at its default. The
+ * edition view (`mode`, `hideTranslation`) is chosen from the top bar, so a
+ * reset from the panel must not switch the reader's editions out from under
+ * them.
  */
 export function shownReset(
   prefs: Record<string, object>,

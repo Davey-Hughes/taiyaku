@@ -5,6 +5,8 @@
  * that arithmetic does not grade it by itself.
  */
 
+import { expect } from 'vitest'
+
 /** A line box of a block's own words: its id, the same on every spread it might show on, and whether it is a reading. */
 export interface Line {
   id: string
@@ -268,6 +270,37 @@ export function firstShown(text: HTMLElement): Spot {
   throw new Error('no words showing')
 }
 
+/** One page paged: the page's content box on screen, `text`'s box less its first flow's padding. */
+function pageBox(text: HTMLElement): DOMRect {
+  const flow = text.querySelector<HTMLElement>(':scope > .book-flow') ?? text
+  const style = getComputedStyle(flow)
+  const pad = (side: 'Left' | 'Right' | 'Top' | 'Bottom') =>
+    Number.parseFloat(style[`padding${side}`])
+  const box = text.getBoundingClientRect()
+  return new DOMRect(
+    box.left + pad('Left'),
+    box.top + pad('Top'),
+    box.width - pad('Left') - pad('Right'),
+    box.height - pad('Top') - pad('Bottom'),
+  )
+}
+
+/**
+ * Expects the page showing, one page paged and horizontal, to be the page
+ * `rect` is on: the scroll at that page's very start, and all of `rect`
+ * inside the page's content box. Throws on a vertical text or a spread, whose
+ * pages it does not measure.
+ */
+export function expectOnPage(text: HTMLElement, rect: DOMRect) {
+  if (text.dataset.vertical !== undefined || text.dataset.spread !== undefined)
+    throw new Error('expectOnPage takes one horizontal page')
+  expect(text.scrollLeft / text.clientWidth, 'the page shown').toBe(
+    rectPage(text, rect),
+  )
+  const page = pageBox(text)
+  expect(inside(rect, page), `${at(rect)} inside ${at(page)}`).toBe(true)
+}
+
 /**
  * One page paged, turned on by `step` from the page showing until a turn
  * moves nothing: the lines each page shows, every line shown that is not
@@ -282,21 +315,11 @@ export async function everyPage(
   const vertical = getComputedStyle(text).writingMode.startsWith('vertical')
   const along = () => (vertical ? text.scrollTop : text.scrollLeft)
   const length = vertical ? text.clientHeight : text.clientWidth
-  const flow = text.querySelector<HTMLElement>(':scope > .book-flow') ?? text
-  const style = getComputedStyle(flow)
-  const pad = (side: 'Left' | 'Right' | 'Top' | 'Bottom') =>
-    Number.parseFloat(style[`padding${side}`])
   const pages: string[][] = []
   const astray: string[] = []
   const turns: string[] = []
   for (let k = 0; k < 1000; k++) {
-    const box = text.getBoundingClientRect()
-    const page = new DOMRect(
-      box.left + pad('Left'),
-      box.top + pad('Top'),
-      box.width - pad('Left') - pad('Right'),
-      box.height - pad('Top') - pad('Bottom'),
-    )
+    const page = pageBox(text)
     const shown = linesShown(text)
     pages.push(shown.map((line) => line.id))
     astray.push(

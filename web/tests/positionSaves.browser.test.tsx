@@ -18,6 +18,7 @@ import { GateContext, type Gated } from '../src/gate'
 import '../src/index.css'
 import type { SeriesDetail, WorkDetail } from '../src/library'
 import type { VolumeHandoff } from '../src/reading'
+import { saveBookLayout } from './support/bookLayout'
 import { deferred } from './support/async'
 import { ARTWORK_WITHIN, serveComicArtwork } from './support/comicArtwork'
 import { fakeResolver, whole } from './support/fixtures'
@@ -997,10 +998,7 @@ describe('book checked position saves', () => {
   })
 
   it('draws book conflict banner clear of chrome, jumps on Continue from N% with 0 PUTs, and sends updated knew on Close', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'scroll', paged: true }),
-    )
+    saveBookLayout({ mode: 'scroll', paged: true })
     await mountBookReader(1000, 700)
 
     ports.putProgress.mockResolvedValueOnce({
@@ -1088,10 +1086,7 @@ describe('book checked position saves', () => {
   })
 
   it('opens finished offer in another book edition at its last page with 0 PUTs', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'scroll', paged: true }),
-    )
+    saveBookLayout({ mode: 'scroll', paged: true })
     await mountBookReader(1000, 700)
 
     ports.putProgress.mockResolvedValueOnce({
@@ -1153,10 +1148,7 @@ describe('book checked position saves', () => {
     onTestFinished(async () => {
       await scrollMotion.send('Emulation.setEmulatedMedia', { features: [] })
     })
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'scroll', paged: false }),
-    )
+    saveBookLayout({ mode: 'scroll', paged: false })
     const host1 = await mountBookReader(800, 600)
     const text1 = host1.querySelector<HTMLElement>('.book-text')!
     const pendingScroll409 = deferred<{
@@ -1234,10 +1226,7 @@ describe('book checked position saves', () => {
     onTestFinished(async () => {
       await session.send('Emulation.setEmulatedMedia', { features: [] })
     })
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'scroll', paged: true, pageTransition: 'slide' }),
-    )
+    saveBookLayout({ mode: 'scroll', paged: true, pageTransition: 'slide' })
     localStorage.setItem(
       'taiyaku.prefs.book-text',
       JSON.stringify({ writingDirection: 'vertical' }),
@@ -1298,10 +1287,7 @@ describe('book checked position saves', () => {
   })
 
   it('includes an unanswered save id in knew on pagehide and visibilitychange closing flush', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'scroll', paged: true }),
-    )
+    saveBookLayout({ mode: 'scroll', paged: true })
     const unanswered = deferred<{ kind: 'saved' }>()
     ports.putProgress.mockImplementationOnce(() => unanswered.promise)
     const host1 = await mountBookReader(1000, 700)
@@ -1361,10 +1347,7 @@ describe('book checked position saves', () => {
     onTestFinished(async () => {
       await motion.send('Emulation.setEmulatedMedia', { features: [] })
     })
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'scroll', paged: true, pageTransition: 'slide' }),
-    )
+    saveBookLayout({ mode: 'scroll', paged: true, pageTransition: 'slide' })
     const host = await mountBookReader(800, 600)
     const text = host.querySelector<HTMLElement>('.book-text')!
 

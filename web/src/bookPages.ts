@@ -25,6 +25,8 @@ const slidingTo = new WeakMap<
     destination?: Anchor
   }
 >()
+/** Where along its reading axis a paged text's last turn takes it: `turning`. */
+const turningTo = new WeakMap<HTMLElement, number>()
 const fadeTurns = new WeakMap<HTMLElement, Animation[]>()
 
 function cancelFade(text: HTMLElement) {
@@ -123,9 +125,16 @@ function progress(text: HTMLElement, flow = flowOf(text)): number {
   return flow.vertical ? Math.max(0, -text.scrollLeft) : text.scrollLeft
 }
 
-function setProgress(text: HTMLElement, to: number, flow = flowOf(text)) {
+function setProgress(
+  text: HTMLElement,
+  to: number,
+  flow = flowOf(text),
+  turned = false,
+) {
   slidingTo.delete(text)
   cancelFade(text)
+  if (turned) turningTo.set(text, to)
+  else turningTo.delete(text)
   if (!sideways(flow)) text.scrollTo({ top: to })
   else text.scrollTo({ left: flow.vertical ? -to : to })
 }
@@ -1549,6 +1558,21 @@ export function clearSlideTarget(text: HTMLElement) {
 }
 
 /**
+ * Whether a scroll of paged `text` is its last turn's, asked once as each
+ * scroll is heard. A slide sends many, up to the page turned to, and turns
+ * made faster than scrolls are heard share one. Past that page, or once the
+ * text has reached it, or been placed since, it is something else that moved
+ * the text: the browser finding a word, say.
+ */
+export function turning(text: HTMLElement): boolean {
+  const to = turningTo.get(text)
+  if (to === undefined) return false
+  const at = progress(text)
+  if (at >= to - HAIR) turningTo.delete(text)
+  return at <= to + 1
+}
+
+/**
  * Turn `by` pages, or `by` spreads of two, or scroll `by` screens less a
  * line's worth, so one carries over. Paged turns follow `transition`:
  * `instant` jumps at once, `slide` smooth-scrolls along the reading axis
@@ -1627,7 +1651,7 @@ export function turnWithResult(
     if (pending !== undefined) {
       // A repeat at the boundary leaves a vertical Slide running, and snaps
       // horizontal slides to their target without arming the volume boundary.
-      if (!flow.vertical) setProgress(text, target, flow)
+      if (!flow.vertical) setProgress(text, target, flow, true)
       return 'in-flight'
     }
     if (
@@ -1639,7 +1663,9 @@ export function turnWithResult(
       return 'in-flight'
     }
     if (transition === 'instant') {
-      setProgress(text, target, flow)
+      // The turn that reached this edge may not have been heard yet, and its
+      // scroll is still its own.
+      setProgress(text, target, flow, turningTo.get(text) === target)
       return 'boundary'
     }
     slidingTo.delete(text)
@@ -1662,6 +1688,7 @@ export function turnWithResult(
       destination:
         flow.vertical && canMove ? anchorAt(text, target - current) : undefined,
     })
+    turningTo.set(text, target)
     if (!sideways(flow)) text.scrollTo({ top: target, behavior: 'smooth' })
     else {
       text.scrollTo({
@@ -1671,7 +1698,7 @@ export function turnWithResult(
     }
     return 'moved'
   }
-  setProgress(text, target, flow)
+  setProgress(text, target, flow, true)
   if (transition === 'fade' && Math.abs(progress(text, flow) - current) >= 1) {
     fadeFlows(text)
   }

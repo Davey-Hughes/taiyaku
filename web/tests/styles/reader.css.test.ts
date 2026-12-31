@@ -9,6 +9,7 @@ import {
   valuesOf,
   withoutComments,
 } from '../support/css'
+import bookSource from '../../src/styles/book.css?raw'
 import readerSource from '../../src/styles/reader.css?raw'
 import shellSource from '../../src/styles/shell.css?raw'
 
@@ -193,6 +194,18 @@ describe('the docked panels’ controls clear the iOS zoom floor too', () => {
   })
 })
 
+describe('the settings panels’ fields', () => {
+  // Every engine the browser project runs selects a field's text even where
+  // the field itself says `none`, so no press in it can tell that this rule is
+  // gone.
+  it('keep their text selectable in both panels, under both of the property’s names', () => {
+    const fields =
+      ':is(.reader-settings, .book-settings) :where(input, select, textarea)'
+    expect(flat(readerSource, fields, 'user-select')).toEqual(['text'])
+    expect(flat(readerSource, fields, '-webkit-user-select')).toEqual(['text'])
+  })
+})
+
 describe('the panel’s fields clear the 44px floor too', () => {
   it('puts .reader-field in the rule .reader-button has had since ③', () => {
     // §7.1's 44px row. The note body wears `.reader-field`, and so do the
@@ -232,6 +245,12 @@ describe('the safe areas', () => {
   })
 })
 
+/**
+ * The blur under each panel and bar, as `declared` gives it: written out in
+ * every rule, since Safari can ignore one that holds a `var()` (`tokens.css`).
+ */
+const BLUR = 'blur(28px)saturate(1.2)'
+
 describe('the panels (spec §8.5)', () => {
   it('dock between the bars, whether or not the bars are shown', () => {
     expect(declared(readerSource, '.docked-panel', 'top')).toEqual([
@@ -243,10 +262,11 @@ describe('the panels (spec §8.5)', () => {
   })
 
   for (const panel of ['.docked-panel', '.reader-dialog-panel']) {
-    it(`draw ${panel} on the reader's panel, with a hairline, square and unshadowed`, () => {
+    it(`draw ${panel} on the reader's blurred ground, with a hairline, square and unshadowed`, () => {
       expect(declared(readerSource, panel, 'background')).toEqual([
-        'var(--reader-panel)',
+        'var(--reader-glass)',
       ])
+      expect(declared(readerSource, panel, 'backdrop-filter')).toEqual([BLUR])
       expect(declared(readerSource, panel, 'border')).toEqual([
         '1pxsolidvar(--reader-hair)',
       ])
@@ -266,16 +286,54 @@ describe('the panels (spec §8.5)', () => {
   })
 })
 
+// The spec `2026-12-29-reader-layout-and-settings-design.md`, "Panels and bars".
+describe('the grounds over a page', () => {
+  it.each([
+    ['.reader-top-bar', readerSource],
+    ['.reader-bottom-bar', readerSource],
+    ['.reader-banner', readerSource],
+    ['.book-columns-bar', bookSource],
+  ])('blurs the page under %s', (bar, css) => {
+    expect(declared(css, bar, 'background')).toEqual(['var(--reader-glass)'])
+    expect(declared(css, bar, 'backdrop-filter')).toEqual([BLUR])
+  })
+
+  // A blur inside a blurred bar does not see the page, a sticky head has to
+  // hide what scrolls under it, and the rest are small, on artwork or over
+  // the words being read, or have no page under them.
+  it.each([
+    ['.reader-layout-menu-list', readerSource],
+    ['.book-lookup-panel[data-side] > .reader-panel-head', bookSource],
+    ['.reader-half-badge', readerSource],
+    ['.reader-preview-img', readerSource],
+    ['.reader-preview-label', readerSource],
+    ['.borrowed-caption', readerSource],
+    ['.reader-popover', readerSource],
+    ['.book-selection-bar', bookSource],
+    ['.book-pinning, .book-notice-bar', bookSource],
+    ['.position-conflict-banner', readerSource],
+    ['.note-list', readerSource],
+  ])(
+    'draws the small and sticky things on the opaque panel: %s',
+    (small, css) => {
+      expect(flat(css, small, 'background')).toEqual(['var(--reader-panel)'])
+      expect(flat(css, small, 'backdrop-filter')).toEqual([])
+    },
+  )
+
+  it('strikes an overturned fact through without dimming it', () => {
+    const fact = '.book-lookup-fact[data-overturned] .book-lookup-fact-note'
+    expect(declared(bookSource, fact, 'text-decoration')).toEqual([
+      'line-through',
+    ])
+    expect(declared(bookSource, fact, 'opacity')).toEqual([])
+  })
+})
+
 describe('the bars’ and the borrowed mark’s colours', () => {
   it('pin each to the token it declares', () => {
-    expect(declared(readerSource, '.reader-top-bar', 'background')).toEqual([
-      'var(--reader-panel)',
-    ])
     expect(declared(readerSource, '.reader-top-bar', 'color')).toEqual([
       'var(--text)',
-    ])
-    expect(declared(readerSource, '.reader-bottom-bar', 'background')).toEqual([
-      'var(--reader-panel)',
     ])
     expect(declared(readerSource, '.reader-bottom-bar', 'color')).toEqual([
       'var(--text)',

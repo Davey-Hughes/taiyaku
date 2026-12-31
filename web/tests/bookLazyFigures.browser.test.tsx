@@ -1,6 +1,6 @@
 import { act } from 'react'
 import { afterAll, describe, expect, it, onTestFinished, vi } from 'vitest'
-import { page, server } from 'vitest/browser'
+import { page } from 'vitest/browser'
 import type { Book, Link } from '../src/book'
 import { BookReader } from '../src/BookReader'
 import {
@@ -312,16 +312,6 @@ async function opened(
 const figures = (text: HTMLElement) => [...text.querySelectorAll('img')]
 
 /**
- * Whether the reader opens `layout` away from the saved block in this
- * engine, whatever its figures' loading: WebKit does so for a vertical single
- * page (O830), so a case about the place opened cannot run there.
- */
-const opensElsewhere = (layout: Layout) =>
-  layout === 'vertical' && server.browser === 'webkit'
-const OPENS_ELSEWHERE =
-  'O830: WebKit does not open a vertical single page at the saved block'
-
-/**
  * Whether block `block`'s first character is on the screen shown: compared,
  * in the column read, since a row's blocks are not drawn on their own there.
  */
@@ -525,8 +515,7 @@ async function pagedBack(text: HTMLElement) {
 describe('a paged book’s sized figures', () => {
   it.for(LAYOUTS)(
     'several pages from the place are not asked for as the book opens, %s',
-    async (layout, { skip }) => {
-      skip(opensElsewhere(layout), OPENS_ELSEWHERE)
+    async (layout) => {
       const text = await opened(40, plates, { layout })
       expect(startShown(text, 40), 'opened at block 40').toBe(true)
       await waited(300)
@@ -555,8 +544,7 @@ describe('a paged book’s sized figures', () => {
 
   it.for(LAYOUTS)(
     'leave the cover, the opening page’s, a full-page plate and one without a size eager, %s',
-    async (layout, { skip }) => {
-      skip(opensElsewhere(layout), OPENS_ELSEWHERE)
+    async (layout) => {
       const text = await opened(40, opening, {
         sizes: { 0: [600, 800], 1: [600, 800] },
         layout,
@@ -633,10 +621,9 @@ describe('a paged book’s sized figures', () => {
   it.for(LAYOUTS)(
     'place the reader nowhere as they load while the reader pages back, %s',
     { timeout: 60_000 },
-    async (layout, { skip }) => {
+    async (layout) => {
       // Paged forward instead, each figure would load while still ahead of
       // the place, which places no one, so only a walk back asks this.
-      skip(opensElsewhere(layout), OPENS_ELSEWHERE)
       const text = await opened(40, plates, { layout })
       expect(startShown(text, 40), 'opened at block 40').toBe(true)
       await waited(500)

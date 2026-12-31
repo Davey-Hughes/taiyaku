@@ -16,6 +16,7 @@ import { topOf } from '../src/bookPages'
 import '../src/index.css'
 import { paintedBox } from '../src/notes'
 import { CLICK_WAIT_MS } from '../src/tapClick'
+import { saveBookLayout, savedBookLayout } from './support/bookLayout'
 import { botchan } from './support/botchan'
 import { mount } from './support/mount'
 import { mouse, pen } from './support/mouse'
@@ -161,12 +162,17 @@ const noteLinked = {
   },
 }
 
-/** The book reader over the whole screen, as the app's route draws it, its images loaded. */
+/**
+ * The book reader over the whole screen, as the app's route draws it, its
+ * images loaded; in scroll unless the test saved a layout first.
+ */
 async function reader(
   drawn: object = book,
   onLeave = () => {},
   leaveTo?: ReturnType<typeof destination>,
 ): Promise<HTMLElement> {
+  if (localStorage.getItem('taiyaku.prefs.book-layout') === null)
+    saveBookLayout()
   vi.stubGlobal(
     'fetch',
     vi.fn(async (url: string, init?: RequestInit) => {
@@ -606,10 +612,7 @@ const tallCovered = {
 
 /** A paged layout, and upscale-to-fit as `upscaleToFit` says, for this case alone. */
 function pagedWith(upscaleToFit: boolean) {
-  localStorage.setItem(
-    'taiyaku.prefs.book-layout',
-    JSON.stringify({ mode: 'scroll', paged: true }),
-  )
+  saveBookLayout({ mode: 'scroll', paged: true })
   localStorage.setItem('taiyaku.prefs.fit', JSON.stringify({ upscaleToFit }))
   onTestFinished(() => {
     localStorage.removeItem('taiyaku.prefs.book-layout')
@@ -938,10 +941,7 @@ describe('a figure opened full size', () => {
   ] as const)(
     'with upscale-to-fit %s, %s, draws a small picture its own size, or while on as large as the screen lets it be, never smaller than the page drew it',
     async (_, __, upscaleToFit, paged) => {
-      localStorage.setItem(
-        'taiyaku.prefs.book-layout',
-        JSON.stringify({ mode: 'scroll', paged }),
-      )
+      saveBookLayout({ mode: 'scroll', paged })
       localStorage.setItem(
         'taiyaku.prefs.fit',
         JSON.stringify({ upscaleToFit }),
@@ -1117,10 +1117,7 @@ describe('a tap or click on a paged book’s outer third', () => {
   beforeAll(() => {
     document.head.append(pages)
     document.addEventListener('click', noTab)
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'scroll', paged: true }),
-    )
+    saveBookLayout({ mode: 'scroll', paged: true })
   })
   afterAll(() => {
     pages.remove()
@@ -1531,7 +1528,10 @@ describe('a tap or click on a paged book at a wide window', () => {
     const was = [window.innerWidth, window.innerHeight] as const
     onTestFinished(() => page.viewport(...was))
     await page.viewport(...size)
-    const stored: Record<string, object> = { 'book-layout': layout, ...prefs }
+    const stored: Record<string, object> = {
+      ...prefs,
+      'book-layout': savedBookLayout(layout),
+    }
     for (const [id, value] of Object.entries(stored)) {
       localStorage.setItem(`taiyaku.prefs.${id}`, JSON.stringify(value))
     }
@@ -3095,10 +3095,7 @@ describe('the book’s top bar at a phone’s width, at its fullest', () => {
     async (width, height) => {
       await page.viewport(width, height)
       onTestFinished(pointerRulesAs('phone'))
-      localStorage.setItem(
-        'taiyaku.prefs.book-layout',
-        JSON.stringify({ paged: true, twoPages: true }),
-      )
+      saveBookLayout({ paged: true, twoPages: true })
       onTestFinished(() => localStorage.removeItem('taiyaku.prefs.book-layout'))
       const host = await reader(bilingual, undefined, destination('/series/s'))
       await userEvent.keyboard('f')
@@ -3176,10 +3173,7 @@ describe('the book’s top bar at a phone’s width, at its fullest', () => {
       `keeps every button whole inside the bar at %i×%i, ${device}`,
       async (width, height) => {
         onTestFinished(pointerRulesAs(device))
-        localStorage.setItem(
-          'taiyaku.prefs.book-layout',
-          JSON.stringify({ paged: true }),
-        )
+        saveBookLayout({ paged: true })
         onTestFinished(() =>
           localStorage.removeItem('taiyaku.prefs.book-layout'),
         )
@@ -3235,10 +3229,7 @@ describe('the book’s top bar at a phone’s width, at its fullest', () => {
 
     it('keeps the longest editions label from overlapping neighbouring buttons at 390×844', async () => {
       onTestFinished(pointerRulesAs(device))
-      localStorage.setItem(
-        'taiyaku.prefs.book-layout',
-        JSON.stringify({ mode: 'compare', paged: true }),
-      )
+      saveBookLayout({ mode: 'compare', paged: true })
       onTestFinished(() => localStorage.removeItem('taiyaku.prefs.book-layout'))
       await page.viewport(390, 844)
       const host = await reader(bilingual)

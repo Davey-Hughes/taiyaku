@@ -139,6 +139,7 @@ import {
   topBlock,
   topChild,
   topOf,
+  turning,
   turnWithResult,
   whole,
 } from './bookPages'
@@ -196,6 +197,7 @@ import {
   bookMotion,
   drawnPageTransition,
   drawnText,
+  loadBookPrefs,
   type Margins,
   readingFontFamily,
   showsJapanese,
@@ -413,11 +415,12 @@ const PANELS: Record<string, Panel> = {
 }
 
 /**
- * The most characters one move of the text by hand may carry and still count
- * as reading, so a drag of the scrollbar past chapters is not; a jump by the
- * contents, the progress line or a swap counts nothing, `place` having moved
- * `top` with it. A guess at a page's worth, which may be short of one at small
- * text on a tall screen (O324).
+ * The most characters one move of scrolled text by hand may carry and still
+ * count as reading, so a drag of the scrollbar past chapters is not; a jump by
+ * the contents, the progress line or a swap counts nothing, `place` having
+ * moved the block counted from with it. A guess at a screen's worth, which may
+ * be short of one at small text in a tall window (O324). In pages a turn counts
+ * whatever it carries, and nothing else does (`turning`).
  */
 const MOST_READ_AT_ONCE = 3000
 
@@ -831,7 +834,11 @@ export function BookReader({
   }>()
   // Where the reader was before an in-book link took them on, for Back.
   const [back, setBack] = useState<Place>()
-  const [prefs, setPrefs] = usePrefsMap(registry.all(), loadPrefs, savePrefs)
+  const [prefs, setPrefs] = usePrefsMap(
+    registry.all(),
+    loadBookPrefs,
+    savePrefs,
+  )
   // Whether a page image, or a figure opened full size, may be drawn larger
   // than its own size: the comic reader's upscale-to-fit, so a cover reads
   // alike in either reader, and a small figure opens as large as the screen
@@ -4447,6 +4454,8 @@ export function BookReader({
             // reader: it ends no hold and saves no place.
             const sight = scrolledTo(host, sightScroll.current)
             sightScroll.current = undefined
+            // Asked before a landing, whose correction is a placing.
+            const turned = host !== null && turning(host)
             const sliding =
               host && verticalSlide && activeSlideTarget(host) !== undefined
             const landed =
@@ -4493,8 +4502,10 @@ export function BookReader({
               movedOn.current = true
             }
             const now = topBlock(text.current)
-            const read = at[now] - at[top]
-            if (read > 0 && read <= MOST_READ_AT_ONCE) {
+            // Not from `top`, as last drawn: a slide's scrolls can outrun the
+            // drawing, and each would count from there again.
+            const read = at[now] - at[counted.current.top]
+            if (read > 0 && (pagedPref ? turned : read <= MOST_READ_AT_ONCE)) {
               session.current.paced.read += read
             }
             // With the mode on the placing's own scroll leaves the selection

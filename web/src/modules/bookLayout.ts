@@ -11,9 +11,10 @@ export const PAGE_TRANSITIONS = ['slide', 'fade', 'instant'] as const
 export type PageTransition = (typeof PAGE_TRANSITIONS)[number]
 
 /**
- * How a book is laid out: one edition, two compared, or interlinear, scrolled
- * or paged; when paged, one or two pages side by side, chapter breaks, and the
- * page-turn transition; and whether interlinear translations wait for a tap.
+ * How a book is laid out: one edition, two compared, or interlinear; in pages,
+ * or scrolled where that is chosen (O853); when paged, one or two pages side by
+ * side, chapter breaks, and the page-turn transition; and whether interlinear
+ * translations wait for a tap.
  * `paged` declares the top bar's name (`PAGED_WORDS`, O603).
  */
 export interface BookLayoutPrefs {
@@ -25,6 +26,9 @@ export interface BookLayoutPrefs {
   pageTransition: PageTransition
 }
 
+/** In the saved slice once it has been moved to pages. Not a setting: not in BookLayoutPrefs or defaults. */
+export const MOVED_TO_PAGES = 'movedToPages'
+
 /** F, for facing pages. */
 export const TWO_PAGES_KEY = 'F'
 export const TWO_PAGES_INTENT = 'book-layout:two-pages'
@@ -34,7 +38,7 @@ export const bookLayoutModule: ReaderModule<BookLayoutPrefs> = {
   label: 'Layout',
   defaults: {
     mode: 'scroll',
-    paged: false,
+    paged: true,
     twoPages: false,
     chapterBreaks: true,
     hideTranslation: false,

@@ -1,8 +1,9 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Edition } from '../src/book'
 import {
   bookMotion,
   drawnText,
+  loadBookPrefs,
   PAGES,
   readingFontFamily,
   shownReset,
@@ -11,6 +12,7 @@ import {
   TYPEFACES,
   verticalIdle,
 } from '../src/bookSettings'
+import { bookLayoutModule } from '../src/modules/bookLayout'
 import {
   bookTextModule,
   LARGEST,
@@ -18,6 +20,8 @@ import {
   type WritingDirection,
 } from '../src/modules/bookText'
 import { motionModule } from '../src/modules/motion'
+import { loadPrefs } from '../src/prefs'
+import { fakeStorage } from './support/storage'
 
 const text = bookTextModule.defaults
 
@@ -240,7 +244,7 @@ describe('verticalIdle', () => {
 })
 
 describe('shownReset', () => {
-  it('resets what the Aa panel shows and keeps the edition view', () => {
+  it('resets what the Settings panel shows and keeps the edition view', () => {
     const other = { x: 1 }
     const reset = shownReset({
       'book-layout': {
@@ -257,12 +261,100 @@ describe('shownReset', () => {
     expect(reset['book-layout']).toEqual({
       mode: 'compare',
       hideTranslation: true,
-      paged: false,
+      paged: true,
       twoPages: false,
       chapterBreaks: true,
       pageTransition: 'instant',
     })
     expect(reset['book-text']).toEqual(bookTextModule.defaults)
     expect(reset.other).toBe(other)
+  })
+})
+
+describe('loadBookPrefs', () => {
+  const D = bookLayoutModule.defaults
+  const layoutLoaded = () => loadBookPrefs('book-layout', D)
+  const saveRaw = (raw: string) =>
+    localStorage.setItem('taiyaku.prefs.book-layout', raw)
+
+  beforeEach(() => {
+    vi.stubGlobal('localStorage', fakeStorage())
+  })
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('opens in pages with nothing saved', () => {
+    expect(D.paged).toBe(true)
+    expect(layoutLoaded()).toEqual({ ...D, paged: true, movedToPages: true })
+  })
+
+  it('moves a saved scroll to pages and keeps the rest', () => {
+    const saved = {
+      mode: 'compare',
+      paged: false,
+      twoPages: true,
+      chapterBreaks: false,
+      hideTranslation: true,
+      pageTransition: 'fade',
+    }
+    saveRaw(JSON.stringify(saved))
+    expect(layoutLoaded()).toEqual({
+      ...saved,
+      paged: true,
+      movedToPages: true,
+    })
+  })
+
+  it('keeps scroll chosen after the move', () => {
+    const chosen = { ...D, paged: false, movedToPages: true }
+    saveRaw(JSON.stringify(chosen))
+    expect(layoutLoaded()).toEqual(chosen)
+  })
+
+  it('moves again a slice an older tab saved without the mark', () => {
+    saveRaw(JSON.stringify({ ...D, paged: false, movedToPages: true }))
+    saveRaw(JSON.stringify({ ...D, paged: false }))
+    expect(layoutLoaded()).toEqual({ ...D, paged: true, movedToPages: true })
+  })
+
+  it.each(['{', '[]', '"x"'])(
+    'opens in pages from a corrupt slice: %s',
+    (raw) => {
+      saveRaw(raw)
+      expect(layoutLoaded()).toEqual({ ...D, movedToPages: true })
+    },
+  )
+
+  it('opens in pages where storage throws', () => {
+    vi.stubGlobal('localStorage', {
+      ...fakeStorage(),
+      getItem: () => {
+        throw new Error('no storage')
+      },
+    })
+    expect(layoutLoaded()).toEqual({ ...D, movedToPages: true })
+  })
+
+  it('leaves the other slices alone', () => {
+    localStorage.setItem('taiyaku.prefs.book-text', '{"textSize":30}')
+    const loaded = loadBookPrefs('book-text', bookTextModule.defaults)
+    expect(loaded).toEqual(loadPrefs('book-text', bookTextModule.defaults))
+    expect(loaded).not.toHaveProperty('movedToPages')
+  })
+
+  it('writes nothing', () => {
+    const setItem = vi.fn()
+    vi.stubGlobal('localStorage', { ...fakeStorage(), setItem })
+    layoutLoaded()
+    expect(setItem).not.toHaveBeenCalled()
+  })
+
+  it('Reset to defaults keeps the mark', () => {
+    expect(
+      shownReset({
+        'book-layout': { ...D, paged: false, movedToPages: true },
+      })['book-layout'],
+    ).toEqual({ ...D, movedToPages: true })
   })
 })

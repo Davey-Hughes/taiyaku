@@ -106,7 +106,11 @@ export function Settings({
       aria-modal="true"
       {...scrim}
     >
-      <div className="reader-dialog-panel" ref={panelRef} tabIndex={-1}>
+      <div
+        className="reader-dialog-panel reader-settings"
+        ref={panelRef}
+        tabIndex={-1}
+      >
         <div className="reader-panel-head">
           <h2 className="reader-panel-title">Settings</h2>
           <button type="button" className="reader-button" onClick={onAccount}>

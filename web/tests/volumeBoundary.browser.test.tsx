@@ -9,6 +9,7 @@ import { showsBookEnd } from '../src/bookPages'
 import '../src/index.css'
 import type { SeriesDetail, WorkDetail } from '../src/library'
 import { AppRoutes } from '../src/Routes'
+import { saveBookLayout } from './support/bookLayout'
 import { deferred, settleUntil } from './support/async'
 import { intercept } from './support/intercept'
 import { mouse } from './support/mouse'
@@ -102,10 +103,7 @@ async function open({
     vi.unstubAllGlobals()
     localStorage.clear()
   })
-  localStorage.setItem(
-    'taiyaku.prefs.book-layout',
-    JSON.stringify({ paged, mode: compare ? 'compare' : 'scroll' }),
-  )
+  saveBookLayout({ paged, mode: compare ? 'compare' : 'scroll' })
   localStorage.setItem(
     'taiyaku.prefs.book-text',
     JSON.stringify({

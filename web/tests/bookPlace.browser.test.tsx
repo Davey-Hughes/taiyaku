@@ -23,11 +23,13 @@ import {
 } from '../src/bookPages'
 import { clearBookPreload, preloadBook } from '../src/bookPreload'
 import '../src/index.css'
+import { saveBookLayout } from './support/bookLayout'
 import { deferred } from './support/async'
 import { typeInto } from './support/input'
 import { mount, rerender, unmount } from './support/mount'
 import { mouse } from './support/mouse'
 import { speaksNothing } from './support/speech'
+import { expectOnPage, rectPage } from './support/spreads'
 import { tapAt } from './support/touch'
 
 vi.mock('../src/Account', () => ({ Account: () => null }))
@@ -201,7 +203,7 @@ async function opened(
   // Heard before the reader mounts: a test of a resize as the book opens sets
   // that race up itself.
   await settled()
-  localStorage.setItem('taiyaku.prefs.book-layout', JSON.stringify(layout))
+  saveBookLayout(layout)
   localStorage.setItem('taiyaku.prefs.book-text', JSON.stringify(typeset))
   vi.stubGlobal('fetch', served(edition, slot, sent, undefined, end))
   const host = mount(
@@ -500,34 +502,54 @@ async function resetText(host: HTMLElement) {
   await pressed('Escape')
 }
 
+/** `book`, its Japanese blocks long enough to run over two horizontal pages. */
+const longer = {
+  ...book,
+  editions: {
+    ...book.editions,
+    ja: {
+      ...book.editions.ja,
+      blocks: book.editions.ja.blocks.map(() => {
+        const text = SAID.repeat(9)
+        return { text, heading: false, sentences: [[0, text.length]] }
+      }),
+    },
+  },
+}
+
 describe('the reader’s place, through a Reset of the text’s size', () => {
   // The Reset puts back every setting the panel shows, so the text comes
-  // out horizontal and scrolled as well as at its usual size.
+  // out horizontal and in pages as well as at its usual size. The block read
+  // then runs over two pages, and the reader is at a character on the second,
+  // so its block's own page is the wrong one.
   for (const flow of FLOWS) {
-    it(`holds the character the reader was at, ${flow.name}`, async () => {
+    it(`shows the page the character the reader was at is on, ${flow.name}`, async () => {
       const host = await opened(
         SET_IN,
         flow.edition,
-        8,
+        flow.vertical ? 8 : 9,
         { paged: flow.paged },
         {
           textSize: 26,
           writingDirection: flow.vertical ? 'vertical' : 'horizontal',
         },
+        longer,
       )
       const text = textOf(host)
-      await readOn(text, flow)
+      // Scrolled, one move is a few lines, too few to reach the second page.
+      for (let i = 0; i < (flow.paged ? 1 : 5); i++) await readOn(text, flow)
       const before = topOf(text)
       expect(before.at, 'into a paragraph').toBeGreaterThan(0)
       await resetText(host)
       expect(getComputedStyle(text).fontSize).toBe('18px')
       expect(text.dataset.vertical).toBeUndefined()
-      expect(text.dataset.paged).toBeUndefined()
-      expect(shows(text, before), 'on screen').toBe(true)
-      // On the first line: past the screen's start by less than half a line,
-      // which only the gap between two lines can be.
-      const line = 18 * 1.6
-      expect(startOf(text, charBox(text, before))).toBeLessThan(line / 2)
+      expect(text.dataset.paged).toBeDefined()
+      const opening = charBox(text, { block: before.block, at: 0 })
+      const reading = charBox(text, before)
+      expect(rectPage(text, reading), 'the page after its block’s').toBe(
+        rectPage(text, opening) + 1,
+      )
+      expectOnPage(text, reading)
     })
   }
 })
@@ -735,29 +757,36 @@ describe('the reader’s place, compared or interlinear', () => {
     })
   }
 
-  it('leaves a line part scrolled past as it is through a Reset of settings already at their defaults', async () => {
-    const host = await opened(SET_IN, 'en', 10, {}, {})
+  it('keeps the page through a Reset of settings already at their defaults', async () => {
+    const host = await opened(SET_IN, 'en', 10, { paged: true }, {})
     const text = textOf(host)
-    await partWay(text, FLOWS[0])
+    await readOn(text, FLOWS[1])
     const before = placeOf(text)
+    expect(before.first.at, 'into a paragraph').toBeGreaterThan(0)
     await resetText(host)
     expect(placeOf(text)).toEqual(before)
   })
 
-  it('stays where it is through a Reset of settings already at their defaults, compared', async () => {
-    const host = await opened(SET_IN, 'en', 10, { mode: 'compare' }, {})
+  it('keeps the page through a Reset of settings already at their defaults, on a page a row carries over onto, compared', async () => {
+    const host = await opened(
+      SET_IN,
+      'en',
+      10,
+      { mode: 'compare', paged: true },
+      {},
+    )
     const text = textOf(host)
-    await act(async () => {
-      text.scrollBy({ top: 150 })
-    })
-    await settled()
-    const before = text.scrollTop
+    expect(
+      await onACarriedPage(text),
+      'a row carried over onto the page',
+    ).toBeDefined()
+    const before = placeOf(text)
     await resetText(host)
     expect(text.dataset.compared).toBeDefined()
-    expect(text.scrollTop).toBe(before)
+    expect(placeOf(text)).toEqual(before)
   })
 
-  it('goes to the top row’s start through a Reset that sets the text’s size back, compared', async () => {
+  it('goes to the page the top row starts on through a Reset that sets the text’s size back, compared', async () => {
     const host = await opened(
       SET_IN,
       'en',
@@ -773,10 +802,8 @@ describe('the reader’s place, compared or interlinear', () => {
     const { block } = topOf(text)
     await resetText(host)
     expect(getComputedStyle(text).fontSize).toBe('18px')
-    const row = text.querySelector(`[data-block="${block}"]`) as HTMLElement
-    expect(
-      Math.abs(startOf(text, row.getBoundingClientRect())),
-    ).toBeLessThanOrEqual(1)
+    expect(text.dataset.paged).toBeDefined()
+    expectOnPage(text, openingOf(text, block).getBoundingClientRect())
   })
 })
 
@@ -2353,7 +2380,7 @@ describe('the saved place, as the book opens', () => {
   async function resizedAsItOpens(layout: object) {
     await page.viewport(SET_IN.width, SET_IN.height)
     await settled()
-    localStorage.setItem('taiyaku.prefs.book-layout', JSON.stringify(layout))
+    saveBookLayout(layout)
     localStorage.setItem('taiyaku.prefs.book-text', '{}')
     const held = deferred<void>()
     const read = deferred<void>()
@@ -4431,10 +4458,7 @@ describe('reopening a paged book returns to the page it was left on', () => {
 
         await page.viewport(PHONE.width, PHONE.height)
         await settled()
-        localStorage.setItem(
-          'taiyaku.prefs.book-layout',
-          JSON.stringify(SCROLLED),
-        )
+        saveBookLayout(SCROLLED)
         localStorage.setItem('taiyaku.prefs.book-text', '{}')
         onTestFinished(() => clearBookPreload())
         vi.stubGlobal('fetch', fetched)
@@ -5943,7 +5967,7 @@ describe('a book opened and left unread', () => {
   it('sends no progress for a book never read, laid out again at its start', async () => {
     await page.viewport(SET_IN.width, SET_IN.height)
     await settled()
-    localStorage.setItem('taiyaku.prefs.book-layout', JSON.stringify(PAGED))
+    saveBookLayout(PAGED)
     localStorage.setItem('taiyaku.prefs.book-text', '{}')
     const answers = served('en', 0, uneven)
     vi.stubGlobal(
@@ -6159,10 +6183,7 @@ describe('a book opened afresh, scrolled, as the figures set before its first bl
       onTestFinished(() => unloaded.remove())
       await page.viewport(SET_IN.width, SET_IN.height)
       await settled()
-      localStorage.setItem(
-        'taiyaku.prefs.book-layout',
-        JSON.stringify({ paged: false }),
-      )
+      saveBookLayout({ paged: false })
       localStorage.setItem(
         'taiyaku.prefs.book-text',
         JSON.stringify({

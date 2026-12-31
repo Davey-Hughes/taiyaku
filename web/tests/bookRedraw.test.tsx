@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { firstSentences } from '../src/book'
 import { BookReader } from '../src/BookReader'
 import { Runs } from '../src/BookRuns'
+import { saveBookLayout } from './support/bookLayout'
 import { land } from './support/async'
 import './support/dialog'
 import { mount } from './support/mount'
@@ -223,6 +224,7 @@ function voices() {
 
 beforeEach(() => {
   vi.stubGlobal('localStorage', fakeStorage())
+  saveBookLayout()
   vi.mocked(Runs).mockClear()
 })
 
@@ -254,10 +256,7 @@ describe('the blocks the reader draws again', () => {
   })
 
   it('draws none again for a text size step, compared', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'compare' }),
-    )
+    saveBookLayout({ mode: 'compare' })
     const host = await opened(translated)
     const size = () =>
       host
@@ -276,10 +275,7 @@ describe('the blocks the reader draws again', () => {
   })
 
   it('numbers a compared edition’s sentences once each time it draws the rows, not once a row', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'compare' }),
-    )
+    saveBookLayout({ mode: 'compare' })
     const numbered = vi.mocked(firstSentences)
     numbered.mockClear()
     const host = await opened(translated)
@@ -346,10 +342,7 @@ describe('the blocks the reader draws again', () => {
   })
 
   it('leaves a block whose hidden translation is tapped open undrawn as reading aloud moves on elsewhere', async () => {
-    localStorage.setItem(
-      'taiyaku.prefs.book-layout',
-      JSON.stringify({ mode: 'interlinear', hideTranslation: true }),
-    )
+    saveBookLayout({ mode: 'interlinear', hideTranslation: true })
     const speech = voices()
     const host = await opened(translated)
     // Block 15's first sentence, after two headings of one and thirteen

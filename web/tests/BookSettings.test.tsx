@@ -16,7 +16,7 @@ import { type BookTextPrefs, bookTextModule } from '../src/modules/bookText'
 import { mount, rerender } from './support/mount'
 
 const text: BookTextPrefs = { ...bookTextModule.defaults }
-const layout: BookLayoutPrefs = { ...bookLayoutModule.defaults }
+const layout: BookLayoutPrefs = { ...bookLayoutModule.defaults, paged: false }
 
 type Props = Parameters<typeof BookSettings>[0]
 
