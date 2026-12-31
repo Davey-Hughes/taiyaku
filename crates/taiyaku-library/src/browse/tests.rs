@@ -5415,6 +5415,79 @@ fn continue_merges_next_volumes_by_time_before_its_cap() {
     );
 }
 
+/// The cards' dates are the ones the list is merged by, on the fixture of
+/// `continue_merges_next_volumes_by_time_before_its_cap`: a next volume's is
+/// the later of its arrival and its series' last read.
+#[test]
+fn continued_dates_each_card_by_what_sorts_it() {
+    let mut volumes: Vec<(&str, u32)> = (1..=20).map(|v| ("Ongoing", v)).collect();
+    volumes.extend([("Alpha", 1), ("Alpha", 2), ("Beta", 1), ("Beta", 2)]);
+    let s = shelves(&[volumes.as_slice()]);
+    let conn = s.library.conn();
+    for hour in 1..=20 {
+        let work = work_in(&conn, "Ongoing", hour);
+        position_at(&conn, work, false, &format!("2026-08-02 {hour:02}:00:00"));
+    }
+    let (alpha, beta) = (work_in(&conn, "Alpha", 2), work_in(&conn, "Beta", 2));
+    let alpha_1 = work_in(&conn, "Alpha", 1);
+    position_at(&conn, alpha_1, true, "2026-08-02 05:30:00");
+    arrived(&conn, alpha, "2026-08-02 07:30:00");
+    let beta_1 = work_in(&conn, "Beta", 1);
+    position_at(&conn, beta_1, true, "2026-08-02 14:30:00");
+    arrived(&conn, beta, "2026-08-02 12:30:00");
+
+    let home = home(&conn, &Access::Every, 1, None).expect("reads home");
+    let listed = card_ids(&home.continuing);
+    let mut dated: Vec<i64> = home.continued.keys().copied().collect();
+    let mut wanted = listed.clone();
+    dated.sort_unstable();
+    wanted.sort_unstable();
+    assert_eq!(dated, wanted, "one for each card, and none past the cap");
+    let at = |work: i64| home.continued[&work].at.as_str();
+    assert_eq!(at(beta), "2026-08-02 14:30:00", "the series' last read");
+    assert_eq!(at(alpha), "2026-08-02 07:30:00", "the arrival");
+    assert_eq!(at(work_in(&conn, "Ongoing", 20)), "2026-08-02 20:00:00");
+    assert!(
+        listed.windows(2).all(|pair| at(pair[0]) >= at(pair[1])),
+        "the dates never rise down the list"
+    );
+    let series: i64 = conn
+        .query_row("SELECT series_id FROM work WHERE id = ?1", [alpha], |row| {
+            row.get(0)
+        })
+        .expect("Alpha 2's series");
+    assert_eq!(home.continued[&alpha].series_id, Some(series));
+}
+
+#[test]
+fn continued_has_no_series_for_an_unfiled_work() {
+    let library = Library::open_in_memory().expect("in-memory");
+    import_a_work(&library, "Imported", "/x/taiyaku.json");
+    let conn = library.conn();
+    let work: i64 = conn
+        .query_row("SELECT id FROM work", [], |row| row.get(0))
+        .expect("the imported work");
+    position_at(&conn, work, false, "2026-08-02 09:00:00");
+
+    let home = home(&conn, &Access::Every, 1, None).expect("reads home");
+    assert_eq!(card_ids(&home.continuing), [work]);
+    assert_eq!(home.continued[&work].series_id, None);
+}
+
+/// A progress document's `updated` is kept as written. Where `datetime()`
+/// reads no time from it the card is still listed, with no date.
+#[test]
+fn continued_has_no_date_where_no_time_can_be_read() {
+    let s = shelves(&[&[("Series", 1)]]);
+    let conn = s.library.conn();
+    let work = work_in(&conn, "Series", 1);
+    position_at(&conn, work, false, "not a date");
+
+    let home = home(&conn, &Access::Every, 1, None).expect("reads home");
+    assert_eq!(card_ids(&home.continuing), [work]);
+    assert_eq!(home.continued[&work].at, "");
+}
+
 /// A history longer than either cap: Done's twenty-four volumes finished an
 /// hour apart on the 2nd, Ongoing's twenty-two part read an hour apart on the
 /// 3rd, 01:00 to 22:00, Alpha 1 finished at 05:30 before Alpha 2 arrived at

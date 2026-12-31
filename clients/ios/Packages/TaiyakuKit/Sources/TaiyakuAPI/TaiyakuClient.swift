@@ -357,6 +357,32 @@ public struct TaiyakuClient: Sendable {
         return try JSONDecoder().decode(TaiyakuSeriesDetailDTO.self, from: data)
     }
 
+    /// Fetches the works to go on with from `GET /api/library/home`, returning `nil` for a server that gives no list to go
+    /// by: a `404` of its own, no card with a date, or no card at all.
+    ///
+    /// Every card is returned, because a list tells by its length whether it was cut off.
+    public func fetchContinueList(sourceID: String) async throws -> [ServerContinueCard]? {
+        let url = buildEndpointURL(encodedPath: "/api/library/home")
+        let (data, response) = try await performRawRequest(metadataRequest(for: url))
+        // A `nil` answer takes the stored list away, so only the source's own server can give it.
+        if response.statusCode == 404, cameFromOwnServer(response) != false {
+            return nil
+        }
+        try validateSuccess(response, data: data)
+        let cards = try JSONDecoder().decode(TaiyakuHomeListsDTO.self, from: data).continuing
+        let dates = cards.map { $0.continuedAt.flatMap(Self.parseServerDate) }
+        guard dates.contains(where: { $0 != nil }) else { return nil }
+        return zip(cards, dates).map { card, date in
+            ServerContinueCard(
+                volumeID: Self.volumeID(sourceID: sourceID, slug: card.slug),
+                seriesID: card.seriesID.map { Self.seriesID(sourceID: sourceID, remoteID: $0) },
+                date: date ?? .distantPast,
+                isUpNext: card.unread,
+                place: card.place
+            )
+        }
+    }
+
     /// Fetches a fast grid-only catalog snapshot using `GET /api/library/status` and
     /// `GET /api/library/series` (+ per-library `?library=N` and per-group `?group=N` grids,
     /// bounded to 6 concurrent requests) without eager `/api/library/series/{id}` fan-out. Falls back to `GET /api/works`

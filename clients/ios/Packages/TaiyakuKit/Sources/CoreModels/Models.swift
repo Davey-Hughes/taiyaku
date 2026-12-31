@@ -469,6 +469,25 @@ public struct ServerPlace: Codable, Hashable, Sendable {
     }
 }
 
+/// A work to go on with as a Taiyaku server lists it: part-read, or the next of its series.
+public struct ServerContinueCard: Sendable, Equatable {
+    public let volumeID: String
+    /// Nil for a standalone book.
+    public let seriesID: String?
+    /// What the server sorts its list by.
+    public let date: Date
+    public let isUpNext: Bool
+    public let place: ServerPlace?
+
+    public init(volumeID: String, seriesID: String?, date: Date, isUpNext: Bool, place: ServerPlace?) {
+        self.volumeID = volumeID
+        self.seriesID = seriesID
+        self.date = date
+        self.isUpNext = isUpNext
+        self.place = place
+    }
+}
+
 /// Wire action accepted by `POST /api/library/marks`.
 public enum LibraryMarkAction: String, Sendable, Hashable, Codable, CaseIterable {
     case read

@@ -3954,9 +3954,9 @@ public final class AppEnvironment {
         startNextVolumeRound(of: source)
     }
 
-    /// Asks a Taiyaku server for the volumes of the series read last on this device, because a refresh reads only the list
-    /// of series, and Continue Reading goes by the volumes. Call after the reload of the refresh, which shows the library
-    /// before this begins.
+    /// Asks a Taiyaku server for its list of works to go on with, and then for the volumes of the series where that and the
+    /// device disagree, because a refresh reads only the list of series, and Continue Reading goes by the volumes. Call
+    /// after the reload of the refresh, which shows the library before this begins.
     ///
     /// Returns at once: a server that does not answer would otherwise hold open a refresh that has all it came for.
     func startNextVolumeRound(of source: Source) {
@@ -3980,11 +3980,19 @@ public final class AppEnvironment {
 
     /// A failure is not told: the card then shows what the device last knew.
     private func askForNextVolumes(ofSourceID sourceID: String) async {
+        let revision = sourceRevision(for: sourceID)
+        let list = await storeContinueList(ofSourceID: sourceID)
+        guard !Task.isCancelled, sourceRevision(for: sourceID) == revision else { return }
         let store = catalogStore
         let openSeriesID = activeReaderSession?.volume.seriesID
         // Not on the main actor, because with many series read to the end it goes through all of them.
-        let chosen = await Task.detached {
-            try? store.seriesToAskForNextVolume(sourceID: sourceID, except: openSeriesID)
+        let chosen = await Task.detached { () -> [Series]? in
+            guard let list else {
+                return try? store.seriesToAskForNextVolume(sourceID: sourceID, except: openSeriesID)
+            }
+            return try? store.seriesToAskAfterServerList(
+                sourceID: sourceID, listReachesBackTo: CatalogStore.reach(ofServerList: list), except: openSeriesID
+            )
         }.value ?? []
         let hasStoredAnswer = await withTaskGroup(of: Bool.self) { group in
             var waiting = chosen.makeIterator()
@@ -4010,6 +4018,34 @@ public final class AppEnvironment {
         }
         if hasStoredAnswer {
             reloadFromStore(preservingLibraryMembership: true)
+        }
+    }
+
+    /// Fetches and stores what a server lists to go on with, and returns it as it came. Nil where there is no list to go
+    /// by: the server gives none, which also takes the stored one away, or it could not be fetched or stored, or the source
+    /// is no longer the one that was asked.
+    private func storeContinueList(ofSourceID sourceID: String) async -> [ServerContinueCard]? {
+        // A round can be replaced before it begins.
+        guard !Task.isCancelled, let source = source(id: sourceID), let baseURL = source.baseURL else { return nil }
+        let client = TaiyakuClient(
+            baseURL: baseURL,
+            credentials: credentials(for: source)?.taiyakuCredentials,
+            session: customURLSession
+        )
+        let revision = sourceRevision(for: sourceID)
+        let sends = confirmedSends
+        do {
+            let list = try await client.fetchContinueList(sourceID: sourceID)
+            guard !Task.isCancelled, sourceRevision(for: sourceID) == revision else { return nil }
+            // Nothing may suspend from here to the end of the write, as in `reconcile`: a send confirmed in between would
+            // be missing from the comparison, and no longer be among those that wait.
+            let changed = confirmedSends.filter { sends[$0.key] != $0.value }.keys
+            if try catalogStore.replaceServerContinue(list ?? [], sourceID: sourceID, changedVolumeIDs: Set(changed)) {
+                reloadFromStore(preservingLibraryMembership: true)
+            }
+            return list
+        } catch {
+            return nil
         }
     }
 
@@ -6011,6 +6047,7 @@ public final class AppEnvironment {
                     progress.isCompleted ? .finished : .inProgress,
                     forVolumeID: progress.volumeID
                 )
+                try? catalogStore.overtakeServerContinue(volumeID: progress.volumeID)
                 // A newer local turn supersedes a queued Read mark, while keeping any queued Unread mark
                 // so prior server editions are cleared before this turn's PUT lands.
                 _ = try? catalogStore.deletePendingLibraryMark(volumeID: progress.volumeID, onlyAction: .read)
@@ -6238,6 +6275,7 @@ public final class AppEnvironment {
         try? progressStore.deleteAllProgress(volumeID: volume.id)
         try? progressStore.clearCheckedSaveState(forVolumeID: volume.id)
         try? catalogStore.setServerReadState(completed ? .finished : .unread, forVolumeID: volume.id)
+        try? catalogStore.overtakeServerContinue(volumeID: volume.id)
         let now = Date()
         try? catalogStore.setReadHere(completed ? now : nil, forVolumeID: volume.id)
 
@@ -8143,9 +8181,18 @@ public final class AppEnvironment {
         unshownPositions.insert(syncKey)
         progressSyncTasks.removeValue(forKey: syncKey)?.cancel()
         progressSyncGeneration[syncKey] = (progressSyncGeneration[syncKey] ?? 0) &+ 1
-        try? progressStore.saveProgress(remote, needsSync: false)
+        saveServerPosition(remote)
         sentPositions[syncKey] = nil
         turnBaselines[syncKey] = nil
+    }
+
+    /// Stores a position of the server as the place here, with nothing to send.
+    private func saveServerPosition(_ position: ReadingProgress, metadata: PendingProgressSaveMetadata? = nil) {
+        let before = try? catalogStore.fetchVolume(id: position.volumeID)
+        try? progressStore.saveProgress(position, needsSync: false, metadata: metadata)
+        if let before {
+            try? catalogStore.overtakeServerContinue(byNewsOf: before)
+        }
     }
 
     // MARK: - Reader Position Holds
@@ -8423,9 +8470,8 @@ public final class AppEnvironment {
            local.metadata.saveSeq == 0,
            local.metadata.saveID != offer.offeredSaveID
         {
-            try? progressStore.saveProgress(
+            saveServerPosition(
                 offer.offeredPosition,
-                needsSync: false,
                 metadata: PendingProgressSaveMetadata(saveID: offer.offeredSaveID)
             )
             unshownPositions.remove(syncKey(offer.volumeID, offeredEdition))
@@ -8488,11 +8534,7 @@ public final class AppEnvironment {
         if !keepUnsyncedOtherEdition {
             progressSyncTasks.removeValue(forKey: offeredKey)?.cancel()
             progressSyncGeneration[offeredKey] = (progressSyncGeneration[offeredKey] ?? 0) &+ 1
-            try? progressStore.saveProgress(
-                accepted,
-                needsSync: false,
-                metadata: PendingProgressSaveMetadata(saveID: offer.offeredSaveID)
-            )
+            saveServerPosition(accepted, metadata: PendingProgressSaveMetadata(saveID: offer.offeredSaveID))
         }
         if offer.refusedEditionKey != accepted.editionKey {
             let refusedKey = syncKey(offer.volumeID, offer.refusedEditionKey)
@@ -11426,6 +11468,9 @@ public final class AppEnvironment {
                     forVolumeID: volume.id
                 )
                 recalculateUnreadCount(forSeriesID: volume.seriesID)
+            }
+            if let priorVolume {
+                try? catalogStore.overtakeServerContinue(byNewsOf: priorVolume)
             }
         }
 

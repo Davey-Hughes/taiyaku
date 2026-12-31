@@ -440,23 +440,39 @@ library grid, search results and series pages, the series tiles' "· N read",
 and on series pages the finished checkmarks, "Completed" and your page or
 percent. It does not change Continue.
 
-Continue shows the volumes you are part-way through on this device, and the
-next volume of a series once you finish a volume of it or mark one as read.
-The card of the next volume says "Up next" and has no line. What comes up is
-the volume after the furthest one you have read, so a volume you skipped stays
-skipped. To go past the suggested volume without reading it, press and hold its
-card and choose **Mark as Read**: the volume after it comes up, if there is
-one.
+Continue shows the volumes you are part-way through, and the next volume of a
+series once you finish a volume of it or mark one as read. The card of the next
+volume says "Up next" and has no line. What comes up is the volume after the
+furthest one you have read, so a volume you skipped stays skipped. To go past
+the suggested volume without reading it, press and hold its card and choose
+**Mark as Read**: the volume after it comes up, if there is one.
 
-Continue goes only by series that you have read, or marked as read, on this
-device. A series you have read only elsewhere, such as in the web app, does not
-come up yet, though the web app's Continue has it (O1081 in
-[the status page](../status.md)). In a series that you have read here too, what
-you read elsewhere counts once the app has refreshed from your Taiyaku server:
-Continue moves on past the volumes you finished there, also one that you began
-here, and a later volume that you began there comes up at the place where you
-stopped. Each refresh does this for the 20 series you read last on this device.
-The one you have open waits for the next refresh.
+What you read elsewhere counts too, such as in the web app. After each refresh
+of a Taiyaku server the app asks for the server's own Continue list and puts it
+together with what you read on this device, the latest first and 20 volumes at
+most. The new cards come up a moment after the refresh, and stay when you are
+offline. What you read or mark on this device counts at once. For an OPDS source
+or a file you imported, Continue goes only by this device.
+
+It can still differ from the web app's Continue:
+
+- The server lists its 20 newest volumes, whatever library they are in. On the
+  page of a library or a group, Continue shows those of them that belong there,
+  and what you read on this device.
+- A volume that you read to its end on this device and began again elsewhere
+  comes up once you have opened it here.
+- A volume that you read to its end on this device and that has gained chapters
+  since, such as a series kept as one book that grows, comes up only once you
+  have turned a page of it here.
+- A part-read volume that you have opened on this device keeps the page or
+  percent it has here, also when you read on elsewhere, until you open it again.
+- When the server's list is full, a volume that you began on this device and
+  finished elsewhere can stay until you open its series.
+- A series you have open in the reader is brought up to date by the next
+  refresh.
+- An older Taiyaku server gives the app no list that it can use. A series you
+  have read only elsewhere then does not come up. For the 20 series you read
+  last on this device, each refresh still counts what you read elsewhere.
 
 A part-read volume you have only read elsewhere shows the server's place: as a
 line on a standalone book or comic in the library grid, and as a line and a

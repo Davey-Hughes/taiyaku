@@ -264,6 +264,10 @@ public struct TaiyakuWorkCardDTO: Codable, Sendable, Equatable {
     /// Absent for an unread or finished work, where the newest position is in an edition `opens` does not name, and
     /// where the server cannot tell the place.
     public let place: ServerPlace?
+    /// On the cards of `TaiyakuHomeListsDTO` alone, and absent there for a work in no series.
+    public let seriesID: Int?
+    /// On the cards of `TaiyakuHomeListsDTO` alone: what the server sorts them by.
+    public let continuedAt: String?
 
     private enum CodingKeys: String, CodingKey {
         case id
@@ -280,6 +284,8 @@ public struct TaiyakuWorkCardDTO: Codable, Sendable, Equatable {
         case author
         case cleared
         case place
+        case seriesID = "series_id"
+        case continuedAt = "continued_at"
     }
 
     public init(
@@ -296,7 +302,9 @@ public struct TaiyakuWorkCardDTO: Codable, Sendable, Equatable {
         editions: [TaiyakuEditionCardDTO],
         author: String? = nil,
         cleared: String? = nil,
-        place: ServerPlace? = nil
+        place: ServerPlace? = nil,
+        seriesID: Int? = nil,
+        continuedAt: String? = nil
     ) {
         self.id = id
         self.slug = slug
@@ -312,6 +320,17 @@ public struct TaiyakuWorkCardDTO: Codable, Sendable, Equatable {
         self.author = author
         self.cleared = cleared
         self.place = place
+        self.seriesID = seriesID
+        self.continuedAt = continuedAt
+    }
+}
+
+/// Response body of `GET /api/library/home`, without the lists that the app does not show.
+public struct TaiyakuHomeListsDTO: Codable, Sendable, Equatable {
+    public let continuing: [TaiyakuWorkCardDTO]
+
+    public init(continuing: [TaiyakuWorkCardDTO]) {
+        self.continuing = continuing
     }
 }
 

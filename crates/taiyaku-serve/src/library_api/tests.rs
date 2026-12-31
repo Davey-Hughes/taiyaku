@@ -1720,6 +1720,80 @@ async fn a_next_volume_card_has_a_continuing_cards_keys() {
     assert_eq!(next["unread"], true, "nothing of volume 2 is read");
 }
 
+/// `series_id` and `continued_at` are on `continuing` alone, on a next volume's
+/// card as on a part-read one, since other routes share the rest of the card.
+#[tokio::test]
+async fn only_continuing_cards_carry_their_series_and_date() {
+    const KEYS: [&str; 2] = ["series_id", "continued_at"];
+    let dated = |card: &serde_json::Value| {
+        let at = card["continued_at"]
+            .as_str()
+            .unwrap_or_else(|| panic!("a date: {card}"));
+        let shape: String = at
+            .chars()
+            .map(|c| if c.is_ascii_digit() { '0' } else { c })
+            .collect();
+        assert_eq!(shape, "0000-00-00T00:00:00Z", "{at}");
+    };
+    let (router, state, _fixture, [v01, v02]) = two_volumes_of_two_editions();
+    put_position(&router, &v01, "raw", 0).await;
+    state
+        .library
+        .conn()
+        .execute("UPDATE progress SET updated = '2026-08-02 07:30:00'", [])
+        .expect("sets the time of the position");
+    let started = get_json(&router, "/api/library/home").await;
+    let series: i64 = state
+        .library
+        .conn()
+        .query_row(
+            "SELECT series_id FROM work WHERE slug = ?1",
+            [&v01],
+            |row| row.get(0),
+        )
+        .expect("volume 1's series");
+    let part_read = card_on(&started, "continuing", &v01);
+    assert_eq!(part_read["series_id"], series);
+    assert_eq!(part_read["continued_at"], "2026-08-02T07:30:00Z");
+
+    let doc = served(&router, &v01).await;
+    let last = doc.editions["raw"]
+        .member_page(2, doc.work.reading)
+        .expect("raw's last page");
+    put_comic_end(&router, &v01, "raw", 2, &last).await;
+    let home = get_json(&router, "/api/library/home").await;
+    let next = card_on(&home, "continuing", &v02);
+    assert_eq!(next["series_id"], series);
+    dated(next);
+    for (strip, slug) in [("read", &v01), ("added", &v01), ("added", &v02)] {
+        let keys = keys_of(card_on(&home, strip, slug));
+        assert!(
+            KEYS.iter().all(|key| !keys.iter().any(|held| held == key)),
+            "{strip}: {keys:?}"
+        );
+    }
+
+    let (router, state, _fixture) = test_support::router_over_a_library().await;
+    state
+        .library
+        .conn()
+        .execute(
+            "INSERT INTO progress (user_id, work_id, edition, slot, updated)
+             SELECT 1, id, 'raw', 0, 'not a date' FROM work",
+            [],
+        )
+        .expect("records a position with no readable time");
+    let home = get_json(&router, "/api/library/home").await;
+    let unfiled = &home["continuing"][0];
+    for key in KEYS {
+        assert_eq!(
+            unfiled.get(key),
+            Some(&serde_json::Value::Null),
+            "{key}: {unfiled}"
+        );
+    }
+}
+
 /// A store error becomes a **500, not a panic**, on every browse route.
 ///
 /// Every handler funnels its failures through one `failed` helper. Driven by

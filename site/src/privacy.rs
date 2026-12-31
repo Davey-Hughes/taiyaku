@@ -2,7 +2,7 @@ use crate::layout::{Contact, Document, Wordmark};
 use leptos::prelude::*;
 
 /// The day this text went live. Change it with the text.
-const UPDATED: &str = "30 December 2026";
+const UPDATED: &str = "31 December 2026";
 
 /// Who publishes the app, as the App Store shows it.
 const PUBLISHER: &str = "Davey Hughes";
@@ -91,7 +91,7 @@ fn IosApp() -> impl IntoView {
                     "Your sign-in details for those servers, in the iOS Keychain. They stay on this device and do not sync through iCloud Keychain. When you sign in to a Taiyaku server with a user name and password, the app asks the server for a key and keeps the key, not the password. For an OPDS server it keeps the user name and password. If a key or password is part of the address itself, as some OPDS servers give you, it is kept with the address, outside the Keychain."
                 </li>
                 <li>
-                    "The list of titles in your libraries, your reading positions, the date you last read a volume, and your settings."
+                    "The list of titles in your libraries, your reading positions, the date you last read a volume, on this device or, with a Taiyaku server, elsewhere, and your settings."
                 </li>
                 <li>
                     "Books and comics you download or import."

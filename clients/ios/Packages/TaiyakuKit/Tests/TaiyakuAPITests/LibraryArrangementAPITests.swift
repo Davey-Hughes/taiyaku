@@ -302,6 +302,18 @@ struct LibraryArrangementAPITests {
         }
     }
 
+    @Test(.needsLoopback) func aMissingContinueListFromAnotherServerIsAFailedRead() async throws {
+        let server = try RedirectingServer(answering: 404, "")
+        defer { server.stop() }
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let client = TaiyakuClient(baseURL: server.url, credentials: .apiKey("token"), session: session)
+
+        await #expect(throws: TaiyakuAPIError.httpStatus(404, "")) {
+            _ = try await client.fetchContinueList(sourceID: "src")
+        }
+    }
+
     @Test func anAnswerFromAnotherAddressIsRefused() async throws {
         let elsewhere = try #require(URL(string: "https://elsewhere.example/api/me/library-arrangement"))
         try await withServer(answeringAs: elsewhere, { _, _ in (404, Data()) }) { client in

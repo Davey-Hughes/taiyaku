@@ -340,8 +340,20 @@ pub(crate) fn home_body(
     scope: browse::Scope,
 ) -> Result<serde_json::Value, String> {
     let home = browse::home(conn, &principal.access, principal.user_id, scope)?;
+    // On these cards alone: `work_json` is every listing's card.
+    let continuing = home.continuing.iter().map(|card| {
+        let mut body = work_json(card);
+        let continued = home.continued.get(&card.id);
+        body["series_id"] = serde_json::json!(continued.and_then(|c| c.series_id));
+        body["continued_at"] = serde_json::json!(
+            continued
+                .filter(|c| !c.at.is_empty())
+                .map(|c| format!("{}Z", c.at.replacen(' ', "T", 1)))
+        );
+        body
+    });
     Ok(serde_json::json!({
-        "continuing": home.continuing.iter().map(work_json).collect::<Vec<_>>(),
+        "continuing": continuing.collect::<Vec<_>>(),
         "added": home.added.iter().map(work_json).collect::<Vec<_>>(),
         "read": home.read.iter().map(work_json).collect::<Vec<_>>(),
     }))

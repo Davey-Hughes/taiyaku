@@ -822,6 +822,29 @@ public final class DatabaseManager: Sendable {
             )
         }
 
+        migrator.registerMigration("v24_server_continue") { db in
+            try db.create(table: "server_continue", options: [.ifNotExists]) { t in
+                // Refers to no volume, because the list can name one that is not stored yet.
+                t.primaryKey("volumeID", .text).notNull()
+                t.column("sourceID", .text).notNull().references("sources", onDelete: .cascade)
+                t.column("seriesID", .text)
+                t.column("date", .double).notNull()
+                t.column("isUpNext", .boolean).notNull()
+                t.column("placePage", .integer)
+                t.column("placePercent", .integer)
+                // Something newer than the list is known of the series, so the row has no say in its next volume.
+                t.column("isOvertaken", .boolean).notNull().defaults(to: false)
+            }
+            for column in ["sourceID", "seriesID"] {
+                try db.create(
+                    index: "idx_server_continue_\(column)",
+                    on: "server_continue",
+                    columns: [column],
+                    ifNotExists: true
+                )
+            }
+        }
+
         return migrator
     }
 }

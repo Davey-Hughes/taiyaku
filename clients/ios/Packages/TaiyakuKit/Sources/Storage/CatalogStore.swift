@@ -503,6 +503,8 @@ public struct CatalogStore: Sendable {
                 volumeServerReadStateUpdate: .replaceFromServer,
                 db: db
             )
+            // The new list can fail to come, and the old one would keep a book in the row that is finished by now.
+            try Self.overtakeServerContinue(contradictedBy: volumes, db: db)
             try upsertTaiyakuLibraries(
                 sourceID: sourceID,
                 libraries: libraries,
@@ -2060,6 +2062,7 @@ public struct CatalogStore: Sendable {
                 try db.execute(sql: "DELETE FROM volumes WHERE id = ?", arguments: [staleID])
             }
         }
+        try Self.overtakeServerContinue(contradictedBy: volumes, db: db)
     }
 
     /// Fetches synced Taiyaku server libraries, optionally filtered by `sourceID`.
@@ -2880,8 +2883,9 @@ public struct CatalogStore: Sendable {
     }
 
     /// Fetches the volumes to go on with, the last read first, optionally scoped to `sourceID`, `taiyakuLibraryID`,
-    /// `taiyakuGroupID`, `opdsLibraryID`, and `statusFilter`: those part-read on this device, and what `NextVolume`
-    /// adds for each series read here, which has no `progress` and goes by the last read in its series.
+    /// `taiyakuGroupID`, `opdsLibraryID`, and `statusFilter`: those part-read on this device, those a server lists, and
+    /// what `NextVolume` adds for each series read here, which has no `progress` and goes by the last read in its
+    /// series. Where a server lists a volume of the series, it adds none.
     public func fetchContinueReading(
         limit: Int = 20,
         sourceID: String? = nil,
@@ -2901,7 +2905,11 @@ public struct CatalogStore: Sendable {
         )
         return try database.dbQueue.read { db in
             var cards = try fetchPartReadCards(cardFilter, limit: limit, db: db)
-            var readSeries = try Self.fetchReadSeries(db: db)[...]
+            let listed = try fetchServerContinueCards(cardFilter, db: db)
+            if !listed.isEmpty { cards = Self.newestFirst(cards + listed) }
+            // A server knows more than `NextVolume`, such as the order of side stories, so a series it decides gets no
+            // suggestion.
+            var readSeries = try Self.fetchReadSeries(db: db).filter { !$0.isDecidedByServer }[...]
             // The row is read on the main actor, and all volumes of all series read here can be thousands. Series
             // without a card do not fill the row, so only the cards found say when to stop.
             while let latest = readSeries.first {
@@ -2909,10 +2917,7 @@ public struct CatalogStore: Sendable {
                 if cards.count >= limit, cards[limit - 1].readAt > latest.readAt { break }
                 let suggestions = try fetchSuggestedCards(cardFilter, in: readSeries.prefix(limit), db: db)
                 readSeries = readSeries.dropFirst(limit)
-                if !suggestions.isEmpty {
-                    cards += suggestions
-                    cards.sort { $0.readAt == $1.readAt ? $0.volumeID < $1.volumeID : $0.readAt > $1.readAt }
-                }
+                if !suggestions.isEmpty { cards = Self.newestFirst(cards + suggestions) }
             }
             return try hydrateVolumes(
                 cards.prefix(limit).map(\.row),
@@ -2945,11 +2950,9 @@ public struct CatalogStore: Sendable {
     ///
     /// All that were read on this device, also those without a card that `NextVolume` adds: a volume part-read here can
     /// be finished elsewhere, and a new password makes the app forget which volumes the server has as finished. Left out
-    /// are those read to the last volume known here of which the server counts as many as are stored. More would not do
-    /// for the comparison, because one volume can go and another arrive.
+    /// are those read to the last volume known here of which the server counts as many as are stored.
     ///
-    /// A standalone book is left out, because the list says all about it, and so is `openSeriesID`, the series in the
-    /// reader: an answer that has the volume as finished would delete the place that is being read from.
+    /// For a server that gives no list to go by. After one, `seriesToAskAfterServerList` tells which are worth asking for.
     public func seriesToAskForNextVolume(
         sourceID: String,
         except openSeriesID: String? = nil,
@@ -2957,28 +2960,70 @@ public struct CatalogStore: Sendable {
     ) throws -> [Series] {
         guard limit > 0 else { return [] }
         return try database.dbQueue.read { db in
-            let statement = try db.cachedStatement(sql: """
-                SELECT s.id, s.sourceID, s.title, s.coverURL, s.volumeCount, s.unreadCount, s.updatedAt, s.itemKind,
-                       s.editionCount, s.standaloneVolumeID, s.author, s.addedOrder, s.finishedCount
-                FROM json_each(?) listed
-                CROSS JOIN series s ON s.id = listed.value
-                WHERE s.sourceID = ? AND s.itemKind = ? AND s.id IS NOT ?
-                ORDER BY listed.key
-                """)
-            var found: [Series] = []
-            var readSeries = try Self.fetchReadSeries(db: db)[...]
-            while found.count < limit, !readSeries.isEmpty {
-                let ids = try Self.encodeJSONIDList(readSeries.prefix(limit).map(\.id))
-                readSeries = readSeries.dropFirst(limit)
-                let series = try Row.fetchAll(
-                    statement, arguments: [ids, sourceID, CatalogItemKind.series.rawValue, openSeriesID]
-                ).map(decodeSeries(from:))
-                try Self.forEachNextVolume(inSeries: series.map(\.id), db: db) { index, next, storedCount in
-                    if next != .noneKnown || series[index].volumeCount != storedCount { found.append(series[index]) }
-                }
-            }
-            return Array(found.prefix(limit))
+            try fetchReadSeriesToAsk(sourceID: sourceID, except: openSeriesID, limit: limit, db: db) { _, _, next in
+                next != .noneKnown
+            }.map(\.series)
         }
+    }
+
+    struct AskableSeries {
+        /// Its place among the IDs it was looked up by.
+        let index: Int
+        /// Tells series apart as SQLite does, like `ContinueCard.volumeRowID` for volumes.
+        let rowID: Int64
+        let series: Series
+    }
+
+    /// The series read on this device for which `isToAsk` holds, the latest read first, and with them those read to the
+    /// last volume known here of which the server counts another number than are stored. More would not do for that
+    /// comparison, because one volume can go and another arrive.
+    func fetchReadSeriesToAsk(
+        sourceID: String,
+        except openSeriesID: String?,
+        limit: Int,
+        db: Database,
+        where isToAsk: (_ askable: AskableSeries, _ read: ReadSeries, _ next: NextVolume?) throws -> Bool
+    ) throws -> [AskableSeries] {
+        var found: [AskableSeries] = []
+        var readSeries = try Self.fetchReadSeries(db: db)[...]
+        while found.count < limit, !readSeries.isEmpty {
+            let batch = Array(readSeries.prefix(limit))
+            readSeries = readSeries.dropFirst(limit)
+            let askable = try fetchAskableSeries(batch.map(\.id), sourceID: sourceID, except: openSeriesID, db: db)
+            try Self.forEachNextVolume(inSeries: askable.map(\.series.id), db: db) { index, next, storedCount in
+                let one = askable[index]
+                let hasOtherCount = next == .noneKnown && one.series.volumeCount != storedCount
+                if try hasOtherCount || isToAsk(one, batch[one.index], next) { found.append(one) }
+            }
+        }
+        return Array(found.prefix(limit))
+    }
+
+    /// Those of `seriesIDs` that a source can be asked for, in their order.
+    ///
+    /// A standalone book is left out, because the list of series says all about it, and so is `openSeriesID`, the series
+    /// in the reader: an answer that has the volume as finished would delete the place that is being read from.
+    func fetchAskableSeries(
+        _ seriesIDs: [String],
+        sourceID: String,
+        except openSeriesID: String?,
+        db: Database
+    ) throws -> [AskableSeries] {
+        let statement = try db.cachedStatement(sql: """
+            SELECT s.id, s.sourceID, s.title, s.coverURL, s.volumeCount, s.unreadCount, s.updatedAt, s.itemKind,
+                   s.editionCount, s.standaloneVolumeID, s.author, s.addedOrder, s.finishedCount,
+                   s.rowid AS seriesRowID, listed.key AS listedIndex
+            FROM json_each(?) listed
+            CROSS JOIN series s ON s.id = listed.value
+            WHERE s.sourceID = ? AND s.itemKind = ? AND s.id IS NOT ?
+            ORDER BY listed.key
+            """)
+        return try Row.fetchAll(
+            statement,
+            arguments: [
+                try Self.encodeJSONIDList(seriesIDs), sourceID, CatalogItemKind.series.rawValue, openSeriesID,
+            ]
+        ).map { AskableSeries(index: $0["listedIndex"], rowID: $0["seriesRowID"], series: try decodeSeries(from: $0)) }
     }
 
     /// Whether a library is not known to have all volumes of a series: one stored here is not claimed by it, or `series`
@@ -2999,16 +3044,36 @@ public struct CatalogStore: Sendable {
         }
     }
 
-    private struct ContinueCard {
+    struct ContinueCard {
         let volumeID: String
+        /// Tells volumes apart as SQLite does: IDs that differ there can be equal in Swift, which compares text without
+        /// regard to how its accents are composed.
+        let volumeRowID: Int64
         let readAt: Double
+        /// Has the columns of `ContinueCardFilter.columnsSQL`.
         let row: Row
+
+        init(readAt: Double, row: Row) {
+            volumeID = row["id"]
+            volumeRowID = row["volumeRowID"]
+            self.readAt = readAt
+            self.row = row
+        }
+    }
+
+    /// In the order of the row, each volume once and with the latest of its dates: a server can list one that has a
+    /// card of the device too. Without this a volume would count twice toward a full row.
+    private static func newestFirst(_ cards: [ContinueCard]) -> [ContinueCard] {
+        var seen: Set<Int64> = []
+        return cards
+            .sorted { $0.readAt == $1.readAt ? $0.volumeID < $1.volumeID : $0.readAt > $1.readAt }
+            .filter { seen.insert($0.volumeRowID).inserted }
     }
 
     /// Which volumes the library shown, the media filter and Downloaded let into Continue Reading, for a query that
-    /// reads `volumes` as `v`. The part-read volumes and the suggested ones share it, so that no filter passes one
-    /// kind and holds back the other.
-    private struct ContinueCardFilter {
+    /// reads `volumes` as `v`. The part-read volumes, the listed and the suggested ones share it, so that no filter
+    /// passes one kind and holds back another.
+    struct ContinueCardFilter {
         let columnsSQL: String
         private(set) var joinSQL = ""
         private(set) var clauses: [String] = []
@@ -3025,7 +3090,8 @@ public struct CatalogStore: Sendable {
             let authorSQL = scope == nil ? "v.author" : CatalogStore.scopedVolumeAuthorSQL
             columnsSQL = """
             v.id, v.sourceID, v.seriesID, v.title, v.volumeNumber, v.volumeEnd, v.coverURL, v.mediaKind,
-            \(authorSQL) AS author, v.remoteWorkID, v.serverReadState, v.serverPlacePage, v.serverPlacePercent
+            \(authorSQL) AS author, v.remoteWorkID, v.serverReadState, v.serverPlacePage, v.serverPlacePercent,
+            v.rowid AS volumeRowID
             """
 
             if let scope {
@@ -3123,7 +3189,7 @@ public struct CatalogStore: Sendable {
             """,
             arguments: cardFilter.arguments + [limit]
         )
-        return rows.map { ContinueCard(volumeID: $0["id"], readAt: $0["latestProgressAt"], row: $0) }
+        return rows.map { ContinueCard(readAt: $0["latestProgressAt"], row: $0) }
     }
 
     private func fetchSuggestedCards(
@@ -3147,23 +3213,24 @@ public struct CatalogStore: Sendable {
             statement,
             arguments: [try Self.encodeJSONIDList(suggested.map(\.volumeID))] + cardFilter.arguments
         )
-        return rows.map { ContinueCard(volumeID: $0["id"], readAt: suggested[$0["suggestedIndex"]].readAt, row: $0) }
+        return rows.map { ContinueCard(readAt: suggested[$0["suggestedIndex"]].readAt, row: $0) }
     }
 
-    private struct ReadSeries {
+    struct ReadSeries {
         let id: String
         let readAt: Double
+        let isDecidedByServer: Bool
     }
 
     /// The series read on this device, each with the date of the last read in it, the latest first.
     private static func fetchReadSeries(db: Database) throws -> [ReadSeries] {
         let rows = try Row.fetchCursor(db, sql: readSeriesSQL)
-        return try Array(rows.map { ReadSeries(id: $0[0], readAt: $0[1]) })
+        return try Array(rows.map { ReadSeries(id: $0[0], readAt: $0[1], isDecidedByServer: $0[2]) })
     }
 
     /// Not private, so that a test can check that it goes by the index on `readHereAt`.
     static let readSeriesSQL = """
-    SELECT seriesID, MAX(readAt) AS readAt
+    SELECT seriesID, MAX(readAt) AS readAt, seriesID IN (\(seriesDecidedByServerSQL)) AS isDecidedByServer
     FROM (
         SELECT v.seriesID, rp.updatedAt AS readAt
         FROM reading_progress rp
@@ -3200,7 +3267,7 @@ public struct CatalogStore: Sendable {
     private static func forEachNextVolume(
         inSeries seriesIDs: [String],
         db: Database,
-        _ body: (_ index: Int, _ next: NextVolume?, _ storedCount: Int) -> Void
+        _ body: (_ index: Int, _ next: NextVolume?, _ storedCount: Int) throws -> Void
     ) throws {
         let statement = try db.cachedStatement(sql: """
             SELECT \(candidateColumnsSQL), listed.key
@@ -3212,32 +3279,34 @@ public struct CatalogStore: Sendable {
 
         var currentIndex: Int?
         var candidates: [NextVolume.Candidate] = []
-        func finishSeries() {
+        func finishSeries() throws {
             guard let currentIndex else { return }
-            body(currentIndex, NextVolume.find(in: candidates), candidates.count)
+            try body(currentIndex, NextVolume.find(in: candidates), candidates.count)
             candidates.removeAll(keepingCapacity: true)
         }
         while let row = try rows.next() {
             let index: Int = row[candidateColumnCount]
             if index != currentIndex {
-                finishSeries()
+                try finishSeries()
                 currentIndex = index
             }
             candidates.append(decodeCandidate(from: row))
         }
-        finishSeries()
+        try finishSeries()
     }
 
     /// What `decodeCandidate` reads, in its order. A volume's newest place says whether it is finished, as in
     /// `fetchLatestProgressByVolume`.
     private static let candidateColumnsSQL = """
-    v.id, v.volumeNumber, v.volumeEnd, v.serverReadState, (
-        SELECT rp_latest.isCompleted
-        FROM reading_progress rp_latest
-        WHERE rp_latest.volumeID = v.id
-        ORDER BY rp_latest.updatedAt DESC, rp_latest.editionKey ASC
-        LIMIT 1
-    )
+    v.id, v.volumeNumber, v.volumeEnd, v.serverReadState, (\(newestPlaceIsCompletedSQL))
+    """
+    /// NULL for a volume without a place on this device.
+    static let newestPlaceIsCompletedSQL = """
+    SELECT rp_latest.isCompleted
+    FROM reading_progress rp_latest
+    WHERE rp_latest.volumeID = v.id
+    ORDER BY rp_latest.updatedAt DESC, rp_latest.editionKey ASC
+    LIMIT 1
     """
     private static let candidateColumnCount = 5
 
@@ -3302,9 +3371,10 @@ public struct CatalogStore: Sendable {
     }
 
     /// Clears `serverReadState` and `serverPlace` (and optionally `remoteWorkID`) across all volumes belonging to
-    /// `sourceID`.
+    /// `sourceID`, and forgets the works it listed to go on with.
     public func clearServerReadState(forSourceID sourceID: String, clearRemoteWorkIDs: Bool) throws {
         try database.dbQueue.write { db in
+            try Self.forgetServerContinue(sourceID: sourceID, db: db)
             if clearRemoteWorkIDs {
                 try db.execute(
                     sql: """
@@ -3455,7 +3525,7 @@ public struct CatalogStore: Sendable {
     // MARK: - Helpers
 
     /// The Taiyaku libraries a read is narrowed to. Each use of its SQL binds `id` once.
-    private enum VolumeScope {
+    enum VolumeScope {
         case library(String)
         case group(String)
 

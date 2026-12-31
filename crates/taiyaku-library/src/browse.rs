@@ -373,10 +373,22 @@ pub struct Home {
     /// Works the reader holds a position on and has not finished, and each
     /// series' next volume after a finished one, newest first.
     pub continuing: Vec<WorkCard>,
+    /// By work id, one for each card of `continuing`.
+    pub continued: HashMap<i64, Continued>,
     pub added: Vec<WorkCard>,
     /// Works whose newest position has current evidence of the end visible
     /// under the account's grant. Newest read first.
     pub read: Vec<WorkCard>,
+}
+
+/// What a card of [`Home::continuing`] has there and on no other list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Continued {
+    /// `None` for a work in no series.
+    pub series_id: Option<i64>,
+    /// What `continuing` is sorted by, as SQLite's `datetime()` writes it, in
+    /// UTC. Empty where no time can be read.
+    pub at: String,
 }
 
 /// What each home list returns at most.
@@ -385,6 +397,9 @@ pub struct Home {
 /// caller chooses is a cap the caller forgets. Spec C1 §7 declines
 /// virtualisation, so this bounds the three *recency* lists rather than
 /// the grid.
+///
+/// The iOS app takes a `continuing` list of this length for one that was cut
+/// off (`serverListLength` in `ServerContinueStore.swift`), so change both.
 const LIST_CAP: i64 = 20;
 
 /// The `AND` clause that restricts an edition to the caller's access (see
@@ -2224,6 +2239,7 @@ pub fn home(
     let Some(listed) = narrowed(conn, access, scope.into())? else {
         return Ok(Home {
             continuing: Vec::new(),
+            continued: HashMap::new(),
             added: Vec::new(),
             read: Vec::new(),
         });
@@ -2266,6 +2282,8 @@ pub fn home(
     let mut continuing =
         with_next_volumes(conn, &listed, access, user_id, known, continuing, &nexts)?;
     continuing.truncate(cap);
+    let (dates, continuing): (Vec<String>, Vec<WorkRow>) = continuing.into_iter().unzip();
+    let continued = continued_of(conn, &continuing, dates)?;
     // No work is in both, nor twice in `continuing`: a position is finished or
     // it is not, and a next item holds none, since it starts after the furthest
     // work the reader holds one in, or is an entry they hold none in.
@@ -2291,9 +2309,39 @@ pub fn home(
 
     Ok(Home {
         continuing,
+        continued,
         read,
         added: added.into_iter().take(cap).collect(),
     })
+}
+
+/// [`Home::continued`] for `rows`, each dated by the one of `dates` it was
+/// sorted by. One statement however many rows (O85).
+fn continued_of(
+    conn: &Connection,
+    rows: &[WorkRow],
+    dates: Vec<String>,
+) -> Result<HashMap<i64, Continued>, String> {
+    let ids: Vec<i64> = rows.iter().map(|(id, ..)| *id).collect();
+    let wanted = serde_json::to_string(&ids).map_err(|e| format!("encoding work ids: {e}"))?;
+    let mut stmt = prepare(
+        conn,
+        "SELECT id, series_id FROM work WHERE id IN (SELECT value FROM json_each(?))",
+    )
+    .map_err(|e| format!("preparing Continue's series: {e}"))?;
+    let series: HashMap<i64, Option<i64>> = stmt
+        .query_map([wanted], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(|e| format!("listing Continue's series: {e}"))?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(|e| format!("reading Continue's series: {e}"))?;
+    Ok(ids
+        .into_iter()
+        .zip(dates)
+        .map(|(id, at)| {
+            let series_id = series.get(&id).copied().flatten();
+            (id, Continued { series_id, at })
+        })
+        .collect())
 }
 
 /// `continuing` and the rows of `nexts` in one list, newest first: a next
@@ -2313,7 +2361,7 @@ fn with_next_volumes(
     known: KnownPositions<'_>,
     continuing: Vec<WorkRow>,
     nexts: &[Next],
-) -> Result<Vec<WorkRow>, String> {
+) -> Result<Vec<(String, WorkRow)>, String> {
     let ids: Vec<i64> = nexts.iter().map(|next| next.work_id).collect();
     // The next items' rows are read through `listed`, so a page that does
     // not hold one drops it.
@@ -2365,7 +2413,10 @@ fn with_next_volumes(
     // Stable over `continuing` first, so a tie keeps the work already being
     // read ahead of the one not yet begun.
     merged.sort_by(|a, b| b.0.cmp(a.0));
-    Ok(merged.into_iter().map(|(_, row)| row).collect())
+    Ok(merged
+        .into_iter()
+        .map(|(at, row)| (at.to_owned(), row))
+        .collect())
 }
 
 /// The work whose hub cover stands for this series.

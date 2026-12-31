@@ -33,6 +33,16 @@ final class LibraryMarksServerStub: @unchecked Sendable {
         var isInNoLibrary = false
     }
 
+    /// A card of the server's Continue list.
+    struct ContinuingFixture: Sendable {
+        var work: WorkFixture
+        /// Its ID on the server. Nil for a work in no series.
+        var series: Int?
+        var date: Date?
+        /// As from a server that tells neither the series nor the date.
+        var isOfOlderServer = false
+    }
+
     let host = "taiyaku-marks-\(UUID().uuidString.lowercased()).local"
     private let checkedSaves: Bool
     private let lock = NSLock()
@@ -64,6 +74,10 @@ final class LibraryMarksServerStub: @unchecked Sendable {
     private var afterSeriesDetailRead: (@Sendable () -> Void)?
     private var afterLibraryRead: (@Sendable () -> Void)?
     private var seriesDetailTransportError: URLError.Code?
+    private var continuing: [ContinuingFixture]?
+    private var homeStatus = 200
+    private var afterHomeRead: (@Sendable () -> Void)?
+    private var isOffline = false
     private var beforeProgressGetResponse: (@Sendable () -> Void)?
     private var beforePutResponse: (@Sendable () -> Void)?
 
@@ -198,6 +212,24 @@ final class LibraryMarksServerStub: @unchecked Sendable {
         lock.withLock { seriesDetailTransportError = code }
     }
 
+    /// The list of works to go on with. Without one the server has no such address.
+    func setContinuing(_ cards: [ContinuingFixture]?) {
+        lock.withLock { continuing = cards }
+    }
+
+    func setHomeStatus(_ status: Int) {
+        lock.withLock { homeStatus = status }
+    }
+
+    /// As `setAfterSeriesDetailRead`, for the list of works to go on with.
+    func setAfterHomeRead(_ hook: (@Sendable () -> Void)?) {
+        lock.withLock { afterHomeRead = hook }
+    }
+
+    func setOffline(_ isOffline: Bool) {
+        lock.withLock { self.isOffline = isOffline }
+    }
+
     func setBeforeProgressGetResponse(_ hook: (@Sendable () -> Void)?) {
         lock.withLock { beforeProgressGetResponse = hook }
     }
@@ -248,6 +280,7 @@ final class LibraryMarksServerStub: @unchecked Sendable {
         let method = request.httpMethod ?? "GET"
         let path = url.path
         lock.withLock { requestLog.append("\(method) \(path)") }
+        if lock.withLock({ isOffline }) { throw URLError(.notConnectedToInternet) }
 
         if method == "POST", path == "/api/library/marks" {
             let bodyData = AppUITestURLProtocol.readBody(from: request) ?? Data()
@@ -334,6 +367,17 @@ final class LibraryMarksServerStub: @unchecked Sendable {
             let unfiledJSON = "[" + snapshot.3.map(workCardJSON).joined(separator: ",") + "]"
             lock.withLock { afterLibraryRead }?()
             return jsonResponse(url: url, body: #"{"series":\#(seriesJSON),"unfiled":\#(unfiledJSON)}"#)
+        }
+
+        if method == "GET", path == "/api/library/home" {
+            let (cards, status, hook) = lock.withLock { (continuing, homeStatus, afterHomeRead) }
+            hook?()
+            guard let cards, status == 200 else {
+                let failure = status == 200 ? 404 : status
+                return (HTTPURLResponse(url: url, statusCode: failure, httpVersion: nil, headerFields: nil)!, Data())
+            }
+            let cardsJSON = "[" + cards.map(continuingCardJSON).joined(separator: ",") + "]"
+            return jsonResponse(url: url, body: #"{"continuing":\#(cardsJSON),"added":[],"read":[]}"#)
         }
 
         let seriesPath = "/api/library/series/"
@@ -518,7 +562,18 @@ final class LibraryMarksServerStub: @unchecked Sendable {
         """
     }
 
+    private func continuingCardJSON(_ card: ContinuingFixture) -> String {
+        guard !card.isOfOlderServer else { return workCardJSON(card.work) }
+        let series = card.series.map(String.init) ?? "null"
+        let date = card.date.map { "\"\($0.ISO8601Format())\"" } ?? "null"
+        return workCardJSON(card.work, fields: #","series_id":\#(series),"continued_at":\#(date)"#)
+    }
+
     private func workCardJSON(_ work: WorkFixture) -> String {
+        workCardJSON(work, fields: "")
+    }
+
+    private func workCardJSON(_ work: WorkFixture, fields: String) -> String {
         let volumeJSON = work.volume.map { String($0) } ?? "null"
         let finishedField = work.finished.map { #","finished":\#($0)"# } ?? ""
         let clearedField = (work.cleared ?? lock.withLock { clearedBySlug[work.slug] }).map { #","cleared":"\#($0)""# } ?? ""
@@ -547,7 +602,7 @@ final class LibraryMarksServerStub: @unchecked Sendable {
           "aligned": false,
           "pages": \(work.pages),
           "opens": "\(opens)",
-          "unread": \(work.unread)\(finishedField)\(clearedField)\(placeField),
+          "unread": \(work.unread)\(finishedField)\(clearedField)\(placeField)\(fields),
           "editions": [\(editionsJSON)]
         }
         """

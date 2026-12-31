@@ -65,6 +65,64 @@ struct TaiyakuClientEdgeTests {
         #expect(abs(time.timeIntervalSince(second) - 0.25) < 0.001)
     }
 
+    // MARK: - The works to go on with
+
+    /// Cards of the server's list, each with these fields beside those that every card has.
+    private func home(_ cards: String...) -> StubServer {
+        let works = cards.enumerated().map { index, fields in
+            """
+            {"id":\(index + 1),"slug":"w\(index + 1)","title":"W","aligned":false,"pages":1,"opens":"raw","editions":[],\(fields)}
+            """
+        }
+        return StubServer([
+            "/base/api/library/home": .init(
+                body: #"{"continuing":[\#(works.joined(separator: ","))],"added":[],"read":[]}"#
+            ),
+        ])
+    }
+
+    @Test func theContinueListIsReadCardByCard() async throws {
+        let server = home(
+            """
+            "unread":false,"finished":false,"place":{"page":19,"percent":40},"series_id":7,"continued_at":"2026-12-30T17:20:11Z"
+            """,
+            #""unread":true,"finished":false,"series_id":7,"continued_at":"2026-12-30T17:20:10Z""#,
+            #""unread":false,"finished":false,"series_id":null,"continued_at":null"#
+        )
+        defer { server.stop() }
+        let date = Date(timeIntervalSince1970: 1_798_651_211)
+        #expect(try await server.client.fetchContinueList(sourceID: "src") == [
+            ServerContinueCard(
+                volumeID: "src:work:w1", seriesID: "src:series:7", date: date, isUpNext: false,
+                place: ServerPlace(page: 19, percent: 40)
+            ),
+            ServerContinueCard(
+                volumeID: "src:work:w2", seriesID: "src:series:7", date: date.addingTimeInterval(-1), isUpNext: true,
+                place: nil
+            ),
+            // A list tells by its length whether it was cut off, so a card without a date is kept.
+            ServerContinueCard(volumeID: "src:work:w3", seriesID: nil, date: .distantPast, isUpNext: false, place: nil),
+        ])
+        #expect(server.requests.map { $0.url?.query } == [nil])
+    }
+
+    @Test func aServerWithoutDatesGivesNoContinueList() async throws {
+        let servers = [StubServer([:]), home(), home(#""unread":true"#, #""unread":true,"series_id":7,"continued_at":null"#)]
+        defer { servers.forEach { $0.stop() } }
+        for server in servers {
+            #expect(try await server.client.fetchContinueList(sourceID: "src") == nil)
+            #expect(server.requestedPaths == ["/base/api/library/home"])
+        }
+    }
+
+    @Test func aContinueListThatFailsIsAnError() async throws {
+        let server = StubServer(["/base/api/library/home": .init(status: 500)])
+        defer { server.stop() }
+        await #expect(throws: TaiyakuAPIError.httpStatus(500, "")) {
+            try await server.client.fetchContinueList(sourceID: "src")
+        }
+    }
+
     // MARK: - A server that lists works alone
 
     private func works(_ json: String) -> [String: StubServer.Answer] {
