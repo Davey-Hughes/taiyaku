@@ -157,7 +157,7 @@ export function useBookNotes(work: string, account?: number): BookNotes {
         return
       }
       const sent = current(from)
-      const before = session.kept.mayLand().filter((write) => write.before)
+      const [unanswered, recent] = session.kept.unanswered()
       const outcome = await saveNotes(
         work,
         gate.etag,
@@ -178,7 +178,8 @@ export function useBookNotes(work: string, account?: number): BookNotes {
               getNotes(at, signal),
             ),
         },
-        before.map(({ notes }) => notes),
+        unanswered,
+        recent,
       ).catch(
         (why: unknown) => ({ kind: 'refused', notice: String(why) }) as const,
       )
@@ -202,7 +203,10 @@ export function useBookNotes(work: string, account?: number): BookNotes {
           ? emptyHistory(merged)
           : record(
               emptyHistory(merged),
-              mergeSince(merged, sent, mine),
+              // The notes as read, or sent before, count as known: a note
+              // deleted by `sent` and put back since as it was is no change
+              // over another device's.
+              mergeSince(merged, sent, mine, [gate.doc.notes, ...unanswered]),
               sameNotes,
             )
         draw()

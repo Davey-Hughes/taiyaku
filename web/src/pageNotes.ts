@@ -14,12 +14,15 @@ import {
 } from './history'
 import { type Asked, KeptNotes, type Laid } from './keptNotes'
 import {
+  afterAnswer,
+  type Draft,
   editsToWrite,
   isBlank,
   mergeSince,
   type Note,
   type NotesDoc,
   sameNotes,
+  stepOver,
   withoutNote,
 } from './notes'
 import { inTurn, send, signInNow } from './notesTurns'
@@ -64,6 +67,8 @@ export class PageNotes {
   private waiting:
     | { turn: Promise<SaveOutcome | undefined>; started: (() => void)[] }
     | undefined
+  /** What the last write to be answered sent, and the notes it came back with. */
+  private answered: { sent: Note[]; notes: Note[] } | undefined
   /** The sign-in it was opened under. */
   private readonly signedIn = signInNow()
 
@@ -98,6 +103,12 @@ export class PageNotes {
   edit(edits: Record<string, Note>): void {
     this.mine = this.withEdits(edits)
     this.keep()
+  }
+
+  /** The editing session as the last answer leaves it (`afterAnswer`). */
+  settled(draft: Draft): Draft {
+    if (!this.answered) return draft
+    return afterAnswer(draft, this.answered.sent, this.answered.notes)
   }
 
   /** Take the session's `edits` with the note `id` deleted. */
@@ -175,6 +186,8 @@ export class PageNotes {
     if (gate.kind === 'wait') return undefined
     if (gate.kind === 'refuse') return { kind: 'refused', notice: gate.notice }
     const sent = this.mine
+    const before = new Set(this.history.entries)
+    const [unanswered, recent] = this.kept.unanswered()
     this.drawn = sent
     const outcome = await saveNotes(
       this.work,
@@ -195,9 +208,8 @@ export class PageNotes {
             ports.get(work, signal),
           ),
       },
-      // However long ago: one that landed with its answer lost is no other
-      // device's, and laid under these notes would bring back one deleted since.
-      this.kept.sent.map(({ notes }) => notes),
+      unanswered,
+      recent,
     )
     if (outcome.kind === 'refused') return outcome
     const { doc, etag } = outcome
@@ -206,16 +218,27 @@ export class PageNotes {
     // step they are stay one: laid twice, they can differ in the order of their
     // fields, which the history would take for a further step.
     const laid = new Map([[sent, doc.notes]])
+    // The notes as read, or sent before, count as known: a note deleted by
+    // `sent` and put back since as it was is no change over another device's
+    // words in it.
+    const known = [gate.doc.notes, ...unanswered]
     const over = (notes: Note[]): Note[] => {
-      const to = laid.get(notes) ?? mergeSince(doc.notes, sent, notes)
+      const to = laid.get(notes) ?? mergeSince(doc.notes, sent, notes, known)
       laid.set(notes, to)
       return to
     }
     this.drawn = over(this.drawn)
     this.mine = over(this.mine)
     // Every step too: one from before a merge would write the other device's
-    // notes away.
-    this.history = { ...this.history, entries: this.history.entries.map(over) }
+    // notes away. The one in force, and each made while the write was out, is
+    // laid as the notes are, or an undo would take words typed then with it.
+    const entries = this.history.entries.map((step) =>
+      before.has(step) && !laid.has(step)
+        ? stepOver(step, doc.notes, sent)
+        : over(step),
+    )
+    this.history = { ...this.history, entries }
+    this.answered = { sent, notes: doc.notes }
     this.stored = doc
     this.etag = etag
     this.kept.sent = []

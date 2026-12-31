@@ -11,8 +11,7 @@ import { within } from './within'
  * one the network holds open, as a half-open connection can, ends its write's
  * turn as a refusal rather than holding the work's later writes and its next
  * read behind it. Long enough not to cut a slow link's round trip short. A
- * write given up may still have landed. The comic reader's next then knows it
- * for its own; the book reader's meets it as another device's, merged and told.
+ * write given up may still have landed; the next one knows it for its own.
  */
 export const NOTES_ANSWER_MS = 15_000
 

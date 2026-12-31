@@ -603,6 +603,140 @@ async function undrawn(answer: () => void, before: () => void) {
   })
 }
 
+describe('useBookNotes, only what was changed here laid over another device’s notes (O1084)', () => {
+  const later = (id: string, body: string): Note => ({
+    ...note(id),
+    body,
+    updated: '2026-12-31T10:00:00Z',
+  })
+  const bodies = (notes: Note[]) => notes.map((n) => n.body)
+
+  it('leaves a note deleted that met another device’s write', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const server = conditional([note('kept'), note('X')])
+    const hook = probe('w')
+    await land()
+    server.elsewhere([note('kept'), note('X'), note('other')])
+    act(() => hook.last().change([note('kept')]))
+    await waitOut()
+    expect(ids(server.notes)).toEqual(['kept', 'other'])
+    expect(ids(hook.last().notes)).toEqual(['kept', 'other'])
+    expect(hook.last().notice).toContain('kept on top')
+  })
+
+  it('leaves a note deleted whose own write landed with its answer lost, and tells of no other device', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    const server = conditional([note('kept')])
+    const hook = probe('w')
+    await land()
+    // It lands at once; only the answer is held, until the write is given up.
+    server.hold()
+    act(() => hook.last().change([note('kept'), note('A')]))
+    await waitOut()
+    act(() => vi.advanceTimersByTime(NOTES_ANSWER_MS))
+    await land()
+    expect(ids(server.notes)).toEqual(['kept', 'A'])
+    vi.setSystemTime(Date.now() + 2 * LANDS_WITHIN_MS)
+    act(() => hook.last().change([note('kept')]))
+    await waitOut()
+    expect(ids(server.notes)).toEqual(['kept'])
+    expect(ids(hook.last().notes)).toEqual(['kept'])
+    expect(hook.last().notice).toBeUndefined()
+  })
+
+  it('keeps a note another device changed while a write was out, through the change after it', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const server = conditional([note('kept'), note('X')])
+    const hook = probe('w')
+    await land()
+    server.elsewhere([later('kept', 'theirs')])
+    const release = server.hold()
+    act(() => hook.last().change([...hook.last().notes, note('A')]))
+    await waitOut()
+    act(() => hook.last().change([...hook.last().notes, note('B')]))
+    await release()
+    expect(bodies(hook.last().notes)).toEqual(['theirs', 'A', 'B'])
+    await waitOut()
+    expect(bodies(server.notes)).toEqual(['theirs', 'A', 'B'])
+  })
+
+  it('keeps words typed in a note whose deletion was undone while its save was out', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const server = conditional([note('kept'), note('X')])
+    const hook = probe('w')
+    await land()
+    server.elsewhere([note('kept'), later('X', 'theirs')])
+    const release = server.hold()
+    act(() => hook.last().change([note('kept')]))
+    await waitOut()
+    act(() => hook.last().undo())
+    act(() => hook.last().change([note('kept'), later('X', 'typed on')]))
+    await release()
+    expect(bodies(hook.last().notes)).toEqual(['kept', 'typed on'])
+    await waitOut()
+    expect(bodies(server.notes)).toEqual(['kept', 'typed on'])
+  })
+
+  it('leaves another device’s words in a note whose deletion was only undone while its save was out', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const server = conditional([note('kept'), note('X')])
+    const hook = probe('w')
+    await land()
+    server.elsewhere([note('kept'), later('X', 'theirs')])
+    const release = server.hold()
+    act(() => hook.last().change([note('kept')]))
+    await waitOut()
+    act(() => hook.last().undo())
+    await release()
+    await waitOut()
+    expect(bodies(server.notes)).toEqual(['kept', 'theirs'])
+  })
+
+  it('leaves another device’s words in a new note whose own save lost its answer, its deletion only undone while a save was out', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    const server = conditional([note('kept')])
+    const hook = probe('w')
+    await land()
+    // It lands at once; only the answer is held, until the write is given up.
+    server.hold()
+    act(() => hook.last().change([note('kept'), note('X')]))
+    await waitOut()
+    act(() => vi.advanceTimersByTime(NOTES_ANSWER_MS))
+    await land()
+    expect(bodies(server.notes)).toEqual(['kept', 'X'])
+    server.elsewhere([note('kept'), later('X', 'theirs')])
+    const release = server.hold()
+    act(() => hook.last().change([note('kept')]))
+    await waitOut()
+    act(() => hook.last().undo())
+    await release()
+    await waitOut()
+    expect(bodies(server.notes)).toEqual(['kept', 'theirs'])
+  })
+
+  // What a note's box does as its note goes from under it (`keepDraft`).
+  it('puts back a note another device deleted while words were typed in its box', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const server = conditional([note('kept'), note('X')])
+    const hook = probe('w')
+    await land()
+    server.elsewhere([note('kept')])
+    act(() => hook.last().change([...hook.last().notes, note('A')]))
+    const drawn = hook.last()
+    const at = '2026-12-31T10:00:00Z'
+    act(() => drawn.typed('X', 'typed', at))
+    await waitOut()
+    expect(ids(hook.last().notes)).toEqual(['kept', 'A'])
+    act(() =>
+      drawn.change(
+        drawn.notes.map((n) => (n.id === 'X' ? later('X', 'typed') : n)),
+      ),
+    )
+    await waitOut()
+    expect(bodies(server.notes)).toEqual(['kept', 'A', 'typed'])
+  })
+})
+
 describe('useBookNotes, a merged answer taken in and not yet drawn (O658)', () => {
   it('sends the merged notes, against the merged write’s tag, from a write that fires before the merge is drawn', async () => {
     const { server, hook, release } = await mergedWriteOut()
@@ -1864,11 +1998,11 @@ describe('useBookNotes, what is not saved as the page is left (O1048)', () => {
 
 describe('useBookNotes, a notes request that goes unanswered', () => {
   it.each([
-    ['reached the server', 'held', ['"1"', '"1"', '"mine-1"'], 'kept on top'],
-    ['never reached it', 'lost', ['"1"', '"1"'], undefined],
+    ['reached the server', 'held', ['"1"', '"1"', '"mine-1"']],
+    ['never reached it', 'lost', ['"1"', '"1"']],
   ] as const)(
-    'gives up a write that %s once NOTES_ANSWER_MS passes with no answer, and the change made since reaches the server',
-    async (_, how, etags, notice) => {
+    'gives up a write that %s once NOTES_ANSWER_MS passes with no answer, and the change made since reaches the server, telling of no other device',
+    async (_, how, etags) => {
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
       const server = conditional([note('kept')])
       const hook = probe('w')
@@ -1889,8 +2023,7 @@ describe('useBookNotes, a notes request that goes unanswered', () => {
       expect(server.puts.map((p) => p.etag)).toEqual(etags)
       expect(ids(server.notes)).toEqual(['kept', 'A', 'B'])
       expect(ids(hook.last().notes)).toEqual(['kept', 'A', 'B'])
-      if (notice) expect(hook.last().notice).toContain(notice)
-      else expect(hook.last().notice).toBeUndefined()
+      expect(hook.last().notice).toBeUndefined()
     },
   )
 

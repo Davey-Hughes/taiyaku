@@ -217,6 +217,7 @@ import { KeptNotesNotice } from './KeptNotesNotice'
 import { type Asked, NOT_LAID, NOT_SAVED, OVERRULED } from './keptNotes'
 import { PageNotes, type SignalledPorts } from './pageNotes'
 import { readInTurn } from './notesTurns'
+import { DELETED_KEPT } from './notesWrite'
 import { work as workDetail, type WorkDetail } from './library'
 import type { PageMatch } from './pageMatch/draw'
 import { pageMeasurer } from './pageMatch/measurer'
@@ -1399,6 +1400,7 @@ function App({
   // at load — reach the current draft without a mirror ref of its own.
   const [editing, setEditing] = useState<Draft>(NOTHING_OPEN)
   const { panel: panelMode, edits, currentId } = editing
+  const editingRef = useLatest(editing)
   // The note the panel is showing. Derived rather than stored, so there is one
   // copy of every edit and no way for the shown note and the saved one to
   // disagree.
@@ -1440,10 +1442,18 @@ function App({
             return
           }
           draw()
+          const before = editingRef.current
+          const shut = before.panel && !notes.settled(before).panel
+          setEditing((open) => notes.settled(open))
           setKeptNotice((said) =>
             said?.startsWith(NOT_SAVED) ? undefined : said,
           )
-          setNotesNotice(outcome.kind === 'merged' ? outcome.notice : undefined)
+          const told = outcome.kind === 'merged' ? outcome.notice : undefined
+          // On the page where the panel that shows it has shut: as a note is
+          // deleted here, or the one in it was on another device.
+          const onPage = told === DELETED_KEPT || shut
+          if (onPage) setKeptNotice(told)
+          setNotesNotice(onPage ? undefined : told)
         } finally {
           // In `finally` for the reason `confirmCorrection` gives: a throw from
           // the success path itself would otherwise leave every control disabled

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { bSlots, fakeResolver, whole } from './support/fixtures'
 import {
+  afterAnswer,
   afterDelete,
   anchorFrom,
   anchorNote,
@@ -13,7 +14,6 @@ import {
   isBlank,
   isPoint,
   listPlacement,
-  mergeOver,
   mergeSince,
   newNote,
   NOTHING_OPEN,
@@ -754,32 +754,6 @@ describe('editsToWrite', () => {
   })
 })
 
-describe('mergeOver', () => {
-  // What a stale-validator retry sends. Automatic saving means there is nobody
-  // standing there to be asked to try again, so the write has to decide — and
-  // the decision is that the other device's other notes are none of our
-  // business.
-  it('keeps every note the other device wrote that this reader did not touch', () => {
-    const theirs = [note('theirs', 'a', 5)]
-    const mine = [note('mine', 'a', 6)]
-    expect(
-      mergeOver(theirs, mine)
-        .map((n) => n.id)
-        .sort(),
-    ).toEqual(['mine', 'theirs'])
-  })
-
-  it("takes this reader's copy of a note both of them edited", () => {
-    const theirs = [{ ...note('both', 'a', 5), body: 'theirs' }]
-    const mine = [{ ...note('both', 'a', 5), body: 'mine' }]
-    expect(mergeOver(theirs, mine)).toEqual(mine)
-  })
-
-  it('does not lose a note the other device deleted and this one still holds', () => {
-    expect(mergeOver([], [note('mine', 'a', 0)])).toHaveLength(1)
-  })
-})
-
 describe('mergeSince', () => {
   // A change the reader made while a write was out, laid back over the merge
   // that write came back with (O293). `sent` is what the write carried, built
@@ -807,6 +781,79 @@ describe('mergeSince', () => {
     const merged = [a, x, note('theirs', 'a', 2)]
     const got = mergeSince(merged, [a, x], [a])
     expect(got.map((n) => n.id)).toEqual(['a', 'theirs'])
+  })
+
+  const later = (n: Note, body: string): Note => ({
+    ...n,
+    body,
+    updated: '2026-12-31T11:00:00.000Z',
+  })
+  const a = note('a', 'a', 0)
+  const x = note('x', 'a', 1)
+
+  it('takes the other device’s copy of a note not changed here', () => {
+    const theirs = [a, later(x, 'theirs')]
+    expect(mergeSince(theirs, [a, x], [later(a, 'mine'), x])).toEqual([
+      later(a, 'mine'),
+      later(x, 'theirs'),
+    ])
+  })
+
+  it('leaves a note gone that another device deleted and this one did not change', () => {
+    expect(mergeSince([a], [a, x], [a, x])).toEqual([a])
+  })
+
+  it('puts back a note another device deleted and this one changed', () => {
+    const mine = later(x, 'mine')
+    expect(mergeSince([a], [a, x], [a, mine])).toEqual([a, mine])
+  })
+
+  it('keeps a note deleted here that another device has changed', () => {
+    const theirs = later(x, 'theirs')
+    expect(mergeSince([a, theirs], [a, x], [a])).toEqual([a, theirs])
+  })
+
+  it('keeps the page the other copy names for a note that says the same', () => {
+    const there = { ...x, slot: 7, at: { sha256: 's', nth: 0, page: 7 } }
+    expect(mergeSince([there], [x], [x])).toEqual([there])
+  })
+
+  it('drops a note sent, landed unknown to this reader and deleted since', () => {
+    const fresh = note('fresh', 'a', 2)
+    expect(mergeSince([a, fresh], [a], [a], [[a, fresh]])).toEqual([a])
+  })
+
+  it('puts back what was changed back after a write that may have landed', () => {
+    const sent = later(x, 'sent')
+    expect(mergeSince([a, sent], [a, x], [a, x], [[a, sent]])).toEqual([a, x])
+    expect(mergeSince([a], [a, x], [a, x], [[a]])).toEqual([a, x])
+  })
+
+  it('leaves another device’s words over a new note that landed unknown to this reader', () => {
+    const fresh = note('fresh', 'a', 2)
+    const theirs = later(fresh, 'theirs')
+    const merge = (mine: Note, sent: Note[][]) =>
+      mergeSince([a, theirs], [a], [a, mine], sent)
+    expect(merge(fresh, [[a, fresh]])).toEqual([a, theirs])
+    // Changed here since, or sent in more than one form: this reader's stands.
+    const typed = later(fresh, 'typed on')
+    expect(merge(typed, [[a, fresh]])).toEqual([a, typed])
+    expect(
+      merge(fresh, [
+        [a, typed],
+        [a, fresh],
+      ]),
+    ).toEqual([a, fresh])
+    expect(merge(fresh, [])).toEqual([a, fresh])
+  })
+
+  it('leaves another device’s words over ones sent and changed back', () => {
+    const theirs = later(x, 'theirs')
+    const sent = { ...later(x, 'sent'), updated: '2026-12-31T10:30:00.000Z' }
+    expect(mergeSince([a, theirs], [a, x], [a, x], [[a, sent]])).toEqual([
+      a,
+      theirs,
+    ])
   })
 })
 
@@ -1220,5 +1267,48 @@ describe('anchorFrom', () => {
   it('never plants a point for a move', () => {
     const unmoved = { x: 0.1, y: 0.1, w: 0, h: 0 }
     expect(anchorFrom('move', unmoved, start)).toBe(unmoved)
+  })
+})
+
+describe('afterAnswer', () => {
+  const later = (n: Note, body: string): Note => ({
+    ...n,
+    body,
+    updated: '2026-12-31T11:00:00.000Z',
+  })
+  const a = note('a', 'a', 0)
+  const b = note('b', 'a', 0)
+
+  it('takes the answer’s copy of a note not changed since it was sent', () => {
+    const got = afterAnswer(editing(a, b), [a, b], [later(a, 'theirs'), b])
+    expect(got.edits).toEqual({ a: later(a, 'theirs'), b })
+    expect(got.currentId).toBe('b')
+  })
+
+  it('keeps words typed since, and a new note not yet sent', () => {
+    const open = editing(later(a, 'typed'), b)
+    expect(afterAnswer(open, [a], [later(a, 'theirs')])).toBe(open)
+  })
+
+  it('shuts the editor on a note that is gone', () => {
+    expect(afterAnswer(editing(a, b), [a, b], [a])).toEqual({
+      panel: undefined,
+      edits: { a },
+      currentId: undefined,
+    })
+  })
+
+  it('leaves the panel up where the note gone was not the one in it', () => {
+    const got = afterAnswer(editing(b, a), [a, b], [a])
+    expect(got).toEqual({ panel: 'edit', edits: { a }, currentId: 'a' })
+    const listing: Draft = { ...editing(b), panel: 'review' }
+    expect(afterAnswer(listing, [b], []).panel).toBe('review')
+    const emptied: Draft = { ...editing(b), currentId: undefined }
+    expect(afterAnswer(emptied, [b], []).panel).toBe('edit')
+  })
+
+  it('is the same session where the answer changed nothing in it', () => {
+    const open = editing(a, b)
+    expect(afterAnswer(open, [a, b], [{ ...a }, { ...b }])).toBe(open)
   })
 })

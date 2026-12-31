@@ -8,7 +8,7 @@
  * that file would make it a module about two different things.
  */
 import type { FetchedNotes } from './api'
-import { mergeOver, type Note, type NotesDoc, saysTheSame } from './notes'
+import { mergeSince, type Note, type NotesDoc, saysTheSame } from './notes'
 import { messageOf } from './message'
 
 /**
@@ -118,7 +118,7 @@ export type SaveOutcome =
       kind: 'merged'
       doc: NotesDoc
       etag: string | undefined
-      /** "These notes changed on another device; yours were kept on top." */
+      /** `KEPT_ON_TOP`, or `DELETED_KEPT` where a deletion did not stand. */
       notice: string
     }
   /**
@@ -136,6 +136,10 @@ const STALE = 'changed since you read them'
 
 const KEPT_ON_TOP =
   'These notes changed on another device; yours were kept on top.'
+
+/** Where a note deleted here is back, since another device had changed it. */
+export const DELETED_KEPT =
+  'These notes changed on another device. A note you deleted here was changed there, so it was kept.'
 
 /** Whether `stored` is `notes`, note for note. */
 function holds(stored: Note[], notes: Note[]): boolean {
@@ -176,19 +180,20 @@ function onlyFromHere(
 }
 
 /**
- * Write a notes document, and on a stale validator re-read, lay `notes` back
- * over what arrived by id, and write that. Retried once and once only.
+ * Write a notes document, and on a stale validator re-read, lay what `notes`
+ * changed of `doc` over what arrived (`mergeSince`), and write that.
  *
  * **On a stale validator it re-reads and re-applies rather than asking the
  * reader to try again.** Writes are automatic, so there is nobody to ask
  * "somebody else wrote; press Save again": the honest thing is to take the
- * other device's document, lay this reader's own notes back over it by id, and
- * write that. Notes belonging to *other* ids survive untouched, which is the
- * part that matters; two devices editing the same note is last-write-wins.
+ * other device's document and lay only what changed here over it. Two devices
+ * editing the same note is last-write-wins.
  *
- * Retried once and once only. A second failure is not a race, it is something
- * wrong, and a loop would hammer the server with a reader watching nothing
- * happen.
+ * `sent` is each write from here since `doc` whose answer never came, and
+ * `recent` those of them that can have landed since `doc` was read.
+ *
+ * Retried once and once only. A second failure is not a race, and a loop would
+ * hammer the server with a reader watching nothing happen.
  *
  * **The retry writes against the validator the re-read returned.** Re-sending
  * the validator that had just been refused would always 412, so the merge
@@ -203,6 +208,7 @@ export async function saveNotes(
   notes: Note[],
   ports: NotesPorts,
   sent: Note[][] = [],
+  recent: Note[][] = sent,
 ): Promise<SaveOutcome> {
   try {
     const fresh = await ports.put(work, etag, { work: doc.work, notes })
@@ -229,22 +235,28 @@ export async function saveNotes(
     if (holds(fresh.doc.notes, notes)) {
       return { kind: 'written', doc: fresh.doc, etag: fresh.etag }
     }
-    // Where the server holds only what the page before this one sent, there is
-    // nobody to tell of, and the notes go as they are: laid by id, one sent then
-    // and deleted since would come back.
+    // Where the server holds only what was sent from here before, there is
+    // nobody to tell of, and the notes go as they are.
     const alone =
-      sent.length > 0 && onlyFromHere(fresh.doc.notes, doc.notes, notes, sent)
+      recent.length > 0 &&
+      onlyFromHere(fresh.doc.notes, doc.notes, notes, recent)
+    const merged = alone
+      ? notes
+      : mergeSince(fresh.doc.notes, doc.notes, notes, sent)
+    const held = new Set(notes.map(({ id }) => id))
+    const known = new Set([doc.notes, ...sent].flat().map(({ id }) => id))
+    const back = merged.some(({ id }) => known.has(id) && !held.has(id))
     try {
       const landed = await ports.put(work, fresh.etag, {
         work: doc.work,
-        notes: alone ? notes : mergeOver(fresh.doc.notes, notes),
+        notes: merged,
       })
       if (alone) return { kind: 'written', doc: landed.doc, etag: landed.etag }
       return {
         kind: 'merged',
         doc: landed.doc,
         etag: landed.etag,
-        notice: KEPT_ON_TOP,
+        notice: back ? DELETED_KEPT : KEPT_ON_TOP,
       }
     } catch (retryErr) {
       // The second refusal is what the reader is shown, not the first: it is

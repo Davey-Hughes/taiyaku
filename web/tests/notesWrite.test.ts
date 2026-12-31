@@ -11,7 +11,7 @@
  */
 import { describe, expect, it } from 'vitest'
 import type { FetchedNotes } from '../src/api'
-import { mergeOver, type Note, type NotesDoc } from '../src/notes'
+import type { Note, NotesDoc } from '../src/notes'
 import { saveNotes, writeGate, type NotesPorts } from '../src/notesWrite'
 import type { At } from '../src/resolver'
 
@@ -29,6 +29,9 @@ const note = (id: string, body = id): Note => ({
 
 const KEPT_ON_TOP =
   'These notes changed on another device; yours were kept on top.'
+
+const DELETED_KEPT =
+  'These notes changed on another device. A note you deleted here was changed there, so it was kept.'
 
 /**
  * The server's own sentence, from `taiyaku-serve`'s `routes.rs` `put_notes`,
@@ -385,12 +388,63 @@ describe('saveNotes', () => {
 
     await saveNotes(WORK, mine, doc, ours, s.ports)
 
-    expect(s.puts[1].doc.notes).toEqual(mergeOver(theirs, ours))
     expect(s.puts[1].doc.notes).toEqual([
       note('a', 'ours'),
       note('only-theirs'),
       note('only-ours'),
     ])
+  })
+
+  // Beside a change of the other device's in each, or the two would hold the
+  // same notes and nothing would be merged.
+  it.each([
+    ['leaves out a note deleted here', [note('b')], [note('a'), note('b')]],
+    ['leaves out a note deleted there', [note('a'), note('b')], [note('b')]],
+  ])('%s', async (_, ours, there) => {
+    const s = server([note('a'), note('b')])
+    const [mine, doc] = [s.etag, s.doc]
+    s.elsewhere([...there, note('theirs')])
+    const out = await saveNotes(WORK, mine, doc, ours, s.ports)
+    expect(s.doc.notes).toEqual([note('b'), note('theirs')])
+    expect(out).toMatchObject({ kind: 'merged', notice: KEPT_ON_TOP })
+  })
+
+  it('keeps the other device’s words in a note not changed here', async () => {
+    const s = server([note('a'), note('b')])
+    const [mine, doc] = [s.etag, s.doc]
+    s.elsewhere([note('a', 'theirs'), note('b')])
+    await saveNotes(WORK, mine, doc, [note('a'), note('b', 'ours')], s.ports)
+    expect(s.doc.notes).toEqual([note('a', 'theirs'), note('b', 'ours')])
+  })
+
+  it('keeps a note deleted here that the other device changed, and says so', async () => {
+    const s = server([note('a'), note('b')])
+    const [mine, doc] = [s.etag, s.doc]
+    s.elsewhere([note('a', 'theirs'), note('b')])
+    const out = await saveNotes(WORK, mine, doc, [note('b')], s.ports)
+    expect(s.doc.notes).toEqual([note('a', 'theirs'), note('b')])
+    expect(out).toMatchObject({ kind: 'merged', notice: DELETED_KEPT })
+  })
+
+  it('says so of a note sent before, deleted since and changed by the other device', async () => {
+    const s = server([note('a')])
+    const [mine, doc] = [s.etag, s.doc]
+    s.elsewhere([note('a'), note('sent', 'theirs')])
+    const out = await saveNotes(WORK, mine, doc, [note('a')], s.ports, [
+      [note('a'), note('sent')],
+    ])
+    expect(s.doc.notes).toEqual([note('a'), note('sent', 'theirs')])
+    expect(out).toMatchObject({ kind: 'merged', notice: DELETED_KEPT })
+  })
+
+  it('leaves out a note sent before and deleted since, beside another device’s', async () => {
+    const s = server([note('a')])
+    const [mine, doc] = [s.etag, s.doc]
+    s.elsewhere([note('a'), note('sent'), note('theirs')])
+    await saveNotes(WORK, mine, doc, [note('a')], s.ports, [
+      [note('a'), note('sent')],
+    ])
+    expect(s.doc.notes).toEqual([note('a'), note('theirs')])
   })
 
   // A renumbering moves the slots and mints a new validator, so the retry is

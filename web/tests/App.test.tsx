@@ -72,6 +72,7 @@ import {
 } from '../src/api'
 import type { SeriesDetail, WorkDetail } from '../src/library'
 import { NOT_LAID, NOT_SAVED, OVERRULED } from '../src/keptNotes'
+import { DELETED_KEPT } from '../src/notesWrite'
 import type { Note, NotesDoc } from '../src/notes'
 import { groups } from '../src/pairing'
 import type { Resolver } from '../src/resolver'
@@ -6709,6 +6710,161 @@ describe('notes not saved as the page was left — O1074', () => {
     press('Escape')
     press('a')
     expect(dialog(host, 'All notes')?.textContent).toContain('theirs')
+  })
+
+  it('shut the editor on a note another device deleted, and tell of it on the page', async () => {
+    const old = '2026-01-01T00:00:00.000Z'
+    const second: Note = { ...stored('second', old), id: 'note-2' }
+    ports.getNotes.mockResolvedValue({
+      doc: { work: WORK, notes: [stored('opened', old), second] },
+      etag: 'n1',
+    })
+    const host = await open()
+    const img = host.querySelector('img') as HTMLImageElement
+    measure(img, { w: 800, h: 1000 })
+    decoded(img, { w: 800, h: 1000 })
+    act(() => {
+      img.dispatchEvent(new Event('load'))
+    })
+    const tab = (body: string) =>
+      host.querySelector(`button[aria-label="Note: ${body}"]`) as HTMLElement
+    click(tab('second'))
+    type(box(host), 'typed')
+    click(tab('opened'))
+    ports.putNotes.mockRejectedValueOnce(
+      new Error('412 these notes have changed since you read them'),
+    )
+    ports.getNotes.mockResolvedValue({
+      doc: { work: WORK, notes: [second] },
+      etag: 'n5',
+    })
+    await advance(700)
+    expect(tab('typed')).not.toBeNull()
+    expect(dialog(host, 'Note')).toBeNull()
+    expect(notice(host)?.textContent).toContain('another device')
+  })
+
+  it('tell on the page, since deleting shuts the panel, of a deleted note kept for another device’s words', async () => {
+    ports.getNotes.mockResolvedValue({
+      doc: { work: WORK, notes: [stored('old', '2026-01-01T00:00:00.000Z')] },
+      etag: 'n1',
+    })
+    const host = await open()
+    const img = host.querySelector('img') as HTMLImageElement
+    measure(img, { w: 800, h: 1000 })
+    decoded(img, { w: 800, h: 1000 })
+    act(() => {
+      img.dispatchEvent(new Event('load'))
+    })
+    click(host.querySelector('button[aria-label="Note: old"]') as HTMLElement)
+    ports.putNotes.mockRejectedValueOnce(
+      new Error('412 these notes have changed since you read them'),
+    )
+    ports.getNotes.mockResolvedValue({
+      doc: {
+        work: WORK,
+        notes: [stored('theirs', '2026-01-02T00:00:00.000Z')],
+      },
+      etag: 'n5',
+    })
+    const remove = [
+      ...(dialog(host, 'Note')?.querySelectorAll('button') ?? []),
+    ].find((button) => button.textContent === 'Delete') as HTMLButtonElement
+    click(remove)
+    await settle()
+    expect(dialog(host, 'Note')).toBeNull()
+    expect(notice(host)?.textContent).toContain(DELETED_KEPT)
+    expect(host.querySelector('[aria-label="Note: theirs"]')).not.toBeNull()
+  })
+
+  it('drop a refusal from the panel once a save that tells on the page has landed', async () => {
+    const old = '2026-01-01T00:00:00.000Z'
+    const second: Note = { ...stored('second', old), id: 'note-2' }
+    ports.getNotes.mockResolvedValue({
+      doc: { work: WORK, notes: [stored('old', old), second] },
+      etag: 'n1',
+    })
+    const host = await open()
+    const img = host.querySelector('img') as HTMLImageElement
+    measure(img, { w: 800, h: 1000 })
+    decoded(img, { w: 800, h: 1000 })
+    act(() => {
+      img.dispatchEvent(new Event('load'))
+    })
+    const tab = (body: string) =>
+      host.querySelector(`button[aria-label="Note: ${body}"]`) as HTMLElement
+    click(tab('old'))
+    let refuse = (_: Error) => {}
+    ports.putNotes.mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          refuse = reject
+        }),
+    )
+    const remove = [
+      ...(dialog(host, 'Note')?.querySelectorAll('button') ?? []),
+    ].find((button) => button.textContent === 'Delete') as HTMLButtonElement
+    click(remove)
+    await settle()
+    click(tab('second'))
+    refuse(new Error('503 the disk is full'))
+    await settle()
+    expect(dialog(host, 'Note')?.textContent).toContain('the disk is full')
+    ports.putNotes.mockRejectedValueOnce(
+      new Error('412 these notes have changed since you read them'),
+    )
+    ports.getNotes.mockResolvedValue({
+      doc: {
+        work: WORK,
+        notes: [stored('theirs', '2026-01-02T00:00:00.000Z'), second],
+      },
+      etag: 'n5',
+    })
+    type(box(host), 'typed')
+    await advance(700)
+    expect(notice(host)?.textContent).toContain(DELETED_KEPT)
+    expect(dialog(host, 'Note')?.textContent).not.toContain('the disk is full')
+  })
+
+  it('leave another device’s words in a note only opened, through what is typed in the next', async () => {
+    const old = '2026-01-01T00:00:00.000Z'
+    const other = (body: string, updated = old): Note => ({
+      ...stored(body, updated),
+      id: 'note-2',
+    })
+    ports.getNotes.mockResolvedValue({
+      doc: { work: WORK, notes: [stored('opened', old), other('second')] },
+      etag: 'n1',
+    })
+    const host = await open()
+    const img = host.querySelector('img') as HTMLImageElement
+    measure(img, { w: 800, h: 1000 })
+    decoded(img, { w: 800, h: 1000 })
+    // A tab is drawn only once the page it hangs on has been measured.
+    act(() => {
+      img.dispatchEvent(new Event('load'))
+    })
+    const tab = (body: string) =>
+      host.querySelector(`button[aria-label="Note: ${body}"]`) as HTMLElement
+    click(tab('opened'))
+    click(tab('second'))
+    type(box(host), 'one')
+    ports.putNotes.mockRejectedValueOnce(
+      new Error('412 these notes have changed since you read them'),
+    )
+    ports.getNotes.mockResolvedValue({
+      doc: {
+        work: WORK,
+        notes: [stored('theirs', '2026-01-02T00:00:00.000Z'), other('second')],
+      },
+      etag: 'n5',
+    })
+    await advance(700)
+    expect(tab('theirs')).not.toBeNull()
+    type(box(host), 'one two')
+    await advance(700)
+    const last = ports.putNotes.mock.lastCall?.[2] as NotesDoc
+    expect(last.notes.map((n) => n.body)).toEqual(['theirs', 'one two'])
   })
 
   it('keep a note on the page once a write of it was refused, as one step to undo', async () => {

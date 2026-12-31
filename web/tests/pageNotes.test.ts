@@ -250,6 +250,197 @@ describe('PageNotes', () => {
     expect(bodies(at.notes)).toEqual(['theirs'])
   })
 
+  it('leaves a note deleted that met another device’s write', async () => {
+    const at = server([note('gone'), note('old')])
+    const { opened } = at.open()
+    opened.remove('gone', {})
+    at.elsewhere([note('gone'), note('old'), note('theirs')])
+    expect(await opened.write(at.ports)).toMatchObject({ kind: 'merged' })
+    expect(bodies(at.notes)).toEqual(['old', 'theirs'])
+    expect(bodies(opened.drawn)).toEqual(['old', 'theirs'])
+  })
+
+  it('keeps another device’s words, and its deletion, through a step back past the write that met them', async () => {
+    const at = server([note('old'), note('gone')])
+    const { opened } = at.open()
+    opened.edit(edits(typed('mine', 'mine')))
+    at.elsewhere([typed('old', 'theirs')])
+    await opened.write(at.ports)
+    opened.step(undo)
+    await opened.write(at.ports)
+    expect(bodies(at.notes)).toEqual(['theirs'])
+  })
+
+  it.each([
+    [
+      'a deletion that did not stand',
+      (opened: PageNotes) => opened.remove('x', {}),
+      'before',
+      [typed('x', 'theirs', 5)],
+      ['theirs'],
+    ],
+    [
+      'words that landed before another device’s',
+      (opened: PageNotes) => opened.edit(edits(typed('x', 'mine'))),
+      'after',
+      [typed('x', 'theirs', 5)],
+      ['theirs'],
+    ],
+    [
+      'words in a note another device then deleted',
+      (opened: PageNotes) => opened.edit(edits(typed('x', 'mine'))),
+      'after',
+      [],
+      [],
+    ],
+  ])(
+    'undoes only what was done here: %s',
+    async (_, first, when, there, left) => {
+      const at = server([note('x')])
+      const { opened } = at.open()
+      first(opened)
+      if (when === 'before') at.elsewhere(there)
+      await opened.write(at.ports)
+      if (when === 'after') at.elsewhere(there)
+      opened.edit(edits(typed('y', 'y', 6)))
+      await opened.write(at.ports)
+      for (let i = 0; i < 3; i++) {
+        opened.step(undo)
+        await opened.write(at.ports)
+      }
+      expect(bodies(at.notes)).toEqual(left)
+      for (let i = 0; i < 3; i++) {
+        opened.step(redo)
+        await opened.write(at.ports)
+      }
+      expect(bodies(at.notes)).toEqual([...left, 'y'])
+    },
+  )
+
+  /** `x` deleted here while another device changes it, that save's answer held. */
+  async function deletionOut() {
+    const at = server([note('x'), note('y')])
+    const { opened } = at.open()
+    opened.remove('x', {})
+    at.elsewhere([typed('x', 'theirs', 5), note('y')])
+    const release = at.hold()
+    const out = opened.write(at.ports)
+    return { at, opened, release, out }
+  }
+
+  it('keeps words typed in a note whose deletion was undone while its save was out', async () => {
+    const { at, opened, release, out } = await deletionOut()
+    opened.step(undo)
+    opened.edit(edits(typed('x', 'typed on', 6)))
+    release()
+    await out
+    await opened.write(at.ports)
+    expect(bodies(at.notes)).toEqual(['typed on', 'y'])
+  })
+
+  it('leaves another device’s words in a note whose deletion was only undone while its save was out', async () => {
+    const { at, opened, release, out } = await deletionOut()
+    opened.step(undo)
+    release()
+    await out
+    await opened.write(at.ports)
+    expect(bodies(at.notes)).toEqual(['theirs', 'y'])
+  })
+
+  it('leaves another device’s words in a new note whose own save lost its answer, its deletion only undone while a save was out', async () => {
+    const at = server([note('y')])
+    const { opened } = at.open()
+    opened.edit(edits(typed('x', 'mine')))
+    await opened.write(losing(at.ports))
+    at.elsewhere([note('y'), typed('x', 'theirs', 5)])
+    opened.remove('x', {})
+    const release = at.hold()
+    const out = opened.write(at.ports)
+    opened.step(undo)
+    release()
+    await out
+    await opened.write(at.ports)
+    expect(bodies(at.notes).sort()).toEqual(['theirs', 'y'])
+  })
+
+  it('undoes one note’s words and not another’s, both typed while a save was out', async () => {
+    const at = server([note('x'), note('y'), note('z')])
+    const { opened } = at.open()
+    opened.edit(edits(typed('z', 'z1')))
+    at.elsewhere([typed('x', 'theirs', 5), note('y'), note('z')])
+    const release = at.hold()
+    const out = opened.write(at.ports)
+    opened.edit(edits(typed('z', 'z1'), typed('x', 'mine', 6)))
+    void opened.write(at.ports)
+    opened.edit(
+      edits(typed('z', 'z1'), typed('x', 'mine', 6), typed('y', 'y1', 7)),
+    )
+    const next = opened.write(at.ports)
+    release()
+    await Promise.all([out, next])
+    expect(bodies(at.notes)).toEqual(['mine', 'y1', 'z1'])
+    opened.step(undo)
+    await opened.write(at.ports)
+    expect(bodies(at.notes)).toEqual(['mine', 'y', 'z1'])
+  })
+
+  it('can step forward again from a step back made while a save was out', async () => {
+    const at = server([note('x')])
+    const { opened } = at.open()
+    opened.edit(edits(typed('x', 'mine')))
+    await opened.write(at.ports)
+    opened.edit(edits(typed('y', 'y', 2)))
+    at.elsewhere([typed('x', 'theirs', 5)])
+    const release = at.hold()
+    const out = opened.write(at.ports)
+    opened.step(undo)
+    opened.step(undo)
+    release()
+    await out
+    await opened.write(at.ports)
+    expect(bodies(at.notes)).toEqual(['x'])
+    expect(opened.step(redo)).toBe(true)
+    expect(opened.step(redo)).toBe(true)
+    await opened.write(at.ports)
+    expect(bodies(at.notes)).toEqual(['theirs', 'y'])
+  })
+
+  it('puts back, and tells of, a note another device deleted long after its deletion here failed and was undone', async () => {
+    vi.useFakeTimers()
+    const at = server([note('x')])
+    const { opened: closed } = at.open()
+    closed.remove('x', {})
+    await closed.write(refusing)
+    closed.step(undo)
+    const { opened } = at.open()
+    vi.advanceTimersByTime(LANDS_WITHIN_MS)
+    at.elsewhere([])
+    opened.edit(edits(typed('y', 'y')))
+    expect(await opened.write(at.ports)).toMatchObject({ kind: 'merged' })
+    expect(bodies(at.notes).sort()).toEqual(['x', 'y'])
+  })
+
+  it('brings an open session up to the write that answered', async () => {
+    const at = server([note('opened'), note('typed')])
+    const { opened } = at.open()
+    const session = {
+      panel: 'edit' as const,
+      edits: edits(note('opened'), typed('typed', 'one')),
+      currentId: 'typed',
+    }
+    expect(opened.settled(session)).toBe(session)
+    opened.edit(session.edits)
+    at.elsewhere([typed('opened', 'theirs'), note('typed')])
+    await opened.write(at.ports)
+    const now = opened.settled(session)
+    expect(now.edits).toEqual(
+      edits(typed('opened', 'theirs'), typed('typed', 'one')),
+    )
+    opened.edit({ ...now.edits, typed: typed('typed', 'one two', 2) })
+    await opened.write(at.ports)
+    expect(bodies(at.notes)).toEqual(['theirs', 'one two'])
+  })
+
   it('makes a step of what is not written yet before it steps back', async () => {
     const at = server([note('old')])
     const { opened } = at.open()

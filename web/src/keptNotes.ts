@@ -129,9 +129,18 @@ export class KeptNotes {
     if (this.sent.length > SENT_KEPT) this.sent.splice(1, 1)
   }
 
-  /** The writes with no answer that are recent enough to land yet. */
-  mayLand(): Sent[] {
-    return this.sent.filter((write) => Date.now() - write.at < LANDS_WITHIN_MS)
+  /**
+   * What `saveNotes` takes of the writes with no answer: all of them, and those
+   * that may explain the notes with no other device in it. One of this opening's
+   * may have landed at any time. One from before it had not as the notes were
+   * read, and can only for so long after it went.
+   */
+  unanswered(): [Note[][], Note[][]] {
+    const notesOf = (writes: Sent[]) => writes.map(({ notes }) => notes)
+    const recent = this.sent.filter(
+      ({ before, at }) => !before || Date.now() - at < LANDS_WITHIN_MS,
+    )
+    return [notesOf(this.sent), notesOf(recent)]
   }
 
   /**

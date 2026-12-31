@@ -730,29 +730,74 @@ export function saysTheSame(a: Note, b: Note): boolean {
 }
 
 /**
- * Another device's document with this reader's own notes laid back over it.
+ * `theirs` with only what `mine` changed since `read` laid over it, so that a
+ * note another device added, changed or deleted stays as it left it.
  *
- * What a stale-validator retry sends. Notes belonging to ids this reader did
- * not touch survive exactly as the other device wrote them, which is the part
- * that matters; a note both devices edited takes this reader's copy; the
- * merge is last-write-wins.
+ * A note both changed takes this reader's copy. One deleted here goes only
+ * where `theirs` has it as this reader knew it: another device's words were
+ * never seen here, and a deletion can be made again.
+ *
+ * `sent` is each write from here since `read` with no answer. Any may have
+ * landed, so what `theirs` has of one, or lacks because of one, is no other
+ * device's doing.
  */
-export function mergeOver(theirs: Note[], mine: Note[]): Note[] {
-  return mine.reduce(withNote, theirs)
+export function mergeSince(
+  theirs: Note[],
+  read: Note[],
+  mine: Note[],
+  sent: Note[][] = [],
+): Note[] {
+  const find = (notes: Note[], id: string) => notes.find((n) => n.id === id)
+  const knownHere = (there: Note) =>
+    [read, ...sent].some((notes) => {
+      const copy = find(notes, there.id)
+      return copy !== undefined && saysTheSame(copy, there)
+    })
+  const laid = mine.filter((note) => {
+    const there = find(theirs, note.id)
+    // Their copy, whose page is the server's fresher word.
+    if (there && saysTheSame(there, note)) return false
+    const before = find(read, note.id)
+    // New here, and there all the same: the server had it from here. If it has
+    // said nothing else since, the other device's change to it came later.
+    if (!before && there && !knownHere(there)) {
+      const copies = sent.flatMap((notes) => find(notes, note.id) ?? [])
+      return (
+        copies.length === 0 || !copies.every((copy) => saysTheSame(copy, note))
+      )
+    }
+    if (!before || !saysTheSame(before, note)) return true
+    // As it was read, so to be laid only over a write from here.
+    return there
+      ? knownHere(there)
+      : sent.some((notes) => !find(notes, note.id))
+  })
+  return laid.reduce(
+    withNote,
+    theirs.filter((there) => find(mine, there.id) || !knownHere(there)),
+  )
 }
 
 /**
- * A reader's notes changed while a write was out, laid over its merge. `mine`
- * alone must not be written: built before the merge, it lacks the other
- * device's notes. Laid by id it would bring back a note deleted meanwhile, so
- * a note goes only where `sent` held its id and `mine` does not; a note only
- * the other device holds was never in `sent`, and stays.
+ * A step of the undo history once a write's answer has come: a note that
+ * another device changed, added or deleted is as `answered` has it at every
+ * step, since an undo is of what was done here. `sent` is what the answered
+ * write was asked to carry: `mergeSince` leaves a copy that is not in it only
+ * where another device made it.
  */
-export function mergeSince(merged: Note[], sent: Note[], mine: Note[]): Note[] {
-  const still = new Set(mine.map((n) => n.id))
-  return sent
-    .filter((n) => !still.has(n.id))
-    .reduce((notes, n) => withoutNote(notes, n.id), mergeOver(merged, mine))
+export function stepOver(step: Note[], answered: Note[], sent: Note[]): Note[] {
+  const find = (notes: Note[], id: string) => notes.find((n) => n.id === id)
+  const there = answered.flatMap((note) => {
+    const carried = find(sent, note.id)
+    if (!carried || !saysTheSame(carried, note)) return [note]
+    const own = find(step, note.id)
+    if (!own) return []
+    return [saysTheSame(own, note) ? note : own]
+  })
+  const undeleted = step.filter(
+    ({ id }) => !find(answered, id) && !find(sent, id),
+  )
+  return [...there, ...undeleted]
 }
 
 /**
@@ -982,6 +1027,40 @@ export function afterDelete(draft: Draft, id: string): Draft {
   const rest = { ...draft.edits }
   delete rest[id]
   return { panel: undefined, edits: rest, currentId: undefined }
+}
+
+/**
+ * The session once a write's answer has come: a note not changed since `sent`
+ * is as `answered` has it, or let go where another device deleted it. The
+ * session holds every note opened in it, and an older copy left there would be
+ * laid over the other device's words by the next key pressed in any of them.
+ * The editor shuts with the note it showed: empty, it has no way out by touch.
+ */
+export function afterAnswer(
+  draft: Draft,
+  sent: Note[],
+  answered: Note[],
+): Draft {
+  const edits: Record<string, Note> = {}
+  let moved = false
+  for (const [id, edit] of Object.entries(draft.edits)) {
+    const was = sent.find((n) => n.id === id)
+    const there = answered.find((n) => n.id === id)
+    if (!was || !saysTheSame(was, edit) || (there && saysTheSame(there, edit)))
+      edits[id] = edit
+    else {
+      moved = true
+      if (there) edits[id] = there
+    }
+  }
+  if (!moved) return draft
+  const { currentId, panel } = draft
+  if (currentId === undefined || edits[currentId]) return { ...draft, edits }
+  return {
+    panel: panel === 'edit' ? undefined : panel,
+    edits,
+    currentId: undefined,
+  }
 }
 
 /**
