@@ -1,4 +1,5 @@
 use super::*;
+use crate::account::Access;
 use crate::{
     EndObservation, Progress,
     saves::{Knew, SaveId},

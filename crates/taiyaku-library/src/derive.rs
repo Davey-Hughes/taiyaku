@@ -472,11 +472,11 @@ pub struct DeriveReport {
     /// Reading positions written onto the target's matching edition by a
     /// fold — writes, not survivors, for the reason `fold::Moved::positions`
     /// states. [`Self::lost_positions`] is the exact number. With them, each
-    /// position that followed its page to the edition this derive filed it on,
-    /// a chapter's on another work (chapters design §7) or a retired
-    /// edition's under another key ([`retire`]). That overwrites nothing:
-    /// where the reader already holds a position there, that one or the one
-    /// following waits ([`Self::waiting_rows`]).
+    /// position that followed its page to the edition this derive filed it on: a
+    /// chapter's on another work (chapters design §7), a retired edition's under
+    /// another key ([`retire`]), or one [`strays::send_home`] took. That overwrites
+    /// nothing: where the reader already holds a position there, that one or the
+    /// one following waits ([`Self::waiting_rows`]).
     pub moved_positions: usize,
     /// Reading positions that existed before a fold and do not exist after
     /// it — the superseded work's or the target's own.
@@ -502,10 +502,10 @@ pub struct DeriveReport {
     /// reason: a silent loss is indistinguishable from no loss.
     pub lost_positions: usize,
     /// Notes moved onto the target's matching edition by a fold, `edition`
-    /// rewritten with them, and each note that followed its page to the
-    /// edition this derive filed it on: a chapter's on another work (chapters
-    /// design §7), its edition key kept, or a retired edition's under another
-    /// key ([`retire`]), its slot rewritten in both.
+    /// rewritten with them, and each note that followed its page to the edition
+    /// this derive filed it on, its slot rewritten: a chapter's on another work
+    /// (chapters design §7), its key kept, a retired edition's under another key
+    /// ([`retire`]), or one [`strays::send_home`] took.
     ///
     /// **Rows moved, and only those.** A copy the fold dropped because the
     /// target already held it identically is [`Self::dropped_notes`], never
@@ -526,15 +526,15 @@ pub struct DeriveReport {
     /// [`Self::rekeyed`] state: a reader who counts their notes after a fold
     /// finds these gone, and [`Self::moved_notes`] cannot say why.
     pub dropped_notes: usize,
-    /// Positions and notes that could not follow a chapter's page to the
-    /// edition this derive wrote that holds it (chapters design §7), or a
-    /// retired edition's to another key ([`retire`]), for a reason
-    /// `follow::Why` names or behind another copy there, and positions
-    /// a newer one sent to a retired key. A row whose page left the library counts
+    /// Positions and notes that could not follow a chapter's page to the edition
+    /// this derive wrote that holds it (chapters design §7), or a retired edition's
+    /// to another key ([`retire`]), for a reason `follow::Why` names or behind
+    /// another copy there, less those [`strays::send_home`] then took, and positions
+    /// a newer one pushed to another key. A row whose page left the library counts
     /// until the reader saves a new place or moves or deletes the note (O801).
     ///
-    /// **Counted on every derive that finds it**, not once, but for a volume's
-    /// row on a retired key, which only the derive that retired it looks for.
+    /// **Counted on every derive that finds it**, not once, but for a volume's row on
+    /// a retired key or pushed to another, which only that derive counts.
     pub waiting_rows: usize,
     /// Volumes marked read because a reader's position on a chapter entry
     /// lay past every page of it the volume now holds under the same key
@@ -728,9 +728,9 @@ pub struct DeriveReport {
     /// standing, each would serve a spare's pages or show a file twice. Its
     /// readers' rows follow their pages where a file became a spare, or took
     /// another key with no hand work left on it, but wait where [`retire`] says,
-    /// as behind another copy that had the key before. The alignments naming it
-    /// stay; its page flags and credits go, and it is not one of
-    /// [`Self::kept_editions`].
+    /// as behind another copy that had the key before, unless the file is shown.
+    /// The alignments naming it stay; its page flags and credits go, and it is
+    /// not one of [`Self::kept_editions`].
     pub retired_editions: usize,
     /// Editions this derive did not write left standing though they hold a
     /// file it filed as a spare, because another of their files is one it
@@ -1418,6 +1418,14 @@ fn derive_in(
         )?;
         count_waiting(conn, &retired.followed_off, chapters_read, &mut report)?;
         reading::follow_chapters(conn, chapters_read, &written_editions, &mut report)?;
+        // After every step that places a row by what became of its edition, so
+        // it sees only what they left; before the read-through marks, so that a
+        // place lands before a mark can take its key.
+        let counted = strays::Counted {
+            followed_off: &retired.followed_off,
+            before: chapters_read,
+        };
+        strays::send_home(conn, &written_editions, &counted, &mut report)?;
         reading::read_through_volumes(conn, chapters_read, &wrote, &mut report)?;
     }
     // After the readers' rows followed their pages, which can leave none on a work.
@@ -5498,7 +5506,8 @@ fn retire(
     // members' paths, digests and directories.
     let mut editions: BTreeMap<(i64, String), Held> = BTreeMap::new();
     // Each edition it did write, by work, but for a copy shown as an edition
-    // of its own, which takes a row only with the files of the row's key.
+    // of its own, which takes a row here only with the files of the row's key;
+    // [`strays::send_home`] takes a row to one that shows its file.
     let mut standing: BTreeMap<i64, BTreeSet<(i64, String)>> = BTreeMap::new();
     for (id, work, key, hub, is_copy, sha256, path, root_id, is_chapter) in rows {
         if written_editions.contains(&(work, key.clone())) {
@@ -5706,9 +5715,10 @@ fn retire(
         });
         // A file it showed is behind another copy, in an edition that stood or
         // holds another directory's files too. Its rows wait, all or none: once
-        // the old key is back that edition stands, and rows there would stay
-        // (O968). One the key change alone made goes with the key. A copy set
-        // apart that goes back into its set is `put_back`'s to judge.
+        // the old key is back that edition stands, and no retirement carries rows
+        // off it (O968). [`strays::send_home`] then takes each whose file is shown.
+        // One the key change alone made goes with the key. A copy set apart that
+        // goes back into its set is `put_back`'s to judge.
         let behind_another = members
             .iter()
             .map(|(_, path, _)| path)
@@ -5770,8 +5780,8 @@ fn retire(
         tx.execute("DELETE FROM edition WHERE id = ?1", [id])
             .map_err(|e| format!("retiring edition `{key}` of work {work}: {e}"))?;
         // The rows left wait on the work and key. In the delete's transaction:
-        // no later derive looks at a volume's rows on a key its work no longer
-        // holds.
+        // a later derive looks at a volume's rows on a key its work no longer
+        // holds only to send home one whose file is shown.
         if !onto.is_empty() {
             let as_onto = |(work_id, key): &(i64, String)| Onto {
                 work_id: *work_id,
@@ -8758,6 +8768,7 @@ mod reading;
 mod runs;
 mod series_fold;
 pub(crate) mod spreads;
+mod strays;
 
 #[cfg(test)]
 mod chapter_tests;

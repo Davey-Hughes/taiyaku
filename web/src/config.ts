@@ -322,12 +322,12 @@ export interface Derived {
   dropped_notes: number
   /**
    * Reading positions and notes that could not follow their page to another
-   * work or key, and stay on their old one (design §7), counted on every
-   * derive that finds them, so a steady number is rows still waiting; a
-   * volume's on a retired key are counted once. It also holds rows whose page
-   * left the library, a chapter replaced in place or deleted: a position until
-   * its reader saves a new place there, a note until its reader moves or
-   * deletes it.
+   * work or key (design §7), and positions a newer one pushed to another key.
+   * Counted on every derive that finds them, so a steady number is rows still
+   * waiting, but a volume's once. One the same derive then sent to the edition
+   * that shows its file is left out. The count also holds rows whose page left
+   * the library, a chapter replaced or deleted: a position until its reader
+   * saves a new place there, a note until its reader moves or deletes it.
    */
   waiting_rows: number
   /**
@@ -390,7 +390,7 @@ export interface Derived {
    * spare's pages or a file twice. Their readers' rows follow their page where
    * a file became a spare, or the files went to another key or a chapter's to
    * another work, and wait on the old key where another directory's copy is
-   * shown for one of them, among other cases.
+   * shown for one of them, among other cases, unless the file is shown.
    */
   retired_editions: number
   /**

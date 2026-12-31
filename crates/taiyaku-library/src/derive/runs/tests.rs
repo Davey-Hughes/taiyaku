@@ -7348,7 +7348,7 @@ fn readers_stay_on_their_books() {
     let seeds = [
         8, 11, 12, 17, 31, 55, 89, 151, 152, 184, 201, 240, 355, 402, 408, 471,
     ];
-    assert_eq!(tallied(&seeds, Names::Years), (15, 1, 2));
+    assert_eq!(tallied(&seeds, Names::Years), (14, 1, 2));
 }
 
 /// The same with a reading-order number before every title, that rule 1 drops and

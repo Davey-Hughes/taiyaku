@@ -9,8 +9,8 @@
 //! which can take the page it is carried to ([`Anchor`]). One that cannot land
 //! waits where it is, and none is overwritten, merged or deleted: a slot the
 //! reader is in the middle of, or a note they wrote, has no file on disk to come
-//! back from. Only [`follow_rekeyed`] moves a row already on the target, a place
-//! older than the one that lands there.
+//! back from. Only [`follow_rekeyed`], and `derive::strays` by [`make_trips`],
+//! move a row already on the target, a place older than the one that lands there.
 //!
 //! A position past every page of a volume its edition held reads that volume
 //! through, and the volume is marked read at the end the reader sees, as if
@@ -148,8 +148,8 @@ pub(crate) fn follow(
 /// its turn, to wait on `from`'s key if none takes it. Of one time, both stay.
 ///
 /// Two places that met on one key each go to their own again once that key
-/// goes, whichever edition is followed first; while another file keeps it, they
-/// stay (O968).
+/// goes, whichever edition is followed first; while another file keeps it, that
+/// is left to `derive::strays::send_home` (O968).
 ///
 /// # Errors
 ///
@@ -169,7 +169,8 @@ pub(crate) fn follow_rekeyed(
 struct Rekeyed<'a> {
     /// The work's other editions. A row whose page none of `onto` holds goes to
     /// the one that shows it: a place that made way for a newer one can stand on
-    /// a key whose files it never named. A copy held aside takes none.
+    /// a key whose files it never named. A copy held aside takes none here;
+    /// `derive::strays::send_home` takes such a row to a copy that is shown.
     beside: &'a [Onto],
     /// Where the places it moved before stood, for one that makes way to go back.
     carried: &'a mut Carried,
@@ -251,7 +252,7 @@ fn carry(
                     work_id: from_work,
                     key: from_key.to_owned(),
                 };
-                land(&tx, &row, from, &here, slot, how)?;
+                land(&tx, &row, from, &here, Some(slot), how)?;
                 refreshed = true;
             }
             continue;
@@ -287,7 +288,7 @@ fn carry(
                 continue;
             }
         } else {
-            land(&tx, &row, from, onto, slot, how)?;
+            land(&tx, &row, from, onto, Some(slot), how)?;
         }
         match row {
             Row::Position { user_id } => {
@@ -423,7 +424,7 @@ pub(crate) fn follow_row(
                 went = Went::Moved;
             }
             if *onto != on || slot != stood {
-                land(&tx, row, from, onto, slot, How::Move)?;
+                land(&tx, row, from, onto, Some(slot), How::Move)?;
                 is_written = true;
             }
             is_shown = (targets[target].as_ref())
@@ -476,21 +477,21 @@ fn anchor_row(conn: &Connection, row: &Row, on: &Onto, at: &MemberPage) -> Resul
 }
 
 /// One edition's layout, with the copies it does not show.
-struct Holder {
+pub(crate) struct Holder {
     edition: Edition,
     reading: Direction,
     aside: Aside,
 }
 
 /// Where an edition holds a page, with the slot a row on it lands at.
-enum Holds {
+pub(crate) enum Holds {
     Member(u32),
     Aside(u32),
 }
 
 impl Holder {
     /// `None` where work `work_id` holds no edition `key`.
-    fn read(conn: &Connection, work_id: i64, key: &str) -> Result<Option<Self>, String> {
+    pub(crate) fn read(conn: &Connection, work_id: i64, key: &str) -> Result<Option<Self>, String> {
         let Some((edition, reading)) = crate::project::layout(conn, work_id, key)? else {
             return Ok(None);
         };
@@ -505,7 +506,7 @@ impl Holder {
     /// not held: as a member's page, else as the shown copy's page a copy
     /// aside opens on. A position resolves to the same slot on read
     /// (`state::resolve_position`); a note on a half or a copy reads stale.
-    fn holds(&self, at: &MemberPage) -> Option<Holds> {
+    pub(crate) fn holds(&self, at: &MemberPage) -> Option<Holds> {
         if let Some(found) = self.edition.slot_of(at, self.reading) {
             return Some(Holds::Member(slot_shown(found)));
         }
@@ -513,6 +514,15 @@ impl Holder {
         self.edition
             .slot_of(&shown, self.reading)
             .map(|found| Holds::Aside(slot_shown(found)))
+    }
+
+    /// The slot `at`'s page shows here, where it is a page of a file this
+    /// edition shows, and not of a copy aside.
+    pub(crate) fn shows(&self, at: &MemberPage) -> Option<u32> {
+        match self.holds(at)? {
+            Holds::Member(slot) => Some(slot),
+            Holds::Aside(_) => None,
+        }
     }
 }
 
@@ -728,6 +738,53 @@ fn take_over(
     Ok(left > 0)
 }
 
+/// One row's move, worked out by the caller. `None` keeps the row's slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Trip {
+    pub row: Row,
+    pub from: Onto,
+    pub onto: Onto,
+    pub slot: Option<u32>,
+}
+
+/// Make each of `trips`, every other column of its row as it stands. Every
+/// place leaves its key before any lands, so places can change keys with each
+/// other. A note needs no key to stand under meanwhile, as its edition is no
+/// part of its own.
+///
+/// The caller holds the transaction and answers for each landing key being free
+/// by then.
+///
+/// # Errors
+///
+/// Returns an error if SQLite fails, as it does where a landing key is held.
+pub(crate) fn make_trips(conn: &Connection, trips: &[Trip]) -> Result<(), String> {
+    let between = |from: &Onto| Onto {
+        work_id: from.work_id,
+        key: format!("{BETWEEN_KEYS}{}", from.key),
+    };
+    let is_place = |row: &Row| matches!(row, Row::Position { .. });
+    for Trip { row, from, .. } in trips.iter().filter(|trip| is_place(&trip.row)) {
+        let left = (from.work_id, from.key.as_str());
+        land(conn, row, left, &between(from), None, How::Move)?;
+    }
+    for Trip {
+        row,
+        from,
+        onto,
+        slot,
+    } in trips
+    {
+        let from = if is_place(row) {
+            between(from)
+        } else {
+            from.clone()
+        };
+        land(conn, row, (from.work_id, &from.key), onto, *slot, How::Move)?;
+    }
+    Ok(())
+}
+
 /// Whether a position at `at` on the edition `order` holds in page order has
 /// read a piece through: the edition holds `at`'s page and at least one page
 /// `in_piece` names, and every such page comes before `at`'s. In page order,
@@ -887,19 +944,20 @@ pub(crate) fn mark_read(
     Ok(Marked::Marked)
 }
 
-/// Write `row` of `from` onto `onto` at `slot`, every other column as it
-/// stands. A move is an `UPDATE` of the row itself, so none is ever deleted.
+/// Write `row` of `from` onto `onto` at `slot`, or at its own with none, every
+/// other column as it stands. A move is an `UPDATE` of the row itself, so none
+/// is ever deleted.
 fn land(
     conn: &Connection,
     row: &Row,
     (from_work, from_key): (i64, &str),
     onto: &Onto,
-    slot: u32,
+    slot: Option<u32>,
     how: How,
 ) -> Result<(), String> {
     let written = match (row, how) {
         (Row::Position { user_id }, How::Move | How::MoveChapter) => conn.execute(
-            "UPDATE progress SET work_id = ?1, edition = ?2, slot = ?3
+            "UPDATE progress SET work_id = ?1, edition = ?2, slot = coalesce(?3, slot)
               WHERE user_id = ?4 AND work_id = ?5 AND edition = ?6",
             params![onto.work_id, onto.key, slot, user_id, from_work, from_key],
         ),
@@ -907,13 +965,13 @@ fn land(
             "INSERT INTO progress
                (user_id, work_id, edition, slot, updated, completed_at, read_count,
                 at_sha256, at_nth, at_page, at_half, end_observation, save_id)
-             SELECT user_id, ?1, ?2, ?3, updated, completed_at, read_count,
+             SELECT user_id, ?1, ?2, coalesce(?3, slot), updated, completed_at, read_count,
                     at_sha256, at_nth, at_page, at_half, end_observation, save_id
                FROM progress WHERE user_id = ?4 AND work_id = ?5 AND edition = ?6",
             params![onto.work_id, onto.key, slot, user_id, from_work, from_key],
         ),
         (Row::Note { user_id, id }, How::Move | How::MoveChapter) => conn.execute(
-            "UPDATE note SET work_id = ?1, edition = ?2, slot = ?3
+            "UPDATE note SET work_id = ?1, edition = ?2, slot = coalesce(?3, slot)
               WHERE user_id = ?4 AND work_id = ?5 AND id = ?6",
             params![onto.work_id, onto.key, slot, user_id, from_work, id],
         ),
@@ -921,7 +979,7 @@ fn land(
             "INSERT INTO note
                (user_id, id, work_id, edition, slot, rx, ry, rw, rh, color, body, created,
                 updated, at_sha256, at_nth, at_page, at_half, ts, te)
-             SELECT user_id, id, ?1, ?2, ?3, rx, ry, rw, rh, color, body, created,
+             SELECT user_id, id, ?1, ?2, coalesce(?3, slot), rx, ry, rw, rh, color, body, created,
                     updated, at_sha256, at_nth, at_page, at_half, ts, te
                FROM note WHERE user_id = ?4 AND work_id = ?5 AND id = ?6",
             params![onto.work_id, onto.key, slot, user_id, from_work, id],

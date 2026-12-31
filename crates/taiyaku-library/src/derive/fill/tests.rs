@@ -3810,9 +3810,10 @@ fn a_file_given_another_volumes_bytes_is_filed_a_spare_in_the_job_as_its_old_wor
 /// edition `en` on Foo v01 holding one member of the copy's bytes at a gone
 /// path, as a rule or the switch leaves one when it takes a key away and the
 /// import keeps. Spare v1's edition is `en`'s twin, though no edition the
-/// group writes is, so it folds onto `en`, its place and note at slot 2
-/// there. The job files the copy a spare of Foo's `raw`, so a second derive
-/// writes nothing: a spare the job left out would be written there.
+/// group writes is, so it folds onto `en`. Its place and note go on to `raw`,
+/// at slot 2 there, as `raw` shows those bytes from a file that is there. The
+/// job files the copy a spare of Foo's `raw`, so a second derive writes
+/// nothing: a spare the job left out would be written there.
 #[test]
 fn a_parts_own_work_folds_onto_a_kept_twin_and_its_copy_is_filed_a_spare_in_the_job() {
     let (_tree, library, paths, [a, _], [foo, _]) =
@@ -3845,7 +3846,7 @@ fn a_parts_own_work_folds_onto_a_kept_twin_and_its_copy_is_filed_a_spare_in_the_
 
     let (report, works, editions, saved_rows, written, again) = the_job_then_a_derive(&library);
 
-    let page = Some((gone.clone(), 2));
+    let page = Some((part1.clone(), 2));
     assert_eq!(
         (
             (
@@ -3870,15 +3871,15 @@ fn a_parts_own_work_folds_onto_a_kept_twin_and_its_copy_is_filed_a_spare_in_the_
                 v01("Foo", "raw", &[part1, part2], &[copy], &[&a]),
             ],
             vec![
-                (("note", foo, "en".to_owned(), 2), page.clone()),
-                (("progress", foo, "en".to_owned(), 2), page),
+                (("note", foo, "raw".to_owned(), 2), page.clone()),
+                (("progress", foo, "raw".to_owned(), 2), page),
             ],
             (0, 0),
             (0, 1),
         ),
-        "Spare v1 folds onto en, its place and note at en's third page, the copy is raw's spare \
-         at the job's end, no path both a member and a spare, and a second derive commits and \
-         changes nothing, counting the spare again"
+        "Spare v1 folds onto en, its place and note at the third page of raw's own file of the \
+         same bytes, the copy is raw's spare at the job's end, no path both a member and a spare, \
+         and a second derive commits and changes nothing, counting the spare again"
     );
 }
 

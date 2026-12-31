@@ -2,10 +2,11 @@
 //! files them on (chapters design §7): [`before`] finds the rows and what they
 //! stood on as the derive begins, [`follow_chapters`] carries each to the
 //! edition the derive wrote that holds its page, or leaves it waiting where it
-//! stands, and [`read_through_volumes`] marks read each volume a position lay
-//! past. Of a title that splits or stops splitting, or whose reading-order
-//! number is read the other way, [`follow_runs`] carries a row whose file has
-//! changed too, by where that file is now, and to the key it is under now.
+//! stands, for [`super::strays`] to send on if an edition shows its file, and
+//! [`read_through_volumes`] marks read each volume a position lay past. Of a
+//! title that splits or stops splitting, or whose reading-order number is read
+//! the other way, [`follow_runs`] carries a row whose file has changed too, by
+//! where that file is now, and to the key it is under now.
 //!
 //! Chapter material only (O801): a volume whose file joins another work keeps
 //! its readers' rows, as the copies design keeps a mover's, unless its key there
@@ -51,6 +52,15 @@ impl Before {
             Some(stood) => rows_weighed(conn, from, stood.chapters_aside.then_some(&stood.named)),
             None => Ok(0),
         }
+    }
+
+    /// Whether [`follow_chapters`] reports a row on work `from.0`'s key `from.1`
+    /// that names a page of `sha256`, where that key holds no such page and the
+    /// row cannot land.
+    pub(super) fn counts(&self, from: (i64, &str), sha256: &str) -> bool {
+        self.keys
+            .get(&(from.0, from.1.to_owned()))
+            .is_some_and(|stood| !stood.chapters_aside || stood.named.contains(sha256))
     }
 }
 

@@ -264,6 +264,23 @@ pub fn access_for(conn: &Connection, user_id: i64) -> Result<Access, String> {
     })
 }
 
+/// What this account reads as: [`access_for`], but every library for an
+/// administrator, as the reader's principal has it. A retained grant applies
+/// only once the account is no longer one.
+///
+/// # Errors
+///
+/// Returns an error if a query fails.
+pub(crate) fn reader_access(conn: &Connection, user_id: i64) -> Result<Access, String> {
+    let access = access_for(conn, user_id)?;
+    if !matches!(access, Access::Every)
+        && by_id(conn, user_id)?.is_some_and(|account| account.role == "admin")
+    {
+        return Ok(Access::Every);
+    }
+    Ok(access)
+}
+
 /// The libraries this account was granted, ascending.
 ///
 /// # Errors

@@ -720,7 +720,13 @@ pub fn splits_for(conn: &Connection, id: i64) -> Result<Option<Vec<i64>>, String
     }
     let pairs = readable(conn)?;
     let versions = (target_fp, target_sc);
-    let copy_set = copy_set_of(conn, &chapter, &pairs, versions, &works)?;
+    let of_versions: Vec<&ChapterPair> = pairs
+        .iter()
+        .filter(|pair| (pair.fingerprint_version, pair.scorer_version) == versions)
+        .collect();
+    let sets = copy_sets(conn, &[&chapter], &of_versions, &works)?;
+    let set = sets.get(&chapter);
+    let in_set = |other: &String| *other == chapter || set.is_some() && sets.get(other) == set;
     let others = pairs
         .iter()
         .filter(|pair| {
@@ -728,7 +734,7 @@ pub fn splits_for(conn: &Connection, id: i64) -> Result<Option<Vec<i64>>, String
                 && pair.new.kind == Kind::Volume
                 && (pair.fingerprint_version, pair.scorer_version) == versions
                 && anchors(&pair.new)
-                && copy_set.contains(&pair.new.chapter)
+                && in_set(&pair.new.chapter)
                 && volume_files.contains(&pair.new.other)
         })
         .map(|pair| pair.id);
@@ -775,23 +781,47 @@ fn volume_work_files(conn: &Connection, works: &[i64]) -> rusqlite::Result<HashS
     Ok(held)
 }
 
-/// The chapters linked to `chapter` as copies, `chapter` among them, by readable
-/// pairs of `versions` as derive's copy sets link them: a `same_number` link
-/// between two chapters whose places are equal, or a link by pages
-/// ([`page_links`]) between the pairs that place two chapters in one of the
-/// volume works `works` ([`crate::copies::placing_pairs`]), either only between
-/// chapters one library with matching on reaches.
-fn copy_set_of(
+/// The set of copies each chapter work `work_id` holds stands in ([`copy_sets`]), by
+/// the readable pairs between two files of that work: a copy linked only through
+/// a file of another work is in no set with the one it is linked to here.
+///
+/// # Errors
+///
+/// As [`pairs`].
+pub(crate) fn copy_sets_in(
     conn: &Connection,
-    chapter: &str,
-    pairs: &[ChapterPair],
-    versions: (u32, u32),
+    work_id: i64,
+) -> Result<HashMap<String, String>, String> {
+    let held: Vec<String> = conn
+        .prepare_cached(
+            "SELECT m.sha256 FROM member m JOIN edition e ON e.id = m.edition_id
+              WHERE e.work_id = ?1 AND m.sha256 IS NOT NULL
+             UNION
+             SELECT s.sha256 FROM spare s JOIN edition e ON e.id = s.edition_id
+              WHERE e.work_id = ?1",
+        )
+        .and_then(|mut stmt| stmt.query_map([work_id], |r| r.get(0))?.collect())
+        .map_err(|e| format!("reading the files of work {work_id}: {e}"))?;
+    let held: Vec<&str> = held.iter().map(String::as_str).collect();
+    let pairs = readable_among(conn, &held)?;
+    copy_sets(conn, &held, &pairs.iter().collect::<Vec<_>>(), &[work_id])
+}
+
+/// Each of `chapters` that `pairs` link to another as a copy, each chapter the volume
+/// works `works` place that is so linked, and each chapter of their sets, with a name
+/// for the set, equal for two chapters linked directly or through
+/// others, as derive's copy sets link them: a `same_number` link between two chapters
+/// whose places are equal, or a link by pages ([`page_links`]) between those of `pairs`
+/// that place two chapters in one of the volume works `works`
+/// ([`crate::copies::placing_pairs`]), either only between chapters one library with
+/// matching on reaches.
+fn copy_sets(
+    conn: &Connection,
+    chapters: &[&str],
+    pairs: &[&ChapterPair],
     works: &[i64],
-) -> Result<HashSet<String>, String> {
-    let at_versions =
-        |pair: &ChapterPair| (pair.fingerprint_version, pair.scorer_version) == versions;
-    let of_versions: Vec<&ChapterPair> = pairs.iter().filter(|pair| at_versions(pair)).collect();
-    let same_links: Vec<&NewChapterPair> = of_versions
+) -> Result<HashMap<String, String>, String> {
+    let same_links: Vec<&NewChapterPair> = pairs
         .iter()
         .map(|pair| &pair.new)
         .filter(|pair| links_copies(pair))
@@ -800,23 +830,39 @@ fn copy_set_of(
     for &work in works {
         placing.extend(crate::copies::placing_pairs(conn, work)?);
     }
+    let given: HashSet<i64> = pairs.iter().map(|pair| pair.id).collect();
     let chosen: Vec<&NewChapterPair> = placing
         .iter()
-        .filter(|pair| at_versions(pair))
+        .filter(|pair| given.contains(&pair.id))
         .map(|pair| &pair.new)
         .collect();
     if same_links.is_empty() && chosen.len() < 2 {
-        return Ok(HashSet::from([chapter.to_owned()]));
+        return Ok(HashMap::new());
     }
     let reach = matches::reach(conn)?;
-    let declared = crate::chapter_entry::declared_chapters(conn)?;
-    let by_hand = crate::chapter_entry::numbered_by_hand(conn)?;
     let mut linked_to: HashMap<&str, Vec<&str>> = HashMap::new();
     for pair in &same_links {
         let (a, b) = (pair.chapter.as_str(), pair.other.as_str());
         linked_to.entry(a).or_default().push(b);
         linked_to.entry(b).or_default().push(a);
     }
+    let asked: Vec<&str> = chosen
+        .iter()
+        .map(|pair| pair.chapter.as_str())
+        .chain(chapters.iter().copied())
+        .collect();
+    // Every chapter a link of any weight leads to, so each one weighed below has its
+    // number here, and no other series' chapter is asked for.
+    let mut near: BTreeSet<&str> = BTreeSet::new();
+    let mut pending = asked.clone();
+    while let Some(digest) = pending.pop() {
+        if near.insert(digest) {
+            pending.extend(linked_to.get(digest).into_iter().flatten());
+        }
+    }
+    let near = serde_json::to_string(&near).map_err(|e| format!("naming chapters: {e}"))?;
+    let declared = crate::chapter_entry::declared_chapters_among(conn, &near)?;
+    let by_hand = crate::chapter_entry::numbered_by_hand_among(conn, &near)?;
     let mut places: HashMap<&str, Vec<crate::chapter_entry::Place>> = HashMap::new();
     let mut libraries: HashMap<&str, BTreeSet<i64>> = HashMap::new();
     for pair in &chosen {
@@ -825,14 +871,13 @@ fn copy_set_of(
             libraries.insert(digest, chapter_libraries(conn, digest, &reach)?);
         }
     }
-    // The links by number of `chapter`'s set and of each placed chapter's, as
+    // The links by number of the sets of `chapters` and of each placed chapter, as
     // `page_links` weighs whole sets. A link that touches none of these sets is
     // not weighed: weighing takes two reads a chapter, and the store holds links
     // of every series.
     let mut by_number: Vec<(&str, &str)> = Vec::new();
     let mut walked: HashSet<&str> = HashSet::new();
-    let mut pending: Vec<&str> = chosen.iter().map(|pair| pair.chapter.as_str()).collect();
-    pending.push(chapter);
+    let mut pending = asked;
     while let Some(digest) = pending.pop() {
         if !walked.insert(digest) {
             continue;
@@ -859,7 +904,7 @@ fn copy_set_of(
             }
         }
     }
-    let refuting: Vec<(&str, &str)> = of_versions
+    let refuting: Vec<(&str, &str)> = pairs
         .iter()
         .map(|pair| &pair.new)
         .filter(|pair| refutes_copies(pair))
@@ -868,21 +913,17 @@ fn copy_set_of(
     let by_pages = page_links(&chosen, &by_number, &refuting, &by_hand, |a, b| {
         !libraries[a].is_disjoint(&libraries[b])
     });
-    let mut links: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (a, b) in by_number.into_iter().chain(by_pages) {
-        links.entry(a).or_default().push(b);
-        links.entry(b).or_default().push(a);
+    let links: Vec<(&str, &str)> = by_number.into_iter().chain(by_pages).collect();
+    let mut parent: HashMap<&str, &str> = HashMap::new();
+    for &(a, b) in &links {
+        let (ra, rb) = (root_of(&mut parent, a), root_of(&mut parent, b));
+        parent.insert(ra, rb);
     }
-    let mut set = HashSet::new();
-    let mut pending = vec![chapter];
-    while let Some(digest) = pending.pop() {
-        if set.insert(digest.to_owned())
-            && let Some(neighbors) = links.get(digest)
-        {
-            pending.extend(neighbors.iter().copied());
-        }
-    }
-    Ok(set)
+    Ok(links
+        .iter()
+        .flat_map(|&(a, b)| [a, b])
+        .map(|digest| (digest.to_owned(), root_of(&mut parent, digest).to_owned()))
+        .collect())
 }
 
 fn chapter_libraries(
@@ -1224,9 +1265,14 @@ pub(crate) fn page_links<'p>(
     by_hand: &'p HashSet<String>,
     may_link: impl Fn(&str, &str) -> bool,
 ) -> Vec<(&'p str, &'p str)> {
-    let mut on_file: BTreeMap<&str, Vec<&'p NewChapterPair>> = BTreeMap::new();
+    // By the pages covered too, which `same_pages` asks of every two: a volume of
+    // many chapters is compared by stretch, not each chapter with every other.
+    let mut on_file: BTreeMap<(&str, BTreeSet<u32>), Vec<&'p NewChapterPair>> = BTreeMap::new();
     for &pair in chosen {
-        on_file.entry(pair.other.as_str()).or_default().push(pair);
+        on_file
+            .entry((pair.other.as_str(), covered(pair)))
+            .or_default()
+            .push(pair);
     }
     let mut candidates: Vec<(&'p str, &'p str)> = Vec::new();
     for anchored in on_file.values() {

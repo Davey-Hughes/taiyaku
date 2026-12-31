@@ -1054,17 +1054,22 @@ pub(crate) struct CopyStart {
 ///
 /// Returns an error if SQLite fails.
 pub(crate) fn copies_aside(conn: &Connection, work_id: i64, key: &str) -> Result<Aside, String> {
-    let rows: Vec<(String, i64, Option<String>, Option<u32>)> = conn
+    type Row = (String, i64, bool, Option<String>, Option<u32>);
+    let failed = |e: rusqlite::Error| {
+        format!("reading the copies of edition `{key}` of work {work_id}: {e}")
+    };
+    let _snapshot = crate::one_snapshot(conn).map_err(failed)?;
+    let rows: Vec<Row> = conn
         .prepare_cached(
-            "WITH aside (sha256, before, chapter) AS (
-                SELECT s.sha256, s.pages_before, s.copy_chapter
+            "WITH aside (sha256, before, chapter, apart) AS (
+                SELECT s.sha256, s.pages_before, s.copy_chapter, e.key <> ?2
                   FROM spare s JOIN edition e ON e.id = s.edition_id
                  WHERE e.work_id = ?1 AND (e.key = ?2 OR e.copy_of = ?2)
                 UNION
                 SELECT m.sha256,
                        COALESCE(SUM(m.pages) OVER (PARTITION BY m.edition_id ORDER BY m.ordinal
                                     ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0),
-                       m.copy_chapter
+                       m.copy_chapter, 1
                   FROM member m JOIN edition e ON e.id = m.edition_id
                  WHERE e.work_id = ?1 AND e.copy_of = ?2
              ), shown AS (
@@ -1076,22 +1081,30 @@ pub(crate) fn copies_aside(conn: &Connection, work_id: i64, key: &str) -> Result
                  WHERE e.work_id = ?1 AND e.key = ?2
                    AND EXISTS (SELECT 1 FROM aside WHERE chapter = 1)
              )
-             SELECT aside.sha256, aside.before, shown.sha256, shown.nth
+             SELECT aside.sha256, aside.before, aside.chapter IS 1 AND aside.apart,
+                    shown.sha256, shown.nth
                FROM aside LEFT JOIN shown ON aside.chapter = 1 AND shown.copy_chapter = 1
                    AND shown.pages > 0 AND shown.before = aside.before",
         )
         .and_then(|mut statement| {
             statement
                 .query_map(params![work_id, key], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                    ))
                 })?
                 .collect()
         })
-        .map_err(|e| format!("reading the copies of edition `{key}` of work {work_id}: {e}"))?;
+        .map_err(failed)?;
     let mut aside = Aside::new();
+    let mut apart = BTreeSet::new();
     // The same bytes at two places open at the first, so the answer does not
     // hang on the order the rows come in.
-    for (digest, before, chapter, nth) in rows {
+    for (digest, before, set_apart, chapter, nth) in rows {
         let start = CopyStart {
             before: u32::try_from(before).unwrap_or(u32::MAX),
             chapter: chapter.zip(nth),
@@ -1099,10 +1112,72 @@ pub(crate) fn copies_aside(conn: &Connection, work_id: i64, key: &str) -> Result
         if aside.get(&digest).is_none_or(|held| {
             (start.before, start.chapter.is_none()) < (held.before, held.chapter.is_none())
         }) {
+            if set_apart {
+                apart.insert(digest.clone());
+            } else {
+                apart.remove(&digest);
+            }
             aside.insert(digest, start);
         }
     }
+    if !apart.is_empty() {
+        pair_by_links(conn, (work_id, key), &apart, &mut aside)?;
+    }
     Ok(aside)
+}
+
+/// Pair each chapter of `apart`, held by an edition other than `key` that is a copy
+/// of it, as a member or a spare, with the chapter `key` shows that it is a copy of.
+/// A spare of `key` itself is none of them: its `pages_before` names the
+/// shown chapter it stands behind, which need not be the first of its set (O912).
+///
+/// # Errors
+///
+/// Returns an error if SQLite fails.
+fn pair_by_links(
+    conn: &Connection,
+    (work_id, key): (i64, &str),
+    apart: &BTreeSet<String>,
+    aside: &mut Aside,
+) -> Result<(), String> {
+    // Such an edition holds the one chapter, so the pages before it there do not
+    // say which shown chapter it is a copy of. Nor does its number: a volume can
+    // print one chapter under two (O768). The links that set it apart do. Where none
+    // is stored any longer, the pages before it stand, which are right only for a
+    // copy of the first shown chapter (O946).
+    let shown: Vec<(String, u32)> = conn
+        .prepare_cached(
+            "SELECT sha256, nth FROM (
+                SELECT m.sha256, m.ordinal, m.copy_chapter = 1 AND m.pages > 0 AS opens,
+                       ROW_NUMBER() OVER (PARTITION BY m.sha256 ORDER BY m.ordinal) - 1 AS nth
+                  FROM member m JOIN edition e ON e.id = m.edition_id
+                 WHERE e.work_id = ?1 AND e.key = ?2)
+              WHERE opens ORDER BY ordinal",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map(params![work_id, key], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect()
+        })
+        .map_err(|e| format!("reading the chapters of edition `{key}` of work {work_id}: {e}"))?;
+    if shown.is_empty() {
+        return Ok(());
+    }
+    let sets = crate::chapter_matches::copy_sets_in(conn, work_id)?;
+    let mut first_of: HashMap<&String, (String, u32)> = HashMap::new();
+    for chapter in shown {
+        if let Some(set) = sets.get(&chapter.0) {
+            first_of.entry(set).or_insert(chapter);
+        }
+    }
+    for digest in apart {
+        if let Some(chapter) = sets.get(digest).and_then(|set| first_of.get(set))
+            && let Some(start) = aside.get_mut(digest)
+        {
+            start.chapter = Some(chapter.clone());
+        }
+    }
+    Ok(())
 }
 
 /// [`past_spares`]' page for an anchor that names no page of a member of

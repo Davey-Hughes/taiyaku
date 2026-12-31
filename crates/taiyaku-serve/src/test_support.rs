@@ -4016,10 +4016,24 @@ pub(crate) fn router_over_a_work_granted_through_its_other_edition()
     work_whose_editions_sit_in_two_libraries(Granted::Other)
 }
 
+/// [`router_over_a_work_whose_editions_sit_in_two_libraries`]'s work, with the
+/// fixture account granted both libraries, over a live registry, so a test can
+/// derive the store again and have the server read what that leaves.
+///
+/// # Panics
+///
+/// As [`router_over_a_work_whose_editions_sit_in_two_libraries`].
+pub(crate) fn router_over_a_live_work_granted_through_both_editions()
+-> (axum::Router, std::sync::Arc<ServeState>, Fixture, String) {
+    work_whose_editions_sit_in_two_libraries(Granted::Both)
+}
+
 /// Which of the two libraries the fixture account is granted.
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Granted {
     Hub,
     Other,
+    Both,
 }
 
 fn work_whose_editions_sit_in_two_libraries(
@@ -4089,19 +4103,23 @@ fn work_whose_editions_sit_in_two_libraries(
             "the fixture: `en`'s member under Manga's directory, `raw`'s under Other's"
         );
         assert_ne!(h.libraries[0], 90, "the fixture: two libraries");
-        grant_root(
-            &conn,
-            match granted {
-                Granted::Hub => h.id,
-                Granted::Other => o.id,
-            },
-        );
+        if granted != Granted::Other {
+            grant_root(&conn, h.id);
+        }
+        if granted != Granted::Hub {
+            grant_root(&conn, o.id);
+        }
         slug
     };
-    let works = crate::works::from_library(&library).expect("projects the scanned works");
+    let works = if granted == Granted::Both {
+        crate::Works::library(&library)
+    } else {
+        crate::works::from_library(&library).map(crate::Works::fixed)
+    }
+    .expect("projects the scanned works");
     let state = std::sync::Arc::new(ServeState {
         library,
-        works: crate::Works::fixed(works),
+        works,
         source: std::sync::Arc::new(crate::LocalLibrary),
         cache_dir: fixture.join("covers"),
         dictionaries: None,

@@ -1136,7 +1136,8 @@ fn between_volume_address_lookup_refuses_foreign_series_claim() {
         "between-volume group must not steal ZedSeries's row"
     );
     assert_ne!(after[0].content_key, old_key);
-    assert_eq!(progress_of(&conn, 1), vec![(old_id, "fan".to_owned(), 1)]);
+    // The row's file is `raw` there now, so its place is too.
+    assert_eq!(progress_of(&conn, 1), vec![(old_id, "raw".to_owned(), 1)]);
 }
 
 #[test]
@@ -1205,9 +1206,15 @@ fn between_volume_library_move_keeps_row_when_old_address_is_vacated() {
     );
     let library = Library::open_in_memory().expect("open");
     let conn = library.conn();
-    let _raw_a = shelved_in(&conn, tree.path(), "raw_a", &["LibA"], None);
+    let raw_a = shelved_in(&conn, tree.path(), "raw_a", &["LibA"], None);
     let fan_a = shelved_in(&conn, tree.path(), "fan_a", &["LibA"], Some("fan"));
     let fan_b = shelved_in(&conn, tree.path(), "fan_b", &["LibB"], Some("fan"));
+    conn.execute(
+        "INSERT INTO user (id, name, password_hash, role) VALUES (2, 'reader 2', '!', 'user')",
+        [],
+    )
+    .expect("another reader");
+    crate::account::grant_library(&conn, 2, raw_a.libraries[0]).expect("grants LibA alone");
     derive::derive(&conn).expect("initial");
     volume_pair(&conn, "Series - c100.cbz", "Series - v14.cbz", 0.9, 10, 30);
     derive::derive(&conn).expect("derive in LibA");
@@ -1216,6 +1223,7 @@ fn between_volume_library_move_keeps_row_when_old_address_is_vacated() {
     assert_eq!(before.len(), 1, "{before:?}");
     let old_id = before[0].id;
     place_reader(&conn, 1, old_id, "fan", 1);
+    place_reader(&conn, 2, old_id, "fan", 1);
 
     // Move both files to LibB so no group stands at LibA's between-volume address.
     std::fs::create_dir_all(tree.path().join("fan_b/Series")).expect("mkdir");
@@ -1239,7 +1247,36 @@ fn between_volume_library_move_keeps_row_when_old_address_is_vacated() {
         after[0].id, old_id,
         "vacated between-volume address must not block moving the row to LibB"
     );
-    assert_eq!(progress_of(&conn, 1), vec![(old_id, "fan".to_owned(), 1)]);
+    // The work stands on a file no longer there, and LibB's entry shows the file.
+    let entry: i64 = conn
+        .query_row("SELECT id FROM work WHERE chapter_entry = 1", [], |r| {
+            r.get(0)
+        })
+        .expect("LibB's entry");
+    assert_eq!(progress_of(&conn, 1), vec![(entry, "fan".to_owned(), 3)]);
+    assert_eq!(
+        progress_of(&conn, 2),
+        vec![(old_id, "fan".to_owned(), 1)],
+        "a reader who is not sent LibB"
+    );
+
+    for file in ["Series - c100.cbz", "Series - c100.5.cbz"] {
+        std::fs::rename(
+            tree.path().join("fan_b/Series").join(file),
+            tree.path().join("fan_a/Series").join(file),
+        )
+        .expect("moves it back");
+    }
+    crate::scan::scan_root(&conn, &fan_a).expect("rescan fan_a");
+    crate::scan::scan_root(&conn, &fan_b).expect("rescan fan_b");
+    derive::derive(&conn).expect("derive in LibA again");
+    for reader in [1, 2] {
+        assert_eq!(
+            progress_of(&conn, reader),
+            vec![(old_id, "fan".to_owned(), 1)],
+            "reader {reader}"
+        );
+    }
 }
 
 #[test]

@@ -484,6 +484,11 @@ fn only_the_rows_on_a_chapters_copy_aside_follow_off_a_volume() {
             .into(),
         }
     );
+    assert_eq!(
+        ["y", "v"].map(|file| before.counts((T, "raw"), file)),
+        [true, false],
+        "of the rows on T, only one naming the copy aside is counted"
+    );
     conn.execute("DELETE FROM edition WHERE work_id = ?1", [T])
         .expect("T's edition gone");
     an_edition(&conn, U, "raw", &[("w", 3), ("y", 2), ("v", 4)], false);

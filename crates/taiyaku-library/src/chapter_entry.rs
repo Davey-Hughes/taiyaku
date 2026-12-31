@@ -154,11 +154,37 @@ pub(crate) fn address(libraries: &[i64]) -> String {
 ///
 /// If the store refuses a read.
 pub(crate) fn numbered_by_hand(conn: &Connection) -> Result<HashSet<String>, String> {
-    conn.prepare(
+    numbered_by_hand_where(conn, "", [])
+}
+
+/// Those of [`numbered_by_hand`] among `digests`, a JSON list, found by them so a
+/// request need not read every member.
+///
+/// # Errors
+///
+/// If the store refuses a read.
+pub(crate) fn numbered_by_hand_among(
+    conn: &Connection,
+    digests: &str,
+) -> Result<HashSet<String>, String> {
+    numbered_by_hand_where(conn, AMONG, [digests])
+}
+
+/// Keeps the members of the files a JSON list names, its one parameter.
+const AMONG: &str = "AND sha256 IN (SELECT value FROM json_each(?1))";
+
+/// [`numbered_by_hand`], of the members that the clause `also` keeps too, under its
+/// `params`.
+fn numbered_by_hand_where(
+    conn: &Connection,
+    also: &str,
+    params: impl rusqlite::Params,
+) -> Result<HashSet<String>, String> {
+    conn.prepare(&format!(
         "SELECT DISTINCT sha256 FROM member
-          WHERE chapter_declared IS NOT NULL AND chapter_source = 'hand'",
-    )
-    .and_then(|mut statement| statement.query_map([], |row| row.get(0))?.collect())
+          WHERE chapter_declared IS NOT NULL AND chapter_source = 'hand' {also}"
+    ))
+    .and_then(|mut statement| statement.query_map(params, |row| row.get(0))?.collect())
     .map_err(|e| format!("reading the chapter numbers given by hand: {e}"))
 }
 
@@ -171,17 +197,36 @@ pub(crate) fn numbered_by_hand(conn: &Connection) -> Result<HashSet<String>, Str
 /// being a person's fix, then the oldest member's, so every derive reads one
 /// number and gives the entry one order.
 pub(crate) fn declared_chapters(conn: &Connection) -> Result<HashMap<String, f64>, String> {
+    declared_chapters_where(conn, "", [])
+}
+
+/// Those of [`declared_chapters`] for `digests`, as [`numbered_by_hand_among`] takes
+/// them.
+pub(crate) fn declared_chapters_among(
+    conn: &Connection,
+    digests: &str,
+) -> Result<HashMap<String, f64>, String> {
+    declared_chapters_where(conn, AMONG, [digests])
+}
+
+/// [`declared_chapters`], of the members that the clause `also` keeps too, under its
+/// `params`.
+fn declared_chapters_where(
+    conn: &Connection,
+    also: &str,
+    params: impl rusqlite::Params,
+) -> Result<HashMap<String, f64>, String> {
     let reading = |e: rusqlite::Error| format!("reading the declared chapter numbers: {e}");
     let mut statement = conn
-        .prepare(
+        .prepare(&format!(
             "SELECT sha256, chapter_declared FROM member
              WHERE chapter_declared IS NOT NULL
-               AND chapter_source IS NOT NULL AND chapter_source <> 'filename'
-             ORDER BY chapter_source = 'hand' DESC, id",
-        )
+               AND chapter_source IS NOT NULL AND chapter_source <> 'filename' {also}
+             ORDER BY chapter_source = 'hand' DESC, id"
+        ))
         .map_err(reading)?;
     let rows = statement
-        .query_map([], |row| {
+        .query_map(params, |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
         })
         .map_err(reading)?;

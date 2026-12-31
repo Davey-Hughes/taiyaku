@@ -2190,11 +2190,10 @@ fn a_note_whose_file_goes_stays_at_its_slot_stale_and_finds_its_page_when_it_ret
     );
 }
 
-/// Decision 3: a rule that moves part1 to another edition leaves a note on its
-/// page with its own edition, `stale`; the page is not looked for in the
-/// work's other editions.
+/// A rule that moves part1 to another edition takes the note on its page along,
+/// so reading the note still asks its own edition alone.
 #[test]
-fn a_note_whose_file_moves_to_another_edition_stays_on_its_own_stale() {
+fn a_note_goes_with_its_file_to_another_edition() {
     let volume = crate::tests::a_volume_across_two_directories();
     hold_notes(&volume.conn(), volume.work_id, vec![a_raw_note("n", 1)]);
     {
@@ -2242,8 +2241,8 @@ fn a_note_whose_file_moves_to_another_edition_stays_on_its_own_stale() {
 
     assert_eq!(
         note_slots(&volume.conn(), volume.work_id),
-        vec![on("n", "raw", 1, true)],
-        "on raw at its stored slot, stale, and nothing on colour"
+        vec![on("n", "colour", 1, false)],
+        "on colour at its page, and nothing on raw"
     );
 }
 
@@ -3517,6 +3516,41 @@ fn copies_aside_picks_the_earliest_offset_and_prefers_a_chapter_match() {
         opens(&conn, work, 2, "raw"),
         (10, Some(an_anchor("aa", 0, 9, None))),
         "sp_chap clamps to aa's last page rather than spilling into xx"
+    );
+}
+
+/// A chapter set apart that no stored link joins to a shown chapter opens the first
+/// one, by the pages before it in its own edition, though another has its number:
+/// the wrong page wherever it is a copy of a later chapter (O946). A number is no
+/// link, as two shown chapters can each have the number of the other's copy.
+#[test]
+fn copies_aside_pairs_a_chapter_set_apart_without_a_link_with_the_first_shown() {
+    let library = Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let work = a_work_with_spares(&conn);
+    for (sha256, number) in [("aa", 1.0), ("xx", 2.0)] {
+        conn.execute(
+            "UPDATE member SET copy_chapter = 1, chapter_declared = ?2 WHERE sha256 = ?1",
+            params![sha256, number],
+        )
+        .expect("a chapter of raw");
+    }
+    conn.execute(
+        "INSERT INTO edition (work_id, key, label, copy_of) VALUES (?1, 'raw-2', 'R', 'raw')",
+        [work],
+    )
+    .expect("a copy's own edition");
+    conn.execute(
+        "INSERT INTO member (edition_id, ordinal, path, sha256, pages, copy_chapter, chapter_declared)
+         VALUES (?1, 0, '/x/own/cc.cbz', 'cc', 3, 1, 2.0)",
+        [conn.last_insert_rowid()],
+    )
+    .expect("a chapter set apart");
+    a_place_on(&conn, (work, 1), "raw", 11, ("cc", 1));
+
+    assert_eq!(
+        opens(&conn, work, 1, "raw"),
+        (1, Some(an_anchor("aa", 0, 1, None)))
     );
 }
 

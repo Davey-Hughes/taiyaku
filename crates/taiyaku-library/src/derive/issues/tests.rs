@@ -11,6 +11,7 @@ use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use super::{settle, settling};
 use crate::account::Access;
 use crate::derive::chapter_tests::{archives, digest_of, file_name, shelved_in};
+use crate::derive::rekey_tests::keyed;
 use crate::derive::runs::tests::{
     a_rule_files, added, an_admin_files, derived, filled, named, placements, rows, settled, sql,
     store, taken, titled,
@@ -1914,6 +1915,192 @@ fn a_hidden_issue_moved_to_anothers_path_has_its_own_work() {
     assert_eq!(showing(&conn, &root, RUN[1]).0, moves);
     assert_eq!(opens(&conn, 12), on_its_file(moves, RUN[1]));
     assert!(opens(&conn, 11).iter().all(|(_, page)| page.is_none()));
+}
+
+/// A place of a hidden issue waits while the key of its file's chapter has another place
+/// of its reader's. It lands in the update that takes that one along with its own file,
+/// where the issue's note already is.
+#[test]
+fn a_hidden_issues_place_lands_as_another_place_leaves_its_seat() {
+    let [issue, chapter] = ["Batman/Batman 237 (c1).cbz", "Batman/Batman c010.cbz"];
+    let tree = crate::tests::tempdir("issues-seat-freed");
+    let library = store();
+    let mut conn = library.conn();
+    let root = comics(&conn, tree.path(), &[issue]);
+    let other = comics_in(&conn, tree.path(), "more", &[chapter]);
+    derived(&conn);
+    let hidden = read_by(&conn, 11, &root, issue);
+    let entry = read_by(&conn, 11, &other, chapter);
+    reads_issues(&conn, false);
+    settled(&mut conn);
+    assert!(
+        opens(&conn, 11).contains(&(hidden, None)),
+        "the fixture: the place waits"
+    );
+    let shown = [(&root, issue), (&other, chapter)];
+    let raw = (entry, "raw".to_owned());
+    assert_eq!(
+        shown.map(|(root, file)| showing(&conn, root, file)),
+        [raw.clone(), raw.clone()],
+        "the fixture"
+    );
+
+    keyed(&conn, &other, Some("en"));
+    let report = derived(&conn);
+
+    assert_eq!(
+        shown.map(|(root, file)| showing(&conn, root, file)),
+        [raw, (entry, "en".to_owned())],
+        "the fixture"
+    );
+    assert_eq!(opens_by_file(&conn, 11), read_each(&[issue, chapter]));
+    assert_eq!((report.moved_positions, report.moved_notes), (2, 1));
+    let (commits, _) = commits_during(&mut conn, derived);
+    assert_eq!(commits, 0, "a second update changes nothing");
+    assert_eq!(opens_by_file(&conn, 11), read_each(&[issue, chapter]));
+}
+
+/// A comic renamed to one whose `(c3)` reads as a chapter's number, in a directory of
+/// another key, and back. With the rule off it goes to the series' chapter entry and
+/// with it on to an issue, and the rule can be turned as the file is renamed back.
+#[test]
+fn a_reader_goes_with_a_comic_renamed_to_a_chapter_and_back() {
+    let [comic, chapter] = ["Batman/Batman 237.cbz", "Batman/Batman 240 (c3).cbz"];
+    let another = "Batman/Batman c010.cbz";
+    for (on, on_the_way_back) in [(false, false), (false, true), (true, true), (true, false)] {
+        let tree = crate::tests::tempdir("issues-to-an-entry-and-back");
+        let library = store();
+        let mut conn = library.conn();
+        reads_issues(&conn, on);
+        let root = comics(&conn, tree.path(), &[comic, "Batman/Batman 236.cbz"]);
+        let other = comics_in(&conn, tree.path(), "more", &[another]);
+        let other = keyed(&conn, &other, Some("en"));
+        derived(&conn);
+        read_by(&conn, 11, &root, comic);
+        read_by(&conn, 12, &other, another);
+
+        for ((from, was), (onto, is), rule) in [
+            ((&root, comic), (&other, chapter), on),
+            ((&other, chapter), (&root, comic), on_the_way_back),
+        ] {
+            reads_issues(&conn, rule);
+            std::fs::rename(from.path.join(was), onto.path.join(is)).expect("moves the file");
+            for root in [&root, &other] {
+                scan::scan_root(&conn, root).expect("walks it");
+            }
+            for update in 1..=2 {
+                let (commits, _) = commits_during(&mut conn, derived);
+
+                let when = format!("{is}, on: {on}, then {on_the_way_back}, update {update}");
+                assert!(update == 1 || commits == 0, "{when}");
+                assert_eq!(opens_by_file(&conn, 11), read_each(&[is]), "{when}");
+                assert_eq!(opens_by_file(&conn, 12), read_each(&[another]), "{when}");
+            }
+            let on_an_entry = scalar(
+                &conn,
+                "SELECT w.chapter_entry FROM progress p JOIN work w ON w.id = p.work_id
+                  WHERE p.user_id = 11",
+            );
+            let is_a_chapter = is == chapter && !rule;
+            assert_eq!(on_an_entry, i64::from(is_a_chapter), "the fixture: {is}");
+        }
+    }
+}
+
+/// With each copy an edition of its own no file is hidden as the rule goes off, so every
+/// place and note opens its own file after each update, not only once the rule is on again.
+#[test]
+fn the_rule_off_and_on_again_beside_copies_apart_hides_no_place() {
+    for before in [true, false] {
+        let tree = crate::tests::tempdir("issues-off-on-apart");
+        let library = store();
+        let mut conn = library.conn();
+        let root = comics(&conn, tree.path(), &RUN);
+        if before {
+            shows_each_copy(&conn);
+        }
+        derived(&conn);
+        for (user, file) in (11..).zip(RUN) {
+            read_by(&conn, user, &root, file);
+            read_by(&conn, 20, &root, file);
+        }
+
+        for on in [false, true, false, true] {
+            reads_issues(&conn, on);
+            shows_each_copy(&conn);
+            for update in 1..=2 {
+                let (commits, _) = commits_during(&mut conn, derived);
+
+                let when = format!("apart before: {before}, on: {on}, update {update}");
+                assert!(update == 1 || commits == 0, "{when}");
+                for (user, file) in (11..).zip(RUN) {
+                    assert_eq!(opens_by_file(&conn, user), read_each(&[file]), "{when}");
+                }
+                assert_eq!(opens_by_file(&conn, 20), read_each(&RUN), "{when}");
+            }
+        }
+        assert_eq!(shown(&conn), the_run_as_issues());
+    }
+}
+
+/// The issue keeps its work, so a directory of the same key moves no row, and one of
+/// another key each row once, in this library or another.
+#[test]
+fn a_reader_goes_once_with_an_issue_moved_to_another_directory() {
+    let on = |conn: &Connection, user: i64| -> Vec<(i64, String)> {
+        conn.prepare(
+            "SELECT work_id, edition FROM progress WHERE user_id = ?1
+             UNION ALL SELECT work_id, edition FROM note WHERE user_id = ?1",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map([user], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect()
+        })
+        .expect("reads where the rows are")
+    };
+    for (name, key) in [
+        ("Comics", None),
+        ("Comics", Some("en")),
+        ("Crossovers", None),
+        ("Crossovers", Some("en")),
+    ] {
+        let tree = crate::tests::tempdir("issues-moved-away");
+        let library = store();
+        let mut conn = library.conn();
+        let root = comics(&conn, tree.path(), &RUN);
+        archives(&tree.path().join("more"), &["Batman/Batman 237.cbz"], PAGES);
+        let other = shelved_in(&conn, tree.path(), "more", &[name], key);
+        derived(&conn);
+        let work = read_by(&conn, 11, &root, RUN[1]);
+        let stays = read_by(&conn, 12, &root, RUN[2]);
+        let rekeys = key.is_some();
+
+        for (from, onto, key) in [(&root, &other, key), (&other, &root, None)] {
+            let to = onto.path.join(RUN[1]);
+            std::fs::create_dir_all(to.parent().expect("in a directory")).expect("makes it");
+            std::fs::rename(from.path.join(RUN[1]), to).expect("moves the file");
+            for root in [&root, &other] {
+                scan::scan_root(&conn, root).expect("walks it");
+            }
+
+            let report = derived(&conn);
+
+            let when = format!("{name}, {key:?}");
+            let shown = (work, key.unwrap_or("raw").to_owned());
+            assert_eq!(showing(&conn, onto, RUN[1]), shown, "{when}: the fixture");
+            let moved = usize::from(rekeys);
+            assert_eq!(
+                (report.moved_positions, report.moved_notes),
+                (moved, moved),
+                "{when}"
+            );
+            let (commits, _) = commits_during(&mut conn, derived);
+            assert_eq!(commits, 0, "{when}: a second update changes nothing");
+            assert_eq!(on(&conn, 11), [shown.clone(), shown], "{when}");
+            assert_eq!(opens(&conn, 11), on_its_file(work, RUN[1]), "{when}");
+            assert_eq!(opens(&conn, 12), on_its_file(stays, RUN[2]), "{when}");
+        }
+    }
 }
 
 /// All that a person can set on edition `key` of `work`, set to `name` where it is text.

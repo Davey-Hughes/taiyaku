@@ -8,7 +8,7 @@ use std::{
 use rusqlite::{Connection, Transaction, params};
 use serde::{Deserialize, de};
 
-use crate::account::{self, Access};
+use crate::account;
 use crate::browse::{self, MARK_BATCH, OpeningEdition, Scope, WorkIdentity};
 use crate::finished::{self, ManualEnd, ManualProof};
 use crate::saves::SaveId;
@@ -368,16 +368,7 @@ fn resolve(
         ids.sort_unstable();
         ids.dedup();
     }
-    let mut account = account::access_for(conn, user).map_err(MarkError::Store)?;
-    // As for the reader's principal, a retained grant only applies when the
-    // account is no longer an administrator.
-    if !matches!(account, Access::Every)
-        && account::by_id(conn, user)
-            .map_err(MarkError::Store)?
-            .is_some_and(|account| account.role == "admin")
-    {
-        account = Access::Every;
-    }
+    let account = account::reader_access(conn, user).map_err(MarkError::Store)?;
     let pending = |work: &i64| skip.is_none_or(|ids| !ids.contains(work));
     let explicit: Vec<_> = selection.works.iter().copied().filter(pending).collect();
     let require_series_match = skip.is_none();

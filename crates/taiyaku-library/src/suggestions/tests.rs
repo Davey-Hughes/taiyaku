@@ -8,6 +8,7 @@ use crate::derive::joins::tests::{
     RAW, Shelf, VOLUMES, digest, english_and_raw_at, holder, pair, read,
 };
 use crate::derive::tests::commits_during;
+use crate::follow::tests::table;
 use crate::matches::{self, Decision, NewPair, State};
 use crate::preview::{Placement, grouping, grouping_with_spares};
 use crate::proposals::Offer;
@@ -4518,6 +4519,56 @@ fn opened(shelf: &Shelf, conn: &Connection, user: i64) -> (Option<String>, u32) 
     (path.map(|path| on_shelf(shelf, &path)), at.slot)
 }
 
+/// A reader of their own, from 2 on as the store holds user 1 already, with a place
+/// on each edition of the raw's work on [`extras_on_a_raw`]'s shelf. Answers them.
+fn a_reader_on_each_edition(
+    shelf: &Shelf,
+    conn: &Connection,
+    extras: Extras,
+) -> std::ops::Range<i64> {
+    let filed = filed(shelf, conn);
+    let raw = kept_on(
+        conn,
+        &conn
+            .query_row(
+                "SELECT sha256 FROM member WHERE path = ?1",
+                [shelf.path("", ORIGINAL).to_string_lossy()],
+                |r| r.get::<_, String>(0),
+            )
+            .expect("the raw is shown"),
+    );
+    let editions: BTreeSet<&str> = filed
+        .iter()
+        .filter(|(path, _)| *path != OSHI)
+        .map(|(_, at)| at.edition.as_str())
+        .collect();
+    let count = match (extras.apart, extras.twice) {
+        (false, _) => 2,
+        (true, false) => 3,
+        (true, true) => 4,
+    };
+    assert_eq!(
+        editions.len(),
+        count,
+        "{extras:?}: the fixture: {editions:?}"
+    );
+    let users = 2..2 + i64::try_from(count).expect("a few");
+    for (user, key) in users.clone().zip(&editions) {
+        conn.execute(
+            "INSERT INTO user (id, name, password_hash, role)
+             VALUES (?1, 'reader ' || ?1, '!', 'user')",
+            [user],
+        )
+        .expect("a reader");
+        let place = crate::Progress {
+            edition: (*key).to_owned(),
+            slot: 1,
+        };
+        crate::state::put_progress(conn, raw, user, &place).expect("a place");
+    }
+    users
+}
+
 /// A reader's place on each edition of a raw's work follows its file as an
 /// accept moves it, and Undo brings it back to the same page: on the raw, on
 /// its extras, and on the copies that are editions of their own. Where the
@@ -4534,46 +4585,7 @@ fn a_place_on_each_edition_an_accept_moves_follows_it_and_returns_on_undo() {
         let conn = library.conn();
         let id = extras_on_a_raw(&shelf, &conn, extras);
         let before = filed(&shelf, &conn);
-        let raw = kept_on(
-            &conn,
-            &conn
-                .query_row(
-                    "SELECT sha256 FROM member WHERE path = ?1",
-                    [shelf.path("", ORIGINAL).to_string_lossy()],
-                    |r| r.get::<_, String>(0),
-                )
-                .expect("the raw is shown"),
-        );
-        let editions: BTreeSet<&str> = before
-            .iter()
-            .filter(|(path, _)| *path != OSHI)
-            .map(|(_, at)| at.edition.as_str())
-            .collect();
-        let count = match (extras.apart, extras.twice) {
-            (false, _) => 2,
-            (true, false) => 3,
-            (true, true) => 4,
-        };
-        assert_eq!(
-            editions.len(),
-            count,
-            "{extras:?}: the fixture: {editions:?}"
-        );
-        // The store holds user 1 already.
-        let users = 2..2 + i64::try_from(count).expect("a few");
-        for (user, key) in users.clone().zip(&editions) {
-            conn.execute(
-                "INSERT INTO user (id, name, password_hash, role)
-                 VALUES (?1, 'reader ' || ?1, '!', 'user')",
-                [user],
-            )
-            .expect("a reader");
-            let place = crate::Progress {
-                edition: (*key).to_owned(),
-                slot: 1,
-            };
-            crate::state::put_progress(&conn, raw, user, &place).expect("a place");
-        }
+        let users = a_reader_on_each_edition(&shelf, &conn, extras);
         let places = || -> Vec<(Option<String>, u32)> {
             users
                 .clone()
@@ -4582,7 +4594,7 @@ fn a_place_on_each_edition_an_accept_moves_follows_it_and_returns_on_undo() {
         };
         let read = places();
         let files: BTreeSet<&String> = read.iter().filter_map(|(path, _)| path.as_ref()).collect();
-        assert_eq!(files.len(), count, "{extras:?}: the fixture: {read:?}");
+        assert_eq!(files.len(), read.len(), "{extras:?}: the fixture: {read:?}");
 
         assert_eq!(suggestions::accept(&conn, id, None), Ok(Offer::Made(())));
         let joined = derive::derive(&conn).expect("derives the accept");
@@ -4617,6 +4629,61 @@ fn a_place_on_each_edition_an_accept_moves_follows_it_and_returns_on_undo() {
         assert_eq!(filed(&shelf, &conn), before, "{extras:?}: each file back");
         assert_eq!(places(), read, "{extras:?}: the same page after the undo");
         assert_eq!(undone.waiting_rows, 0, "{extras:?}: no place waits");
+    }
+}
+
+/// A place on a key no edition has, naming a page of the English volume, changes
+/// nothing a preview of the accept says, and the preview moves no row in the
+/// library. The derive after the accept puts each file where the preview said and
+/// sends the place to the English edition.
+#[test]
+fn a_stray_changes_nothing_an_accepts_preview_says() {
+    for extras in Extras::all() {
+        if extras.stop != Stop::Nothing {
+            continue;
+        }
+        let shelf = Shelf::new("suggestions-extras-stray");
+        let library = Library::open_in_memory().expect("open");
+        let conn = library.conn();
+        let id = extras_on_a_raw(&shelf, &conn, extras);
+        a_reader_on_each_edition(&shelf, &conn, extras);
+        let before = filed(&shelf, &conn);
+        let without = previewed(&conn, id);
+        assert!(!without.moves.is_empty(), "{extras:?}: the fixture");
+        let (english, key): (i64, String) = conn
+            .query_row(
+                "SELECT e.work_id, e.key FROM member m JOIN edition e ON e.id = m.edition_id
+                  WHERE m.path = ?1",
+                [shelf.path("", OSHI).to_string_lossy()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .expect("the English volume is shown");
+        let place = crate::Progress {
+            edition: key.clone(),
+            slot: 1,
+        };
+        crate::state::put_progress(&conn, english, 1, &place).expect("a place");
+        conn.execute("UPDATE progress SET edition = 'old' WHERE user_id = 1", [])
+            .expect("off its key");
+        let rows = table(&conn, "progress");
+
+        assert_eq!(previewed(&conn, id), without, "{extras:?}");
+
+        assert_eq!(table(&conn, "progress"), rows, "{extras:?}: no row moves");
+        assert_eq!(suggestions::accept(&conn, id, None), Ok(Offer::Made(())));
+        derive::derive(&conn).expect("derives the accept");
+        let mut then = before;
+        for moved in without.moves {
+            then.insert(on_shelf(&shelf, &moved.path), moved.after);
+        }
+        assert_eq!(filed(&shelf, &conn), then, "{extras:?}: where it said");
+        assert_eq!(
+            opened(&shelf, &conn, 1),
+            (Some(OSHI.to_owned()), 1),
+            "{extras:?}: the stray"
+        );
+        let at = &crate::state::progress(&conn, english, 1).expect("reads the place")[0];
+        assert_eq!(at.edition, key, "{extras:?}: on the English edition");
     }
 }
 

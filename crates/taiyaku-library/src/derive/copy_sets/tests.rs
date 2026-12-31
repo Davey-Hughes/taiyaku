@@ -2051,7 +2051,8 @@ fn a_pick_that_renumbers_keys_leaves_no_old_key_standing() {
 
 /// Spec §5: a reader on `raw-3`, at v01c's page 2, keeps that slot once a
 /// pick of v01c shows it under `raw` and `raw-3` goes to v01, the copy it
-/// put aside; v01b keeps `raw-2`. The anchor is not rewritten.
+/// put aside; v01b keeps `raw-2`. The anchor is not rewritten. With the pick
+/// undone the place is on v01c again.
 #[test]
 fn a_position_on_a_renumbered_key_keeps_its_slot() {
     let (dir, library, root) = three_apart("copies-renumbered-slot");
@@ -2096,7 +2097,24 @@ fn a_position_on_a_renumbered_key_keeps_its_slot() {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .expect("reads the anchor");
-    assert_eq!(anchor, (v01c, 2), "the anchor is not rewritten");
+    assert_eq!(anchor, (v01c.clone(), 2), "the anchor is not rewritten");
+
+    conn.execute("DELETE FROM copy_pick", [])
+        .expect("undoes the pick");
+    derive::derive(&conn).expect("derives without the pick");
+    assert_eq!(
+        editions(&conn)[2],
+        holding("raw-3", &under(dir.path(), "Foo v01c.cbz")),
+        "the fixture: v01c has its key back"
+    );
+    let undone: (String, i64, String) = conn
+        .query_row(
+            "SELECT edition, slot, at_sha256 FROM progress WHERE work_id = ?1",
+            [work],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .expect("reads the place");
+    assert_eq!(undone, ("raw-3".to_owned(), 2, v01c), "the pick undone");
 }
 
 /// Ruling on sticky keys: v01, `raw`, is deleted, so v01b shows under `raw`;

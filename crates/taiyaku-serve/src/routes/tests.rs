@@ -606,6 +606,19 @@ mod a_checked_save {
             }
         }
 
+        /// Over a work a derive filed from two directories, `en` in one and `raw` in
+        /// the other, whose reader is granted both libraries.
+        fn derived() -> Self {
+            let (router, state, fixture, slug) =
+                test_support::router_over_a_live_work_granted_through_both_editions();
+            Self {
+                router,
+                state,
+                uri: format!("/api/works/{slug}/progress"),
+                _fixture: fixture,
+            }
+        }
+
         /// Over a fixed registry's work that the store has no row for.
         fn never_imported() -> Self {
             let fixture = Fixture::new("checked-save-no-row");
@@ -1491,6 +1504,49 @@ mod a_checked_save {
             )
             .await;
         assert_eq!(served.stored(), before, "two tabs left open on raw");
+    }
+
+    /// Two directories change keys, and a derive sends the place on `raw` to `en`,
+    /// which now shows its file. A tab still open on `raw` knows the save that
+    /// left: it is offered the place where that went, and writes over nothing.
+    #[tokio::test]
+    async fn a_tab_on_the_edition_a_place_was_sent_from_overwrites_nothing() {
+        use taiyaku_library::{derive, scan};
+
+        let served = Served::derived();
+        served
+            .saves(&json!({ "edition": "raw", "slot": 2, "save": "r1" }))
+            .await;
+        {
+            let conn = served.state.library.conn();
+            for root in scan::roots(&conn).expect("lists the directories") {
+                let other = root.edition_key.is_none().then(|| "en".to_owned());
+                let patch = scan::RootPatch {
+                    edition_key: Some(other),
+                    ..Default::default()
+                };
+                scan::update_root(&conn, root.id, &patch).expect("gives it the other's key");
+            }
+            for root in scan::roots(&conn).expect("lists them again") {
+                scan::scan_root(&conn, &root).expect("scans");
+            }
+            derive::derive(&conn).expect("derives the swap");
+        }
+        served.reads_the_work_again();
+        let before = served.stored();
+
+        let refused = served
+            .refuses(
+                &json!({ "edition": "raw", "slot": 1, "save": "t1", "knew": { "raw": ["r1"] } }),
+            )
+            .await;
+
+        assert_eq!(places(&refused), [place("en", 2, "r1")]);
+        assert_eq!(served.stored(), before, "a refusal writes nothing");
+        served
+            .saves(&json!({ "edition": "en", "slot": 1, "save": "t2", "knew": { "en": ["r1"] } }))
+            .await;
+        assert_eq!(served.sent_places().await, [place("en", 1, "t2")]);
     }
 
     #[tokio::test]

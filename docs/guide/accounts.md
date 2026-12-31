@@ -112,8 +112,8 @@ library, what an account granted it alone sees of the edition, and for each
 file, its pages and the directories holding it, linked to their pages. Under
 the list it says how to split one: give one of its directories its own edition
 key (Edition key, on the directory's page), then scan that directory. Its
-files move to the new key; readers' places and notes on them stay under the
-old one.
+files move to the new key, and readers' places and notes on them go with the
+files.
 
 ## Wrong passwords
 

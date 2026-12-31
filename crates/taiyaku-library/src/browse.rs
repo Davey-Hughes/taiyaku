@@ -2734,6 +2734,36 @@ pub fn visible_members(
     Ok(out)
 }
 
+/// Whether `access` is sent a file of digest `sha256` in work `on.0`'s edition
+/// `on.1`: whether [`member_clause`] lets a member of it through. An edition can
+/// hold files of several libraries, so seeing the edition does not answer it.
+///
+/// # Errors
+///
+/// Returns an error if the query fails.
+pub(crate) fn sends_file(
+    conn: &Connection,
+    access: &Access,
+    on: (i64, &str),
+    sha256: &str,
+) -> Result<bool, String> {
+    let sql = format!(
+        "SELECT EXISTS (SELECT 1 FROM member m JOIN edition e ON e.id = m.edition_id
+                         WHERE e.work_id = ? AND e.key = ? AND m.sha256 = ?{})",
+        member_clause(access)
+    );
+    let mut params: Vec<&dyn rusqlite::ToSql> = vec![&on.0, &on.1, &sha256];
+    params.extend(access.bound().iter().map(|r| r as &dyn rusqlite::ToSql));
+    prepare(conn, &sql)
+        .and_then(|mut stmt| stmt.query_row(params.as_slice(), |row| row.get(0)))
+        .map_err(|e| {
+            format!(
+                "reading whether a file of edition `{}` of work {} is sent: {e}",
+                on.1, on.0
+            )
+        })
+}
+
 /// Every edition key this caller may see, for every work, keyed by slug.
 ///
 /// **What `taiyaku-serve`'s `/api/works` list and OPDS `works` feed both need

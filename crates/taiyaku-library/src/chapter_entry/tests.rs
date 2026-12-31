@@ -264,6 +264,15 @@ fn one_digest_declared_twice_takes_the_hand_number_then_the_oldest_member() {
             ("d-c".to_string(), 8.0)
         ])
     );
+    let named = r#"["d-b", "d-c", "d-elsewhere"]"#;
+    assert_eq!(
+        declared_chapters_among(&conn, named).expect("reads the numbers of the files named"),
+        HashMap::from([("d-b".to_string(), 6.0), ("d-c".to_string(), 8.0)])
+    );
+    assert_eq!(
+        numbered_by_hand_among(&conn, named).expect("reads which of them a person numbered"),
+        HashSet::from(["d-b".to_string(), "d-c".to_string()])
+    );
 }
 
 #[test]

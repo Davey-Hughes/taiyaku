@@ -20,7 +20,7 @@ use crate::{Library, NOTES_VERSION, Note, Notes, Progress, derive, proposals, sc
 
 /// Each work as `series vN hub: key[files] …`, by series, volume and id, its
 /// editions by key and their files in member order.
-fn shelf(conn: &Connection) -> Vec<String> {
+pub(super) fn shelf(conn: &Connection) -> Vec<String> {
     let works: Vec<(i64, String, Option<f64>, String)> = conn
         .prepare(
             "SELECT w.id, coalesce(s.sort_title, '-'), w.volume, w.hub FROM work w
@@ -125,7 +125,7 @@ fn series_rule(conn: &Connection, ordinal: i64, pattern: &str, series: &str) {
     .expect("a rule setting a series");
 }
 
-fn place(conn: &Connection, work: i64, edition: &str, slot: u32) {
+pub(super) fn place(conn: &Connection, work: i64, edition: &str, slot: u32) {
     put_progress(
         conn,
         work,
@@ -138,7 +138,7 @@ fn place(conn: &Connection, work: i64, edition: &str, slot: u32) {
     .expect("a reader's place");
 }
 
-fn a_note(conn: &Connection, work: i64, edition: &str, slot: u32) {
+pub(super) fn a_note(conn: &Connection, work: i64, edition: &str, slot: u32) {
     put_notes(
         conn,
         work,
@@ -165,12 +165,12 @@ fn a_note(conn: &Connection, work: i64, edition: &str, slot: u32) {
 }
 
 /// Reader 1's places on a work, as (key, slot).
-type Places = Vec<(String, u32)>;
+pub(super) type Places = Vec<(String, u32)>;
 /// Reader 1's notes on a work, as (key, slot, stale).
-type NoteRows = Vec<(String, u32, bool)>;
+pub(super) type NoteRows = Vec<(String, u32, bool)>;
 
 /// Reader 1's rows on `work`.
-fn rows(conn: &Connection, work: i64) -> (Places, NoteRows) {
+pub(super) fn rows(conn: &Connection, work: i64) -> (Places, NoteRows) {
     (
         progress(conn, work, 1)
             .expect("places")
@@ -197,12 +197,12 @@ fn saved_at(conn: &Connection, key: &str, at: &str) {
     assert_eq!(saved, 1, "one place under {key}");
 }
 
-fn first_work(conn: &Connection) -> i64 {
+pub(super) fn first_work(conn: &Connection) -> i64 {
     scalar(conn, "SELECT min(id) FROM work")
 }
 
 /// `Foo/Foo v01.cbz` (3 pages) and `Foo v02.cbz` (4), derived under no key.
-fn two_volumes(label: &str) -> (crate::tests::TempDir, Library, scan::Root) {
+pub(super) fn two_volumes(label: &str) -> (crate::tests::TempDir, Library, scan::Root) {
     let dir = crate::tests::tempdir(label);
     write_archive(&dir.path().join("Foo/Foo v01.cbz"), 3);
     write_archive(&dir.path().join("Foo/Foo v02.cbz"), 4);
@@ -579,7 +579,7 @@ fn a_place_as_new_already_held_under_the_new_key_stands_and_the_old_one_waits() 
 }
 
 /// `row` of `progress` standing under `key`, every other column as it was.
-fn under(row: &Stored, key: &str) -> Stored {
+pub(super) fn under(row: &Stored, key: &str) -> Stored {
     row.iter()
         .map(|(name, value)| {
             let value = match name.as_str() {
@@ -823,9 +823,9 @@ fn the_newest_place_of_two_editions_given_one_key_is_the_one_shown() {
 
 /// An entry's directories `a` and `b`, of two chapters each, take the key `en`
 /// and take their own back, in every order. After each derive the card opens
-/// the newer of the reader's two places at its page, but where its directory
-/// leaves `en` first: the other's files keep that edition, and the place stays
-/// on it (O968). With both keys back every place and note stands as it began.
+/// the newer of the reader's two places at its page. In some orders the older
+/// place was left on the other directory's key, so the two trade keys as they go
+/// back. With both keys back every place and note stands as it began.
 #[test]
 fn keys_given_and_taken_back_a_directory_at_a_time_end_as_they_began() {
     // Which of the two directories each derive of an order finds keyed anew.
@@ -878,12 +878,10 @@ fn keys_given_and_taken_back_a_directory_at_a_time_end_as_they_began() {
                         (_, true) => 8,
                         (_, false) => 2,
                     };
-                    let left_first = to == ["a", "b"] && keys[1 - newer] == "en";
                     assert_eq!(
-                        opens_at(&conn) == (keys[newer].to_owned(), Some(page)),
-                        !left_first,
-                        "{what}, now {keys:?}: opens {:?}",
-                        opens_at(&conn)
+                        opens_at(&conn),
+                        (keys[newer].to_owned(), Some(page)),
+                        "{what}, now {keys:?}"
                     );
                 }
                 assert_eq!(stored(&conn), before, "{what}");
@@ -893,15 +891,15 @@ fn keys_given_and_taken_back_a_directory_at_a_time_end_as_they_began() {
 }
 
 /// A place on a key that goes can name a page of another edition's file, and
-/// goes there where that file is the edition's own. Where it is a copy shown as
-/// an edition of its own, or a spare, the place waits.
+/// goes there where that edition shows the file, a copy shown as an edition of its
+/// own too. Where the file is a spare, the place waits.
 #[test]
-fn a_place_goes_to_another_editions_own_file_and_to_no_copy_of_it() {
+fn a_place_goes_to_the_edition_that_shows_its_file_and_waits_for_a_spare() {
     for (file, apart, ends) in [
         ("Foo v01.cbz", false, "en"),
         ("Foo v01b.cbz", false, "ja"),
         ("Foo v01.cbz", true, "en"),
-        ("Foo v01b.cbz", true, "ja"),
+        ("Foo v01b.cbz", true, "en-2"),
     ] {
         let what = format!("{file}, copies apart {apart}");
         let dir = crate::tests::tempdir("rekey-beside-copies");
@@ -940,7 +938,7 @@ fn a_place_goes_to_another_editions_own_file_and_to_no_copy_of_it() {
         let on: String = conn
             .query_row("SELECT edition FROM progress", [], |r| r.get(0))
             .expect("one place");
-        let moved = usize::from(ends == "en");
+        let moved = usize::from(ends != "ja");
         assert_eq!(
             (on.as_str(), counts(&report)[3], counts(&report)[5]),
             (ends, moved, 1 - moved),
@@ -949,7 +947,7 @@ fn a_place_goes_to_another_editions_own_file_and_to_no_copy_of_it() {
     }
 }
 
-fn hand_labelled(conn: &Connection, work: i64, key: &str, label: &str) {
+pub(super) fn hand_labelled(conn: &Connection, work: i64, key: &str, label: &str) {
     let mut doc = crate::librarydoc::of(conn, work).expect("projects");
     doc.editions.insert(
         key.to_owned(),
@@ -1136,7 +1134,7 @@ fn parted_chapters(
 }
 
 /// The id of series `name`'s one work.
-fn work_of(conn: &Connection, name: &str) -> i64 {
+pub(super) fn work_of(conn: &Connection, name: &str) -> i64 {
     conn.query_row(
         "SELECT w.id FROM work w JOIN series s ON s.id = w.series_id WHERE s.sort_title = ?1",
         [name],
@@ -2120,12 +2118,21 @@ fn a_finished_volume_stays_finished_and_undoing_the_key_takes_its_rows_back() {
     );
 }
 
-/// A preview of the rule retires and moves nothing.
+/// A preview of the rule retires and moves nothing, nor does it send home a place
+/// that names a page of the volume from a key no edition has.
 #[test]
 fn previewing_a_key_change_leaves_the_edition_and_its_rows() {
     let (_dir, library, _root) = two_volumes("rekey-preview");
     let conn = library.conn();
     let work = first_work(&conn);
+    place(&conn, work, "raw", 1);
+    let astray = conn
+        .execute(
+            "UPDATE progress SET edition = 'old', updated = '2099-01-01 00:00:00'",
+            [],
+        )
+        .expect("off its key, and newer than the next");
+    assert_eq!(astray, 1);
     place(&conn, work, "raw", 2);
     a_note(&conn, work, "raw", 1);
     let before = (shelf(&conn), rows(&conn, work));
@@ -2325,7 +2332,7 @@ fn a_place_waiting_on_a_retired_key_joins_another_work_with_the_file_it_names() 
 
 /// A work's card as (id, opens, unread, finished, its place's page and
 /// percent).
-type Card = (i64, String, bool, bool, Option<(u32, u8)>);
+pub(super) type Card = (i64, String, bool, bool, Option<(u32, u8)>);
 
 fn card(work: &WorkCard) -> Card {
     (
@@ -2338,7 +2345,7 @@ fn card(work: &WorkCard) -> Card {
 }
 
 /// Reader 1's cards: Foo's works, then Home's Read and Continue.
-fn cards(conn: &Connection) -> [Vec<Card>; 3] {
+pub(super) fn cards(conn: &Connection) -> [Vec<Card>; 3] {
     let series: i64 = scalar(conn, "SELECT id FROM series WHERE sort_title = 'Foo'");
     let (_, works) = browse::one_series(conn, &Access::Every, 1, series, None)
         .expect("reads the series")
@@ -2416,7 +2423,7 @@ fn a_newer_place_on_a_retired_key_hides_no_finished_mark_and_no_progress() {
 }
 
 /// Every reader's place and note, as `series vN key slot`, places first.
-fn every_row(conn: &Connection) -> Vec<String> {
+pub(super) fn every_row(conn: &Connection) -> Vec<String> {
     let on = "SELECT s.sort_title || ' v' || coalesce(CAST(w.volume AS INTEGER), '-')
                      || ' ' || r.edition || ' ' || r.slot AS row
                 FROM {} r JOIN work w ON w.id = r.work_id JOIN series s ON s.id = w.series_id
