@@ -6,6 +6,7 @@ import { seamStyle, type ArtworkHug, type FitPrefs } from './modules/fit'
 import type { PageMatch } from './pageMatch/draw'
 import { type Cells, cellsFor, type Group, type Mode } from './pairing'
 import { PageView } from './PageView'
+import { stripShape } from './stripImages'
 
 /**
  * One group, drawn — the whole of what the page area puts inside `Viewport`,
@@ -118,6 +119,7 @@ export function GroupView({
         cohort={cohort}
         fit={fit}
         match={match}
+        reserve={mode === 'scroll' ? stripShape(group.spread) : undefined}
       />
     )
   }

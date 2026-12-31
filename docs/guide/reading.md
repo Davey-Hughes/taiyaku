@@ -268,6 +268,19 @@ reflect your edits in either panel.
 For automatic series artwork, volumes with no cover are skipped when another
 volume has artwork. An explicitly selected cover volume keeps precedence.
 
+### Scrolling through the pages
+
+**Scroll through the pages** opens on the web at your page. A page that has not
+loaded yet is a blank space, about as tall as a page usually is, and your page
+stays where it is while the pages around it load, until you scroll. The pages
+near the one on screen are fetched first and then the rest of the volume, so on a
+slow connection a quick scroll can reach pages that are still blank. If you
+scroll back up into a blank page, what is below it can move when it loads. In
+Safari a wheel or **Page Up** can stop short on the way back as pages above load,
+and a short scroll back from the end of the volume can jump to the end again;
+scroll again to go on. In Safari before version 27 the whole volume is fetched at
+once. A page that fails to load keeps its space.
+
 ### Lining up two editions
 
 In **One page**, flipping with **Space** or `1` to `9`, and in **Compare

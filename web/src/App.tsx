@@ -258,6 +258,18 @@ import {
   type Session,
   type StartupPorts,
 } from './startup'
+import { useRestOfStrip } from './stripImages'
+import {
+  INPUT_COUNTS_MS,
+  intersects,
+  markStrip,
+  pageOnItsWay,
+  readerMoved,
+  STOPPED,
+  type StripMark,
+  viewChanged,
+} from './stripMotion'
+import { useStripScroll } from './stripScroll'
 import {
   carrySwap,
   frameOf,
@@ -535,76 +547,70 @@ type EndScrollGesture =
   | { kind: 'scrollbar'; pointerId: number; released: boolean }
 
 type EndScrollInput = {
-  top: number
-  geometry: number[]
+  mark: StripMark
+  /** Whether the strip stood at its end already, so nothing can move. */
+  fromBottom: boolean
+  /** Whether the strip has moved by it yet. */
+  scrolled: boolean
+  /** Whether a scroll the other way still went on as it began. */
+  turned: boolean
   gesture: EndScrollGesture
 }
 
-const END_SCROLL_INPUT_MS = 300
-
-function endScrollGeometry(area: HTMLElement, top: number): number[] {
-  const end = area
-    .querySelector('[data-comic-end-cell]')
-    ?.getBoundingClientRect()
-  return [
-    area.clientWidth,
-    area.clientHeight,
-    area.scrollHeight,
-    // Content coordinates: user scrolling moves the viewport, not this edge.
-    end ? end.top - area.getBoundingClientRect().top + top : 0,
-    end?.height ?? 0,
-  ]
-}
+const atStripBottom = (area: HTMLElement) =>
+  area.scrollTop >= area.scrollHeight - area.clientHeight - 1
 
 function readEndScroll(
   area: HTMLElement,
   input: EndScrollInput,
+  goal: KeyboardEvent | undefined,
   deferEdgeSave: boolean,
 ) {
-  const top = area.scrollTop
-  const delta = top - input.top
-  const geometry = endScrollGeometry(area, top)
-  const stable = geometry.every(
-    (value, i) => Math.abs(value - input.geometry[i]) < 0.5,
-  )
   const { gesture } = input
   const scrollbar = gesture.kind === 'scrollbar'
   const now = performance.now()
-  const valid =
-    stable &&
-    (scrollbar || (!gesture.event.defaultPrevented && now <= gesture.until))
-  const atBottom = top >= area.scrollHeight - area.clientHeight - 1
+  // Input that was in time when a page came is still judged once the strip
+  // has settled, however long the pages take, and End till it has got there,
+  // in a window turned on the way too.
+  const sameView = !viewChanged(area, input.mark)
+  const valid = scrollbar
+    ? sameView
+    : !gesture.event.defaultPrevented &&
+      (gesture.event === goal ||
+        (sameView && (input.mark.resized || now <= gesture.until)))
+  const atBottom = atStripBottom(area)
+  let moved = valid ? readerMoved(area, input.mark) : 0
+  if (moved === undefined)
+    return { keepInput: true, towardEnd: false, away: false, atBottom }
 
-  input.top = top
-  // After a reflow during a drag, start measuring from the new geometry.
-  // A wheel/key/touch token cannot attribute that compensating move to input.
-  if (scrollbar) input.geometry = geometry
-  if (valid && !scrollbar && gesture.event.type === 'touchmove' && delta)
-    gesture.until = now + END_SCROLL_INPUT_MS
+  input.mark = markStrip(area)
+  // A move against the input's own way is not by it. It is the browser's,
+  // making up for a page that came just before, or else the rest of a scroll
+  // the other way, which is the reader's too.
+  if (
+    gesture.kind === 'input' &&
+    !input.turned &&
+    moved > 0 !== gesture.forward
+  )
+    moved = 0
+  if (valid && moved) {
+    input.scrolled = true
+    if (!scrollbar) gesture.until = now + INPUT_COUNTS_MS
+  }
   return {
     keepInput: scrollbar ? !gesture.released : valid,
     towardEnd:
       valid &&
-      (scrollbar
-        ? delta > 0
-        : gesture.forward &&
-          (delta > 0 || (!deferEdgeSave && delta === 0 && atBottom))),
-    away: valid && delta < 0,
+      (moved > 0 ||
+        (!scrollbar &&
+          gesture.forward &&
+          !deferEdgeSave &&
+          moved === 0 &&
+          atBottom &&
+          input.fromBottom)),
+    away: moved < 0,
     atBottom,
   }
-}
-
-function intersects(box: DOMRect, area: DOMRect): boolean {
-  return (
-    area.width > 0 &&
-    area.height > 0 &&
-    box.width > 0 &&
-    box.height > 0 &&
-    box.left < area.right &&
-    area.left < box.right &&
-    box.top < area.bottom &&
-    area.top < box.bottom
-  )
 }
 
 function artworkInView(image: HTMLImageElement, area: DOMRect): boolean {
@@ -668,6 +674,8 @@ interface ConflictBannerState {
   refusedEdition: string
   saveSession: PositionSaveSession
   fromEnd: boolean
+  /** End or Home, where the strip was still on its way there as this opened. */
+  during: KeyboardEvent | undefined
 }
 
 function scrollVisibleSlots(
@@ -680,10 +688,18 @@ function scrollVisibleSlots(
   }
   const visible: number[] = []
   let primary: number | undefined
+  // A strip rests on whole pixels and its pages need not, so less than one
+  // of the page before can show above the page the strip was put on.
+  const inside = new DOMRect(
+    bounds.x,
+    bounds.y + 1,
+    bounds.width,
+    bounds.height - 1,
+  )
   for (const el of area.querySelectorAll<HTMLElement>(
     '[data-comic-scroll-slot]',
   )) {
-    if (!intersects(el.getBoundingClientRect(), bounds)) continue
+    if (!intersects(el.getBoundingClientRect(), inside)) continue
     const slot = Number(el.dataset.comicScrollSlot)
     if (!Number.isInteger(slot)) continue
     if (primary === undefined) primary = slot
@@ -857,9 +873,9 @@ function isOnScreenAtOpening(
   )
 }
 
-function endCandidate(view: ComicEndView) {
+function endCandidate(view: ComicEndView, scrolled = false) {
   const position = view.endPosition()
-  return position && { position, enteredView: false }
+  return position && { position, enteredView: false, scrolled }
 }
 
 /** Progress proof belongs to a committed target, even while its old pixels are on screen. */
@@ -871,6 +887,7 @@ function ComicEndProgress({
   finished,
   write,
   enabled,
+  goal,
 }: {
   host: RefObject<HTMLDivElement | null>
   view: ComicEndView | undefined
@@ -879,6 +896,8 @@ function ComicEndProgress({
   finished: RefObject<string | undefined>
   write: (work: string, position: StoredProgress) => void
   enabled: boolean
+  /** End or Home, while the strip is on its way there. */
+  goal: RefObject<KeyboardEvent | undefined>
 }) {
   const previousAttempt = useRef<number | undefined>(undefined)
   const committed = useRef<ComicEndView | undefined>(undefined)
@@ -901,14 +920,19 @@ function ComicEndProgress({
         const bounds = area.getBoundingClientRect()
         const images = comicEndImages(area)
         if (input) {
-          const scroll = readEndScroll(area, input, current.deferEdgeSave)
+          const scroll = readEndScroll(
+            area,
+            input,
+            goal.current,
+            current.deferEdgeSave,
+          )
           if (!scroll.keepInput) scrollInput.current = undefined
           const endVisible = images.some((image) =>
             artworkInView(image, bounds),
           )
           if (scroll.towardEnd && (endVisible || scroll.atBottom)) {
             if (finished.current !== current.edition)
-              candidate.current ??= endCandidate(current)
+              candidate.current ??= endCandidate(current, true)
           } else if (scroll.away && !endVisible) {
             candidate.current = undefined
             if (finished.current === current.edition) {
@@ -936,7 +960,7 @@ function ComicEndProgress({
         if (!pending || images.length !== current.urls.length) return
         if (current.scroll) {
           const end = images[0].getBoundingClientRect()
-          // A lazy final image can reserve only a line at the viewport edge.
+          // An image with no height yet stands as a line at the edge of the view.
           // Let the initial scroll position it before counting that line.
           const inView =
             intersects(end, bounds) ||
@@ -953,6 +977,8 @@ function ComicEndProgress({
         }
         const artwork = comicEndArtwork(current.urls, images, bounds, failed)
         if (artwork === 'pending') return
+        if (artwork === 'shown' && pending.scrolled && pageOnItsWay(area))
+          return
         candidate.current = undefined
         if (artwork !== 'shown') return
         finished.current = current.edition
@@ -997,14 +1023,21 @@ function ComicEndProgress({
         frame = requestAnimationFrame(() => {
           frame = 0
           check(true)
+          if (scrollInput.current?.mark.resized) afterScroll()
         })
     }
     const beginScroll = (gesture: EndScrollGesture) => {
       if (!committed.current?.scroll) return
-      const top = area.scrollTop
+      const last = scrollInput.current
       scrollInput.current = {
-        top,
-        geometry: endScrollGeometry(area, top),
+        mark: markStrip(area),
+        fromBottom: atStripBottom(area),
+        scrolled: false,
+        turned:
+          gesture.kind === 'input' &&
+          last?.gesture.kind === 'input' &&
+          performance.now() <= last.gesture.until &&
+          (last.turned || last.gesture.forward !== gesture.forward),
         gesture,
       }
       afterScroll()
@@ -1014,12 +1047,31 @@ function ComicEndProgress({
         kind: 'input',
         forward,
         event,
-        until: performance.now() + END_SCROLL_INPUT_MS,
+        until: performance.now() + INPUT_COUNTS_MS,
       })
     const onScrollEnd = () => {
       if (scrollInput.current?.gesture.kind !== 'input') return
       check(true)
-      scrollInput.current = undefined
+      const input = scrollInput.current
+      // A move the browser makes to keep the page as one above comes ends in
+      // a `scrollend` too, and that can be heard before the reader's own
+      // scroll has begun, or on its way.
+      if (!input || !(input.scrolled || input.mark.resized)) return
+      const { scrollTop } = area
+      let still = 0
+      const look = () => {
+        frame = 0
+        if (scrollInput.current !== input) return
+        const { gesture, mark } = input
+        // While pages still come it is judged once the strip stands still.
+        if (mark.resized || area.scrollTop !== scrollTop) afterScroll()
+        else if (gesture.kind === 'input' && gesture.event === goal.current)
+          return
+        else if (++still < STOPPED) frame = requestAnimationFrame(look)
+        else scrollInput.current = undefined
+      }
+      cancelAnimationFrame(frame)
+      frame = requestAnimationFrame(look)
     }
     const onScrollbarDown = (event: PointerEvent) => {
       if (
@@ -1084,12 +1136,18 @@ function ComicEndProgress({
       if (event.key === 'PageDown' || event.key === 'End') input(true, event)
       if (event.key === 'PageUp' || event.key === 'Home') input(false, event)
     }
+    let settled = 0
     const onLoad = (event: Event) => {
-      if (
-        event.target instanceof HTMLImageElement &&
-        event.target.hasAttribute('data-comic-end-cell')
-      )
-        check()
+      if (!(event.target instanceof HTMLImageElement)) return
+      if (event.target.hasAttribute('data-comic-end-cell')) check()
+      else if (candidate.current?.scrolled) {
+        // A page of its own size moves the end until the strip is put back in
+        // place, which is done by the time the next frame begins.
+        cancelAnimationFrame(settled)
+        settled = requestAnimationFrame(() => {
+          settled = requestAnimationFrame(() => check())
+        })
+      }
     }
     const onError = (event: Event) => check(false, event.target)
     const onVisibility = () => check()
@@ -1104,6 +1162,8 @@ function ComicEndProgress({
       window.addEventListener('blur', onBlur)
       // Take the scroll offset before the default action; compositor
       // scrolling can already have moved it by the time a passive listener runs.
+      // `useScrollToCurrent` needs the wheel's too: where nothing holds the
+      // scroll back, what it does as the reader begins can end it in Chromium.
       area.addEventListener('wheel', onWheel, { passive: false })
       area.addEventListener('touchstart', onTouch, { passive: true })
       area.addEventListener('touchmove', onTouch, { passive: false })
@@ -1113,6 +1173,7 @@ function ComicEndProgress({
     window.addEventListener('resize', onVisibility)
     return () => {
       cancelAnimationFrame(frame)
+      cancelAnimationFrame(settled)
       area.removeEventListener('load', onLoad, true)
       area.removeEventListener('error', onError, true)
       area.removeEventListener('scroll', afterScroll)
@@ -1128,7 +1189,7 @@ function ComicEndProgress({
       document.removeEventListener('visibilitychange', onVisibility)
       window.removeEventListener('resize', onVisibility)
     }
-  }, [check, enabled, host, scrolling])
+  }, [check, enabled, goal, host, scrolling])
   return null
 }
 
@@ -1166,6 +1227,9 @@ function App({
   const [conflictBanner, setConflictBanner] = useState<ConflictBannerState>()
   const conflictBannerRef = useRef<ConflictBannerState | undefined>(undefined)
   const bannerKeyRef = useRef(0)
+  // Where the strip stood as the banner opened, or as the scroll it opened
+  // during came to rest.
+  const bannerMark = useRef<StripMark | undefined>(undefined)
   const writeProgressRef = useRef<
     { flush: () => void; cancel: () => void } | undefined
   >(undefined)
@@ -2534,11 +2598,12 @@ function App({
             endView.edition === edition &&
             (includeEnd ||
               finishedEdition.current === edition ||
-              comicEndArtwork(
+              (comicEndArtwork(
                 endView.urls,
                 comicEndImages(area),
                 area.getBoundingClientRect(),
-              ) === 'shown')
+              ) === 'shown' &&
+                !pageOnItsWay(area)))
           if (endShown) {
             const endPos = endView.endPosition()
             if (endPos) {
@@ -2546,12 +2611,20 @@ function App({
               return endPos
             }
           }
-          if (primary !== undefined) {
+          // At its end the strip can't bring a short page to the top, so the
+          // one before is the first in view of a reader put on it.
+          const slot =
+            stripHeld.current &&
+            edition === current.state.authority &&
+            scrollEdges(area).atEnd
+              ? current.state.slot
+              : primary
+          if (slot !== undefined) {
             finishedEdition.current = undefined
             return {
               edition,
-              slot: primary,
-              at: current.resolver.memberPage(edition, primary),
+              slot,
+              at: current.resolver.memberPage(edition, slot),
             }
           }
         }
@@ -2731,8 +2804,11 @@ function App({
                 refusedEdition: prepared.edition,
                 saveSession,
                 fromEnd: isFinish,
+                during: stripGoal.current,
               }
               conflictBannerRef.current = nextState
+              if (pageAreaRef.current)
+                bannerMark.current = markStrip(pageAreaRef.current)
               setConflictBanner(nextState)
             }
           }
@@ -2810,6 +2886,10 @@ function App({
     }
   }, [])
 
+  // Whether the strip still stands where the reader's place put it.
+  const stripHeld = useRef(false)
+  // End or Home, while the strip is on its way there.
+  const stripGoal = useRef<KeyboardEvent>(undefined)
   const programmaticScroll = useConstant(() => (run: () => void) => {
     const area = pageAreaRef.current
     const beforeLeft = area?.scrollLeft
@@ -2839,12 +2919,56 @@ function App({
         scrollSettleTimerRef.current = undefined
       }
       scrollingNowRef.current = false
+      if (ignoreScrollForBannerRef.current) bannerMark.current = markStrip(area)
       ignoreScrollForBannerRef.current = false
       scrollDismissPendingRef.current = false
       scrollDismissEndRetryRef.current = false
     }
+    let frame = 0
+    /**
+     * A scroll the reader made is their answer to the banner: they read on.
+     * The browser's own, as a page above comes, is not.
+     */
+    const answerByScroll = () => {
+      const banner = conflictBannerRef.current
+      if (!banner || !bannerMark.current || stripHeld.current) return
+      if (
+        // Taken on pages no longer drawn.
+        !bannerMark.current.page?.isConnected ||
+        // Still the scroll of a key from before the banner, which can go on
+        // long after it came to rest, as the last page comes.
+        (banner.during && banner.during === stripGoal.current)
+      ) {
+        bannerMark.current = markStrip(area)
+        return
+      }
+      const moved = readerMoved(area, bannerMark.current)
+      if (moved === undefined) {
+        cancelAnimationFrame(frame)
+        // A page further on makes no scroll that would ask again.
+        frame = requestAnimationFrame(answerByScroll)
+        return
+      }
+      if (Math.abs(moved) < 1) return
+      const fromEnd = banner.fromEnd
+      clearConflictBanner()
+      scrollDismissPendingRef.current = true
+      scrollDismissEndRetryRef.current = fromEnd
+      const position = currentOnScreenPosition(fromEnd)
+      if (position) {
+        writeProgress(
+          work,
+          position,
+          fromEnd && position.end !== undefined ? { isRetry: true } : undefined,
+        )
+      }
+    }
     const onScroll = () => {
       if (placingSync.current) return
+      if (stripHeld.current) {
+        placedAt.current = undefined
+        return
+      }
       const placed = placedAt.current
       if (
         placed &&
@@ -2861,23 +2985,8 @@ function App({
       }
       scrollSettleTimerRef.current = setTimeout(settleScroll, SCROLL_SETTLE_MS)
       if (modeRef.current !== 'scroll') return
-      const banner = conflictBannerRef.current
-      if (banner) {
-        if (ignoreScrollForBannerRef.current) return
-        const fromEnd = banner.fromEnd
-        clearConflictBanner()
-        scrollDismissPendingRef.current = true
-        scrollDismissEndRetryRef.current = fromEnd
-        const position = currentOnScreenPosition(fromEnd)
-        if (position) {
-          writeProgress(
-            work,
-            position,
-            fromEnd && position.end !== undefined
-              ? { isRetry: true }
-              : undefined,
-          )
-        }
+      if (conflictBannerRef.current) {
+        if (!ignoreScrollForBannerRef.current) answerByScroll()
         return
       }
       if (scrollDismissPendingRef.current) {
@@ -2896,6 +3005,7 @@ function App({
     area.addEventListener('scroll', onScroll, { passive: true })
     area.addEventListener('scrollend', settleScroll)
     return () => {
+      cancelAnimationFrame(frame)
       if (scrollSettleTimerRef.current !== undefined) {
         clearTimeout(scrollSettleTimerRef.current)
         scrollSettleTimerRef.current = undefined
@@ -2997,19 +3107,28 @@ function App({
   // is only computed after that guard, so this is passed the state it is
   // derived from instead.
   const currentGroupRef = useScrollToCurrent(
-    openingAtEnd ? 'single' : mode,
+    mode,
     session?.state.authority,
     session?.state.slot,
     session?.state.viewing,
     programmaticScroll,
+    { area: pageAreaRef, held: stripHeld, atEnd: openingAtEnd },
   )
+  // A banner opened in another layout has no strip to count from yet.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `mode` is the trigger
   useLayoutEffect(() => {
-    const area = pageAreaRef.current
-    if (!loaded || !area || mode !== 'scroll' || !openingAtEnd) return
-    programmaticScroll(() => {
-      area.scrollTop = area.scrollHeight
-    })
-  }, [loaded, mode, openingAtEnd, programmaticScroll])
+    if (conflictBannerRef.current && pageAreaRef.current)
+      bannerMark.current = markStrip(pageAreaRef.current)
+  }, [mode])
+  // After the strip is put in its place, which says what is near. A reader
+  // that is not in front leaves the network to the one that is.
+  useRestOfStrip(pageAreaRef, loaded && mode === 'scroll', interactive)
+  useStripScroll(
+    pageAreaRef,
+    loaded && mode === 'scroll',
+    `${session?.state.authority} ${session?.state.slot} ${session?.state.viewing}`,
+    stripGoal,
+  )
 
   // How large a page to ask for — `pageSize.ts` holds the rule and the
   // measurement behind it. `1 / view.w` is the magnification: `view` is a
@@ -4393,10 +4512,9 @@ function App({
   // component's own `buffered` doc for the full reasoning. Scroll mode
   // mounts every group at once and leans on `loading="lazy"` to bound that
   // burst; decode-gating every one of them the instant it mounted would
-  // force them all to fetch regardless of that attribute, trading a
-  // (measured-ineffective, `docs/status.md`) mitigation for a guaranteed-
-  // eager one. Single and two-page mode mount only the current group, so
-  // there is nothing for `loading="lazy"` to defer there — see
+  // force them all to fetch regardless of that attribute, out of the order
+  // `stripImages.ts` fetches them in. Single and two-page mode mount only
+  // the current group, so there is nothing for `loading="lazy"` to defer there — see
   // `PageView.tsx`'s comment on that — and decode-gating is what closes the
   // flicker on the page turn itself. `prefetchPrefs.enabled` gates it too:
   // disabling the module must revert `PageView` to exactly its behaviour
@@ -5272,7 +5390,10 @@ function App({
           fresh={fresh}
           finished={finishedEdition}
           write={writeProgress}
-          enabled={interactive && !conflictBanner}
+          // With the banner up too: the scroll that answers it can be the one
+          // that ends the volume.
+          enabled={interactive}
+          goal={stripGoal}
         />
       )}
       {at && annotationsPrefs.reveal && notesPlacement === 'below' && (

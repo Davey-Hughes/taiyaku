@@ -481,7 +481,10 @@ describe('comic checked position saves', () => {
       area.querySelector<HTMLElement>(`[data-comic-scroll-slot="${slot}"]`)!
     const topForSlot = (slot: number) => slotGroup(slot).offsetTop
 
+    // A wheel first: the strip is held where the turn put it until the reader
+    // moves it, and a scroll before that is none of theirs.
     await act(async () => {
+      area.dispatchEvent(new WheelEvent('wheel'))
       area.scrollTop = topForSlot(2)
       area.dispatchEvent(new Event('scroll'))
       pending409.resolve({
@@ -536,23 +539,8 @@ describe('comic checked position saves', () => {
       { edition: 'en', slot: 2, updated: 't1', save: 's-en-2' },
     ] satisfies ServerPosition[]
     ports.getProgressPositions.mockResolvedValue(places)
-    // The strip goes to the place once, as it is drawn, and a page not yet
-    // loaded has no height then, so the pages are loaded first.
-    // Served here too: `mountComicReader` serves them only as it mounts.
-    await serveComicArtwork()
-    const loadedPages = await Promise.all(
-      whole(PAGES).map(async (_, i) => {
-        const image = new Image()
-        image.src = `/api/works/${WORK}/en/pages/${i}?w=1024`
-        await image.decode()
-        return image
-      }),
-    )
     await mountComicReader(800, 600, { startEdition: 'en' })
     const area = document.querySelector<HTMLElement>('.page-area')!
-    expect(pageSrcs()).toEqual(
-      loadedPages.map((image) => image.getAttribute('src')),
-    )
 
     /** How far a slot's group is below the top of the strip. */
     const below = (slot: number) =>

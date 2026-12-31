@@ -1,5 +1,5 @@
 import { act, StrictMode, useEffect, useLayoutEffect, useRef } from 'react'
-import { describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, vi, onTestFinished } from 'vitest'
 import {
   useConstant,
   useDecodeQueue,
@@ -727,5 +727,291 @@ describe('useScrollToCurrent', () => {
     p.render({ mode: 'scroll', slot: 1 })
     expect(wrapped).toEqual(['before', 'after', 'before', 'after'])
     expect(scrolled).toEqual([{ block: 'start' }, { block: 'start' }])
+  })
+})
+
+describe('useScrollToCurrent, holding the strip', () => {
+  /**
+   * A strip of pages with the heights given, scrolled as a browser scrolls:
+   * no further than its end, and no event but the one a case sends.
+   */
+  function strip(heights: number[], view = 500) {
+    const host = document.createElement('div')
+    const column = host.appendChild(document.createElement('div'))
+    const groups = heights.map(() =>
+      column.appendChild(document.createElement('div')),
+    )
+    document.body.append(host)
+    onTestFinished(() => host.remove())
+    let top = 0
+    const room = () => heights.reduce((sum, h) => sum + h, 0)
+    const box = { view }
+    const clamp = (to: number) =>
+      Math.min(Math.max(to, 0), Math.max(room() - box.view, 0))
+    Object.defineProperties(host, {
+      scrollHeight: { get: room },
+      clientHeight: { get: () => box.view },
+      scrollTop: {
+        get: () => (top = clamp(top)),
+        set: (to: number) => {
+          top = clamp(to)
+        },
+      },
+    })
+    host.getBoundingClientRect = () => new DOMRect(0, 40, 800, box.view)
+    for (const [i, group] of groups.entries()) {
+      const start = () => heights.slice(0, i).reduce((sum, h) => sum + h, 0)
+      group.getBoundingClientRect = () =>
+        new DOMRect(0, 40 + start() - host.scrollTop, 800, heights[i])
+      group.scrollIntoView = () => {
+        const bar = Number.parseFloat(host.style.scrollPaddingTop) || 0
+        host.scrollTop = start() - bar
+      }
+    }
+    return { host, column, groups, heights, box }
+  }
+
+  function hold(
+    s: ReturnType<typeof strip>,
+    { slot = 2, atEnd = false }: { slot?: number; atEnd?: boolean } = {},
+  ) {
+    const observers: { run: () => void; seen: Element[]; on: boolean }[] = []
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        it
+        constructor(run: () => void) {
+          this.it = { run, seen: [] as Element[], on: true }
+          observers.push(this.it)
+        }
+        observe(el: Element) {
+          this.it.seen.push(el)
+        }
+        disconnect() {
+          this.it.on = false
+        }
+      },
+    )
+    onTestFinished(() => {
+      vi.unstubAllGlobals()
+    })
+    const held = { current: false }
+    const area = { current: s.host }
+    const p = probe(
+      (at: { slot: number; mode?: Mode; atEnd?: boolean }) => {
+        const ref = useScrollToCurrent(
+          at.mode ?? 'scroll',
+          'ja',
+          at.slot,
+          'ja',
+          undefined,
+          { area, held, atEnd: at.atEnd ?? false },
+        )
+        ref.current = s.groups[at.slot] as HTMLDivElement
+        return ref
+      },
+      { slot, atEnd },
+    )
+    return {
+      ...p,
+      held,
+      observers,
+      /** What a browser does once the strip or a page in it has a new size. */
+      resized: () => {
+        for (const o of observers) if (o.on) o.run()
+      },
+    }
+  }
+
+  it('puts the reader’s page back as pages above it come', () => {
+    const s = strip([600, 600, 600, 600, 600])
+    const p = hold(s)
+    expect(s.host.scrollTop).toBe(1200)
+    expect(p.held.current).toBe(true)
+    expect(p.observers[0].seen).toEqual([s.column, s.host])
+    s.heights[0] = 900
+    p.resized()
+    expect(s.host.scrollTop).toBe(1500)
+    s.heights[1] = 100
+    p.resized()
+    expect(s.host.scrollTop).toBe(1000)
+    expect(p.held.current).toBe(true)
+  })
+
+  it('is in place before the strip is painted', () => {
+    const s = strip([600, 600, 600])
+    const at: number[] = []
+    probe(() => {
+      const ref = useScrollToCurrent('scroll', 'ja', 1, 'ja')
+      ref.current = s.groups[1] as HTMLDivElement
+      // Of the same commit, so what the paint after it will show.
+      useLayoutEffect(() => {
+        at.push(s.host.scrollTop)
+      })
+    }, undefined)
+    expect(at).toEqual([600])
+  })
+
+  it('stands the browser’s own anchoring down for as long as it holds', () => {
+    const s = strip([600, 600, 600, 600, 600])
+    // jsdom's style declaration has no such property to read back otherwise.
+    Object.assign(s.host.style, { overflowAnchor: 'untouched' })
+    hold(s)
+    expect(s.host.style.overflowAnchor).toBe('none')
+    s.host.dispatchEvent(new Event('wheel'))
+    expect(s.host.style.overflowAnchor).toBe('')
+  })
+
+  it('keeps the bar’s height it started with, whatever the bars do since', () => {
+    const s = strip([600, 600, 600, 600, 600])
+    s.host.style.scrollPaddingTop = '50px'
+    const p = hold(s)
+    expect(s.host.scrollTop).toBe(1150)
+    s.host.style.scrollPaddingTop = ''
+    s.heights[0] = 900
+    p.resized()
+    expect(s.host.scrollTop).toBe(1450)
+  })
+
+  it('goes back to the page once a strip too short for it has room', () => {
+    const s = strip([600, 600, 600, 100], 500)
+    const p = hold(s, { slot: 3 })
+    expect(s.host.scrollTop).toBe(1400)
+    s.heights[3] = 700
+    p.resized()
+    expect(s.host.scrollTop).toBe(1800)
+  })
+
+  it('rests at the end of a strip entered there, until the reader turns', () => {
+    const s = strip([600, 600, 600])
+    const p = hold(s, { atEnd: true })
+    expect(s.host.scrollTop).toBe(1300)
+    s.heights[2] = 1000
+    p.resized()
+    expect(s.host.scrollTop).toBe(1700)
+    p.render({ slot: 1, atEnd: false })
+    expect(s.host.scrollTop).toBe(600)
+    expect(p.observers.map((o) => o.on)).toEqual([false, true])
+  })
+
+  const scrolledBy = (s: ReturnType<typeof strip>, by: number) => {
+    s.host.scrollTop += by
+    s.host.dispatchEvent(new Event('scroll'))
+  }
+  const key = (name: string) =>
+    document.body.dispatchEvent(
+      new KeyboardEvent('keydown', { key: name, bubbles: true }),
+    )
+  it.each<[string, (s: ReturnType<typeof strip>) => void]>([
+    ['a wheel', (s) => s.host.dispatchEvent(new Event('wheel'))],
+    ['a touch that moves', (s) => s.host.dispatchEvent(new Event('touchmove'))],
+    ['the scrollbar', (s) => s.host.dispatchEvent(new Event('pointerdown'))],
+    ['Page Down', () => key('PageDown')],
+    ['the arrow down', () => key('ArrowDown')],
+    ['the space bar', () => key(' ')],
+    ['a scroll of any other kind', (s) => scrolledBy(s, 30)],
+  ])('lets go at %s', (_, move) => {
+    const s = strip([600, 600, 600, 600, 600])
+    const p = hold(s)
+    move(s)
+    expect(p.held.current).toBe(false)
+    const { scrollTop } = s.host
+    s.heights[0] = 900
+    p.resized()
+    expect(s.host.scrollTop).toBe(scrollTop)
+  })
+
+  it.each<[string, (s: ReturnType<typeof strip>) => void]>([
+    [
+      'a press on a page',
+      (s) =>
+        s.groups[2].dispatchEvent(new Event('pointerdown', { bubbles: true })),
+    ],
+    [
+      'a finger set down beside the pages',
+      (s) =>
+        s.host.dispatchEvent(
+          new PointerEvent('pointerdown', { pointerType: 'touch' }),
+        ),
+    ],
+    ['a tap', (s) => s.host.dispatchEvent(new Event('touchstart'))],
+    ['a key that scrolls nothing', () => key('Tab')],
+    [
+      'a key on a button',
+      () => {
+        const button = document.body.appendChild(
+          document.createElement('button'),
+        )
+        onTestFinished(() => button.remove())
+        button.dispatchEvent(
+          new KeyboardEvent('keydown', { key: ' ', bubbles: true }),
+        )
+      },
+    ],
+    [
+      'a key in the reader it waits behind',
+      (s) => {
+        s.host.setAttribute('inert', '')
+        key('PageDown')
+      },
+    ],
+    ['the scroll of its own placing', (s) => scrolledBy(s, 0)],
+  ])('holds on through %s', (_, happens) => {
+    const s = strip([600, 600, 600, 600, 600])
+    const p = hold(s)
+    happens(s)
+    expect(p.held.current).toBe(true)
+    s.heights[0] = 900
+    p.resized()
+    expect(s.host.scrollTop).toBe(1500)
+  })
+
+  it('holds on when the browser moves a strip that got shorter', () => {
+    const s = strip([600, 600, 600, 600])
+    const p = hold(s, { slot: 3 })
+    expect(s.host.scrollTop).toBe(1800)
+    s.heights[0] = 100
+    // Heard before the observer: whatever lays the page out first does this.
+    s.host.dispatchEvent(new Event('scroll'))
+    expect(p.held.current).toBe(true)
+    p.resized()
+    expect(s.host.scrollTop).toBe(1300)
+  })
+
+  it('gives the reader their page and what they scrolled as a page comes above', () => {
+    const s = strip([600, 600, 600, 600, 600])
+    const p = hold(s)
+    s.heights[0] = 900
+    s.host.scrollTop += 40
+    s.host.dispatchEvent(new Event('wheel'))
+    expect(p.held.current).toBe(false)
+    expect(s.host.scrollTop).toBe(1540)
+  })
+
+  it('gives a reader who entered at the end that end and what they scrolled', () => {
+    const s = strip([600, 600, 600])
+    const p = hold(s, { atEnd: true })
+    s.heights[0] = 900
+    s.host.scrollTop -= 40
+    s.host.dispatchEvent(new Event('wheel'))
+    expect(p.held.current).toBe(false)
+    expect(s.host.scrollTop).toBe(1560)
+  })
+
+  it('takes the browser’s move of a shortened strip for none of the reader’s', () => {
+    const s = strip([600, 600, 600, 600])
+    hold(s, { slot: 3 })
+    s.heights[0] = 100
+    expect(s.host.scrollTop).toBe(1400)
+    s.host.dispatchEvent(new Event('wheel'))
+    expect(s.host.scrollTop).toBe(1300)
+  })
+
+  it('stops with the strip', () => {
+    const s = strip([600, 600, 600, 600, 600])
+    const p = hold(s)
+    p.render({ slot: 2, mode: 'single' })
+    expect(p.held.current).toBe(false)
+    expect(p.observers.map((o) => o.on)).toEqual([false])
   })
 })

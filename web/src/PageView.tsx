@@ -32,6 +32,8 @@ import {
   shapeFor,
   WAIT_CAP_MS,
 } from './pageMatch/draw'
+import { samePage } from './pageSize'
+import { stripImageLoading } from './stripImages'
 import type { Frame } from './viewport'
 
 /**
@@ -203,6 +205,13 @@ export interface PageViewProps {
   /** The staged opening needs these images even before the reader is visible. */
   eager?: boolean
   /**
+   * Width over height, as CSS writes it, of the room held for the page until
+   * its image tells its own shape. Set in the strip alone (`stripImages.ts`).
+   * A page that fails to load keeps the room, so nothing moves and its place
+   * can be scrolled to.
+   */
+  reserve?: string
+  /**
    * Which edge of this box the page's artwork hugs — `pageStyle`'s own
    * parameter, threaded through unchanged. Defaults to `'centre'`, so single
    * mode, scroll mode and any standalone use draw the artwork centred; only the
@@ -251,6 +260,7 @@ export function PageView({
   fit,
   hug,
   eager,
+  reserve,
   match,
 }: PageViewProps) {
   // `undefined` is a held first page: nothing drawn yet.
@@ -258,6 +268,9 @@ export function PageView({
     holdFirst ? undefined : src,
   )
   const upscale = (fit ?? fitModule.defaults).upscaleToFit
+  // The source whose image has come or failed. Another edition's page starts
+  // over on the same element, so what counts is this page, not any.
+  const [answer, setAnswer] = useState<{ src: string | null; came: boolean }>()
   // What the picture on screen is drawn against; see `Chosen`.
   const [chosen, setChosen] = useState<Chosen>(() =>
     choose(holdFirst ? undefined : src, match, upscale),
@@ -402,6 +415,34 @@ export function PageView({
   // the browser draws the alt text of an image with no source.
   const drawn: CSSProperties =
     displayed === undefined ? { ...style, visibility: 'hidden' } : style
+  // Another size of the page drawn: its picture stays until that one comes.
+  const answered =
+    answer?.src != null &&
+    displayed !== undefined &&
+    samePage(answer.src, displayed)
+  const came = answered && answer.came
+  // The box around the image holds the room where the image cannot: at its own
+  // size until it has come, since a width given to it would enlarge the page,
+  // and enlarged once it has failed, since WebKit draws a broken image square
+  // whatever ratio it is given.
+  const boxHolds =
+    reserve !== undefined && (upscale ? answered && !came : !came)
+  // At its own size the image changes size as it comes, and the browser lets
+  // go of the scroll for a frame in which what it holds on to does that. It
+  // holds on to the box instead, which only loses a ratio.
+  if (reserve !== undefined && !upscale) drawn.overflowAnchor = 'none'
+  if (reserve !== undefined && upscale) {
+    // `auto`: the image's own shape as soon as its header has come.
+    drawn.aspectRatio = `auto ${reserve}`
+  } else if (boxHolds && !answered) {
+    // Seen before the box lets go, the art would be centred in the held room
+    // and jump to its place after. Not `visibility`, which would take the
+    // page away from a screen reader too. As large as the room, or it would
+    // be fetched only as the middle of the room comes near.
+    drawn.opacity = 0
+    drawn.width = '100%'
+    drawn.height = '100%'
+  }
 
   // Set on the element rather than through `style`: the transform has to land
   // in the commit that draws the picture, before it paints, and to follow a
@@ -459,12 +500,13 @@ export function PageView({
         alignItems: 'center',
         justifyContent: 'center',
         overflow: 'hidden',
+        ...(boxHolds && { aspectRatio: reserve }),
       }}
     >
       {/*
         `loading="lazy"` only when unbuffered and outside the staged opening — see
         `PageViewProps.buffered`'s doc for why the two must not both apply to
-        one mounted image. When `buffered` is true, `src` here is `shown`,
+        one mounted image. In the strip `stripImages.ts` decides. When `buffered` is true, `src` here is `shown`,
         which `presentWhenDecoded` only ever sets to an already-decoded,
         cache-warm value, so there is nothing left for the browser's own
         loading heuristic to defer. `fetchPriority` `high` while buffered,
@@ -476,7 +518,15 @@ export function PageView({
         src={displayed}
         alt={alt}
         data-comic-end-cell={endCell || undefined}
-        loading={eager ? 'eager' : buffered ? undefined : 'lazy'}
+        loading={
+          eager
+            ? 'eager'
+            : buffered
+              ? undefined
+              : reserve === undefined
+                ? 'lazy'
+                : stripImageLoading()
+        }
         fetchPriority={buffered || eager ? 'high' : undefined}
         style={drawn}
         draggable={false}
@@ -486,8 +536,14 @@ export function PageView({
         onLoad={(event) => {
           const img = event.currentTarget
           const at = img.getAttribute('src')
+          if (reserve !== undefined) setAnswer({ src: at, came: true })
           if (at !== null && img.naturalWidth > 0 && img.naturalHeight > 0)
             noteFrame(at, { w: img.naturalWidth, h: img.naturalHeight })
+        }}
+        onError={(event) => {
+          if (reserve === undefined) return
+          const src = event.currentTarget.getAttribute('src')
+          setAnswer({ src, came: false })
         }}
       />
     </div>

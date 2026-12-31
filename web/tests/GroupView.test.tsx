@@ -233,6 +233,15 @@ describe('GroupView, the other two modes', () => {
       '/p/2.png',
     ])
   })
+
+  it('holds a page’s room in scroll mode alone, wide for a joined spread', () => {
+    const shapeOf = (over: Partial<GroupViewProps>) =>
+      imagesIn(mount(<GroupView {...props(over)} />))[0].style.aspectRatio
+    expect(shapeOf({ mode: 'scroll', group: solo })).toBe('auto 2 / 3')
+    expect(shapeOf({ mode: 'scroll', group: spread })).toBe('auto 4 / 3')
+    expect(shapeOf({ mode: 'single', group: solo })).toBe('')
+    expect(shapeOf({ mode: 'two' })).toBe('')
+  })
 })
 
 describe('GroupView, what it asks of its caller', () => {

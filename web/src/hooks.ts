@@ -7,6 +7,7 @@ import {
 } from 'react'
 import { createDecodeQueue, type DecodeQueue } from './decode'
 import { initialPrefs, persistPrefs, type ReaderModule } from './module'
+import { controlKind } from './keys'
 import { nextTurns } from './modules/readouts'
 import type { Mode } from './pairing'
 
@@ -454,6 +455,35 @@ export function useReadingClock(
   return { startedAt: startedAt.current, turns }
 }
 
+/** The keys a browser scrolls with. */
+export const SCROLL_KEYS = new Set([
+  'ArrowDown',
+  'ArrowUp',
+  'PageDown',
+  'PageUp',
+  'Home',
+  'End',
+  ' ',
+])
+
+/**
+ * What `useScrollToCurrent` needs to keep the strip where it put it.
+ *
+ * A page's true height is known only once its image has come, and any page
+ * above moves the reader's as it comes. So the strip is put back whenever its
+ * size changes, until the reader moves it. From then on the browser's own
+ * scroll anchoring keeps what they see; it stands down before, when what is
+ * on screen may not be their page yet.
+ */
+export interface StripHold {
+  /** The box the strip scrolls in. */
+  area: RefObject<HTMLElement | null>
+  /** Kept true until the reader moves the strip: a scroll till then is not theirs. */
+  held: RefObject<boolean>
+  /** Rest at the strip's end, not at the current group: a volume entered from its end. */
+  atEnd: boolean
+}
+
 /**
  * Keep the reading position on screen while every group is mounted at once.
  *
@@ -473,16 +503,131 @@ export function useScrollToCurrent(
   slot: number | undefined,
   viewing: string | undefined,
   onProgrammaticScroll?: (scroll: () => void) => void,
-): React.RefObject<HTMLDivElement | null> {
+  hold?: StripHold,
+): RefObject<HTMLDivElement | null> {
   const current = useRef<HTMLDivElement>(null)
   const scrollCallback = useRef(onProgrammaticScroll)
   scrollCallback.current = onProgrammaticScroll
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `authority`, `slot` and `viewing` are triggers, not closure reads — the body touches only `mode` and the refs, and exists to re-scroll when the position changes. Removing them, which is what this rule suggests, would leave scroll mode never following the reader.
-  useEffect(() => {
+  const atEnd = hold?.atEnd === true
+  // Before the paint: a frame of the strip's top would show the wrong page,
+  // and ask for the images there.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `authority`, `slot` and `viewing` are triggers, not closure reads — the body touches only `mode`, `atEnd` and the refs, and exists to re-scroll when the position changes. Removing them, which is what this rule suggests, would leave scroll mode never following the reader.
+  useLayoutEffect(() => {
     if (mode !== 'scroll') return
-    const scroll = () => current.current?.scrollIntoView({ block: 'start' })
-    if (scrollCallback.current) scrollCallback.current(scroll)
-    else scroll()
-  }, [mode, authority, slot, viewing])
+    const scroll = (run: () => void) => {
+      if (scrollCallback.current) scrollCallback.current(run)
+      else run()
+    }
+    const host = hold?.area.current
+    const toEnd = () => {
+      if (host) host.scrollTop = host.scrollHeight
+    }
+    scroll(
+      atEnd ? toEnd : () => current.current?.scrollIntoView({ block: 'start' }),
+    )
+    const column = current.current?.parentElement
+    if (!hold || !host || !column || typeof ResizeObserver === 'undefined')
+      return
+
+    // Read once: the bars change it as they come and go, and a page that
+    // loads after that must not move the strip by a bar's height.
+    const padding = Number.parseFloat(getComputedStyle(host).scrollPaddingTop)
+    const toCurrent = () => {
+      const group = current.current
+      if (!group) return
+      const off = () =>
+        group.getBoundingClientRect().top -
+        host.getBoundingClientRect().top -
+        (padding || 0)
+      host.scrollTop += off()
+      // A strip rests on whole pixels, so it can stop a part of one short.
+      // With that much of the page before in view, the browser would hold on
+      // to that page once the reader's hand is on the strip, and let theirs go
+      // as it comes. The bound is less than the least part a box can stand at.
+      if (off() > 0.01) host.scrollTop += 1
+    }
+    const measure = () => {
+      const top = host.scrollTop
+      const group = current.current?.getBoundingClientRect()
+      const room = host.scrollHeight
+      const from = host.getBoundingClientRect().top - top
+      return {
+        top,
+        room,
+        view: host.clientHeight,
+        /** Where in the strip's length the place is, wherever it is scrolled. */
+        place: atEnd ? room : (group?.top ?? 0) - from,
+      }
+    }
+    let put = measure()
+    const resized = new ResizeObserver(() => {
+      scroll(atEnd ? toEnd : toCurrent)
+      put = measure()
+    })
+    const stop = () => {
+      hold.held.current = false
+      resized.disconnect()
+      host.style.overflowAnchor = ''
+      host.removeEventListener('wheel', release)
+      host.removeEventListener('touchmove', release)
+      host.removeEventListener('pointerdown', onPress)
+      host.removeEventListener('scroll', onScroll, true)
+      document.removeEventListener('keydown', onKey)
+    }
+    // A page can have come since the strip was last put back, too late for the
+    // browser to anchor. What the reader has scrolled by now is theirs to keep,
+    // unless the strip got shorter and the browser moved it to its new end.
+    const release = () => {
+      const now = measure()
+      stop()
+      if (Math.abs(now.place - put.place) < 1) return
+      const shortened =
+        now.room < put.room && now.top >= now.room - now.view - 1
+      const theirs = shortened ? 0 : now.top - put.top
+      scroll(() => {
+        if (atEnd) toEnd()
+        else toCurrent()
+        if (theirs) host.scrollTop += theirs
+      })
+    }
+    // A press on the strip itself and on no page is one on its scrollbar.
+    // Not a touch there, which may be a tap: one that moves says so itself.
+    const onPress = (event: PointerEvent) => {
+      if (event.target === host && event.pointerType !== 'touch') release()
+    }
+    // On the document: the browser scrolls the strip last clicked, wherever
+    // the focus is. Not a key a control has for itself, nor one pressed in
+    // another reader, while this one waits behind it for its turn.
+    const onKey = (event: KeyboardEvent) => {
+      if (
+        SCROLL_KEYS.has(event.key) &&
+        controlKind(event.target) === 'none' &&
+        !host.closest('[inert]')
+      )
+        release()
+    }
+    // Any other way of scrolling, a screen reader's say. Not where the size
+    // has changed too: the browser moves a strip that got shorter by itself.
+    const onScroll = () => {
+      const now = measure()
+      if (
+        Math.abs(now.top - put.top) > 1 &&
+        now.room === put.room &&
+        now.view === put.view
+      )
+        stop()
+    }
+    hold.held.current = true
+    host.style.overflowAnchor = 'none'
+    resized.observe(column)
+    resized.observe(host)
+    host.addEventListener('wheel', release, { passive: true })
+    host.addEventListener('touchmove', release, { passive: true })
+    host.addEventListener('pointerdown', onPress)
+    // Captured, to answer before the listeners that ask whose scroll it was.
+    host.addEventListener('scroll', onScroll, { passive: true, capture: true })
+    document.addEventListener('keydown', onKey)
+    return stop
+  }, [mode, atEnd, authority, slot, viewing])
   return current
 }

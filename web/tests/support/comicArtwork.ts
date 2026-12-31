@@ -9,9 +9,17 @@ import { intercept } from './intercept'
  */
 export const ARTWORK_WITHIN = { timeout: 10_000 }
 
-/** Serve distinct artwork at real page URLs, including URLs used by decode probes. */
+/**
+ * Serve distinct artwork at real page URLs, including URLs used by decode
+ * probes. Every page is 600 by 900 unless `size` says otherwise, which is the
+ * shape the strip holds for a page it has not loaded: a case about a page that
+ * comes in another shape gives one.
+ */
 export async function serveComicArtwork(
-  status: (page: number) => number | Promise<number> = () => 200,
+  status: (page: number, url: string) => number | Promise<number> = () => 200,
+  size: (page: number, url: string) => [width: number, height: number] = () => [
+    600, 900,
+  ],
 ) {
   const session = cdp()
   const answer = async ({
@@ -22,8 +30,9 @@ export async function serveComicArtwork(
     request: { url: string }
   }) => {
     const index = Number(/\/pages\/(\d+)/.exec(request.url)?.[1])
-    const responseCode = await status(index)
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="600" height="900"><rect width="600" height="900" fill="hsl(${index * 47},80%,35%)"/></svg>`
+    const responseCode = await status(index, request.url)
+    const [w, h] = size(index, request.url)
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}"><rect width="${w}" height="${h}" fill="hsl(${index * 47},80%,35%)"/></svg>`
     await session
       .send('Fetch.fulfillRequest', {
         requestId,

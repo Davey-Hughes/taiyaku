@@ -383,6 +383,11 @@ describe('comic progress follows the presented end', () => {
       JSON.stringify({ mode: 'scroll' }),
     )
     await reader(800, 600)
+    // Only what is near the reader loads by itself.
+    for (const img of document.querySelectorAll<HTMLImageElement>(
+      '.page-area img',
+    ))
+      img.loading = 'eager'
     await everyPageLoaded()
     expect(ports.putProgress).not.toHaveBeenCalled()
     await wheelToEnd(document.querySelector<HTMLElement>('.page-area')!)

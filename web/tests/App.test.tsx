@@ -185,6 +185,14 @@ globalThis.ResizeObserver ??=
   StubResizeObserver as unknown as typeof ResizeObserver
 Element.prototype.scrollIntoView ??= () => {}
 
+/**
+ * Has the reader take the strip over from where it opened. For a case that
+ * then gives the strip sizes and an offset of its own: jsdom observes no
+ * change of size, and the strip would take them for pages that came.
+ */
+const takeOver = (area: HTMLElement) =>
+  act(() => area.dispatchEvent(new Event('touchmove')))
+
 // ---- the material -----------------------------------------------------------
 
 const WORK = 'vol-01'
@@ -1098,6 +1106,7 @@ describe('comic volume handoffs', () => {
       const request = vi.fn()
       const host = await open({ onVolumeTransition: request })
       const area = pageArea(host)
+      takeOver(area)
       measure(area, { w: 900, h: 600 })
       let scrollHeight = 1000
       Object.defineProperties(area, {
@@ -7012,6 +7021,21 @@ describe('the last pages on screen write the last slot — O809', () => {
       const add = HTMLElement.prototype.addEventListener
       const remove = HTMLElement.prototype.removeEventListener
       const listeners = new WeakMap<EventListener, EventListener>()
+      // One for each event, since every listener is handed the same one.
+      const trusted = new WeakMap<Event, Event>()
+      const trust = (event: Event) => {
+        const proxy =
+          trusted.get(event) ??
+          new Proxy(event, {
+            get(target, key) {
+              if (key === 'isTrusted') return true
+              const value = Reflect.get(target, key)
+              return typeof value === 'function' ? value.bind(target) : value
+            },
+          })
+        trusted.set(event, proxy)
+        return proxy
+      }
       const addSpy = vi
         .spyOn(HTMLElement.prototype, 'addEventListener')
         .mockImplementation(function (
@@ -7034,18 +7058,10 @@ describe('the last pages on screen write the last slot — O809', () => {
             const wrapped =
               listeners.get(listener) ??
               function (this: HTMLElement, event: Event) {
-                const input = nativeEvents.has(event)
-                  ? new Proxy(event, {
-                      get(target, key) {
-                        if (key === 'isTrusted') return true
-                        const value = Reflect.get(target, key)
-                        return typeof value === 'function'
-                          ? value.bind(target)
-                          : value
-                      },
-                    })
-                  : event
-                listener.call(this, input)
+                listener.call(
+                  this,
+                  nativeEvents.has(event) ? trust(event) : event,
+                )
               }
             listeners.set(listener, wrapped)
             add.call(this, type, wrapped, options)
@@ -7078,6 +7094,7 @@ describe('the last pages on screen write the last slot — O809', () => {
 
     async function openScroll(props?: Opening) {
       const area = pageArea(await open(props))
+      takeOver(area)
       const last = area.querySelector<HTMLImageElement>(
         '[data-comic-end-cell]',
       )!
@@ -7242,9 +7259,12 @@ describe('the last pages on screen write the last slot — O809', () => {
 
     it.each([
       [
-        'scrollend',
-        (area: HTMLElement) =>
-          act(() => area.dispatchEvent(new Event('scrollend'))),
+        'the end of its scroll',
+        async ({ area, scroll }) => {
+          await scroll(2480)
+          act(() => area.dispatchEvent(new Event('scrollend')))
+          await advance(48)
+        },
       ],
       ['blur', () => act(() => window.dispatchEvent(new Event('blur')))],
       [
@@ -7256,27 +7276,63 @@ describe('the last pages on screen write the last slot — O809', () => {
           expect(dialog(document.body, 'Settings')).toBeNull()
         },
       ],
-    ] as const)(
-      'drops pending wheel intent after %s',
-      async (_cause, interrupt) => {
-        const reader = await openScroll()
-        const { area } = reader
-        reader.artwork()
-        wheel(area, 650)
-        interrupt(area)
-        await reader.scroll(3100)
-        flush()
-        expect(ports.putProgress).not.toHaveBeenCalled()
+    ] as [
+      string,
+      (reader: Awaited<ReturnType<typeof openScroll>>) => void | Promise<void>,
+    ][])('drops pending wheel intent after %s', async (_cause, interrupt) => {
+      const reader = await openScroll()
+      const { area } = reader
+      reader.artwork()
+      wheel(area, 650)
+      await interrupt(reader)
+      await reader.scroll(3100)
+      flush()
+      expect(ports.putProgress).not.toHaveBeenCalled()
 
-        native(
-          new KeyboardEvent('keydown', {
-            key: 'End',
-            bubbles: true,
-            cancelable: true,
-          }),
-          area,
-        )
+      native(
+        new KeyboardEvent('keydown', {
+          key: 'End',
+          bubbles: true,
+          cancelable: true,
+        }),
+        area,
+      )
+      await reader.scroll(3100)
+      flush()
+      expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(
+        WORK,
+        expect.objectContaining(finished),
+      )
+    })
+
+    it('keeps wheel intent through a scrollend heard before it has scrolled', async () => {
+      const reader = await openScroll()
+      reader.artwork()
+      wheel(reader.area, 650)
+      act(() => reader.area.dispatchEvent(new Event('scrollend')))
+      await advance(16)
+      await reader.scroll(3100)
+      flush()
+      expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(
+        WORK,
+        expect.objectContaining(finished),
+      )
+    })
+
+    it.each([
+      ['has moved the strip back for a page above', 2400, 64],
+      ['has ended its own move as the wheel’s began', 2460, 32],
+    ])(
+      'keeps wheel intent through a scrollend where the browser %s',
+      async (_case, top, still) => {
+        const reader = await openScroll()
+        reader.artwork()
+        wheel(reader.area, 650)
+        await reader.scroll(top)
+        act(() => reader.area.dispatchEvent(new Event('scrollend')))
+        await advance(still)
         await reader.scroll(3100)
+        await advance(16)
         flush()
         expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(
           WORK,
@@ -7284,6 +7340,94 @@ describe('the last pages on screen write the last slot — O809', () => {
         )
       },
     )
+
+    it('counts End until the strip is there, however long it stood short', async () => {
+      const reader = await openScroll()
+      reader.artwork()
+      let now = performance.now()
+      const clock = vi.spyOn(performance, 'now').mockImplementation(() => now)
+      onTestFinished(() => clock.mockRestore())
+      native(
+        new KeyboardEvent('keydown', {
+          key: 'End',
+          bubbles: true,
+          cancelable: true,
+        }),
+        reader.area,
+      )
+      await reader.scroll(2480)
+      act(() => reader.area.dispatchEvent(new Event('scrollend')))
+      now += 400
+      // Three frames for the scroll to have ended, three more with the pages'
+      // own room back. A browser tells of the strip's jump in the next.
+      await advance(96)
+      expect(reader.area.scrollTop).toBe(3100)
+      await reader.scroll(3100)
+      flush()
+      expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(
+        WORK,
+        expect.objectContaining(finished),
+      )
+    })
+
+    it.each([
+      ['takes its finish back by the rest of a scroll back', 0, 2],
+      ['keeps its finish where the browser moves the strip back', 400, 1],
+    ])('%s, %i ms after which a wheel on came', async (_, later, saves) => {
+      const reader = await openScroll()
+      reader.artwork()
+      let now = performance.now()
+      const clock = vi.spyOn(performance, 'now').mockImplementation(() => now)
+      onTestFinished(() => clock.mockRestore())
+      wheel(reader.area, 650)
+      await reader.scroll(3100)
+      flush()
+      expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(
+        WORK,
+        expect.objectContaining(finished),
+      )
+      wheel(reader.area, -650)
+      await reader.scroll(3000)
+      now += later
+      wheel(reader.area, 20)
+      wheel(reader.area, 20)
+      await reader.scroll(2450)
+      flush()
+      expect(ports.putProgress).toHaveBeenCalledTimes(saves)
+    })
+
+    it('finishes by the rest of a scroll on that a wheel back follows at once', async () => {
+      const reader = await openScroll()
+      reader.artwork()
+      wheel(reader.area, 650)
+      await reader.scroll(2460)
+      wheel(reader.area, -20)
+      await reader.scroll(3080)
+      flush()
+      expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(
+        WORK,
+        expect.objectContaining(finished),
+      )
+    })
+
+    it('counts a wheel for as long as its scroll goes on', async () => {
+      const reader = await openScroll()
+      reader.artwork()
+      let now = performance.now()
+      const clock = vi.spyOn(performance, 'now').mockImplementation(() => now)
+      onTestFinished(() => clock.mockRestore())
+      wheel(reader.area, 650)
+      for (const top of [2460, 2470, 2480]) {
+        now += 200
+        await reader.scroll(top)
+      }
+      await reader.scroll(3100)
+      flush()
+      expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(
+        WORK,
+        expect.objectContaining(finished),
+      )
+    })
 
     it('ignores a prevented touch move and observes the next unclaimed swipe', async () => {
       const reader = await openScroll()
@@ -9128,6 +9272,7 @@ describe('checked position saves and conflict banner', () => {
     await settle()
 
     const area = pageArea(host)
+    takeOver(area)
     const step = 600
     let scrollTop = 5 * step
     Object.defineProperties(area, {
@@ -9171,6 +9316,8 @@ describe('checked position saves and conflict banner', () => {
       () => new DOMRect(0, 5 * step - scrollTop, 800, step),
     )
 
+    // The first scroll finds the strip laid out, and the next is counted from it.
+    act(() => area.dispatchEvent(new Event('scroll')))
     scrollTop = 5 * step + 10
     act(() => area.dispatchEvent(new Event('scroll')))
     await settle()

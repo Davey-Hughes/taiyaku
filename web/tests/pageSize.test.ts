@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest'
+import { pageUrl } from '../src/api'
 import {
   SIZE_LADDER,
   pageBoxLongEdge,
   requestedLongEdge,
+  samePage,
 } from '../src/pageSize'
 
 describe('requestedLongEdge', () => {
@@ -88,5 +90,25 @@ describe('pageBoxLongEdge', () => {
       pageBoxLongEdge(390, 844, 'two', false),
     )
     expect(pageBoxLongEdge(390, 844, 'two', true)).toBe(844)
+  })
+})
+
+describe('samePage', () => {
+  const page = pageUrl('v1', 'en', 6, 1024, 'c0ffee')
+  it.each([
+    ['another size', pageUrl('v1', 'en', 6, 1536, 'c0ffee'), true],
+    ['the original', pageUrl('v1', 'en', 6, undefined, 'c0ffee'), true],
+    ['another page', pageUrl('v1', 'en', 7, 1024, 'c0ffee'), false],
+    ['another edition', pageUrl('v1', 'raw', 6, 1024, 'c0ffee'), false],
+    ['another file', pageUrl('v1', 'en', 6, 1024, 'decade'), false],
+  ])('knows %s', (_, other, same) => {
+    expect(samePage(page, other)).toBe(same)
+    expect(samePage(other, page)).toBe(same)
+  })
+
+  it('knows an address with no version at any size', () => {
+    expect(samePage(pageUrl('v1', 'en', 6, 512), pageUrl('v1', 'en', 6))).toBe(
+      true,
+    )
   })
 })

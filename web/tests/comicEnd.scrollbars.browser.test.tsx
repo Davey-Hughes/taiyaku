@@ -170,3 +170,46 @@ it('discards a thumb visit to the ending when the reader leaves before the final
     .toBeGreaterThan(0)
   await positionWithoutInput(area, area.scrollHeight)
 })
+
+it('leaves the strip where the scrollbar thumb put it as a page above comes', async () => {
+  const held = deferred<number>()
+  ports.getProgressPositions.mockResolvedValue([
+    { edition: 'raw', slot: 2, updated: 'now' },
+  ])
+  await serveComicArtwork(
+    (slot) => (slot === 1 ? held.promise : 200),
+    (slot) => (slot === 1 ? [600, 1400] : [600, 900]),
+  )
+  // A width no case before this one has asked for, so that nothing is cached.
+  await page.viewport(1000, 600)
+  const host = mount(
+    <MemoryRouter>
+      <div style={{ position: 'fixed', inset: 0 }}>
+        <App work="thumb-held" onLeave={() => {}} />
+      </div>
+    </MemoryRouter>,
+  )
+  await expect
+    .poll(() => host.querySelectorAll('.page-area img').length)
+    .toBe(6)
+  const area = host.querySelector<HTMLDivElement>('.page-area')!
+  const read = area.querySelector('[data-comic-scroll-slot="2"]')!
+  const below = () =>
+    read.getBoundingClientRect().top - area.getBoundingClientRect().top
+  await expect.poll(() => Math.abs(below())).toBeLessThan(1)
+
+  const { top, right, height } = area.getBoundingClientRect()
+  const x = right - (area.offsetWidth - area.clientWidth) / 2
+  const y = top + (height * (area.scrollTop + 300)) / area.scrollHeight
+  await mouse.moveTo(x, y)
+  await mouse.press()
+  await mouse.moveTo(x, y + 12)
+  await expect.poll(below).toBeLessThan(-50)
+  const from = below()
+  held.resolve(200)
+  const above = area.querySelector<HTMLImageElement>('img[alt="page 2"]')!
+  await expect.poll(() => above.naturalWidth, ARTWORK_WITHIN).toBeGreaterThan(0)
+  await expect.poll(() => above.offsetHeight).toBeGreaterThan(2000)
+  await mouse.release()
+  expect(Math.abs(below() - from)).toBeLessThan(2)
+})

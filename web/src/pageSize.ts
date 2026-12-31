@@ -72,3 +72,10 @@ export function pageBoxLongEdge(
   const width = mode === 'two' && !wide ? windowWidth / 2 : windowWidth
   return Math.max(width, windowHeight)
 }
+
+/** Whether two of `pageUrl`'s addresses are one page, at any size. */
+export function samePage(a: string, b: string): boolean {
+  const page = (src: string) =>
+    src.replace(/([?&])w=\d+&?/, '$1').replace(/[?&]$/, '')
+  return page(a) === page(b)
+}

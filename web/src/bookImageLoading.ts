@@ -74,7 +74,7 @@ export function figuresShown(text: HTMLElement): Map<HTMLImageElement, string> {
 }
 
 /** Whether the engine keeps the line read in place as content above it grows. */
-function anchorsScroll(): boolean {
+export function anchorsScroll(): boolean {
   return (
     typeof CSS !== 'undefined' &&
     typeof CSS.supports === 'function' &&

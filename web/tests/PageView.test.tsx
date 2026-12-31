@@ -101,6 +101,79 @@ describe('PageView', () => {
     expect(imgOf(unbuffered).getAttribute('loading')).toBe('lazy')
   })
 
+  it.each([
+    ['as they come near where the browser anchors its scroll', true, 'lazy'],
+    ['all at once where it does not', false, 'eager'],
+  ])('fetches the strip’s pages %s', (_, anchors, loading) => {
+    vi.stubGlobal('CSS', { supports: () => anchors })
+    onTestFinished(() => {
+      vi.unstubAllGlobals()
+    })
+    const strip = mount(
+      <PageView src="a.png" alt="p" buffered={false} reserve="1 / 2" />,
+    )
+    expect(imgOf(strip).getAttribute('loading')).toBe(loading)
+    expect(imgOf(strip).getAttribute('fetchpriority')).toBeNull()
+    // A page drawn alone moves nothing as it comes.
+    const alone = mount(<PageView src="a.png" alt="p" buffered={false} />)
+    expect(imgOf(alone).getAttribute('loading')).toBe('lazy')
+  })
+
+  it('takes the shape of the image that comes, and the room’s for one that fails', () => {
+    const host = mount(
+      <PageView src="a.png" alt="p" buffered={false} reserve="1 / 2" />,
+    )
+    const box = host.firstElementChild as HTMLElement
+    const seen = () => [box.style.aspectRatio, imgOf(host).style.aspectRatio]
+    expect(seen()).toEqual(['', 'auto 1 / 2'])
+    act(() => imgOf(host).dispatchEvent(new Event('load')))
+    expect(seen()).toEqual(['', 'auto 1 / 2'])
+    rerender(<PageView src="b.png" alt="p" buffered={false} reserve="1 / 2" />)
+    act(() => imgOf(host).dispatchEvent(new Event('error')))
+    expect(seen()).toEqual(['1 / 2', 'auto 1 / 2'])
+    rerender(<PageView src="c.png" alt="p" buffered={false} reserve="1 / 2" />)
+    expect(seen()).toEqual(['', 'auto 1 / 2'])
+  })
+
+  it('holds the room of a page at its own size until that very page has come', () => {
+    const fit = { ...fitModule.defaults, upscaleToFit: false }
+    const page = (src: string) => (
+      <PageView src={src} alt="p" buffered={false} reserve="1 / 2" fit={fit} />
+    )
+    const host = mount(page('a.png'))
+    const box = host.firstElementChild as HTMLElement
+    const seen = () => [box.style.aspectRatio, imgOf(host).style.opacity]
+    const drawnAt = () => imgOf(host).style.width
+    // Unseen while the box holds it out of its place.
+    expect(seen()).toEqual(['1 / 2', '0'])
+    expect(imgOf(host).style.aspectRatio).toBe('')
+    expect(drawnAt()).toBe('100%')
+    act(() => imgOf(host).dispatchEvent(new Event('load')))
+    expect(seen()).toEqual(['', ''])
+    expect(drawnAt()).toBe('auto')
+    // Another edition's page on the same element, which then fails: its words
+    // show, in the room it had.
+    rerender(page('b.png'))
+    expect(seen()).toEqual(['1 / 2', '0'])
+    act(() => imgOf(host).dispatchEvent(new Event('error')))
+    expect(seen()).toEqual(['1 / 2', ''])
+  })
+
+  it('keeps a page at its own size in view while another size of it comes', () => {
+    const fit = { ...fitModule.defaults, upscaleToFit: false }
+    const page = (src: string) => (
+      <PageView src={src} alt="p" buffered={false} reserve="1 / 2" fit={fit} />
+    )
+    const host = mount(page('/pages/6?w=1024&v=1'))
+    const box = host.firstElementChild as HTMLElement
+    const seen = () => [box.style.aspectRatio, imgOf(host).style.opacity]
+    act(() => imgOf(host).dispatchEvent(new Event('load')))
+    rerender(page('/pages/6?w=1536&v=1'))
+    expect(seen()).toEqual(['', ''])
+    rerender(page('/pages/7?w=1536&v=1'))
+    expect(seen()).toEqual(['1 / 2', '0'])
+  })
+
   // The page on screen goes ahead of the prefetch window's `low` images; in
   // scroll mode every page is mounted at once, so none is put first.
   it('asks for the page on screen at high priority while buffered, and leaves scroll mode’s to the browser', () => {
