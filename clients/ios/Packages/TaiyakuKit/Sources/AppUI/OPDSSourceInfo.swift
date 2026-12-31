@@ -62,16 +62,27 @@ struct OPDSSourceInfo: Equatable {
     }
 
     let sections: [Section]
+    /// Why a source has no refresh to speak of.
+    let note: String?
+    /// Whether a person can ask for a full read here.
+    let offersReadEverything: Bool
 
-    /// `wantsEverything` is as in `OPDSRefreshRecord.nextRead`.
+    /// `version` is that of a source without a record, and `wantsEverything` is as in `OPDSRefreshRecord.nextRead`.
     init(
-        record: OPDSRefreshRecord?, search: OPDSSearchSupport?, wantsEverything: Bool, activity: Activity = Activity(),
-        now: Date, calendar: Calendar, locale: Locale
+        record: OPDSRefreshRecord?, version: OPDSVersion? = nil, search: OPDSSearchSupport?, browsesLive: Bool = false,
+        wantsEverything: Bool, activity: Activity = Activity(), now: Date, calendar: Calendar, locale: Locale
     ) {
         let known = Known(
-            record: record ?? OPDSRefreshRecord(), search: search, wantsEverything: wantsEverything,
-            activity: activity, now: now, calendar: calendar, locale: locale
+            record: record ?? OPDSRefreshRecord(), version: version ?? record?.server?.version, search: search,
+            wantsEverything: wantsEverything, activity: activity, now: now, calendar: calendar, locale: locale
         )
+        // Every other row is about a full read, or about what one found.
+        guard !browsesLive else {
+            sections = [Section(title: nil, rows: [Self.version(known), Self.searching(known)])]
+            note = "This source is browsed live, so the app keeps no copy of its catalog and has nothing to refresh."
+            offersReadEverything = false
+            return
+        }
         var groups: [(title: String?, rows: [(Known) -> Row])] = [
             (nil, [Self.version, Self.lastFullRead]),
             ("Refreshing", [Self.quickRefresh, Self.seriesDates, Self.newestBooks, Self.bookCounts]),
@@ -82,11 +93,14 @@ struct OPDSSourceInfo: Equatable {
         }
         groups.append(("Browsing", [Self.seriesLists, Self.searching]))
         sections = groups.map { group in Section(title: group.title, rows: group.rows.map { $0(known) }) }
+        note = nil
+        offersReadEverything = true
     }
 
     /// `app` and `system` are the versions of the app and of iOS.
     func text(app: String, system: String) -> String {
         var lines = ["OPDS source, Taiyaku \(app), \(system)"]
+        lines += [note].compactMap { $0 }
         for section in sections {
             lines += [section.title].compactMap { $0 }
             lines += section.rows.map { row in
@@ -99,6 +113,7 @@ struct OPDSSourceInfo: Equatable {
     /// What the rows are made from.
     private struct Known {
         let record: OPDSRefreshRecord
+        let version: OPDSVersion?
         let search: OPDSSearchSupport?
         let wantsEverything: Bool
         let activity: Activity
@@ -121,7 +136,7 @@ struct OPDSSourceInfo: Equatable {
 
     private static func version(_ known: Known) -> Row {
         let title = "OPDS version"
-        return switch known.record.server?.version {
+        return switch known.version {
         case .v1: Row(title, .text("1.2"))
         case .v2: Row(title, .text("2.0"))
         case nil: Row(title, .notChecked)
@@ -270,7 +285,9 @@ extension AppEnvironment {
     ) -> OPDSSourceInfo {
         OPDSSourceInfo(
             record: opdsRefreshRecords[source.id],
+            version: opdsVersions[source.id],
             search: opdsSearchSupport[source.id],
+            browsesLive: source.browsesLive,
             wantsEverything: unfinishedFirstReads.contains(source.id),
             activity: OPDSSourceInfo.Activity(
                 isReadingEverything: isReadingEverything(of: source),

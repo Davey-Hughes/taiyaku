@@ -86,7 +86,8 @@ public final class DatabaseManager: Sendable {
         return try DatabaseManager(dbQueue: dbQueue)
     }
 
-    private static var migrator: DatabaseMigrator {
+    /// Not private, so that a test can stop at an earlier version.
+    static var migrator: DatabaseMigrator {
         var migrator = DatabaseMigrator()
 
         migrator.registerMigration("v1_initial") { db in
@@ -820,6 +821,12 @@ public final class DatabaseManager: Sendable {
                 options: .ifNotExists,
                 condition: Column("readHereAt") != nil
             )
+        }
+
+        migrator.registerMigration("v23_live_sources") { db in
+            try db.alter(table: "sources") { t in
+                t.add(column: "browsesLive", .boolean).notNull().defaults(to: false)
+            }
         }
 
         migrator.registerMigration("v24_server_continue") { db in

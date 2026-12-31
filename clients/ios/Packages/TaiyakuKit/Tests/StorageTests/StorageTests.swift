@@ -6,6 +6,130 @@ import Testing
 @testable import Storage
 
 struct StorageTests {
+    // MARK: - Sources
+
+    @Test("A source remembers whether it is browsed live")
+    func sourceBrowsedLive() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("taiyaku-v23-migration-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("sources.sqlite")
+        let older = Source(id: "opds-older", kind: .opds, name: "Older")
+        do {
+            let old = try DatabaseManager.onDisk(url: url)
+            try CatalogStore(database: old).upsertSources([older])
+            try old.dbQueue.write { db in
+                try db.execute(sql: "ALTER TABLE sources DROP COLUMN browsesLive")
+                try db.execute(sql: "DELETE FROM grdb_migrations WHERE identifier = 'v23_live_sources'")
+                #expect(db.changesCount == 1)
+            }
+        }
+
+        let catalog = CatalogStore(database: try DatabaseManager.onDisk(url: url))
+        #expect(try catalog.fetchSources() == [older])
+        #expect(!older.browsesLive)
+
+        var source = Source(id: "opds-live", kind: .opds, name: "Live", browsesLive: true)
+        try catalog.upsertSources([source])
+        #expect(try catalog.fetchSources() == [source, older])
+        source.browsesLive = false
+        try catalog.upsertSources([source])
+        #expect(try catalog.fetchSources() == [source, older])
+    }
+
+    /// With `hasServerList` the database has `v24_server_continue` but not `v23_live_sources`, as a build with only the
+    /// first of them leaves it. The earlier migration then runs after the later one.
+    @Test("An update to live sources keeps what is stored, and browses no source live", arguments: [false, true])
+    func updateToLiveSourcesKeepsRows(hasServerList: Bool) throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("taiyaku-v22-to-v23-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("pre-v23.sqlite")
+
+        // By SQL, because the stores write the columns of the newest version.
+        let selects: [String]
+        let before: [[Row]]
+        do {
+            let queue = try DatabaseQueue(path: url.path)
+            try DatabaseManager.migrator.migrate(queue, upTo: "v22_volume_read_here")
+            if hasServerList {
+                // Noted as run for as long as the later one runs, so that it is left out.
+                try queue.write { db in
+                    try db.execute(sql: "INSERT INTO grdb_migrations (identifier) VALUES ('v23_live_sources')")
+                }
+                try DatabaseManager.migrator.migrate(queue, upTo: "v24_server_continue")
+                try queue.write { db in
+                    try db.execute(sql: "DELETE FROM grdb_migrations WHERE identifier = 'v23_live_sources'")
+                }
+            }
+            (selects, before) = try queue.write { db in
+                try db.execute(sql: """
+                    INSERT INTO sources (id, kind, name, baseURL, authRef)
+                    VALUES ('shelf', 'opds', 'Shelf', 'https://books.example/opds', 'shelf-password'),
+                           ('server', 'taiyaku', 'Server', 'https://taiyaku.example', NULL);
+                    INSERT INTO series (id, sourceID, title, volumeCount, unreadCount, updatedAt)
+                    VALUES ('a', 'shelf', 'Series A', 2, 1, 50),
+                           ('b', 'server', 'Series B', 1, 1, 60);
+                    INSERT INTO volumes (id, sourceID, seriesID, title, volumeNumber, mediaKind, readHereAt)
+                    VALUES ('a-1', 'shelf', 'a', 'Volume 1', 1, 'comic', 100),
+                           ('a-2', 'shelf', 'a', 'Volume 2', 2, 'comic', NULL),
+                           ('b-1', 'server', 'b', 'Volume 1', 1, 'comic', NULL);
+                    INSERT INTO editions (id, volumeID, editionKey, label, pageCount, isDefault, mediaKind)
+                    VALUES ('a-2-en', 'a-2', 'en', 'English', 40, 1, 'comic');
+                    INSERT INTO reading_progress (volumeID, editionKey, pageIndex, totalPages, updatedAt)
+                    VALUES ('a-2', 'en', 7, 40, 200);
+                    """)
+                if hasServerList {
+                    try db.execute(sql: """
+                        INSERT INTO server_continue
+                            (volumeID, sourceID, seriesID, date, isUpNext, placePage, placePercent, isOvertaken)
+                        VALUES ('b-1', 'server', 'b', 300, 0, 12, 30, 0),
+                               ('not-stored', 'server', NULL, 290, 1, NULL, NULL, 1)
+                        """)
+                }
+                let tables = try String.fetchAll(
+                    db, sql: "SELECT name FROM sqlite_master WHERE type = 'table' AND name <> 'grdb_migrations'"
+                )
+                let selects = try tables.map { table in
+                    let columns = try db.columns(in: table).map { "\"\($0.name)\"" }.joined(separator: ", ")
+                    return "SELECT \(columns) FROM \"\(table)\" ORDER BY rowid"
+                }
+                return (selects, try selects.map { try Row.fetchAll(db, sql: $0) })
+            }
+            #expect(before.map(\.count).reduce(0, +) == (hasServerList ? 11 : 9))
+            #expect(!selects.contains { $0.contains("browsesLive") })
+            #expect(selects.contains { $0.contains("server_continue") } == hasServerList)
+        }
+
+        let database = try DatabaseManager.onDisk(url: url)
+        let (after, live) = try database.dbQueue.read { db in
+            try (selects.map { try Row.fetchAll(db, sql: $0) }, Bool.fetchAll(db, sql: "SELECT browsesLive FROM sources"))
+        }
+        for (index, select) in selects.enumerated() {
+            #expect(after[index] == before[index], "\(select)")
+        }
+        #expect(live == [false, false])
+        #expect(try database.dbQueue.read(DatabaseManager.migrator.hasCompletedMigrations))
+        let catalog = CatalogStore(database: database)
+        let server = Source(id: "server", kind: .taiyaku, name: "Server", baseURL: URL(string: "https://taiyaku.example"))
+        #expect(try catalog.fetchSources() == [server, Source(
+            id: "shelf", kind: .opds, name: "Shelf", baseURL: URL(string: "https://books.example/opds"),
+            authRef: "shelf-password", browsesLive: false
+        )])
+        if !hasServerList {
+            #expect(try catalog.fetchContinueReading().map(\.id) == ["a-2"])
+            let card = ServerContinueCard(
+                volumeID: "b-1", seriesID: "b", date: Date(timeIntervalSince1970: 300), isUpNext: false, place: nil
+            )
+            #expect(try catalog.replaceServerContinue([card], sourceID: server.id, changedVolumeIDs: []))
+        }
+        #expect(try catalog.fetchContinueReading().map(\.id) == ["b-1", "a-2"])
+        #expect(try catalog.fetchReadHere(volumeID: "a-1") == Date(timeIntervalSince1970: 100))
+        #expect(try ProgressStore(database: database).fetchProgress(volumeID: "a-2", editionKey: "en")?.pageIndex == 7)
+    }
+
     // MARK: - App file paths
 
     private static let containerA = "/var/mobile/Containers/Data/Application/5B0C6E1A-7F0E-4C1B-9D55-0A7D1E2F3B44/Library/Application Support"

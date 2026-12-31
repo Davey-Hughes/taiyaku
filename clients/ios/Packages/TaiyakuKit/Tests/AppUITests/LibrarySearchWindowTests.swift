@@ -574,6 +574,94 @@ extension LibrarySearchWindowTests {
         #expect(library.environment.lastErrorMessage == nil)
     }
 
+    @Test("The first list of a live source keeps its place in a search that is widened to everything and back")
+    func liveListKeepsItsPlace() async throws {
+        let library = try await SearchedLibrary(opdsSource: "Komga", isLive: true)
+        defer { library.close() }
+        library.listInFirstFeed(books: 60)
+        library.find("zeb", books: ["Zebra Crossing"])
+        library.environment.selectedLibraryScope = .source(sourceID: "server")
+        try await eventually("The first list cannot scroll") {
+            (library.feedLists.first?.contentSize.height ?? 0) > 2000
+        }
+        let list = try #require(library.feedLists.first)
+        _ = try await placeAtRest(of: list)
+        list.contentOffset.y += 700
+        let place = try await placeAtRest(of: list)
+        #expect(place > 300)
+
+        library.type("zeb")
+        try await eventually("The answer is not shown") { library.feedLists.count == 2 }
+        library.environment.searchAllLibraries = true
+        try await eventually("All is not searched") { library.resultsQuery == "zeb" && !library.isSearching }
+        try await Task.sleep(for: .milliseconds(300))
+        library.environment.searchAllLibraries = false
+        try await eventually("The answer does not come back") { library.feedLists.count == 2 }
+        #expect(library.feedLists.first === list)
+        library.type("")
+        try await eventually("The answer stays") { library.feedLists.count == 1 }
+
+        #expect(library.feedLists.first === list)
+        let placeAfterwards = try await placeAtRest(of: list)
+        #expect(abs(placeAfterwards - place) < 1)
+        #expect(library.requestCount(for: "/opds") == 1)
+    }
+
+    /// How far a list is scrolled, measured from the bottom of the bars, once both have been at rest for a while. The
+    /// bars are lower without the large title and higher in a search, and the offset alone changes with them.
+    private func placeAtRest(of list: UIScrollView) async throws -> CGFloat {
+        var (offset, inset) = (list.contentOffset.y, list.adjustedContentInset.top)
+        var lastChange = ContinuousClock.now
+        try await eventually("The list and the bars do not come to rest") {
+            if (offset, inset) != (list.contentOffset.y, list.adjustedContentInset.top) {
+                (offset, inset) = (list.contentOffset.y, list.adjustedContentInset.top)
+                lastChange = .now
+            }
+            return ContinuousClock.now - lastChange > .milliseconds(300)
+        }
+        return offset + inset
+    }
+
+    /// What is typed while a book of a live source's first list is on its way.
+    enum TypedMeanwhile: CaseIterable {
+        case nothing, query, queryOfAll
+    }
+
+    @Test(
+        "A book on its way from a live source's first list does not open over a search",
+        arguments: TypedMeanwhile.allCases
+    )
+    func bookOfTheFirstList(typed: TypedMeanwhile) async throws {
+        let automation = try AccessibilityAutomation()
+        defer { automation.end() }
+        let library = try await SearchedLibrary(opdsSource: "Komga", isLive: true)
+        defer { library.close() }
+        library.listInFirstFeed(books: 1)
+        library.find("zeb", books: ["Zebra Crossing"])
+        library.environment.selectedLibraryScope = .source(sourceID: "server")
+        let gate = library.holdPages(ofBook: 1)
+        defer { gate.open() }
+        try await eventually("The book is not listed") { library.element("Read") != nil }
+        #expect(library.element("Read")?.accessibilityActivate() == true)
+        await gate.reached()
+
+        if typed == .queryOfAll { library.environment.searchAllLibraries = true }
+        if typed != .nothing {
+            library.type("zeb")
+            try await eventually("The search does not begin") { library.hasAsked("zeb") }
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        gate.open()
+
+        if typed == .nothing {
+            try await eventually("The book does not open") { library.environment.activeReaderSession != nil }
+        } else {
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(library.environment.activeReaderSession == nil)
+        }
+        #expect(library.environment.lastErrorMessage == nil)
+    }
+
     /// Whether another letter follows while a book is on its way, and its server has answered that query too.
     enum NextLetter: CaseIterable {
         case none, answered, unanswered
@@ -632,6 +720,22 @@ extension LibrarySearchWindowTests {
         #expect(library.element("Read") == nil)
     }
 
+    @Test("The saved series of a live source are listed, and their page says so when the source is removed")
+    func savedSeriesOfALostSource() async throws {
+        let automation = try AccessibilityAutomation()
+        defer { automation.end() }
+        let library = try await SearchedLibrary(opdsSource: "Komga", isLive: true)
+        defer { library.close() }
+        library.environment.selectedLibraryScope = .source(sourceID: "server")
+        try await eventually("The row is not there") { library.element(containing: "Saved in Library") != nil }
+        #expect(library.element(containing: "Saved in Library")?.accessibilityActivate() == true)
+        try await eventually("The saved series are not shown") { library.element(containing: "Forest Guide") != nil }
+
+        try library.removeSource()
+        try await eventually("The page does not say so") { library.element(containing: "Source Removed") != nil }
+        #expect(library.element(containing: "No Items Yet") == nil)
+    }
+
     @Test("A series opens as its list of books, which takes the place of a book on its way, and a book of it is saved under it")
     func seriesOpensAsItsBooks() async throws {
         let automation = try AccessibilityAutomation()
@@ -681,11 +785,12 @@ private final class SearchedLibrary {
     /// OPDS source, that stands in for the Taiyaku server.
     /// `isInRoot` puts Library in the app's root view, which has the alerts.
     init(
-        opdsSource: String? = nil, hasSecondSource: Bool = false, crowd: Int = 0, isInRoot: Bool = false
+        opdsSource: String? = nil, isLive: Bool = false, hasSecondSource: Bool = false, crowd: Int = 0,
+        isInRoot: Bool = false
     ) async throws {
         source = Source(
             id: "server", kind: opdsSource == nil ? .taiyaku : .opds, name: opdsSource ?? "Server",
-            baseURL: server.url(opdsSource == nil ? "" : "/opds")
+            baseURL: server.url(opdsSource == nil ? "" : "/opds"), browsesLive: isLive
         )
         environment = try AppEnvironment(
             database: .inMemory(), userDefaults: defaults.defaults, urlSession: CatalogServer.session()
@@ -765,6 +870,15 @@ private final class SearchedLibrary {
         """)
     }
 
+    /// Has the first feed list this many books, besides its search.
+    func listInFirstFeed(books count: Int) {
+        let books = (1...count).map { entry(ofBook: $0, "Book \($0)") }.joined(separator: ",")
+        server["/opds"] = .feed("""
+        {"metadata":{"title":"Feed"},"publications":[\(books)],
+         "links":[{"rel":"search","href":"/search{?query}","templated":true,"type":"application/opds+json"}]}
+        """)
+    }
+
     func list(book number: Int, _ title: String, inSeries series: String) {
         server["/series/\(series)"] = .feed(CatalogServer.feed(volumes: [entry(ofBook: number, title)]))
     }
@@ -827,6 +941,10 @@ private final class SearchedLibrary {
 
     func failPages(ofBook number: Int) {
         server[Self.manifest(number)] = .status(500)
+    }
+
+    func requestCount(for path: String) -> Int {
+        server.requestCount(for: path)
     }
 
     func requestCount(forPagesOfBook number: Int) -> Int {
@@ -958,6 +1076,12 @@ private final class SearchedLibrary {
     var rows: [UIScrollView] {
         // The chips above are such a list too.
         lists(depth: 1).filter { $0.bounds.height > 100 }
+    }
+
+    /// The lists of a live source that are in the window, seen or not. The first list comes before the answer to a
+    /// search.
+    var feedLists: [UICollectionView] {
+        lists(depth: 0).compactMap { $0 as? UICollectionView }
     }
 
     /// Library's own list, with everything on its page.

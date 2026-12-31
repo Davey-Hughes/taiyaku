@@ -246,6 +246,27 @@ final class PublicationOpener {
     }
 }
 
+enum PinnedStrip {
+    /// The space that a strip has above and below its content. Its background fades out in the lower one.
+    static let margin: CGFloat = 8
+    /// The space between the chips and a first row without a header above it.
+    static let spaceAboveRow: CGFloat = 20
+
+    /// The space between a strip and the list below it. `spaceBelowChips` is what the strip leaves below its chips, nil
+    /// without a strip. None where no strip is above the list, and where the list begins with a header, because that
+    /// brings its own space.
+    static func spaceAboveList(spaceBelowChips: CGFloat?, beginsWithHeader: Bool) -> CGFloat {
+        guard let spaceBelowChips, !beginsWithHeader else { return 0 }
+        return max(0, spaceAboveRow - spaceBelowChips)
+    }
+
+    /// How far a strip moves down to stay below a navigation bar that a pull has stretched. `barBottom` is where the
+    /// bar ends, `top` where the strip begins without this, and `stripsAbove` the height of those between the two.
+    static func shift(barBottom: CGFloat, top: CGFloat, stripsAbove: CGFloat) -> CGFloat {
+        max(0, barBottom + stripsAbove - top)
+    }
+}
+
 #if canImport(UIKit)
 import SwiftUI
 import TaiyakuDesign
@@ -254,122 +275,321 @@ import TaiyakuDesign
 /// or standard OPDS hierarchies, with on-demand streaming and offline download triggers.
 @MainActor
 public struct OPDSCatalogBrowserView: View {
-    private struct FeedDestination: Hashable {
-        let url: URL
-        let title: String
-        let ancestorURLs: Set<String>
-        let series: OPDSSeriesContext?
-    }
-
     @Environment(AppEnvironment.self) private var environment
 
     private let source: Source
     private let feedURL: URL
     private let initialTitle: String
-    private let isRootBrowser: Bool
-    private let ancestorURLs: Set<String>
-    private let series: OPDSSeriesContext?
-
-    @State private var activeFeedURL: URL
-    @State private var loadedFeedURL: URL?
-    @State private var rootSectionTabs: [OPDSLink] = []
-    @State private var feed: OPDSFeed?
-    @State private var detectedVersion: OPDSVersion?
-    @State private var extraNavigation: [OPDSLink] = []
-    @State private var extraGroups: [OPDSGroup] = []
-    @State private var extraPublications: [OPDSPublication] = []
-    @State private var nextPageURL: URL?
-
-    @State private var isLoading = false
-    @State private var isLoadingMore = false
-    @State private var errorMessage: String?
-    @State private var opener = PublicationOpener()
-    @State private var statusBanner: String?
-    @State private var loadGeneration: UInt64 = 0
-    @State private var activeRefreshTask: Task<Void, Never>?
-    @State private var activeRefreshURL: URL?
-    @State private var activeRefreshID: UUID?
 
     public init(source: Source, feedURL: URL, title: String? = nil) {
-        self.init(source: source, feedURL: feedURL, title: title, series: nil)
-    }
-
-    /// `series` is the one whose books `feedURL` lists, if it lists those of one.
-    init(source: Source, feedURL: URL, title: String?, series: OPDSSeriesContext?) {
-        self.init(
-            source: source, feedURL: feedURL, title: title, isRootBrowser: true, ancestorURLs: [], series: series
-        )
-    }
-
-    private init(
-        source: Source,
-        feedURL: URL,
-        title: String?,
-        isRootBrowser: Bool,
-        ancestorURLs: Set<String>,
-        series: OPDSSeriesContext?
-    ) {
         self.source = source
         self.feedURL = feedURL
         self.initialTitle = title ?? source.name
-        self.isRootBrowser = isRootBrowser
-        self.ancestorURLs = ancestorURLs
-        self.series = series
-        _activeFeedURL = State(initialValue: feedURL)
     }
 
     public var body: some View {
-        applyingFeedDestination(to: browserContent)
+        OPDSFeedView(
+            page: OPDSFeedPage(environment: environment, source: source, url: feedURL, isRoot: true),
+            initialTitle: initialTitle
+        )
+        .opensOPDSFeeds()
+    }
+}
+
+/// What a page about a list of a source shows once the source has another address or is deleted.
+struct LostSourceView: View {
+    let title: String
+    let isRemoved: Bool
+    /// Whether the list was that of the books of one series.
+    let isSeries: Bool
+
+    var body: some View {
+        let list = isSeries ? "This series" : "This list"
+        ContentUnavailableView(
+            isRemoved ? "Source Removed" : "Source Changed",
+            systemImage: "server.rack",
+            description: Text(
+                isRemoved
+                    ? "\(list) was on a source that is no longer in Sources."
+                    : "\(list) was at the address that the source had before."
+            )
+        )
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+/// Leads from one list of a server to another.
+private struct OPDSFeedDestination: Hashable {
+    /// The source as it was where the link stands, because `url` is from its address.
+    let source: Source
+    let url: URL
+    let title: String
+    let ancestorURLs: Set<String>
+    let series: OPDSSeriesContext?
+}
+
+extension View {
+    /// Opens the lists that are chosen in an `OPDSFeedList`, on its page and on those above it. Once in a navigation
+    /// stack.
+    func opensOPDSFeeds() -> some View {
+        modifier(OPDSFeedOpening())
+    }
+}
+
+private struct OPDSFeedOpening: ViewModifier {
+    @Environment(AppEnvironment.self) private var environment
+
+    func body(content: Content) -> some View {
+        content.navigationDestination(for: OPDSFeedDestination.self) { destination in
+            OPDSFeedView(
+                page: OPDSFeedPage(
+                    environment: environment, source: destination.source, url: destination.url,
+                    series: destination.series, ancestorURLs: destination.ancestorURLs, isRoot: false
+                ),
+                initialTitle: destination.title
+            )
+        }
+    }
+}
+
+/// One list of a server on a page of its own.
+struct OPDSFeedView: View {
+    @Environment(AppEnvironment.self) private var environment
+
+    /// The first one that the view is given. A later one is for the same list, and has loaded nothing.
+    @State private var page: OPDSFeedPage
+
+    private let initialTitle: String
+
+    init(page: OPDSFeedPage, initialTitle: String) {
+        _page = State(initialValue: page)
+        self.initialTitle = initialTitle
     }
 
-    private var browserContent: some View {
+    var body: some View {
+        if page.isStale {
+            LostSourceView(
+                title: initialTitle, isRemoved: environment.source(id: page.source.id) == nil,
+                isSeries: page.isOfSeries
+            )
+        } else {
+            OPDSFeedList(page: page)
+                .navigationTitle(page.feed?.title.isEmpty == false ? (page.feed?.title ?? initialTitle) : initialTitle)
+                .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+}
+
+extension OPDSFeedList where FirstRows == EmptyView {
+    /// `search` is what found the list, if a server answered a query with it.
+    init(page: OPDSFeedPage, answerOf search: LiveCatalogSearch? = nil) {
+        // The first list, which stays below the answer to a search, tells the version already.
+        self.init(
+            page: page, contents: nil, answerOf: search, showsVersion: search == nil, hasFirstRows: false
+        ) { EmptyView() }
+    }
+}
+
+extension View {
+    /// Keeps chips or tabs below the navigation bar, on the color of the page, so that no rows show between them. Not in
+    /// a `safeAreaBar`, because the effect of that also blurs the large title, and rows can still be read through it.
+    /// `spaceBelowChips` tells a list how far the chips are above the lower edge of the strip.
+    func pinnedStrip(
+        isShown: Bool, spaceBelowChips: CGFloat = PinnedStrip.margin, @ViewBuilder _ strip: () -> some View
+    ) -> some View {
+        modifier(PinnedStripModifier(isShown: isShown, spaceBelowChips: spaceBelowChips, strip: strip()))
+    }
+}
+
+private struct PinnedStripModifier<Strip: View>: ViewModifier {
+    let isShown: Bool
+    let spaceBelowChips: CGFloat
+    let strip: Strip
+
+    @Environment(\.pageOfPinnedStrips) private var outerPage
+    @Namespace private var ownPage
+
+    func body(content: Content) -> some View {
+        let page = outerPage ?? ownPage
+        content
+            .environment(\.spaceBelowPinnedChips, isShown ? spaceBelowChips : nil)
+            .environment(\.pageOfPinnedStrips, page)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if isShown {
+                    strip
+                        .frame(maxWidth: .infinity)
+                        .background { PinnedStripBackground() }
+                        .modifier(StayBelowNavigationBar(page: page))
+                }
+            }
+            .coordinateSpace(.named(ownPage))
+    }
+}
+
+/// A modifier of the strip and not of its page, so that what is known of the bar goes away with the strip. One that
+/// comes back would else stand where the bar ended when the last one went.
+private struct StayBelowNavigationBar: ViewModifier {
+    let page: Namespace.ID
+
+    @State private var barBottom: CGFloat = 0
+
+    func body(content: Content) -> some View {
+        content
+            .onNavigationBarBottomChange { barBottom = $0 }
+            // Moves only what is drawn. The safe area of the list stays, and with it the list.
+            .visualEffect { [barBottom, page] strip, place in
+                strip.offset(y: PinnedStrip.shift(
+                    barBottom: barBottom,
+                    top: place.frame(in: .global).minY,
+                    stripsAbove: place.frame(in: .named(page)).minY
+                ))
+            }
+    }
+}
+
+extension EnvironmentValues {
+    /// What the strip of a view further out leaves below its chips. Nil if none lies directly above the content.
+    @Entry fileprivate var spaceBelowPinnedChips: CGFloat?
+    /// The coordinate space of the outermost view with strips. It begins where a bar that is not stretched ends.
+    @Entry fileprivate var pageOfPinnedStrips: Namespace.ID?
+}
+
+/// Covers the rows behind a strip. They fade out below its chips, inside of its edge, so that a list at its top is not
+/// touched.
+private struct PinnedStripBackground: View {
+    @Environment(\.spaceBelowPinnedChips) private var spaceBelowChipsAbove
+
+    var body: some View {
+        let page = TaiyakuTheme.surfaceGrouped
+        let fade = PinnedStrip.margin
+        VStack(spacing: 0) {
+            LinearGradient(colors: [page.opacity(0), page], startPoint: .top, endPoint: .bottom)
+                .frame(height: fade / 2)
+            page
+            LinearGradient(colors: [page, page.opacity(0)], startPoint: .top, endPoint: .bottom)
+                .frame(height: fade)
+        }
+        // Under a strip above it is whole already where that one begins to fade out, or the rows would show between the
+        // two. Elsewhere it ends lower, or it would cover the lower end of a large title without a search field below
+        // it.
+        .padding(.top, spaceBelowChipsAbove == nil ? -fade : -2 * fade)
+        .ignoresSafeArea(edges: .horizontal)
+        .allowsHitTesting(false)
+    }
+}
+
+/// What stands in the place of a list that could not be loaded.
+struct OPDSFailureView: View {
+    let title: String
+    let message: String
+    let tryAgain: () async -> Void
+
+    var body: some View {
+        ContentUnavailableView {
+            Label {
+                Text(title)
+                    // It would be cut to one line at the largest text sizes.
+                    .fixedSize(horizontal: false, vertical: true)
+            } icon: {
+                Image(systemName: "exclamationmark.triangle")
+            }
+        } description: {
+            Text(message)
+        } actions: {
+            Button("Try Again") {
+                Task { await tryAgain() }
+            }
+            .taiyakuGlassButtonStyle(prominent: true)
+        }
+    }
+}
+
+/// Draws a list of a server, and loads it. Another `page` needs another identity of this view.
+struct OPDSFeedList<FirstRows: View>: View {
+    @Environment(AppEnvironment.self) private var environment
+    @Environment(\.spaceBelowPinnedChips) private var spaceBelowChipsAbove
+    @State private var opener = PublicationOpener()
+    /// Whether the list has shown the server's answer without a strip above it, after which a first row without a
+    /// header can stand lower below one. A reload can bring the first tabs and take a section away in one update, which
+    /// can take a list that is scrolled down to its top if its margin changes with them.
+    @State private var keepsOwnMargin = false
+
+    private let page: OPDSFeedPage
+    /// What stands below `firstRows`. Nil on a page without them, where a sign of loading or a failure takes the whole
+    /// page.
+    private let contents: OPDSFeedPage.ListState?
+    private let search: LiveCatalogSearch?
+    private let isCovered: Bool
+    private let showsVersion: Bool
+    private let hasFirstRows: Bool
+    private let firstRows: FirstRows
+
+    /// `firstRows` stand above the server's, also when those do not come, in a section without a header.
+    /// `hasFirstRows` tells whether there are any. `isCovered` tells that the list is only kept below another page.
+    init(
+        page: OPDSFeedPage, contents: OPDSFeedPage.ListState?, answerOf search: LiveCatalogSearch? = nil,
+        isCovered: Bool = false, showsVersion: Bool = true, hasFirstRows: Bool,
+        @ViewBuilder firstRows: () -> FirstRows
+    ) {
+        self.page = page
+        self.contents = contents
+        self.search = search
+        self.isCovered = isCovered
+        self.showsVersion = showsVersion
+        self.hasFirstRows = hasFirstRows
+        self.firstRows = firstRows()
+    }
+
+    private var source: Source { page.source }
+    private var showsTabs: Bool { page.tabs.count >= 2 }
+    /// What the strip right above the list leaves below its chips, nil without one.
+    private var spaceBelowChips: CGFloat? { showsTabs ? PinnedStrip.margin : spaceBelowChipsAbove }
+
+    var body: some View {
         Group {
-            if isLoading && feed == nil {
+            // A page without `firstRows` does not go by `page.contents`, which is waiting also before the load has
+            // begun. It is an empty list for that moment, and has the indicator only from the load on.
+            if contents != nil {
+                feedContentList
+            } else if page.isLoading && page.feed == nil {
                 ProgressView("Loading OPDS feed…")
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .background(TaiyakuTheme.surfaceGrouped.ignoresSafeArea())
-            } else if let errorMessage, feed == nil {
-                ContentUnavailableView {
-                    Label("Unable to Load Feed", systemImage: "exclamationmark.triangle")
-                } description: {
-                    Text(errorMessage)
-                } actions: {
-                    Button("Try Again") {
-                        Task { await loadFeed(for: activeFeedURL) }
-                    }
-                    .taiyakuGlassButtonStyle(prominent: true)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(TaiyakuTheme.surfaceGrouped.ignoresSafeArea())
+            } else if let errorMessage = page.errorMessage, page.feed == nil {
+                failure(errorMessage)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(TaiyakuTheme.surfaceGrouped.ignoresSafeArea())
             } else {
                 feedContentList
             }
         }
-        .safeAreaInset(edge: .top, spacing: 0) {
-            if isRootBrowser && rootSectionTabs.count >= 2 {
-                sectionSwitcherBar
-            }
+        .pinnedStrip(isShown: showsTabs) {
+            sectionSwitcherBar
         }
-        .navigationTitle(feed?.title.isEmpty == false ? (feed?.title ?? initialTitle) : initialTitle)
-        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            if let detectedVersion {
-                opdsVersionToolbarItem(detectedVersion)
+            if showsVersion, let version = page.version {
+                opdsVersionToolbarItem(version)
             }
         }
-        .task(id: activeFeedURL) {
-            guard OPDSRootSectionTabs.shouldLoadFeed(
-                hasLoadedFeed: feed != nil,
-                loadedFeedURL: loadedFeedURL,
-                activeFeedURL: activeFeedURL
-            ) else {
-                return
-            }
-            await loadFeed(for: activeFeedURL)
+        .onChange(of: page.activeURL) {
+            // It belongs to the list that goes.
+            opener.cancel()
+        }
+        .onChange(of: isCovered) {
+            // It would open over the search that has begun since.
+            if isCovered { opener.cancel() }
+        }
+        .task(id: page.activeURL) {
+            await page.loadIfNeeded()
         }
         .onDisappear {
             opener.cancel()
         }
+    }
+
+    private func failure(_ message: String) -> some View {
+        OPDSFailureView(title: "Unable to Load Feed", message: message) { await page.loadIfNeeded() }
     }
 
     @ToolbarContentBuilder
@@ -392,17 +612,11 @@ public struct OPDSCatalogBrowserView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             TaiyakuGlassGroup(spacing: 8) {
                 HStack(spacing: 8) {
-                    ForEach(Array(rootSectionTabs.enumerated()), id: \.offset) { _, tab in
+                    ForEach(Array(page.tabs.enumerated()), id: \.offset) { _, tab in
                         let title = (tab.title?.isEmpty == false ? tab.title! : tab.href.lastPathComponent)
-                        let isSelected = OPDSRootSectionTabs.isActiveTab(
-                            tab,
-                            activeFeedURL: activeFeedURL,
-                            feedSelfURL: feedSelfURL
-                        )
+                        let isSelected = page.isActive(tab)
                         Button {
-                            guard !isSelected else { return }
-                            opener.cancel()
-                            activeFeedURL = tab.href
+                            page.choose(tab: tab)
                         } label: {
                             Text(title)
                                 .font(.subheadline.weight(isSelected ? .semibold : .medium))
@@ -422,107 +636,56 @@ public struct OPDSCatalogBrowserView: View {
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 8)
+            .padding(.vertical, PinnedStrip.margin)
         }
-    }
-
-    @ViewBuilder
-    private func applyingFeedDestination<Content: View>(to content: Content) -> some View {
-        if isRootBrowser {
-            content.navigationDestination(for: FeedDestination.self) { dest in
-                OPDSCatalogBrowserView(
-                    source: source,
-                    feedURL: dest.url,
-                    title: dest.title,
-                    isRootBrowser: false,
-                    ancestorURLs: dest.ancestorURLs,
-                    series: dest.series
-                )
-            }
-        } else {
-            content
-        }
+        .scrollClipDisabled()
     }
 
     // MARK: - Feed Content
 
-    private var feedSelfURL: URL? {
-        feed?.links.first(where: { $0.hasRel("self") })?.href
-    }
-
-    /// The series of the books on the page. A section tab puts another list in the place of the one that `series` is for.
-    private var seriesOfLoadedFeed: OPDSSeriesContext? {
-        guard let loadedFeedURL,
-              OPDSNavigationLinkFilter.normalizedURLString(loadedFeedURL)
-                  == OPDSNavigationLinkFilter.normalizedURLString(feedURL)
-        else {
-            return nil
-        }
-        return series
-    }
-
-    private var effectiveAncestorURLs: Set<String> {
-        if isRootBrowser && rootSectionTabs.count >= 2 {
-            return ancestorURLs.union(OPDSRootSectionTabs.normalizedURLSet(for: rootSectionTabs))
-        }
-        return ancestorURLs
-    }
-
-    private var allNavigation: [OPDSLink] {
-        OPDSNavigationLinkFilter.navigableLinks(
-            from: (feed?.navigation ?? []) + extraNavigation,
-            currentFeedURL: activeFeedURL,
-            feedSelfURL: feedSelfURL,
-            ancestorURLs: effectiveAncestorURLs
-        )
-    }
-
-    private var allGroups: [OPDSGroup] {
-        (feed?.groups ?? []) + extraGroups
-    }
-
-    private func navigableLinks(for group: OPDSGroup) -> [OPDSLink] {
-        OPDSNavigationLinkFilter.navigableLinks(
-            from: group.navigation,
-            currentFeedURL: activeFeedURL,
-            feedSelfURL: feedSelfURL,
-            ancestorURLs: effectiveAncestorURLs
-        )
-    }
-
-    private var allPublications: [OPDSPublication] {
-        (feed?.publications ?? []) + extraPublications
-    }
-
-    private var hasVisibleGroupContent: Bool {
-        allGroups.contains { group in
-            !navigableLinks(for: group).isEmpty || !group.publications.isEmpty
-        }
-    }
-
     private var feedContentList: some View {
         List {
-            if let statusBanner {
+            firstRows
+
+            switch contents {
+            case .waiting:
+                Section {
+                    ProgressView("Loading OPDS feed…")
+                        .frame(maxWidth: .infinity)
+                        .listRowBackground(Color.clear)
+                }
+            case .failed(let message):
+                Section {
+                    failure(message)
+                        .frame(maxWidth: .infinity)
+                        .listRowBackground(Color.clear)
+                }
+            case .empty, .list, nil:
+                EmptyView()
+            }
+
+            if let statusMessage = page.statusMessage {
                 Section {
                     HStack(spacing: 8) {
                         Image(systemName: "info.circle.fill")
                             .foregroundStyle(TaiyakuTheme.accent)
-                        Text(statusBanner)
+                        Text(statusMessage)
                             .font(.caption)
                     }
                 }
             }
 
-            if !allNavigation.isEmpty {
+            let navigation = page.navigation
+            if !navigation.isEmpty {
                 Section("Browse") {
-                    ForEach(Array(allNavigation.enumerated()), id: \.offset) { _, link in
+                    ForEach(Array(navigation.enumerated()), id: \.offset) { _, link in
                         navigationRow(link)
                     }
                 }
             }
 
-            ForEach(Array(allGroups.enumerated()), id: \.offset) { _, group in
-                let groupNavigation = navigableLinks(for: group)
+            ForEach(Array(page.groups.enumerated()), id: \.offset) { _, group in
+                let groupNavigation = page.navigation(of: group)
                 if !groupNavigation.isEmpty || !group.publications.isEmpty {
                     Section {
                         ForEach(Array(groupNavigation.enumerated()), id: \.offset) { _, link in
@@ -544,22 +707,23 @@ public struct OPDSCatalogBrowserView: View {
                 }
             }
 
-            if !allPublications.isEmpty {
+            let publications = page.publications
+            if !publications.isEmpty {
                 Section("Publications") {
-                    ForEach(Array(allPublications.enumerated()), id: \.offset) { _, pub in
+                    ForEach(Array(publications.enumerated()), id: \.offset) { _, pub in
                         publicationRow(pub)
                     }
                 }
             }
 
-            if nextPageURL != nil {
+            if page.nextPageURL != nil {
                 Section {
                     Button {
-                        Task { await loadNextPage() }
+                        Task { await page.loadMore() }
                     } label: {
                         HStack {
                             Spacer()
-                            if isLoadingMore {
+                            if page.isLoadingMore {
                                 ProgressView()
                                     .controlSize(.small)
                             } else {
@@ -569,55 +733,49 @@ public struct OPDSCatalogBrowserView: View {
                             Spacer()
                         }
                     }
-                    .disabled(isLoadingMore)
+                    .disabled(page.isLoadingMore)
                 }
             }
 
-            if allNavigation.isEmpty && !hasVisibleGroupContent && allPublications.isEmpty {
+            if contents.map({ $0 == .empty }) ?? page.isEmpty {
                 Section {
-                    Text("This OPDS feed contains no navigation links or publications.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                    Text(
+                        search != nil
+                            ? "The server found nothing."
+                            : "This OPDS feed contains no navigation links or publications."
+                    )
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
                 }
             }
         }
         .listStyle(.insetGrouped)
+        // Below a strip the list has none of its own, whatever is first, but for `keepsOwnMargin`. A margin that
+        // changes at the moment a section comes in above the rows on screen can take the list to its top, so the space
+        // is part of the safe area.
+        .contentMargins(.top, spaceBelowChips == nil || keepsOwnMargin ? nil : 0, for: .scrollContent)
+        .safeAreaPadding(
+            .top,
+            PinnedStrip.spaceAboveList(
+                spaceBelowChips: spaceBelowChips, beginsWithHeader: !hasFirstRows && page.beginsWithHeader
+            )
+        )
+        .onChange(of: page.feed != nil && spaceBelowChips == nil, initial: true) { _, isWithoutStrip in
+            if isWithoutStrip { keepsOwnMargin = true }
+        }
         .refreshable {
-            let targetURL = activeFeedURL
-            let task: Task<Void, Never>
-            if let existing = activeRefreshTask, activeRefreshURL == targetURL {
-                task = existing
-            } else {
-                let refreshID = UUID()
-                let newTask = Task { @MainActor in
-                    defer {
-                        if activeRefreshID == refreshID {
-                            activeRefreshTask = nil
-                            activeRefreshURL = nil
-                            activeRefreshID = nil
-                        }
-                    }
-                    await loadFeed(for: targetURL, clearExisting: false)
-                }
-                activeRefreshTask = newTask
-                activeRefreshURL = targetURL
-                activeRefreshID = refreshID
-                task = newTask
-            }
-            await environment.waitForPull(task)
+            await environment.waitForPull(Task {
+                if let search { await search.reload() } else { await page.reload() }
+            })
         }
     }
 
     @ViewBuilder
     private func navigationRow(_ link: OPDSLink) -> some View {
         let title = (link.title?.isEmpty == false ? link.title! : link.href.lastPathComponent)
-        let nextAncestors = OPDSNavigationLinkFilter.nextAncestorURLs(
-            from: effectiveAncestorURLs,
-            currentFeedURL: activeFeedURL,
-            feedSelfURL: feedSelfURL
-        )
-        let destination = FeedDestination(
-            url: link.href, title: title, ancestorURLs: nextAncestors, series: OPDSSeriesContext(link: link)
+        let destination = OPDSFeedDestination(
+            source: source, url: link.href, title: title, ancestorURLs: page.ancestorURLsOfNextList,
+            series: OPDSSeriesContext(link: link)
         )
         NavigationLink(value: destination) {
             HStack(spacing: 12) {
@@ -628,7 +786,7 @@ public struct OPDSCatalogBrowserView: View {
                         sourceID: source.id,
                         title: title,
                         cornerRadius: 4,
-                        refreshToken: Int(truncatingIfNeeded: loadGeneration)
+                        refreshToken: Int(truncatingIfNeeded: page.loadGeneration)
                     )
                     .frame(width: 32)
                 } else {
@@ -668,7 +826,7 @@ public struct OPDSCatalogBrowserView: View {
                 title: publication.title,
                 author: publication.primaryAuthor,
                 cornerRadius: 6,
-                refreshToken: Int(truncatingIfNeeded: loadGeneration)
+                refreshToken: Int(truncatingIfNeeded: page.loadGeneration)
             )
             .frame(width: 52)
 
@@ -794,113 +952,20 @@ public struct OPDSCatalogBrowserView: View {
 
     // MARK: - Actions
 
-    private func loadFeed(for targetURL: URL, clearExisting: Bool = true) async {
-        loadGeneration &+= 1
-        let generation = loadGeneration
-        isLoading = true
-        isLoadingMore = false
-        errorMessage = nil
-        if clearExisting {
-            opener.cancel()
-            activeRefreshTask = nil
-            activeRefreshURL = nil
-            activeRefreshID = nil
-            feed = nil
-            loadedFeedURL = nil
-            extraNavigation = []
-            extraGroups = []
-            extraPublications = []
-            nextPageURL = nil
-            statusBanner = nil
-        }
-        defer {
-            if generation == loadGeneration, targetURL == activeFeedURL {
-                isLoading = false
-            }
-        }
-
-        do {
-            let adapter = environment.makeOPDSAdapter()
-            let (version, loaded) = try await adapter.detectAndFetchFeed(
-                url: targetURL,
-                authHeader: environment.authHeader(for: source)
-            )
-            guard !Task.isCancelled, generation == loadGeneration, targetURL == activeFeedURL else { return }
-            detectedVersion = version
-            feed = loaded
-            loadedFeedURL = targetURL
-            extraNavigation = []
-            extraGroups = []
-            extraPublications = []
-            nextPageURL = loaded.nextURL
-            isLoadingMore = false
-            statusBanner = nil
-            if isRootBrowser && rootSectionTabs.isEmpty {
-                rootSectionTabs = OPDSRootSectionTabs.buildTabs(
-                    rootFeedURL: feedURL,
-                    rootFeed: loaded
-                )
-            }
-        } catch {
-            guard !Task.isCancelled,
-                  !AppEnvironment.isCancellationError(error),
-                  generation == loadGeneration,
-                  targetURL == activeFeedURL
-            else { return }
-            if feed != nil {
-                statusBanner = "Refresh failed: \(error.localizedDescription)"
-            } else {
-                errorMessage = error.localizedDescription
-            }
-        }
-    }
-
-    private func loadNextPage() async {
-        guard let url = nextPageURL, !isLoadingMore else { return }
-        let targetURL = activeFeedURL
-        let generation = loadGeneration
-        isLoadingMore = true
-        defer {
-            if generation == loadGeneration, targetURL == activeFeedURL {
-                isLoadingMore = false
-            }
-        }
-
-        do {
-            let adapter = environment.makeOPDSAdapter()
-            let (_, loaded) = try await adapter.detectAndFetchFeed(
-                url: url,
-                authHeader: environment.authHeader(for: source)
-            )
-            guard !Task.isCancelled, generation == loadGeneration, targetURL == activeFeedURL else { return }
-            extraNavigation.append(contentsOf: loaded.navigation)
-            extraGroups.append(contentsOf: loaded.groups)
-            extraPublications.append(contentsOf: loaded.publications)
-            nextPageURL = loaded.nextURL
-        } catch {
-            guard !Task.isCancelled,
-                  !AppEnvironment.isCancellationError(error),
-                  generation == loadGeneration,
-                  targetURL == activeFeedURL
-            else { return }
-            statusBanner = "Failed to load next page: \(error.localizedDescription)"
-        }
-    }
-
     private func startOpeningPublication(_ publication: OPDSPublication) {
         opener.open(publication.id) {
-            try await environment.openOPDSPublication(publication, source: source, in: seriesOfLoadedFeed)
+            try await environment.openOPDSPublication(publication, source: source, in: page.seriesOfBooks)
         } onFailure: { error in
-            statusBanner = error.localizedDescription
+            page.show(status: error.localizedDescription)
         }
     }
 
     private func downloadPublication(_ publication: OPDSPublication) {
         do {
-            try environment.enqueueOPDSPublicationDownload(publication, source: source, in: seriesOfLoadedFeed)
-            statusBanner = "Queued “\(publication.title)” for offline download."
+            try environment.enqueueOPDSPublicationDownload(publication, source: source, in: page.seriesOfBooks)
+            page.show(status: "Queued “\(publication.title)” for offline download.")
         } catch {
-            statusBanner = error.localizedDescription
+            page.show(status: error.localizedDescription)
         }
     }
 }

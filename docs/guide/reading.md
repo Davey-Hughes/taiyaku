@@ -382,7 +382,8 @@ a group to show everything in it, and the chevron after the name to collapse or
 open it. Each device remembers what you collapsed. While the library you have
 open is hidden that way, the name it is under is drawn in the accent color, as
 a server's name is while you have everything on it open. An OPDS source with
-more than one library is a section of the same kind.
+more than one library is a section of the same kind, unless you browse it live:
+then it is a single row, which opens the server's own lists.
 
 On a narrow screen such as an iPhone's, each library is a chip above the
 covers, in the order of the sidebar. Groups have no chip there, as they made the

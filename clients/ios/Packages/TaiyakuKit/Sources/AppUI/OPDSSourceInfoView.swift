@@ -24,9 +24,12 @@ struct OPDSSourceInfoView: View {
                     } header: {
                         // Only the first section has no title of its own.
                         if let title = section.title { Text(title) } else { sourceName }
+                    } footer: {
+                        // A source with a note has this one section.
+                        if let note = info.note { Text(note) }
                     }
                 }
-                refreshSection
+                if info.offersReadEverything { refreshSection }
                 if AppBuildInfo.main.isTryApp {
                     Section { copyButton(for: info) }
                 }

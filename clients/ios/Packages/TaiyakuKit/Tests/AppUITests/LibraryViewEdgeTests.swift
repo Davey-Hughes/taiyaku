@@ -1,5 +1,6 @@
 import CoreModels
 import Foundation
+import Storage
 import Testing
 @testable import AppUI
 
@@ -75,5 +76,43 @@ struct LibraryViewEdgeTests {
         #expect(incomplete.emptyState()?.title == "No Available Matches")
         #expect(behind.emptyState() == .searchNeedsRefresh)
         #expect(behind.emptyState()?.title == "Matches Need a Refresh")
+    }
+
+    // MARK: - All with nothing saved
+
+    @Test("All with only live sources says what will appear there")
+    @MainActor func allWithOnlyLiveSources() async throws {
+        let environment = AppEnvironment(
+            database: try DatabaseManager.inMemory(),
+            credentials: InMemoryCredentialProvider(),
+            userDefaults: InMemoryUserDefaults(suiteName: "taiyaku.test.\(UUID().uuidString)")
+        )
+        func add(_ name: String, _ kind: SourceKind = .opds) async throws {
+            _ = try await environment.saveSource(
+                kind: kind, name: name, baseURL: URL(string: "https://catalog.local/\(name)"), sourceCredentials: nil,
+                browsesLive: kind == .opds
+            )
+        }
+        func emptyState(of scope: LibraryScope = .all, status: LibraryStatusFilter = .all) -> LibraryEmptyState? {
+            LibraryBrowseSnapshot.build(
+                environment: environment, scope: scope, statusFilter: status, mediaFilter: .all,
+                canRefreshScope: environment.canRefresh(scope)
+            ).emptyState
+        }
+
+        try await add("Shelf")
+        #expect(emptyState() == .onlyLiveSources(environment.sources.first))
+        #expect(emptyState()?.title == LibraryEmptyState.emptyScope(isAllLibraries: true, canRefresh: false).title)
+        #expect(emptyState()?.message
+            == "Books you read or download from a source that is browsed live appear here.")
+        #expect(emptyState(status: .unread) == .statusFilterNoMatches)
+        let shelf = LibraryScope.source(sourceID: try #require(environment.sources.first).id)
+        #expect(emptyState(of: shelf) == .emptyScope(isAllLibraries: false, canRefresh: false))
+
+        try await add("Komga")
+        #expect(emptyState() == .onlyLiveSources(nil))
+
+        try await add("Home", .taiyaku)
+        #expect(emptyState() == .emptyScope(isAllLibraries: true, canRefresh: true))
     }
 }

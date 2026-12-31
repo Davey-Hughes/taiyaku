@@ -357,6 +357,8 @@ public enum LibraryEmptyState: Equatable, Sendable {
     case mediaFilterNoMatches
     case emptyScope(isAllLibraries: Bool, canRefresh: Bool, isGroup: Bool = false)
     case readingSources(names: [String])
+    /// Nothing is saved, and every server is browsed live. The source is there when it is the only one.
+    case onlyLiveSources(Source?)
 
     public static func resolve(
         searchText: String,
@@ -401,7 +403,7 @@ public enum LibraryEmptyState: Equatable, Sendable {
         switch self {
         case .statusFilterNoMatches, .mediaFilterNoMatches:
             return true
-        case .searchNoMatches, .searchUnavailable, .searchNeedsRefresh, .emptyScope, .readingSources:
+        case .searchNoMatches, .searchUnavailable, .searchNeedsRefresh, .emptyScope, .readingSources, .onlyLiveSources:
             return false
         }
     }
@@ -416,7 +418,7 @@ public enum LibraryEmptyState: Equatable, Sendable {
             return "No Available Matches"
         case .searchNeedsRefresh:
             return "Matches Need a Refresh"
-        case .emptyScope:
+        case .emptyScope, .onlyLiveSources:
             return "No Items Yet"
         case .readingSources(let names):
             return "Reading \(ListFormatter.localizedString(byJoining: names.map { "“\($0)”" }))"
@@ -429,7 +431,7 @@ public enum LibraryEmptyState: Equatable, Sendable {
             return "magnifyingglass"
         case .statusFilterNoMatches:
             return "line.3.horizontal.decrease.circle"
-        case .emptyScope, .readingSources:
+        case .emptyScope, .readingSources, .onlyLiveSources:
             return "book.closed"
         }
     }
@@ -459,6 +461,8 @@ public enum LibraryEmptyState: Equatable, Sendable {
             return canRefresh ? "\(message) Pull down to refresh." : message
         case .readingSources:
             return nil
+        case .onlyLiveSources:
+            return "Books you read or download from a source that is browsed live appear here."
         }
     }
 }
@@ -525,6 +529,21 @@ public struct LibraryBrowseControlsState: Sendable, Equatable {
     }
 }
 
+extension AppEnvironment {
+    /// Whether a refresh of this page of Library reads anything.
+    func canRefresh(_ scope: LibraryScope) -> Bool {
+        refreshableSources.contains { scope == .all || $0.id == scope.sourceID }
+    }
+
+    /// Whether this page of Library has the button for a refresh. It is left out where live sources are the reason that
+    /// there is nothing to refresh, because it could never be used there.
+    func hasRefreshButton(_ scope: LibraryScope) -> Bool {
+        let here = sources.filter { scope == .all || $0.id == scope.sourceID }
+        if scope != .all, here.contains(where: { $0.kind == .local }) { return false }
+        return canRefresh(scope) || !here.contains(where: \.browsesLive)
+    }
+}
+
 /// Pure snapshot model produced for `LibraryView` browse mode.
 public struct LibraryBrowseSnapshot: Sendable, Equatable {
     public let showMediaFilterChips: Bool
@@ -565,7 +584,7 @@ public struct LibraryBrowseSnapshot: Sendable, Equatable {
             LibraryMediaClassifier.matches(effectiveMediaFilter, kinds: mediaKindsBySeriesID[item.id] ?? [])
         }
 
-        let emptyState: LibraryEmptyState? = filteredSeries.isEmpty
+        var emptyState: LibraryEmptyState? = filteredSeries.isEmpty
             ? LibraryEmptyState.resolve(
                 searchText: "",
                 activeScope: scope,
@@ -575,6 +594,12 @@ public struct LibraryBrowseSnapshot: Sendable, Equatable {
                 canRefreshScope: canRefreshScope
             )
             : nil
+        let liveSources = environment.sources.filter(\.browsesLive)
+        if case .emptyScope(isAllLibraries: true, _, _) = emptyState, !liveSources.isEmpty,
+           environment.refreshableSources.isEmpty
+        {
+            emptyState = .onlyLiveSources(liveSources.count == 1 ? liveSources[0] : nil)
+        }
 
         return LibraryBrowseSnapshot(
             showMediaFilterChips: showMediaChips,
@@ -670,7 +695,11 @@ public enum CompactScopeModel: Sendable {
                     groups: taiyakuGroupsBySourceID[source.id] ?? [],
                     activeScope: activeScope
                 )
-            case .opds: opdsOptions(opdsLibrariesBySourceID[source.id] ?? [], activeScope: activeScope)
+            case .opds:
+                opdsOptions(
+                    SidebarLayoutModel.listedLibraries(of: source, in: opdsLibrariesBySourceID),
+                    activeScope: activeScope
+                )
             case .local: []
             }
         }
@@ -842,12 +871,23 @@ public struct LibraryView: View {
     @State private var readListModalID: UUID?
     /// Opens the book of a hit, under the ID of the hit.
     @State private var opener = PublicationOpener()
+    @State private var keptLiveCatalog = KeptLiveCatalog()
+
+    /// The source whose saved series this shows, on a page on top of its own. Nil for Library itself, which shows what
+    /// is chosen.
+    private let savedSourceID: String?
 
     private let gridColumns = [
         GridItem(.adaptive(minimum: 122, maximum: 172), spacing: 14, alignment: .top),
     ]
 
-    public init() {}
+    public init() {
+        savedSourceID = nil
+    }
+
+    init(savedSeriesOf sourceID: String) {
+        savedSourceID = sourceID
+    }
 
     private var usesPadLayout: Bool {
         TaiyakuChromeMetrics.usesPadLayout(
@@ -856,8 +896,12 @@ public struct LibraryView: View {
         )
     }
 
+    private var savedScope: LibraryScope? {
+        savedSourceID.map { .source(sourceID: $0) }
+    }
+
     private var activeScope: LibraryScope {
-        environment.displayedLibraryScope
+        savedScope ?? environment.displayedLibraryScope
     }
 
     private var activeTaiyakuLibraryID: String? {
@@ -875,7 +919,7 @@ public struct LibraryView: View {
     }
 
     private var activeScopeTitle: String {
-        switch environment.selectedLibraryScope {
+        switch savedScope ?? environment.selectedLibraryScope {
         case .all:
             return BrowseLabelFormatter.sidebarHeading
         case .taiyakuLibrary(_, let libraryID):
@@ -892,7 +936,8 @@ public struct LibraryView: View {
     }
 
     private var navigationTitleText: String {
-        usesPadLayout ? activeScopeTitle : "Library"
+        if savedSourceID != nil { return "Saved in Library" }
+        return usesPadLayout ? activeScopeTitle : "Library"
     }
 
     private var isViewingLocalScope: Bool {
@@ -901,20 +946,18 @@ public struct LibraryView: View {
     }
 
     private var canRefreshCurrentScope: Bool {
-        switch activeScope {
-        case .all:
-            return environment.sources.contains { $0.kind != .local }
-        case .taiyakuLibrary(let sourceID, _), .taiyakuGroup(let sourceID, _), .opdsLibrary(let sourceID, _),
-             .source(let sourceID):
-            guard let source = environment.source(id: sourceID) else { return false }
-            return source.kind != .local
-        }
+        environment.canRefresh(activeScope)
     }
 
     public var body: some View {
         @Bindable var environment = environment
-        let request = environment.librarySearchRequest
-        let snapshot = request.query.isEmpty ? buildSnapshot() : nil
+        let chosenCatalog = savedSourceID == nil ? keptLiveCatalog.chosen(in: environment) : nil
+        // Nil while a search of everything covers the page of the source.
+        let liveCatalog = savedSourceID == nil ? keptLiveCatalog.onScreen(in: environment) : nil
+        let search = environment.searchOfPage(savedSeriesOf: savedSourceID)
+        let request = search.request
+        let hasRefreshButton = environment.hasRefreshButton(activeScope)
+        let snapshot = liveCatalog == nil && request.query.isEmpty ? buildSnapshot() : nil
         let visibleSeries = snapshot?.filteredSeries ?? []
         let visibleSeriesIDs = visibleSeries.map(\.id)
         let visibleSeriesIDSet = Set(visibleSeriesIDs)
@@ -930,8 +973,30 @@ public struct LibraryView: View {
             isSelecting: isCurrentlySelecting
         )
 
-        Group {
-            if snapshot != nil && environment.sources.isEmpty && environment.series.isEmpty {
+        // The blank page has an indicator of its own.
+        let waitingQuery: String? = if let liveCatalog {
+            liveCatalog.search.isSearching && !liveCatalog.search.isBlank ? search.liveQuery : nil
+        } else {
+            searchedQuery(of: request)
+        }
+
+        // A live source comes and goes at once, with or without a search. Its page and the others have chips of their
+        // own, which would be pale while the pages fade into each other. Between two usual pages this stays the same,
+        // and so does their animation. The pages are in a stack, because a Group would hand the transaction on to each
+        // of them, where it does not reach their coming and going.
+        let livePages = [chosenCatalog, liveCatalog].map { $0.map { ObjectIdentifier($0.root) } }
+        ZStack {
+            if let chosenCatalog {
+                ZStack {
+                    LiveCatalogPage(
+                        catalog: chosenCatalog, query: liveCatalog == nil ? nil : search.liveQuery,
+                        showsChips: !usesPadLayout
+                    )
+                    if liveCatalog == nil {
+                        libraryScrollView(snapshot: snapshot, request: request, isSelecting: false)
+                    }
+                }
+            } else if snapshot != nil && environment.sources.isEmpty && environment.series.isEmpty {
                 emptyNoSourcesView
             } else {
                 libraryScrollView(
@@ -941,14 +1006,22 @@ public struct LibraryView: View {
                 )
             }
         }
+        .transaction(value: livePages) { $0.animation = nil }
+        // Inside of the destinations, because a page on top must stay when the field comes or goes.
+        .modifier(LibrarySearchField(
+            isShown: search.hasField,
+            prompt: "Search \(liveCatalog?.source.name ?? "library")",
+            announcement: "Searching \(liveCatalog?.source.name ?? "Library")…",
+            text: $environment.librarySearchText,
+            searchedQuery: waitingQuery,
+            isPageBlank: liveCatalog?.search.isBlank ?? environment.librarySearch.presentation(for: request).isBlank
+        ))
         .navigationTitle(navigationTitleText)
-        .navigationDestination(for: Series.self) { series in
-            SeriesDetailView(
-                series: series,
-                taiyakuLibraryID: activeTaiyakuLibraryID,
-                taiyakuGroupID: activeTaiyakuGroupID
-            )
-        }
+        .modifier(LibraryDestinations(
+            isFirstPage: savedSourceID == nil,
+            taiyakuLibraryID: activeTaiyakuLibraryID,
+            taiyakuGroupID: activeTaiyakuGroupID
+        ))
         .navigationDestination(item: $openedSeriesPage) { page in
             SeriesDetailView(
                 series: page.series,
@@ -956,21 +1029,6 @@ public struct LibraryView: View {
                 taiyakuGroupID: activeTaiyakuGroupID
             )
         }
-        .navigationDestination(for: ServerHit.self) { hit in
-            ServerSeriesPage(hit: hit)
-        }
-        .searchable(
-            text: $environment.librarySearchText,
-            placement: .navigationBarDrawer(displayMode: .always),
-            prompt: "Search library"
-        )
-        .background(LibrarySearchBarLink(
-            text: environment.librarySearchText,
-            searchedQuery: searchedQuery(of: request),
-            isPageBlank: environment.librarySearch.presentation(for: request).isBlank
-        ))
-        .autocorrectionDisabled()
-        .textInputAutocapitalization(.never)
         .toolbar {
             if isViewingLocalScope {
                 if isCurrentlySelecting {
@@ -1003,14 +1061,16 @@ public struct LibraryView: View {
                             && (!canSelectLocalImports || environment.isImportingLocalArchives)
                     )
                 }
-            } else {
+            } else if liveCatalog == nil {
                 if controls.showsSortAndFilterMenu {
                     ToolbarItem(placement: .topBarTrailing) {
                         sortAndFilterMenu(controls: controls)
                     }
                 }
-                ToolbarItem(placement: .topBarTrailing) {
-                    LibraryRefreshButton(canRefreshScope: canRefreshCurrentScope, isListOpen: $isReadListOpen)
+                if hasRefreshButton {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        LibraryRefreshButton(canRefreshScope: canRefreshCurrentScope, isListOpen: $isReadListOpen)
+                    }
                 }
             }
         }
@@ -1095,9 +1155,12 @@ public struct LibraryView: View {
                 openedSeriesPage = nil
             }
         }
-        .onChange(of: isViewingLocalScope) { _, isLocal in
-            // Local Imports has no refresh button, so nothing else would close its list.
-            if isLocal { isReadListOpen = false }
+        .onChange(of: environment.libraryShowings) {
+            openedSeriesPage = nil
+        }
+        .onChange(of: hasRefreshButton) { _, hasButton in
+            // Nothing else would close the button's list on a page without it.
+            if !hasButton { isReadListOpen = false }
         }
         .onChange(of: request.query) { _, newQuery in
             if !newQuery.isEmpty {
@@ -1123,6 +1186,7 @@ public struct LibraryView: View {
             }
         }
         .task(id: request) {
+            guard search.runsLibrarySearch else { return }
             await environment.librarySearch.run(request, load: {
                 [sources = environment.sources, libraries = environment.taiyakuLibraries,
                  groups = environment.taiyakuLibraryGroups,
@@ -1225,8 +1289,7 @@ public struct LibraryView: View {
         request: LibrarySearch.Request,
         isSelecting: Bool
     ) -> some View {
-        @Bindable var environment = environment
-        let showCompactScopeBar = !usesPadLayout && !environment.sources.isEmpty
+        let showCompactScopeBar = !usesPadLayout && !environment.sources.isEmpty && savedSourceID == nil
 
         return ScrollView {
             LazyVStack(alignment: .leading, spacing: 22) {
@@ -1248,12 +1311,7 @@ public struct LibraryView: View {
                 }
 
                 if usesPadLayout, snapshot == nil, environment.selectedLibraryScope != .all {
-                    Picker("Search in", selection: $environment.searchAllLibraries) {
-                        Text(environment.selectedLibraryScope.narrowedSearchTitle).tag(false)
-                        Text("All Libraries").tag(true)
-                    }
-                    .pickerStyle(.segmented)
-                    .padding(.horizontal, 16)
+                    SearchScopePicker()
                 } else if showCompactScopeBar || snapshot?.showMediaFilterChips == true {
                     VStack(alignment: .leading, spacing: 10) {
                         if showCompactScopeBar {
@@ -1294,9 +1352,7 @@ public struct LibraryView: View {
             isScrolledDown: { environment.isLibraryScrolledDown }
         ))
         .background(TaiyakuTheme.surfaceGrouped.ignoresSafeArea())
-        .refreshable {
-            await environment.refreshCurrentScopeForPull()
-        }
+        .modifier(LibraryPull(isOffered: savedSourceID == nil))
         .onChange(of: environment.refreshNotices(for: activeScope)) { _, current in
             let notices = environment.takeNoticesToAnnounce(of: current)
             if !notices.isEmpty {
@@ -1886,6 +1942,13 @@ public struct LibraryView: View {
                 if canRefresh {
                     refreshLibraryButton("Refresh")
                 }
+            case .onlyLiveSources(let source):
+                if let source {
+                    Button("Browse \(source.name)") {
+                        environment.showInLibrary(source)
+                    }
+                    .taiyakuGlassButtonStyle(prominent: false)
+                }
             case .readingSources:
                 EmptyView()
             }
@@ -1919,34 +1982,94 @@ public struct LibraryView: View {
 
 // MARK: - Subviews
 
+/// Library in a window without the sidebar, where a page stays open on top of it while another tab is shown.
+struct LibraryTabStack: View {
+    @Environment(AppEnvironment.self) private var environment
+    @State private var path = NavigationPath()
+
+    var body: some View {
+        NavigationStack(path: $path) {
+            LibraryView()
+        }
+        .onChange(of: environment.libraryShowings) {
+            path = NavigationPath()
+        }
+    }
+}
+
+/// The pages that open on top of Library, for the first page of its stack. A page on top opens its own by these.
+private struct LibraryDestinations: ViewModifier {
+    let isFirstPage: Bool
+    let taiyakuLibraryID: String?
+    let taiyakuGroupID: String?
+
+    func body(content: Content) -> some View {
+        if isFirstPage {
+            content
+                .navigationDestination(for: Series.self) { series in
+                    SeriesDetailView(series: series, taiyakuLibraryID: taiyakuLibraryID, taiyakuGroupID: taiyakuGroupID)
+                }
+                .navigationDestination(for: ServerHit.self) { hit in
+                    ServerSeriesPage(hit: hit)
+                }
+                .navigationDestination(for: SavedSeriesDestination.self) { saved in
+                    SavedSeriesPage(sourceID: saved.sourceID)
+                }
+                .opensOPDSFeeds()
+        } else {
+            content
+        }
+    }
+}
+
+/// The pull to refresh, on a page that has something to refresh.
+private struct LibraryPull: ViewModifier {
+    let isOffered: Bool
+    @Environment(AppEnvironment.self) private var environment
+
+    func body(content: Content) -> some View {
+        if isOffered {
+            content.refreshable { await environment.refreshCurrentScopeForPull() }
+        } else {
+            content
+        }
+    }
+}
+
+/// The saved series of a source that is browsed live.
+private struct SavedSeriesPage: View {
+    let sourceID: String
+
+    @Environment(AppEnvironment.self) private var environment
+
+    var body: some View {
+        if environment.source(id: sourceID) == nil {
+            // Library would say that nothing is saved yet.
+            LostSourceView(title: "Saved in Library", isRemoved: true, isSeries: false)
+        } else {
+            LibraryView(savedSeriesOf: sourceID)
+        }
+    }
+}
+
 /// The books that a server has of a series among the results of a search.
 private struct ServerSeriesPage: View {
     let hit: ServerHit
 
     @Environment(AppEnvironment.self) private var environment
-    /// Where the source was when the page opened. Its books are from there, and one that is opened after an edit would be
-    /// saved as a book of the server at the new address. The series itself can be on a server that the catalog links to.
-    @State private var address: URL?
 
     var body: some View {
         let source = environment.source(id: hit.sourceID)
-        if case .series(let link) = hit.content, let source, address == nil || address == source.baseURL {
-            OPDSCatalogBrowserView(
-                source: source, feedURL: link.href, title: hit.title, series: OPDSSeriesContext(link: link)
+        if case .series(let link) = hit.content, let source {
+            OPDSFeedView(
+                page: OPDSFeedPage(
+                    environment: environment, source: source, url: link.href, series: OPDSSeriesContext(link: link),
+                    isRoot: true
+                ),
+                initialTitle: hit.title
             )
-            .onAppear { address = source.baseURL }
         } else {
-            ContentUnavailableView(
-                source == nil ? "Source Removed" : "Source Changed",
-                systemImage: "server.rack",
-                description: Text(
-                    source == nil
-                        ? "This series was on a source that is no longer in Sources."
-                        : "This series was at the address that the source had before."
-                )
-            )
-            .navigationTitle(hit.title)
-            .navigationBarTitleDisplayMode(.inline)
+            LostSourceView(title: hit.title, isRemoved: source == nil, isSeries: true)
         }
     }
 }
@@ -2155,9 +2278,24 @@ struct CoverCaption: View {
     }
 }
 
+/// Widens a search to All and back, beside the sidebar.
+struct SearchScopePicker: View {
+    @Environment(AppEnvironment.self) private var environment
+
+    var body: some View {
+        @Bindable var environment = environment
+        Picker("Search in", selection: $environment.searchAllLibraries) {
+            Text(environment.selectedLibraryScope.narrowedSearchTitle).tag(false)
+            Text("All Libraries").tag(true)
+        }
+        .pickerStyle(.segmented)
+        .padding(.horizontal, 16)
+    }
+}
+
 /// The chips of the library's pages, in a window without the sidebar.
 @MainActor
-private struct ScopeChipStrip: View {
+struct ScopeChipStrip: View {
     let searching: Bool
 
     @Environment(AppEnvironment.self) private var environment
@@ -2199,9 +2337,10 @@ private struct ScopeChipStrip: View {
         // The covers move up and down with the chips as Continue Reading goes and comes.
         withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) {
             choice += 1
-            environment.searchAllLibraries = searchingAll
-            if !searchingAll {
-                environment.selectedLibraryScope = scope
+            if searchingAll {
+                environment.searchAllLibraries = true
+            } else {
+                environment.narrowSearch(to: scope)
             }
         }
     }
@@ -2669,6 +2808,37 @@ private struct SearchedPageTop: ViewModifier {
     }
 }
 
+/// Library's search field, for a page that has one. Pages that have one share this branch, so that the field stays as
+/// it is between them and does not flicker (O1026).
+private struct LibrarySearchField: ViewModifier {
+    let isShown: Bool
+    let prompt: String
+    /// As for `LibrarySearchBarLink`.
+    let announcement: String
+    @Binding var text: String
+    /// As for `LibrarySearchBarLink`.
+    let searchedQuery: String?
+    let isPageBlank: Bool
+
+    func body(content: Content) -> some View {
+        if isShown {
+            content
+                .searchable(
+                    text: $text,
+                    placement: .navigationBarDrawer(displayMode: .always),
+                    prompt: prompt
+                )
+                .background(LibrarySearchBarLink(
+                    text: text, searchedQuery: searchedQuery, isPageBlank: isPageBlank, announcement: announcement
+                ))
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+        } else {
+            content
+        }
+    }
+}
+
 /// What Library does to its search field that `.searchable` cannot: it keeps the text, and tells that a search is slow.
 struct LibrarySearchBarLink: View {
     /// How long a search lasts after its last letter, or after its first results on a blank page, before the field tells of
@@ -2682,6 +2852,8 @@ struct LibrarySearchBarLink: View {
     let searchedQuery: String?
     /// Whether the page is blank and so has an indicator of its own.
     let isPageBlank: Bool
+    /// What is said when the search is slow.
+    var announcement = "Searching Library…"
     @State private var isSlow = false
 
     var body: some View {
@@ -2693,7 +2865,7 @@ struct LibrarySearchBarLink: View {
             .onChange(of: isSlow) {
                 // The spinner has no words of its own.
                 if isSlow, !text.isEmpty {
-                    AccessibilityNotification.Announcement("Searching Library…").post()
+                    AccessibilityNotification.Announcement(announcement).post()
                 }
             }
             .task(id: searchedQuery) {

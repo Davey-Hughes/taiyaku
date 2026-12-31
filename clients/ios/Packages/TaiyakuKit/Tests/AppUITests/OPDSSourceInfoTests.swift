@@ -96,6 +96,33 @@ struct OPDSSourceInfoTests {
         #expect(!info.sections.flatMap(\.rows).contains { $0.value == .state(.no) })
     }
 
+    @Test("Info of a live source has only what is known without a full read")
+    func liveSource() throws {
+        let info = Info(
+            record: Self.record(nil, try Self.facts(version: "v2")),
+            search: .template("https://books.example/?q={q}"), browsesLive: true, wantsEverything: false,
+            now: Self.day(25), calendar: Self.calendar, locale: Locale(identifier: "en_GB")
+        )
+        let sentence = "This source is browsed live, so the app keeps no copy of its catalog and has nothing to refresh."
+        #expect(info.sections.map(\.title) == [nil])
+        #expect(info.sections.flatMap(\.rows).map(\.title) == ["OPDS version", "Search"])
+        #expect(info.note == sentence)
+        #expect(info.text(app: "1.2 (3)", system: "iOS 27.0") == """
+        OPDS source, Taiyaku 1.2 (3), iOS 27.0
+        \(sentence)
+        OPDS version: 2.0
+        Search: Yes
+        """)
+    }
+
+    @Test("Info of a source that is not live offers to read everything")
+    func sourceThatIsNotLive() throws {
+        let info = Self.info(Self.record(try Self.signals(), try Self.facts()))
+        #expect(info.note == nil)
+        #expect(info.offersReadEverything)
+        #expect(info.sections.map(\.title) == [nil, "Refreshing", "Reading", "Browsing"])
+    }
+
     @Test("The rows of a Stump over 1.2")
     func stump() throws {
         let signals = try Self.signals(["date": "lost", "count": "lost", "newest": "proven", "newBooksListed": 3])

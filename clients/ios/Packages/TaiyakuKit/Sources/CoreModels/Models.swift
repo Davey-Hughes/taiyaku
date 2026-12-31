@@ -42,20 +42,27 @@ public struct Source: Identifiable, Sendable, Hashable, Codable {
     public var name: String
     public var baseURL: URL?
     public var authRef: String?
+    /// Library shows the server's own lists, and the app never reads the catalog in full.
+    public var browsesLive: Bool
 
     public init(
         id: String,
         kind: SourceKind,
         name: String,
         baseURL: URL? = nil,
-        authRef: String? = nil
+        authRef: String? = nil,
+        browsesLive: Bool = false
     ) {
         self.id = id
         self.kind = kind
         self.name = name
         self.baseURL = baseURL
         self.authRef = authRef
+        self.browsesLive = browsesLive
     }
+
+    /// Whether a refresh reads this source.
+    public var isReadByRefresh: Bool { kind != .local && !browsesLive }
 }
 
 /// Distinguishes multi-volume series entries from standalone single-book catalog items.

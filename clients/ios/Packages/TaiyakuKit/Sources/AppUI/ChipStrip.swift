@@ -2,6 +2,11 @@
 import SwiftUI
 import TaiyakuDesign
 
+enum ChipRow {
+    /// The space that a `ChipStrip` has above and below its chips.
+    static let verticalMargin: CGFloat = 4
+}
+
 /// Chips in a row that scrolls sideways, one of them lit for the open page. The row scrolls to the lit chip when it
 /// appears, when another page is opened, and when its width or the text size changes. If the lit chip is in view, it
 /// stays so as a search makes the chip All longer or shorter. Otherwise the row stays where the person left it. Only a
@@ -72,7 +77,7 @@ struct ChipStrip<Chip: Identifiable, Label: View>: View {
                     .fixedSize(horizontal: true, vertical: false)
                 }
                 .padding(.horizontal, LitChip.margin)
-                .padding(.vertical, 4)
+                .padding(.vertical, ChipRow.verticalMargin)
             }
             // The strip scrolls no further than the row reaches at that moment. A row that got longer in an animation
             // would stop it short of the lit chip.

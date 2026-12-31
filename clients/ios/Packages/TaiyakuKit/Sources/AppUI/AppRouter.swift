@@ -120,6 +120,7 @@ public struct SourceEditorDraft: Sendable, Hashable {
     public var username: String
     public var password: String
     public var deviceKeyName: String
+    public var browsesLive: Bool
 
     public init(
         name: String = "",
@@ -128,7 +129,8 @@ public struct SourceEditorDraft: Sendable, Hashable {
         apiKey: String = "",
         username: String = "",
         password: String = "",
-        deviceKeyName: String = ""
+        deviceKeyName: String = "",
+        browsesLive: Bool = false
     ) {
         self.name = name
         self.urlText = urlText
@@ -137,6 +139,7 @@ public struct SourceEditorDraft: Sendable, Hashable {
         self.username = username
         self.password = password
         self.deviceKeyName = deviceKeyName
+        self.browsesLive = browsesLive
     }
 
     public static func defaultAuthMode(for kind: SourceKind) -> SourceAuthMode {
@@ -169,6 +172,7 @@ public struct SourceEditorDraft: Sendable, Hashable {
             || !password.isEmpty
             || !deviceKeyName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             || authMode != Self.defaultAuthMode(for: kind)
+            || kind == .opds && browsesLive
     }
 
     /// Applies a scanned or pasted `TaiyakuConnectPayload` to this draft.
@@ -202,6 +206,7 @@ public struct SourceEditorInitialState: Sendable, Equatable {
     public let username: String
     public let password: String
     public let deviceKeyName: String
+    public let browsesLive: Bool
     public let shouldPrefillExistingCredentials: Bool
     public let shouldAutoTestOnAppear: Bool
 
@@ -213,6 +218,7 @@ public struct SourceEditorInitialState: Sendable, Equatable {
         username: String,
         password: String,
         deviceKeyName: String,
+        browsesLive: Bool = false,
         shouldPrefillExistingCredentials: Bool,
         shouldAutoTestOnAppear: Bool
     ) {
@@ -223,6 +229,7 @@ public struct SourceEditorInitialState: Sendable, Equatable {
         self.username = username
         self.password = password
         self.deviceKeyName = deviceKeyName
+        self.browsesLive = browsesLive
         self.shouldPrefillExistingCredentials = shouldPrefillExistingCredentials
         self.shouldAutoTestOnAppear = shouldAutoTestOnAppear
     }
@@ -243,6 +250,7 @@ public struct SourceEditorInitialState: Sendable, Equatable {
                     username: "",
                     password: "",
                     deviceKeyName: "",
+                    browsesLive: existingSource.browsesLive,
                     shouldPrefillExistingCredentials: false,
                     shouldAutoTestOnAppear: true
                 )
@@ -255,6 +263,7 @@ public struct SourceEditorInitialState: Sendable, Equatable {
                 username: "",
                 password: "",
                 deviceKeyName: "",
+                browsesLive: existingSource.browsesLive,
                 shouldPrefillExistingCredentials: true,
                 shouldAutoTestOnAppear: false
             )
@@ -271,6 +280,7 @@ public struct SourceEditorInitialState: Sendable, Equatable {
                 username: applied.username,
                 password: applied.password,
                 deviceKeyName: applied.deviceKeyName,
+                browsesLive: applied.browsesLive,
                 shouldPrefillExistingCredentials: false,
                 shouldAutoTestOnAppear: true
             )
@@ -284,6 +294,7 @@ public struct SourceEditorInitialState: Sendable, Equatable {
             username: baseDraft.username,
             password: baseDraft.password,
             deviceKeyName: baseDraft.deviceKeyName,
+            browsesLive: baseDraft.browsesLive,
             shouldPrefillExistingCredentials: false,
             shouldAutoTestOnAppear: false
         )
@@ -384,6 +395,12 @@ public struct SidebarLayoutModel: Sendable, Equatable {
         taiyakuSections.count == 1 && opdsSections.isEmpty && otherSources.isEmpty
     }
 
+    /// The libraries of an OPDS source that the sidebar and the chips list.
+    static func listedLibraries(of source: Source, in bySourceID: [String: [OPDSLibrary]]) -> [OPDSLibrary] {
+        // A live source has one page, whatever libraries its server has.
+        source.browsesLive ? [] : bySourceID[source.id] ?? []
+    }
+
     public static func defaultOPDSExpansionState(libraryCount: Int, sourceCount: Int) -> Bool {
         !(libraryCount > 5 && sourceCount > 1)
     }
@@ -415,7 +432,7 @@ public struct SidebarLayoutModel: Sendable, Equatable {
                     otherSources.append(source)
                 }
             case .opds:
-                let libraries = opdsLibrariesBySourceID[source.id] ?? []
+                let libraries = listedLibraries(of: source, in: opdsLibrariesBySourceID)
                 // Keep 0- or 1-library OPDS servers flat in Other Sources instead of wrapping a single row.
                 if libraries.count >= 2 {
                     opdsSections.append(SourceSection(
@@ -1076,6 +1093,8 @@ public final class AppEnvironment {
     static let unshownPositionsDefaultsKey = "dev.taiyaku.unshownServerPositions.v1"
     private static let opdsRefreshDefaultsKey = "dev.taiyaku.opdsRefreshes.v1"
     private static let opdsSearchSupportDefaultsKey = "taiyaku.opdsSearchSupport"
+    private static let readSearchFilesDefaultsKey = "taiyaku.opdsSearchFiles"
+    private static let opdsVersionsDefaultsKey = "taiyaku.opdsVersions"
     static let taiyakuSyncDatesDefaultsKey = "dev.taiyaku.taiyakuSyncDates.v1"
     private static let unfinishedFirstReadsDefaultsKey = "dev.taiyaku.unfinishedFirstReads.v1"
     private static let formerAddressesDefaultsKey = "dev.taiyaku.opdsFormerAddresses.v1"
@@ -1116,6 +1135,7 @@ public final class AppEnvironment {
         didSet {
             if oldValue != selectedLibraryScope {
                 searchAllLibraries = false
+                endSearchIfChosenPageHasNone()
             }
             if case .library(let currentScope) = selectedDestination,
                currentScope != selectedLibraryScope
@@ -1166,6 +1186,8 @@ public final class AppEnvironment {
     }
 
     public private(set) var sources: [Source] = []
+    /// The sources that a refresh reads.
+    var refreshableSources: [Source] { sources.filter(\.isReadByRefresh) }
     public private(set) var taiyakuLibraries: [TaiyakuLibrary] = []
     public private(set) var taiyakuLibraryGroups: [TaiyakuLibraryGroup] = []
     public private(set) var opdsLibraries: [OPDSLibrary] = []
@@ -1192,11 +1214,34 @@ public final class AppEnvironment {
     private(set) var opdsSearchSupport: [String: OPDSSearchSupport] = [:] {
         didSet {
             userDefaults.set(try? JSONEncoder().encode(opdsSearchSupport), forKey: Self.opdsSearchSupportDefaultsKey)
+            // The page has no field from now on, so nobody could see or change what was typed.
+            if let source = liveSourceOnScreen, opdsSearchSupport[source.id]?.canSearch == false {
+                librarySearchText = ""
+            }
+        }
+    }
+    /// The sources whose search was found gone from its address since the app began or the source was last edited, by
+    /// source ID. That took the entry out of `opdsSearchSupport`. One that has come since counts for more.
+    private(set) var sourcesWithGoneSearch: Set<String> = []
+    /// The OpenSearch file that an entry of `opdsSearchSupport` was read from, by source ID. Stored too, because the
+    /// first list of a source that is browsed live names the file again after a launch.
+    @ObservationIgnored private var readSearchFiles: [String: URL] = [:] {
+        didSet {
+            guard readSearchFiles != oldValue else { return }
+            userDefaults.set(try? JSONEncoder().encode(readSearchFiles), forKey: Self.readSearchFilesDefaultsKey)
+        }
+    }
+    /// The version of OPDS that each source that is browsed live answers with, by source ID. That of any other is in its
+    /// refresh record.
+    private(set) var opdsVersions: [String: OPDSVersion] = [:] {
+        didSet {
+            userDefaults.set(try? JSONEncoder().encode(opdsVersions), forKey: Self.opdsVersionsDefaultsKey)
         }
     }
     /// What came of the last refresh of a source that the person asked for in its row, or of its last connection test, by
-    /// source ID. A new read takes it out, because the row would show it as what came of that read. An edit or a deletion
-    /// does too, because it is about the source from before.
+    /// source ID. A new read takes it out, because the row would show it as what came of that read, and so does the
+    /// first list of a source that is browsed live, which has no other read. An edit or a deletion does too, because it
+    /// is about the source from before.
     private(set) var sourceResults: [String: SourceResult] = [:]
     /// How many reads of each source have begun, and edits been made to it, by source ID. One of either makes a
     /// connection test that is under way old.
@@ -1218,7 +1263,13 @@ public final class AppEnvironment {
     }
 
     // Widen the results without changing the sidebar destination that clearing should restore.
-    var searchAllLibraries = false
+    var searchAllLibraries = false {
+        didSet {
+            if oldValue, !searchAllLibraries { endSearchIfChosenPageHasNone() }
+        }
+    }
+    /// Counts the times that another page of the app has led to a source in Library, which closes what is open there.
+    var libraryShowings = 0
     var displayedLibraryScope: LibraryScope {
         searchAllLibraries ? .all : selectedLibraryScope
     }
@@ -1911,6 +1962,16 @@ public final class AppEnvironment {
         {
             self.opdsSearchSupport = support
         }
+        if let data = userDefaults.data(forKey: Self.readSearchFilesDefaultsKey),
+           let files = try? JSONDecoder().decode([String: URL].self, from: data)
+        {
+            self.readSearchFiles = files
+        }
+        if let data = userDefaults.data(forKey: Self.opdsVersionsDefaultsKey),
+           let versions = try? JSONDecoder().decode([String: OPDSVersion].self, from: data)
+        {
+            self.opdsVersions = versions
+        }
         if let dates = userDefaults.dictionary(forKey: Self.taiyakuSyncDatesDefaultsKey) {
             self.taiyakuSyncDates = dates.compactMapValues { $0 as? Date }
         }
@@ -2141,53 +2202,107 @@ public final class AppEnvironment {
         return try await client.searchLibrary(query: query, libraryID: target.libraryID, groupID: target.groupID)
     }
 
-    /// Asks the server of an OPDS source. Nil when it has no search. Throws `CancellationError` when the source is
-    /// edited or removed before the answer is here, because the answer is then about the source from before.
-    func searchOPDS(sourceID: String, query: String) async throws -> OPDSSearchAnswer? {
+    /// Where the source's server answers a query. Nil when it has no search. Finds out how the server is searched if
+    /// that is not known, which can take reading its OpenSearch file, and stores it. Throws `CancellationError` when the
+    /// source is edited or removed meanwhile, because the address is then of the source from before.
+    func opdsSearchURL(sourceID: String, query: String) async throws -> URL? {
         guard let source = source(id: sourceID), source.kind == .opds, let baseURL = source.baseURL else {
             throw AppEnvironmentError.invalidURL
         }
         let revision = sourceRevision(for: sourceID)
         let adapter = makeOPDSAdapter()
         let authorization = authHeader(for: source)
-        /// The state that this search started from, or itself stored last.
+        /// The state that this started from, or itself stored last.
         var known = opdsSearchSupport[sourceID]
-        func store(_ support: OPDSSearchSupport?) {
-            // After an edit or a removal, what this search learns is about the source from before. A refresh changes no
-            // revision, and what it stored since is newer than what this search went by.
+        func store(_ support: OPDSSearchSupport?, readFrom file: URL? = nil) {
+            // After an edit or a removal, what is learned here is about the source from before. A refresh changes no
+            // revision, and what it stored since is newer than what this went by.
             guard sourceRevision(for: sourceID) == revision, opdsSearchSupport[sourceID] == known else { return }
-            opdsSearchSupport[sourceID] = support
+            if support == nil, known?.canSearch == true { sourcesWithGoneSearch.insert(sourceID) }
+            setSearch(support, readFrom: file, ofSourceID: sourceID)
             known = support
         }
-        let answer: OPDSSearchAnswer
+        var support: OPDSSearchSupport
         do {
-            var support: OPDSSearchSupport
             if let known {
                 support = known
             } else {
                 support = try await adapter.searchSupport(rootURL: baseURL, authHeader: authorization)
                 store(support)
             }
-            if case .description = support {
+            if case .description(let file) = support {
                 support = try await adapter.resolved(support, authHeader: authorization)
-                store(support)
+                store(support, readFrom: file)
             }
-            guard case .template(let template) = support else {
-                try checkUnchanged(source, since: revision)
-                return nil
-            }
-            let hits = try await adapter.search(query, template: template, authHeader: authorization)
+        } catch {
+            if Self.isGone(error) { store(nil) }
+            try checkUnchanged(source, since: revision)
+            throw error
+        }
+        try checkUnchanged(source, since: revision)
+        guard case .template(let template) = support else { return nil }
+        guard let url = OPDSAdapter.searchURL(template: template, query: query) else {
+            throw OPDSError.invalidURL(template)
+        }
+        return url
+    }
+
+    /// Forgets how a server is searched when it has nothing more at `url`, which `opdsSearchURL` gave for the query. It
+    /// may have moved its search since that was learned, so the next search looks again. `revision` is that of the source
+    /// when the search began.
+    func forgetOPDSSearch(
+        ofSourceID sourceID: String, at url: URL, query: String, since revision: Int?, after error: any Error
+    ) {
+        // What was stored since, after an edit or by a refresh, is newer than what the search went by.
+        guard Self.isGone(error), sourceRevision(for: sourceID) == revision,
+              case .template(let template) = opdsSearchSupport[sourceID],
+              OPDSAdapter.searchURL(template: template, query: query) == url
+        else { return }
+        sourcesWithGoneSearch.insert(sourceID)
+        setSearch(nil, ofSourceID: sourceID)
+    }
+
+    /// `file` is the OpenSearch file that `support` was read from.
+    private func setSearch(_ support: OPDSSearchSupport?, readFrom file: URL? = nil, ofSourceID sourceID: String) {
+        // Taken out first and put in last, so that an app that is ended in between only reads the file once more.
+        readSearchFiles[sourceID] = nil
+        opdsSearchSupport[sourceID] = support
+        if let file { readSearchFiles[sourceID] = file }
+    }
+
+    private static func isGone(_ error: any Error) -> Bool {
+        guard case OPDSError.httpStatus(let code, _) = error else { return false }
+        return code == 404 || code == 410
+    }
+
+    /// Asks the server of an OPDS source. Nil when it has no search. Throws `CancellationError` when the source is
+    /// edited or removed before the answer is here, because the answer is then about the source from before.
+    func searchOPDS(sourceID: String, query: String) async throws -> OPDSSearchAnswer? {
+        guard let source = source(id: sourceID) else { throw AppEnvironmentError.invalidURL }
+        let revision = sourceRevision(for: sourceID)
+        let authorization = authHeader(for: source)
+        guard let url = try await opdsSearchURL(sourceID: sourceID, query: query) else { return nil }
+        let answer: OPDSSearchAnswer
+        do {
+            let hits = try await makeOPDSAdapter().search(at: url, authHeader: authorization)
             answer = try await OPDSSearchAnswer(hits: hits, sourceID: sourceID, catalog: catalogStore)
         } catch {
-            // The server may have moved its search since it was learned, so the next search looks again.
-            if case OPDSError.httpStatus(let code, _) = error, code == 404 || code == 410 {
-                store(nil)
-            }
+            forgetOPDSSearch(ofSourceID: sourceID, at: url, query: query, since: revision, after: error)
             try checkUnchanged(source, since: revision)
             throw error
         }
         try checkUnchanged(source, since: revision)
         return answer
+    }
+
+    /// Stores what the first feed of a source that is browsed live says of its server, because no refresh finds it out.
+    func noteFirstFeed(_ feed: OPDSFeed, version: OPDSVersion, ofSourceID sourceID: String) {
+        opdsVersions[sourceID] = version
+        dropResult(of: sourceID)
+        let support = OPDSSearchSupport(rootFeed: feed)
+        // What was read from the file says more than its address, and the next search would have to read it again.
+        if case .description(let file) = support, readSearchFiles[sourceID] == file { return }
+        setSearch(support, ofSourceID: sourceID)
     }
 
     public func scopedSeries(
@@ -2740,7 +2855,8 @@ public final class AppEnvironment {
         name: String,
         baseURL: URL?,
         sourceCredentials: SourceCredentials?,
-        replaceCredentials: Bool = true
+        replaceCredentials: Bool = true,
+        browsesLive: Bool? = nil
     ) async throws -> Source {
         let save = {
             try self.storeSource(
@@ -2749,7 +2865,8 @@ public final class AppEnvironment {
                 name: name,
                 baseURL: baseURL,
                 sourceCredentials: sourceCredentials,
-                replaceCredentials: replaceCredentials
+                replaceCredentials: replaceCredentials,
+                browsesLive: browsesLive
             )
         }
         guard let existingID else { return try save() }
@@ -2773,7 +2890,8 @@ public final class AppEnvironment {
         return try await edit.value
     }
 
-    /// Saves a source, then starts its refresh as one that a person asked for. It goes on when the caller is gone.
+    /// Saves a source, then starts its refresh as one that a person asked for, but for one that is browsed live. The
+    /// refresh goes on when the caller is gone.
     ///
     /// `save` runs in the caller's task, so that nothing is saved when that is cancelled first, also while `save` asks
     /// for a key.
@@ -2781,6 +2899,7 @@ public final class AppEnvironment {
     public func saveAndRefresh(_ save: () async throws -> Source) async throws -> Source {
         try Task.checkCancellation()
         let source = try await save()
+        guard !source.browsesLive else { return source }
         // The refresh begins only after this has returned. A screen drawn before that would ask the person to refresh.
         let read = beginRead(of: source)
         Task {
@@ -2821,7 +2940,8 @@ public final class AppEnvironment {
         name: String,
         baseURL: URL?,
         sourceCredentials: SourceCredentials?,
-        replaceCredentials: Bool
+        replaceCredentials: Bool,
+        browsesLive: Bool?
     ) throws -> Source {
         let sourceID = existingID ?? "\(kind.rawValue)-\(UUID().uuidString.lowercased())"
         let previous = existingID.flatMap { source(id: $0) }
@@ -2859,7 +2979,8 @@ public final class AppEnvironment {
             kind: kind,
             name: resolvedName,
             baseURL: baseURL,
-            authRef: authRef
+            authRef: authRef,
+            browsesLive: kind == .opds && (browsesLive ?? previous?.browsesLive ?? false)
         )
         // Only now, because when the password cannot be saved the source stays as it was, and its refresh goes on.
         // Nothing can come between: this does not wait.
@@ -2942,7 +3063,7 @@ public final class AppEnvironment {
             }
             throw error
         }
-        if previous == nil, kind != .local {
+        if previous == nil, source.isReadByRefresh {
             unfinishedFirstReads.insert(sourceID)
         }
         AuthenticatedSessionPool.shared.invalidate(authHeader: previousAuthHeader)
@@ -3108,9 +3229,11 @@ public final class AppEnvironment {
         readsAndEdits[id, default: 0] += 1
         dropResult(of: id)
         noteChange(of: id)
-        opdsSearchSupport[id] = nil
+        setSearch(nil, ofSourceID: id)
+        sourcesWithGoneSearch.remove(id)
+        if opdsVersions[id] != nil { opdsVersions[id] = nil }
         if taiyakuSyncDates[id] != nil { taiyakuSyncDates[id] = nil }
-        // An edit is followed by a request of its own, and a deleted source has none to make.
+        // An edit is followed by a request of its own or needs none, and a deleted source has none to make.
         opdsRefreshesAskedFor.remove(id)
         interruptedOPDSRefreshes.remove(id)
         unsaidNotices.remove(id)
@@ -3126,7 +3249,7 @@ public final class AppEnvironment {
         cancelInFlightEPUBCacheTasks(forSourceID: id)
     }
 
-    private func sourceRevision(for id: String) -> Int? {
+    func sourceRevision(for id: String) -> Int? {
         sourceRevisions.withLock { $0[id] }
     }
 
@@ -3319,7 +3442,7 @@ public final class AppEnvironment {
                 bumpCoverRefreshToken()
                 return
             }
-            if target.kind == .local {
+            if !target.isReadByRefresh {
                 reloadFromStore()
                 bumpCoverRefreshToken()
                 return
@@ -3497,7 +3620,7 @@ public final class AppEnvironment {
 
     /// Reads the sources whose first read is not done, because they show nothing until it is.
     private func refreshUnfinishedFirstReads(now: Date) async {
-        let chosen = sources.filter { source in
+        let chosen = refreshableSources.filter { source in
             unfinishedFirstReads.contains(source.id)
                 && isDueForRefresh(source, at: now, onlyInterrupted: false)
                 // The pass for the interrupted sources has those.
@@ -3643,7 +3766,7 @@ public final class AppEnvironment {
             activeForegroundActivation?.skippedRefresh = true
             return
         }
-        guard sources.contains(where: { $0.kind != .local }) else {
+        guard !refreshableSources.isEmpty else {
             // Also with nothing to read, because a failure of the first source added after this would not be told.
             noteChoiceOfReturn(of: [])
             return
@@ -3693,7 +3816,7 @@ public final class AppEnvironment {
 
     private func refreshAllSources(reportErrors: Bool, timestamp: Date, onlyInterrupted: Bool = false) async {
         if reportErrors {
-            noteRequest(for: sources.filter { $0.kind == .opds })
+            noteRequest(for: refreshableSources.filter { $0.kind == .opds })
         }
         let refresh: ActiveRefresh
         if let existing = activeRefreshAll {
@@ -3749,7 +3872,7 @@ public final class AppEnvironment {
             bumpCoverRefreshToken()
         }
 
-        var waitingSources = sources.filter { $0.kind != .local }
+        var waitingSources = refreshableSources
         // Before the check below, because the last source can be deleted between the return and here.
         if !onlyInterrupted { noteChoiceOfReturn(of: waitingSources) }
         guard !waitingSources.isEmpty else {
@@ -3938,6 +4061,9 @@ public final class AppEnvironment {
     ///
     /// `everything` is for an OPDS source, whose refresh can otherwise leave out what it takes for unchanged.
     public func refreshSource(_ source: Source, everything: Bool = false) async throws {
+        // It would count as a refresh, and hold up the next one of the other sources. The call returns without a read, so
+        // no caller may take its return for one.
+        guard !source.browsesLive else { return }
         beginRefresh()
         defer {
             endRefresh()
@@ -4359,6 +4485,8 @@ public final class AppEnvironment {
 
     /// Refreshes a single source for its row in Sources, which then says what came of that.
     func refreshForRow(of source: Source, everything: Bool = false) async {
+        // Nothing is read, so the row must not get a result that says it was.
+        guard !source.browsesLive else { return }
         let changesBefore = changesOfSources[source.id, default: 0]
         do {
             try await refreshSource(source, everything: everything)
@@ -4509,7 +4637,7 @@ public final class AppEnvironment {
     /// What the row of a source says came of its last refresh or connection test. Without either it says when the
     /// source was last refreshed well, whoever asked, and still after a new launch.
     func rowResult(of source: Source) -> SourceResult? {
-        sourceResults[source.id] ?? lastSync(of: source)
+        sourceResults[source.id] ?? (source.browsesLive ? .message("Browsed live") : lastSync(of: source))
     }
 
     /// When the source was last refreshed well, as it is stored.
@@ -4572,6 +4700,7 @@ public final class AppEnvironment {
         guard let source = try catalogStore.fetchSources().first(where: { $0.id == source.id }) else {
             throw CancellationError()
         }
+        guard !source.browsesLive else { return }
         // Not only a new one: an earlier version of the app noted nothing here, and a server that had no books can have
         // some now.
         if source.kind != .local, try !catalogStore.hasSeries(sourceID: source.id) {
@@ -12125,13 +12254,11 @@ public struct RootNavigationView: View {
 
     private var tabViewShell: some View {
         TabView(selection: $environment.selectedTab) {
-            NavigationStack {
-                LibraryView()
-            }
-            .tabItem {
-                Label(AppTab.library.title, systemImage: AppTab.library.systemImage)
-            }
-            .tag(AppTab.library)
+            LibraryTabStack()
+                .tabItem {
+                    Label(AppTab.library.title, systemImage: AppTab.library.systemImage)
+                }
+                .tag(AppTab.library)
 
             NavigationStack {
                 DownloadsView()

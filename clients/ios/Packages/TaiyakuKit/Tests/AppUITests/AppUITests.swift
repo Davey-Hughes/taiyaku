@@ -1036,6 +1036,26 @@ struct AppUITests {
         #expect(!env.hasSourceEditorDraft(for: .opds))
     }
 
+    @Test("A draft keeps Browse Live")
+    @MainActor
+    func testSourceEditorDraftKeepsBrowseLive() throws {
+        let defaults = InMemoryUserDefaults(suiteName: "taiyaku.test.\(UUID().uuidString)")
+        let env = AppEnvironment(database: try DatabaseManager.inMemory(), userDefaults: defaults)
+        #expect(!SourceEditorDraft.empty(for: .opds).browsesLive)
+
+        // The switch alone is something that a dismissed sheet must not lose.
+        env.saveSourceEditorDraft(SourceEditorDraft(authMode: .none, browsesLive: true), for: .opds)
+        #expect(env.hasSourceEditorDraft(for: .opds))
+        let state = SourceEditorInitialState.resolve(
+            kind: .opds, existingSource: nil, initialDraft: env.sourceEditorDraft(for: .opds),
+            incomingConnectPayload: nil
+        )
+        #expect(state.browsesLive)
+
+        env.clearSourceEditorDraft(for: .opds)
+        #expect(!env.sourceEditorDraft(for: .opds).browsesLive)
+    }
+
     @Test("Taiyaku refresh flushes pending offline progress before fetching catalog unread counts")
     @MainActor
     func testTaiyakuRefreshFlushesPendingProgressBeforeFetchingCatalog() async throws {

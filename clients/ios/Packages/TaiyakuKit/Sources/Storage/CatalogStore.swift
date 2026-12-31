@@ -67,13 +67,14 @@ public struct CatalogStore: Sendable {
             for source in sources {
                 try db.execute(
                     sql: """
-                    INSERT INTO sources (id, kind, name, baseURL, authRef)
-                    VALUES (?, ?, ?, ?, ?)
+                    INSERT INTO sources (id, kind, name, baseURL, authRef, browsesLive)
+                    VALUES (?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         kind = excluded.kind,
                         name = excluded.name,
                         baseURL = excluded.baseURL,
-                        authRef = excluded.authRef
+                        authRef = excluded.authRef,
+                        browsesLive = excluded.browsesLive
                     """,
                     arguments: [
                         source.id,
@@ -81,6 +82,7 @@ public struct CatalogStore: Sendable {
                         source.name,
                         source.baseURL?.absoluteString,
                         source.authRef,
+                        source.browsesLive,
                     ]
                 )
             }
@@ -94,7 +96,7 @@ public struct CatalogStore: Sendable {
             let rows = try Row.fetchAll(
                 db,
                 sql: """
-                SELECT id, kind, name, baseURL, authRef
+                SELECT id, kind, name, baseURL, authRef, browsesLive
                 FROM sources
                 ORDER BY
                     CASE kind
@@ -4547,7 +4549,8 @@ public struct CatalogStore: Sendable {
             kind: kind,
             name: row["name"],
             baseURL: baseURLString.flatMap(URL.init(string:)),
-            authRef: row["authRef"]
+            authRef: row["authRef"],
+            browsesLive: row["browsesLive"]
         )
     }
 

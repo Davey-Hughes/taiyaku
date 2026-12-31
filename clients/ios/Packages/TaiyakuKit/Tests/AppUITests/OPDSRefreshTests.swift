@@ -3902,6 +3902,7 @@ final class CatalogServer: @unchecked Sendable {
     private var gates: [String: Gate] = [:]
     private var requestsToDrop: [String: Int] = [:]
     private var received: [URLRequest] = []
+    private var ended: [URLRequest] = []
 
     init() {
         CatalogProtocol.servers.withLock { $0[host] = self }
@@ -3924,6 +3925,15 @@ final class CatalogServer: @unchecked Sendable {
 
     var requests: [URLRequest] {
         lock.withLock { received }
+    }
+
+    /// The requests that the app ended before they were answered.
+    var requestsEndedEarly: [URLRequest] {
+        lock.withLock { ended }
+    }
+
+    fileprivate func noteEarlyEnd(of request: URLRequest) {
+        lock.withLock { ended.append(request) }
     }
 
     func hold(_ path: String) -> Gate {
@@ -4055,6 +4065,7 @@ private final class CatalogProtocol: URLProtocol, @unchecked Sendable {
     static let servers = Locked<[String: CatalogServer]>([:])
     // Held answers block a thread each.
     private static let queue = DispatchQueue(label: "CatalogProtocol", attributes: .concurrent)
+    private let isAnswered = Locked(false)
 
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -4068,7 +4079,9 @@ private final class CatalogProtocol: URLProtocol, @unchecked Sendable {
             let status: Int
             let body: String
             var type = "application/opds+json"
-            switch server.answer(request) {
+            let answer = server.answer(request)
+            isAnswered.withLock { $0 = true }
+            switch answer {
             case .failure(let code):
                 client?.urlProtocol(self, didFailWithError: URLError(code))
                 return
@@ -4087,7 +4100,10 @@ private final class CatalogProtocol: URLProtocol, @unchecked Sendable {
         }
     }
 
-    override func stopLoading() {}
+    override func stopLoading() {
+        guard !isAnswered.withLock({ $0 }) else { return }
+        Self.servers.withLock { $0[request.url?.host ?? ""] }?.noteEarlyEnd(of: request)
+    }
 }
 
 private final class CredentialsThatCanFail: CredentialProvider {

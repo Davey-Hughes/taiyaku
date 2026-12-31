@@ -63,16 +63,9 @@ extension OPDSAdapter {
         return template.map(OPDSSearchSupport.template) ?? OPDSSearchSupport.none
     }
 
-    /// The series and books on the first page of the server's answer. Within one section the series come before the
-    /// books, because `OPDSFeed` keeps them in two lists.
-    public func search(
-        _ query: String,
-        template: String,
-        authHeader: SourceAuthorization?
-    ) async throws -> [OPDSSearchHit] {
-        guard let url = Self.searchURL(template: template, query: query) else {
-            throw OPDSError.invalidURL(template)
-        }
+    /// The series and books on the first page of the answer at an address that `searchURL(template:query:)` made.
+    /// Within one section the series come before the books, because `OPDSFeed` keeps them in two lists.
+    public func search(at url: URL, authHeader: SourceAuthorization?) async throws -> [OPDSSearchHit] {
         let (_, feed) = try await detectAndFetchFeed(url: url, authHeader: authHeader)
         let sections = [(feed.navigation, feed.publications)] + feed.groups.map { ($0.navigation, $0.publications) }
         let hits = sections.flatMap { navigation, publications in
@@ -83,7 +76,8 @@ extension OPDSAdapter {
         return Array(hits.prefix(Self.maxSearchHits))
     }
 
-    static func searchURL(template: String, query: String) -> URL? {
+    /// Where a server answers the query. Nil when the template makes no address.
+    public static func searchURL(template: String, query: String) -> URL? {
         URL(string: OPDSSearchTemplate.expand(template, query: query))
     }
 }

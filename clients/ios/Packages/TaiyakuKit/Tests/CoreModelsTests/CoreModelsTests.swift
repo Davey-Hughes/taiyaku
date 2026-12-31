@@ -73,6 +73,19 @@ import Testing
     #expect(manifestOnly.needsManifestFetch == true)
 }
 
+@Test func aRefreshReadsNeitherLocalImportsNorALiveSource() {
+    for kind in SourceKind.allCases {
+        for live in [false, true] {
+            let source = Source(id: "a", kind: kind, name: "A", browsesLive: live)
+            let isRead = switch (kind, live) {
+            case (.taiyaku, false), (.opds, false): true
+            case (.taiyaku, true), (.opds, true), (.local, _): false
+            }
+            #expect(source.isReadByRefresh == isRead, "\(kind), live: \(live)")
+        }
+    }
+}
+
 @Test func allCoreModelsRoundTripCodableAndHashable() throws {
     let timestamp = Date(timeIntervalSince1970: 1_700_000_000)
     let source = Source(

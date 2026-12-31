@@ -120,6 +120,20 @@ enum SourceRowState: Equatable {
     }
 }
 
+/// What the row of a source and its menu offer.
+struct SourceRowActions: Equatable {
+    /// A refresh of the catalog, and so also its cancel.
+    let refreshes: Bool
+    let readsEverything: Bool
+    let showsInfo: Bool
+
+    init(source: Source) {
+        refreshes = source.isReadByRefresh
+        readsEverything = source.kind == .opds && !source.browsesLive
+        showsInfo = source.kind == .opds
+    }
+}
+
 extension AppEnvironment {
     /// What the row of a source says.
     func rowState(of source: Source, isTested: Bool = false) -> SourceRowState {
@@ -443,6 +457,7 @@ public struct SourcesView: View {
 
     private func sourceRow(_ source: Source) -> some View {
         let state = environment.rowState(of: source, isTested: testedSourceID == source.id)
+        let actions = SourceRowActions(source: source)
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
                 Image(systemName: Self.icon(for: source.kind))
@@ -482,7 +497,7 @@ public struct SourcesView: View {
                         .controlSize(.small)
                         .accessibilityLabel(state.spinnerLabel ?? "")
                         .accessibilityHidden(state.spinnerLabel == nil)
-                } else if source.kind != .local {
+                } else if actions.refreshes {
                     Button {
                         Task { await environment.refreshForRow(of: source) }
                     } label: {
@@ -504,15 +519,22 @@ public struct SourcesView: View {
             }
 
             if source.kind == .opds, source.baseURL != nil {
-                NavigationLink(value: source) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "list.bullet.indent")
-                            .accessibilityHidden(true)
-                        Text("Browse OPDS Catalog")
-                            .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
+                let label = HStack(spacing: 6) {
+                    Image(systemName: "list.bullet.indent")
+                        .accessibilityHidden(true)
+                    Text("Browse OPDS Catalog")
+                        .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.blue)
+                Group {
+                    if source.browsesLive {
+                        // Its page is in Library, and a second one here would have a list and a place of its own.
+                        Button { environment.showInLibrary(source) } label: { label }
+                            .buttonStyle(.borderless)
+                    } else {
+                        NavigationLink(value: source) { label }
                     }
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.blue)
                 }
                 .padding(.top, 2)
             }
@@ -540,13 +562,15 @@ public struct SourcesView: View {
         .padding(.vertical, 4)
         .contextMenu {
             if source.kind != .local {
-                Button {
-                    Task { await environment.refreshForRow(of: source) }
-                } label: {
-                    Label("Refresh Catalog", systemImage: "arrow.clockwise")
+                if actions.refreshes {
+                    Button {
+                        Task { await environment.refreshForRow(of: source) }
+                    } label: {
+                        Label("Refresh Catalog", systemImage: "arrow.clockwise")
+                    }
                 }
 
-                if source.kind == .opds {
+                if actions.readsEverything {
                     Button {
                         Task { await environment.refreshForRow(of: source, everything: true) }
                     } label: {
@@ -554,7 +578,7 @@ public struct SourcesView: View {
                     }
                 }
 
-                if environment.canCancelRefresh(of: source) {
+                if actions.refreshes, environment.canCancelRefresh(of: source) {
                     Button {
                         environment.cancelRefreshAndAnnounce(of: source)
                     } label: {
@@ -570,7 +594,7 @@ public struct SourcesView: View {
                 // The result is dropped if the read outlasts the test, or another one begins during it.
                 .disabled(environment.isRefreshing(source))
 
-                if source.kind == .opds {
+                if actions.showsInfo {
                     Button {
                         sheetPresentation = .info(source)
                     } label: {
@@ -763,6 +787,7 @@ struct SourceEditorSheet: View {
     @State private var username: String
     @State private var password: String
     @State private var deviceKeyName: String
+    @State private var browsesLive: Bool
     @State private var shouldAutoTestOnAppear: Bool
     @State private var isShowingQRScanner = false
     @State private var didPrefillExisting = false
@@ -799,6 +824,7 @@ struct SourceEditorSheet: View {
         _username = State(initialValue: initial.username)
         _password = State(initialValue: initial.password)
         _deviceKeyName = State(initialValue: initial.deviceKeyName)
+        _browsesLive = State(initialValue: initial.browsesLive)
         _shouldAutoTestOnAppear = State(initialValue: initial.shouldAutoTestOnAppear)
     }
 
@@ -914,6 +940,15 @@ struct SourceEditorSheet: View {
                 } footer: {
                     if let footer = credentialsFooterText {
                         Text(footer)
+                    }
+                }
+
+                if kind == .opds && existingSource == nil {
+                    Section {
+                        Toggle("Browse Live", isOn: $browsesLive)
+                            .disabled(isSaving)
+                    } footer: {
+                        Text("Shows the server's own lists and keeps no copy of the catalog. Library has only the series you read or download.")
                     }
                 }
 
@@ -1171,7 +1206,8 @@ struct SourceEditorSheet: View {
             apiKey: apiKey,
             username: username,
             password: password,
-            deviceKeyName: deviceKeyName
+            deviceKeyName: deviceKeyName,
+            browsesLive: browsesLive
         )
     }
 
@@ -1190,6 +1226,7 @@ struct SourceEditorSheet: View {
         username = empty.username
         password = empty.password
         deviceKeyName = empty.deviceKeyName
+        browsesLive = empty.browsesLive
         testStatus = nil
         if persistsDraft {
             environment.clearSourceEditorDraft(for: kind)
@@ -1226,7 +1263,9 @@ struct SourceEditorSheet: View {
                     name: name,
                     baseURL: url,
                     sourceCredentials: resolution.effectiveCredentials,
-                    replaceCredentials: resolution.shouldReplace
+                    replaceCredentials: resolution.shouldReplace,
+                    // An edit has no switch for it, and keeps what the source has.
+                    browsesLive: existingSource == nil ? browsesLive : nil
                 )
             }
             didSave = true

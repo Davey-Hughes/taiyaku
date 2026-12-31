@@ -38,6 +38,28 @@ struct OPDSLibraryNavigationTests {
         #expect(layout.otherSources.map(\.id) == [single.id, flat.id, local.id])
     }
 
+    @Test("A live source has a row and a chip without libraries")
+    func liveSourceHasNoLibraries() {
+        let live = Source(id: "live", kind: .opds, name: "Some Server", browsesLive: true)
+        let other = Source(id: "calibre", kind: .opds, name: "Calibre")
+        let libraries = Self.opdsLibraries(of: live, ["Comics", "Manga"])
+
+        let layout = SidebarLayoutModel.build(
+            sources: [live, other],
+            taiyakuLibrariesBySourceID: [:],
+            taiyakuGroupsBySourceID: [:],
+            opdsLibrariesBySourceID: [live.id: libraries]
+        )
+        #expect(layout.opdsSections.isEmpty)
+        #expect(layout.otherSources == [live, other])
+
+        for sources in [[live, other], [live]] {
+            let chips = Self.chips(sources, [], opdsLibraries: libraries, active: .source(sourceID: live.id))
+            #expect(chips.map(\.scope) == [.all] + sources.map { .source(sourceID: $0.id) })
+            #expect(chips.first { $0.name == live.name }?.menuOptions.isEmpty == true)
+        }
+    }
+
     @Test func sidebarExpansionDefaultsCollapseOnlyForLargeMultiSourceSetupsAndPersists() async throws {
         let suiteName = "taiyaku.test.\(UUID().uuidString)"
         let defaults = InMemoryUserDefaults(suiteName: suiteName)
