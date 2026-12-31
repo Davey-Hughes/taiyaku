@@ -20,6 +20,7 @@ const PAGES = 24
 const ports = vi.hoisted(() => ({
   getProgressPositions: vi.fn(),
   putProgress: vi.fn(),
+  next: false,
   /** The served images of the case under way, and each page's size. */
   served: { run: '', size: (_page: number): [number, number] => [600, 900] },
 }))
@@ -68,6 +69,7 @@ vi.mock('../src/library', async (importOriginal) => ({
     slug,
     title: 'Volume One',
     volume: 1,
+    series: ports.next ? { id: 41, title: 'Volumes' } : undefined,
     aligned: true,
     pages: PAGES,
     editions: ['raw', 'en'].map((key) => ({
@@ -81,6 +83,17 @@ vi.mock('../src/library', async (importOriginal) => ({
     opens: 'raw',
     unread: false,
     alignments: [],
+  }),
+  oneSeries: async () => ({
+    works: [
+      { slug: ports.served.run, volume: 1, title: 'Volume One' },
+      {
+        slug: 'vol-2',
+        volume: 2,
+        title: 'Volume Two',
+        editions: [{ key: 'raw' }],
+      },
+    ],
   }),
 }))
 
@@ -97,6 +110,7 @@ beforeEach(() => {
 
 interface Opening {
   slot?: number
+  next?: boolean
   places?: ServerPosition[]
   edition?: string
   width?: number
@@ -108,6 +122,7 @@ interface Opening {
 
 async function open({
   slot = 6,
+  next = false,
   places = [{ edition: 'raw', slot, updated: 'now' }],
   edition,
   width = 400,
@@ -117,6 +132,7 @@ async function open({
 }: Opening = {}) {
   // The runner keeps the engines' runs together, and they run side by side.
   const run = `strip-${server.browser}-${++cases}`
+  ports.next = next
   ports.served = { run, size }
   await servedImages.serve(run, held)
   onTestFinished(() => servedImages.stop(run))
@@ -127,6 +143,7 @@ async function open({
       <div style={{ position: 'fixed', inset: 0 }}>
         <App
           work={run}
+          onVolumeTransition={next ? vi.fn() : undefined}
           handoff={edition ? { startEdition: edition } : undefined}
           onLeave={() => {}}
         />
@@ -172,7 +189,49 @@ const press = async (key: string) => {
 }
 const wheel = (y: number, x = 0) => userEvent.wheel(area(), { delta: { x, y } })
 
+async function wheelAsPageComes(slot: number, y: number, x = 0, height = 460) {
+  await comes(slot, slot + 1)
+  await wait(300)
+  const at = below(slot)
+  let waits = false
+  // Ahead of the strip's own listeners, which put it back for that page.
+  window.addEventListener(
+    'wheel',
+    (event) => {
+      waits = event.cancelable
+      groups()[3].style.height = `${height}px`
+    },
+    { capture: true, once: true, passive: true },
+  )
+  await wheel(y, x)
+  await wait(600)
+  // Chromium begins a wheel's scroll without waiting for the page where no
+  // listener could stop it, and then the strip put back can end that scroll.
+  if (server.browser === 'chromium') expect(waits).toBe(true)
+  return at - below(slot)
+}
+
 describe('a scroll of the reader’s while pages come', () => {
+  it('finishes by a wheel in whose frame a page above came and shortened the strip past the reader', async () => {
+    await open({
+      slot: 22,
+      next: true,
+      held: from(0, 21),
+      size: () => [600, 900],
+    })
+    await wheelAsPageComes(22, 700, 0, 120)
+    expect(toEnd()).toBeLessThan(2)
+    await expect.poll(() => saved().length, ASKED_WITHIN).toBe(1)
+    expect(saved()[0].end).toBeDefined()
+    const offer = page.getByRole('button', {
+      name: 'End of Vol. 1. Next volume: Volume Two. Activate to open.',
+    })
+    // Check at once: polling for absence could outlast an unwanted offer.
+    expect(offer.query()).toBeNull()
+    await wheel(700)
+    await expect.element(offer).toBeVisible()
+  })
+
   it.each([
     ['End', 21, () => press('{End}')],
     ['Page Down', 22, () => press('{PageDown}')],
@@ -465,32 +524,34 @@ describe('a scroll with the position banner up', () => {
     },
   )
 
-  it('goes the whole way of a wheel in whose frame a page above came', async () => {
-    await refused(12, {
-      size: (page) => (page < 12 ? [600, 700] : [600, 900]),
-      held: from(0, 11),
-    })
-    await comes(12, 13)
-    await wait(300)
-    const at = below(12)
-    let waits = false
-    // Ahead of the strip's own listeners, which put it back for that page.
-    window.addEventListener(
-      'wheel',
-      (event) => {
-        waits = event.cancelable
-        groups()[3].style.height = '460px'
-      },
-      { capture: true, once: true, passive: true },
-    )
-    await wheel(300)
-    await wait(600)
-    expect(at - below(12)).toBeGreaterThan(290)
-    expect(at - below(12)).toBeLessThan(310)
+  it.each([0, 5])(
+    'goes the whole way of a wheel in whose frame a page above came (%i px across)',
+    async (x) => {
+      await refused(12, {
+        size: (page) => (page < 12 ? [600, 700] : [600, 900]),
+        held: from(0, 11),
+      })
+      const moved = await wheelAsPageComes(12, 300, x)
+      expect(moved).toBeGreaterThan(290)
+      expect(moved).toBeLessThan(310)
+      expect(banner()).toBeNull()
+      await expect.poll(() => saved().length, ASKED_WITHIN).toBe(2)
+      expect(saved()[1]).toMatchObject({ edition: 'en', slot: 12 })
+      expect(saved()[1].end).toBeUndefined()
+    },
+  )
+
+  it('answers by a wheel in whose frame a page above came and took as much off the offset', async () => {
+    // A loaded page keeps its height when the strip lets go of the rest.
+    await refused(12, { size: () => [600, 900] })
+    await comes(...from(0))
+    const top = area().scrollTop
+    const moved = await wheelAsPageComes(12, 140)
+    expect(area().scrollTop).toBe(top)
+    expect(moved).toBeCloseTo(140, 0)
     expect(banner()).toBeNull()
-    // Chromium begins a wheel's scroll without waiting for the page where no
-    // listener could stop it, and then the strip put back can end that scroll.
-    if (server.browser === 'chromium') expect(waits).toBe(true)
+    await expect.poll(() => saved().length, ASKED_WITHIN).toBe(2)
+    expect(saved()[1]).toMatchObject({ edition: 'en', slot: 12 })
   })
 })
 

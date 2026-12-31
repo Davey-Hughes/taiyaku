@@ -80,6 +80,7 @@ import { Gap } from './Gap'
 import { gestureOfPress, type Press } from './gestures'
 import { GroupView } from './GroupView'
 import {
+  correctedWheelStart,
   useConstant,
   useDecodeQueue,
   useDrawn,
@@ -529,6 +530,8 @@ type EndScrollGesture =
 
 type EndScrollInput = {
   mark: StripMark
+  /** The strip took this wheel itself, so it prevented the default action. */
+  corrected: boolean
   /** Whether the strip stood at its end already, so nothing can move. */
   fromBottom: boolean
   /** Whether the strip has moved by it yet. */
@@ -556,7 +559,7 @@ function readEndScroll(
   const sameView = !viewChanged(area, input.mark)
   const valid = scrollbar
     ? sameView
-    : !gesture.event.defaultPrevented &&
+    : (!gesture.event.defaultPrevented || input.corrected) &&
       (gesture.event === goal ||
         (sameView && (input.mark.resized || now <= gesture.until)))
   const atBottom = atStripBottom(area)
@@ -1010,9 +1013,13 @@ function ComicEndProgress({
     const beginScroll = (gesture: EndScrollGesture) => {
       if (!committed.current?.scroll) return
       const last = scrollInput.current
+      const start =
+        gesture.kind === 'input' && correctedWheelStart(gesture.event)
+      const mark = start || markStrip(area)
       scrollInput.current = {
-        mark: markStrip(area),
-        fromBottom: atStripBottom(area),
+        mark,
+        corrected: !!start,
+        fromBottom: mark.scrollTop >= mark.room - area.clientHeight - 1,
         scrolled: false,
         turned:
           gesture.kind === 'input' &&
@@ -1021,6 +1028,9 @@ function ComicEndProgress({
           (last.turned || last.gesture.forward !== gesture.forward),
         gesture,
       }
+      // This wheel has already moved the strip. A second tick could replace
+      // its mark with one at the end before the next frame.
+      if (start) check(true)
       afterScroll()
     }
     const input = (forward: boolean, event: Event) =>
@@ -1919,6 +1929,7 @@ function App({
     },
     'down',
     boundary.bannerState,
+    correctedWheelStart,
   )
   const { disarm } = boundary
   // biome-ignore lint/correctness/useExhaustiveDependencies: A new position or layout invalidates the old edge.
@@ -3016,6 +3027,13 @@ function App({
         )
       }
     }
+    const onWheel = (event: WheelEvent) => {
+      // The wheel can move the page by exactly what the correction took
+      // off the offset, leaving no net change to compare with the banner.
+      if (!conflictBannerRef.current) return
+      const start = correctedWheelStart(event)
+      if (start) bannerMark.current = start
+    }
     const onScroll = () => {
       if (placingSync.current) return
       if (stripHeld.current) {
@@ -3055,6 +3073,7 @@ function App({
         }
       }
     }
+    area.addEventListener('wheel', onWheel, { passive: true })
     area.addEventListener('scroll', onScroll, { passive: true })
     area.addEventListener('scrollend', settleScroll)
     return () => {
@@ -3063,6 +3082,7 @@ function App({
         clearTimeout(scrollSettleTimerRef.current)
         scrollSettleTimerRef.current = undefined
       }
+      area.removeEventListener('wheel', onWheel)
       area.removeEventListener('scroll', onScroll)
       area.removeEventListener('scrollend', settleScroll)
     }

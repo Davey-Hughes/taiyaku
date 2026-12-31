@@ -1,6 +1,6 @@
 import { type RefObject, useEffect } from 'react'
 import { anchorsScroll } from './bookImageLoading'
-import { SCROLL_KEYS } from './hooks'
+import { correctedWheelStart, SCROLL_KEYS } from './hooks'
 import { controlKind } from './keys'
 import {
   below,
@@ -142,19 +142,24 @@ export function useStripScroll(
       still = 0
       if (!frame) frame = requestAnimationFrame(look)
     }
-    const begin = (to: -1 | 1, key?: KeyboardEvent) => {
+    const begin = (to: -1 | 1, key?: KeyboardEvent, start?: StripMark) => {
       goal.current = key
       waited = undefined
       if (anchorsScroll()) {
         way = to
         keepAbove()
       }
-      mark = markStrip(host)
+      mark = start ?? markStrip(host)
       until = performance.now() + INPUT_COUNTS_MS
       watch()
     }
     const onWheel = (event: WheelEvent) => {
-      if (event.deltaY && !event.ctrlKey) begin(event.deltaY > 0 ? 1 : -1)
+      if (!event.deltaY || event.ctrlKey) return
+      const start = correctedWheelStart(event)
+      // The hold already corrected the shrink. A wheel reaching the new
+      // end is the reader's move, not a clamp for keepPage to undo.
+      if (start) stood = start
+      begin(event.deltaY > 0 ? 1 : -1, undefined, start)
     }
     const onKey = (event: KeyboardEvent) => {
       const way = keyScrolls(event)

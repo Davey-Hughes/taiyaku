@@ -10,6 +10,7 @@ import { initialPrefs, persistPrefs, type ReaderModule } from './module'
 import { controlKind } from './keys'
 import { nextTurns } from './modules/readouts'
 import type { Mode } from './pairing'
+import { markStrip, type StripMark } from './stripMotion'
 
 /**
  * The plumbing `App.tsx` cannot express as a pure module: refs that mirror
@@ -483,6 +484,15 @@ export interface StripHold {
   atEnd: boolean
 }
 
+// A wheel taken by the strip has already moved it when the listener for a
+// finish runs. Count from after the correction, but before that movement.
+const wheelStarts = new WeakMap<Event, StripMark>()
+export function correctedWheelStart(event: Event) {
+  const start = wheelStarts.get(event)
+  // Each observer tracks subsequent resizes on its own mark.
+  return start && { ...start }
+}
+
 /**
  * Keep the reading position on screen while every group is mounted at once.
  *
@@ -567,7 +577,7 @@ export function useScrollToCurrent(
       hold.held.current = false
       resized.disconnect()
       host.style.overflowAnchor = ''
-      host.removeEventListener('wheel', release)
+      host.removeEventListener('wheel', onWheel, true)
       host.removeEventListener('touchmove', release)
       host.removeEventListener('pointerdown', onPress)
       host.removeEventListener('scroll', onScroll, true)
@@ -579,7 +589,7 @@ export function useScrollToCurrent(
     const release = () => {
       const now = measure()
       stop()
-      if (Math.abs(now.place - put.place) < 1) return
+      if (Math.abs(now.place - put.place) < 1) return false
       const shortened =
         now.room < put.room && now.top >= now.room - now.view - 1
       const theirs = shortened ? 0 : now.top - put.top
@@ -588,6 +598,27 @@ export function useScrollToCurrent(
         else toCurrent()
         if (theirs) host.scrollTop += theirs
       })
+      return host.scrollTop !== now.top
+    }
+    const onWheel = (event: WheelEvent) => {
+      // WebKit drops the native wheel movement if we change the offset in
+      // dispatch. A later correction can interrupt Firefox's scroll instead.
+      if (
+        !release() ||
+        !event.isTrusted ||
+        !event.cancelable ||
+        event.defaultPrevented ||
+        event.ctrlKey ||
+        event.shiftKey ||
+        event.metaKey ||
+        event.altKey ||
+        event.deltaMode !== WheelEvent.DOM_DELTA_PIXEL ||
+        Math.abs(event.deltaX) >= Math.abs(event.deltaY)
+      )
+        return
+      event.preventDefault()
+      wheelStarts.set(event, markStrip(host))
+      host.scrollTop += event.deltaY
     }
     // A press on the strip itself and on no page is one on its scrollbar.
     // Not a touch there, which may be a tap: one that moves says so itself.
@@ -620,7 +651,7 @@ export function useScrollToCurrent(
     host.style.overflowAnchor = 'none'
     resized.observe(column)
     resized.observe(host)
-    host.addEventListener('wheel', release, { passive: true })
+    host.addEventListener('wheel', onWheel, { capture: true, passive: false })
     host.addEventListener('touchmove', release, { passive: true })
     host.addEventListener('pointerdown', onPress)
     // Captured, to answer before the listeners that ask whose scroll it was.

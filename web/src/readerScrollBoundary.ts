@@ -34,10 +34,11 @@ export function scrollEdges(
   area: HTMLElement,
   tolerance = 2,
   axis: ReadingAxis = 'down',
+  start?: { scrollTop: number },
 ): ScrollEdgeState {
   const offset =
     axis === 'down'
-      ? area.scrollTop
+      ? (start?.scrollTop ?? area.scrollTop)
       : axis === 'left'
         ? -area.scrollLeft
         : area.scrollLeft
@@ -109,6 +110,7 @@ export function useScrollBoundary(
   edgeChanged: (edge: ScrollEdgeState) => void,
   axis: ReadingAxis = 'down',
   bannerState: VolumeBoundaryBannerState = { kind: 'hidden' },
+  wheelStart?: (event: WheelEvent) => { scrollTop: number } | undefined,
 ) {
   const watchingLayout = bannerState.kind !== 'hidden'
   const onAttempt = useEffectEvent(attempt)
@@ -162,7 +164,7 @@ export function useScrollBoundary(
             }) *
             100
       const direction = tracker.onWheel(
-        scrollEdges(area, 2, axis),
+        scrollEdges(area, 2, axis, wheelStart?.(event)),
         delta,
         Date.now(),
         enabled,
@@ -175,18 +177,21 @@ export function useScrollBoundary(
     function onCoveredWheel(event: WheelEvent) {
       if (isDisabled()) trackWheel(event, false)
     }
-    // Read the position before the browser scrolls on the first wheel event.
-    area.addEventListener('wheel', onWheel, { capture: true, passive: true })
+    // A comic strip corrects its opening position in capture, and supplies
+    // the offset the wheel started from. Other readers need the offset before
+    // their own wheel listeners can move them.
+    const capture = !wheelStart
+    area.addEventListener('wheel', onWheel, { capture, passive: true })
     // A modal or an inert reader can put momentum ticks outside the page area.
     window.addEventListener('wheel', onCoveredWheel, {
       capture: true,
       passive: true,
     })
     return () => {
-      area.removeEventListener('wheel', onWheel, true)
+      area.removeEventListener('wheel', onWheel, capture)
       window.removeEventListener('wheel', onCoveredWheel, true)
     }
-  }, [host, edition, axis])
+  }, [host, edition, axis, wheelStart])
 
   useLayoutEffect(() => {
     const area = host.current

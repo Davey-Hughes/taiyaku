@@ -981,6 +981,9 @@ describe('comic volume handoffs', () => {
 
   it('keeps wheel arrival and momentum separate from two edge gestures', async () => {
     localStorage.setItem('taiyaku.prefs.layout', '{"mode":"scroll"}')
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 0, updated: 'now' },
+    ])
     const request = vi.fn()
     const host = await open({ onVolumeTransition: request })
     const area = pageArea(host)
@@ -988,6 +991,11 @@ describe('comic volume handoffs', () => {
       clientHeight: { value: 500 },
       scrollHeight: { value: 1000 },
     })
+    // The opening page moves with the scroll. A fixed top would tell the
+    // strip that a page above grew by 300 px just as the wheel came.
+    const first = area.querySelector('[data-comic-scroll-slot="0"]')!
+    first.getBoundingClientRect = () =>
+      new DOMRect(0, -area.scrollTop, 800, 500)
     const clock = vi.spyOn(Date, 'now')
     onTestFinished(() => clock.mockRestore())
     const wheel = (now: number, deltaY: number, deltaX = 0) => {
