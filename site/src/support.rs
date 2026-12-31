@@ -37,7 +37,7 @@ pub(crate) fn SupportPage() -> impl IntoView {
                         </dd>
                     </dl>
                     <p>
-                        "Say what you did, what happened, and the app’s version, which is in Settings > About. For a problem with an OPDS server, open Sources, hold the server’s name, choose Info, then Copy as Text, and paste that in. Never send a password or an API key."
+                        "Say what you did, what happened, and the app’s version, which is in Settings > About. For a problem with an OPDS server, open Sources, hold the server’s name, choose Info, and add screenshots of all its rows. Cover the server’s name and any address in them. Never send a password or an API key."
                     </p>
                 </section>
                 <section>
