@@ -9918,21 +9918,22 @@ public final class AppEnvironment {
         )
         if !hasMoved(source) {
             do {
-                let changedIDs: Set<String> = if list != nil || isLive {
+                let (isChanged, movesABook) = if list != nil || isLive {
                     try saveSeriesList(
                         publication, from: list, source: source, isLive: isLive, volumeID: volumeID, seriesID: seriesID,
                         fileURL: fileURL
                     )
                 } else {
-                    try saveAlone(publication, source: source, volumeID: volumeID, seriesID: seriesID, fileURL: fileURL)
-                        ? [volumeID] : []
+                    (
+                        try saveAlone(
+                            publication, source: source, volumeID: volumeID, seriesID: seriesID, fileURL: fileURL
+                        ),
+                        false
+                    )
                 }
-                if !changedIDs.isEmpty {
+                if isChanged {
                     // A new book takes no series away. The results of a search that it was found in stand, and only its
                     // cloud goes. A book that moves into the series of `list` does take the entry away that it had.
-                    let movesABook = list != nil && series.contains { entry in
-                        entry.standaloneVolumeID.map(changedIDs.contains) ?? false
-                    }
                     reloadFromStore(preservingLibraryMembership: !movesABook)
                 }
             } catch {
@@ -9964,13 +9965,14 @@ public final class AppEnvironment {
     }
 
     /// Saves a book that a person opens or downloads, and the books of `list` that are in the same series, in one write.
-    /// Without a list it is the book alone. Returns the IDs of the books that are new or changed.
+    /// Without a list it is the book alone. Returns whether Library has anything new to show, and whether a book that was
+    /// saved by itself moved into its series.
     ///
     /// `volumeID` and `seriesID` are the IDs that the book has in the library, or gets there.
     private func saveSeriesList(
         _ publication: OPDSPublication, from list: OPDSSeriesList?, source: Source, isLive: Bool, volumeID: String,
         seriesID: String, fileURL: URL?
-    ) throws -> Set<String> {
+    ) throws -> (isChanged: Bool, movesABook: Bool) {
         func seriesIDInList(of book: OPDSPublication) -> String {
             OPDSAdapter.seriesID(
                 sourceID: source.id, publication: book, contextID: list?.series.id, contextTitle: list?.series.title
@@ -9982,11 +9984,13 @@ public final class AppEnvironment {
         // the series of the list, and in a live source the book follows. Without a list nothing moves.
         let sharedSeriesID = list == nil
             ? seriesID : [seriesID, listedSeriesID].first { $0.hasPrefix(seriesPrefix) } ?? seriesID
+        // The list can have books of other series, and the library can have the book in another one. The cover of the
+        // list is not theirs.
+        let context = list.flatMap { sharedSeriesID == listedSeriesID && $0.isOfSameSeries(as: publication) ? $0.series : nil }
         var series = opdsCatalogEntry(
-            for: publication, in: list?.series, source: source, volumeID: volumeID, seriesID: sharedSeriesID,
-            fileURL: fileURL
+            for: publication, in: context, source: source, volumeID: volumeID, seriesID: sharedSeriesID, fileURL: fileURL
         ).series
-        if isLive, let coverURL = list?.series.coverURL { series.coverURL = coverURL }
+        if isLive, let coverURL = context?.coverURL { series.coverURL = coverURL }
 
         func volume(of book: OPDSPublication, fileURL: URL?) -> Volume {
             opdsVolume(
@@ -10002,10 +10006,18 @@ public final class AppEnvironment {
             volumes.append(volume(of: book, fileURL: book.primaryAcquisitionLink?.href))
         }
         let changedIDs = try catalogStore.saveSeriesList(volumes, in: series, ofLiveSource: isLive)
-        if isLive, !changedIDs.isEmpty {
-            // No refresh does either for a live source. A download whose context stays as it was still opens in the
-            // direction of its series.
+        // Library still has the entries from before the save.
+        let movesABook = list != nil && self.series.contains { entry in
+            entry.standaloneVolumeID.map(changedIDs.contains) ?? false
+        }
+        let hasNewCover = isLive && context?.coverURL != nil
+            && self.series.first { $0.id == series.id }?.coverURL != series.coverURL
+        // No refresh does the next two for a live source.
+        if movesABook {
+            // A download whose context stays as it was still opens in the direction of its series.
             try? refreshSavedDownloadDirectionContexts(for: source)
+        }
+        if isLive, !changedIDs.isEmpty {
             Task { [weak self] in
                 do {
                     try await self?.moveDownloads(of: changedIDs, in: source)
@@ -10014,7 +10026,7 @@ public final class AppEnvironment {
                 }
             }
         }
-        return changedIDs
+        return (!changedIDs.isEmpty || hasNewCover, movesABook)
     }
 
     /// Enqueues a raw `OPDSPublication` for offline download and persists it in `CatalogStore`
@@ -10044,7 +10056,8 @@ public final class AppEnvironment {
             standaloneSeriesID: standaloneSeriesID
         )
         let volume: Volume
-        if list != nil || isLive {
+        // An outdated source has a list from the server's old address, which must not go back into the library.
+        if !hasMoved(source), list != nil || isLive {
             _ = try saveSeriesList(
                 publication, from: list, source: source, isLive: isLive, volumeID: volumeID, seriesID: seriesID,
                 fileURL: primaryAcquisition.href
@@ -10055,7 +10068,7 @@ public final class AppEnvironment {
         } else {
             let entry = opdsCatalogEntry(
                 for: publication,
-                in: nil,
+                in: list?.series,
                 source: source,
                 volumeID: volumeID,
                 seriesID: seriesID,

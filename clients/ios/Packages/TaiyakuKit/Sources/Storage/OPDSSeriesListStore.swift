@@ -33,16 +33,18 @@ extension CatalogStore {
             var changed = Set(added.map(\.id))
 
             if !added.isEmpty || !seriesToEmpty.isEmpty {
-                // Before the moves, because a volume's own entry would otherwise be renamed and stay a single book.
+                // Before the moves, because a volume's own entry would otherwise be renamed and stay a single book. A series
+                // that is there keeps its date, because that of one book would give it another place in a sorted library.
+                try upsertSeriesRow(series, sourceID: series.sourceID, preserveUpdatedAtOnConflict: true, db: db)
                 try upsertCatalog(
-                    sourceID: series.sourceID, series: [series], volumes: added, editions: [], pruneMissing: false,
+                    sourceID: series.sourceID, series: [], volumes: added, editions: [], pruneMissing: false,
                     pruneVolumesOnlyForSeriesIDs: nil, volumeAuthorUpdate: .replace,
                     volumeServerReadStateUpdate: .preserveExisting, db: db
                 )
             } else if ofLiveSource, let coverURL = series.coverURL {
                 try db.execute(
-                    sql: "UPDATE series SET coverURL = ? WHERE id = ?",
-                    arguments: [files.storedURLString(coverURL), series.id]
+                    sql: "UPDATE series SET coverURL = :cover WHERE id = :id AND coverURL IS NOT :cover",
+                    arguments: ["cover": files.storedURLString(coverURL), "id": series.id]
                 )
             }
             if !seriesToEmpty.isEmpty {

@@ -3823,7 +3823,7 @@ public struct CatalogStore: Sendable {
         }.map(\.series)
     }
 
-    private func upsertSeriesRow(
+    func upsertSeriesRow(
         _ item: Series,
         sourceID: String,
         preserveUpdatedAtOnConflict: Bool = false,

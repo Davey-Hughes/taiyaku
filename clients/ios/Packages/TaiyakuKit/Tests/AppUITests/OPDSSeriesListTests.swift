@@ -192,15 +192,136 @@ struct OPDSSeriesListTests {
         let library = try await MovingLibrary()
         try await library.browseLive()
         library.serveList(Self.books)
-        let books = try await library.listOfSeries().books
         for cover in ["old", "new"].map({ library.server.url("/covers/\($0)") }) {
-            let list = OPDSSeriesList(
-                series: OPDSSeriesContext(id: "moon", title: "Moon Tide", coverURL: cover), books: books, nextPage: nil
-            )
-            try await library.take(Self.books[0], from: list)
-            library.environment.reloadFromStore()
+            try await library.take(Self.books[0], from: try await library.listOfSeries(cover: cover))
             #expect(library.environment.series.map(\.coverURL) == [cover])
         }
+    }
+
+    /// The link to the list can have an ID that the books do not give.
+    @Test("So does one that its books name by its title alone, or by its ID with another title", arguments: [
+        ("moon tide", nil), ("Tide", "moon"),
+    ] as [(String, String?)])
+    func coverOfASeriesThatItsBooksName(title: String, id: String?) async throws {
+        let library = try await MovingLibrary()
+        try await library.browseLive()
+        let book = Book(1, "Volume 1", series: title, seriesIdentifier: id, identifier: "book-1")
+        library.serveList([book])
+        for cover in ["old", "new"].map({ library.server.url("/covers/\($0)") }) {
+            try await library.take(book, from: try await library.listOfSeries(cover: cover))
+            #expect(library.environment.series.map(\.coverURL) == [cover])
+        }
+    }
+
+    @Test("A series keeps its own cover when its book is opened from the list of another", arguments: [false, true])
+    func coverOfAnotherSeriesInTheList(isSavedBefore: Bool) async throws {
+        let library = try await MovingLibrary()
+        try await library.browseLive()
+        let books = [Self.books[0], Book(3, "Volume 3", series: "Night Ferry", identifier: "book-3")]
+        library.server.serve(books)
+        library.serveList(books)
+        if isSavedBefore { try await library.take(books[1], from: nil) }
+
+        try await library.take(books[1], from: try await library.listOfSeries(cover: library.server.url("/covers/moon")))
+
+        library.environment.reloadFromStore()
+        #expect(library.environment.series.map(\.title) == ["Night Ferry"])
+        #expect(library.environment.series.map(\.coverURL?.path) == ["/covers/3.png"])
+    }
+
+    @Test("So does the series that the library has a book in, when the book names none")
+    func coverOfTheSeriesThatHasTheBook() async throws {
+        let library = try await MovingLibrary()
+        try await library.browseLive()
+        library.serveList([Self.books[0]])
+        let (ferry, moon) = (library.server.url("/covers/ferry"), library.server.url("/covers/moon"))
+        try await library.take(
+            Self.books[0], from: try await library.listOfSeries(id: "ferry", title: "Night Ferry", cover: ferry)
+        )
+
+        try await library.take(Self.books[0], from: try await library.listOfSeries(cover: moon))
+
+        library.environment.reloadFromStore()
+        #expect(library.environment.series.map(\.title) == ["Night Ferry"])
+        #expect(library.environment.series.map(\.coverURL) == [ferry])
+    }
+
+    /// Reading them anew takes a few reads of the database for each download of the source, before the reader opens.
+    @Test("What the downloads of a live source know of their series is read anew only when a book moves", arguments: [
+        false, true,
+    ])
+    func contextsOfDownloads(moves: Bool) async throws {
+        let library = try await MovingLibrary()
+        try await library.browseLive()
+        library.server.serve(Self.books)
+        library.serveList([Self.books[0]])
+        try await library.take(Self.books[0], from: try await library.listOfSeries())
+        try await library.download("Moon Tide/Volume 1")
+        if moves { try await library.take(Self.books[1], from: nil) }
+        try library.execute("UPDATE downloads SET directionContext = NULL")
+        library.serveList([Book(1, "First", identifier: "book-1")] + Self.books.dropFirst())
+
+        try await library.take(Self.books[1], from: try await library.listOfSeries())
+
+        #expect(try library.volumes().keys.sorted() == ["Moon Tide/First", "Moon Tide/Volume 2", "Moon Tide/Volume 3"])
+        #expect(try library.environment.downloadStore.fetchAll().map { $0.directionContext != nil } == [moves])
+    }
+
+    @Test("A download from a list of the server's old address saves that book alone", arguments: [false, true])
+    func downloadFromAnOutdatedList(isLive: Bool) async throws {
+        let library = try await MovingLibrary()
+        let environment = library.environment
+        if isLive { try await library.browseLive() }
+        library.serveList(Self.books + [Book(4, "Volume 4", identifier: "book-4")])
+        let (source, list) = (library.source, try await library.listOfSeries())
+        try await library.edit(baseURL: library.newServer.url("/opds"))
+        library.serveList(Array(Self.books.prefix(2)), on: library.newServer)
+        try await library.take(Self.books[0], from: try await library.listOfSeries())
+        let waiting = try library.volume("Moon Tide/Volume 2")
+        try await library.put(.paused, on: waiting)
+
+        let startedBefore = library.transport.started.count
+
+        try environment.enqueueOPDSPublicationDownload(list.books[2], source: source, from: list)
+        await environment.downloadManager.waitForPendingCommits()
+
+        #expect(library.transport.started.count == startedBefore + 1)
+        #expect(try library.volumes().keys.sorted() == (1...3).map { "Moon Tide/Volume \($0)" })
+        #expect(try library.volume("Moon Tide/Volume 2").editions.first?.remoteURL?.host == library.newServer.host)
+        let record = try environment.downloadStore.fetchAll().first { $0.volumeID == waiting.id }
+        #expect(record?.remoteURL?.host == library.newServer.host)
+    }
+
+    @Test("Such a download still gives a new series the title that its list has")
+    func seriesOfADownloadFromAnOutdatedList() async throws {
+        let library = try await MovingLibrary()
+        library.serveList(Self.books)
+        let (source, list) = (library.source, try await library.listOfSeries())
+        try await library.edit(baseURL: library.newServer.url("/opds"))
+
+        try library.environment.enqueueOPDSPublicationDownload(list.books[0], source: source, from: list)
+
+        #expect(try library.volumes().keys.sorted() == ["Moon Tide/Volume 1"])
+    }
+
+    @Test("A full read takes away a book of the list that it does not find, unless it is in use")
+    func fullReadOfACopy() async throws {
+        let library = try await MovingLibrary()
+        let books = (1...4).map { Book($0, "Volume \($0)", series: "Moon Tide", identifier: "book-\($0)") }
+        library.server.serve([books[0]])
+        library.serveList(books)
+        try await library.take(books[0], from: try await library.listOfSeries())
+        library.environment.activeReaderSession = nil
+        #expect(try library.allVolumes().count == 4)
+        try library.read("Moon Tide/Volume 3", page: 2)
+        try await library.download("Moon Tide/Volume 4")
+
+        // A book goes when it is missed twice.
+        for _ in 1...2 { try await library.refresh() }
+
+        #expect(try library.volumes().keys.sorted() == [1, 3, 4].map { "Moon Tide/Volume \($0)" })
+        #expect(library.environment.series.map(\.volumeCount) == [3])
+        #expect(try library.contents()["Moon Tide/Volume 4"] == Content(hasFile: true))
     }
 
     @Test("A search looks anew when the entry of a single book goes, and stands when books only come", arguments: [
@@ -347,8 +468,10 @@ extension MovingLibrary {
         )
     }
 
-    fileprivate func listOfSeries() async throws -> OPDSSeriesList {
-        let page = try pageOfSeries()
+    fileprivate func listOfSeries(
+        id: String = "moon", title: String = "Moon Tide", cover: URL? = nil
+    ) async throws -> OPDSSeriesList {
+        let page = try pageOfSeries(OPDSSeriesContext(id: id, title: title, coverURL: cover))
         await page.loadIfNeeded()
         return try #require(page.seriesList)
     }

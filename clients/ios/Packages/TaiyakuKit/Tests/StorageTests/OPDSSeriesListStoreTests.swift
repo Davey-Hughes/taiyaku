@@ -93,6 +93,17 @@ struct OPDSSeriesListStoreTests {
         #expect(try allSeries()[Self.seriesID]?.unreadCount == 3)
     }
 
+    /// The order of the library by date would otherwise change with each book that a list brings.
+    @Test(arguments: [false, true])
+    func aSeriesThatIsThereKeepsItsDate(ofLiveSource: Bool) throws {
+        var series = Self.series
+        for (day, name) in [2.0: "1", 1: "2", 3: "3"].sorted(by: { $0.value < $1.value }) {
+            series.updatedAt = Date(timeIntervalSince1970: day * 86_400)
+            #expect(try catalog.saveSeriesList([Self.volume(name)], in: series, ofLiveSource: ofLiveSource) == [Self.id(name)])
+            #expect(try allSeries()[Self.seriesID]?.updatedAt == Date(timeIntervalSince1970: 2 * 86_400))
+        }
+    }
+
     @Test(arguments: [false, true])
     func aBookWithoutASeriesGetsAnEntryOfItsOwn(ofLiveSource: Bool) throws {
         let id = "\(Self.sourceID):standalone:1"

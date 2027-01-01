@@ -9,6 +9,17 @@ struct OPDSSeriesList: Sendable {
     /// Can have books that name another series.
     let books: [OPDSPublication]
     let nextPage: URL?
+
+    /// Whether `book` names this series, or none. The link to the list can have an ID that the book does not give, so the
+    /// title counts too.
+    func isOfSameSeries(as book: OPDSPublication) -> Bool {
+        guard let named = book.series else { return true }
+        func key(_ text: String?) -> String? {
+            text.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.flatMap { $0.isEmpty ? nil : $0 }
+        }
+        guard let name = key(named.name) else { return true }
+        return name == key(series.title) || key(named.identifier).map { $0 == key(series.id) } ?? false
+    }
 }
 
 /// One list of a server as it is browsed: what is shown of it, and when the server is asked.
