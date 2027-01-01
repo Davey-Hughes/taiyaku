@@ -1135,37 +1135,250 @@ struct TaiyakuBookHTMLGeneratorTests {
         #expect(jsError == nil, "JS exception: \(jsError ?? "")")
     }
 
-    @Test func testVerticalPagedAndScrollFigureCSSUsesHorizontalWidthAsBlockLimit() {
-        let viewport = BookViewportMetrics(width: 390, height: 844, topInset: 52, bottomInset: 44)
-        let pagedPrefs = BookReaderPreferences(marginSize: .normal, layoutMode: .paged)
-        let pagedCSS = TaiyakuBookHTMLGenerator.makeStyleCSS(
-            mode: .oneEdition,
-            preferences: pagedPrefs,
-            viewport: viewport,
-            isVertical: true,
-            hideInterlinearTranslation: false,
-            reduceMotion: false
-        )
-        // Phone 390pt - 2*24pt margin = 342.00px horizontal width (block-size in vertical-rl);
-        // 844pt - 52 - 44 - 16 = 732.00px vertical height (inline-size in vertical-rl).
-        #expect(pagedCSS.contains("max-inline-size: 732.00px;"))
-        #expect(pagedCSS.contains("max-block-size: 342.00px;"))
-        #expect(!pagedCSS.contains("max-block-size: 732.00px;"))
-        #expect(pagedCSS.contains("block-size: 342.00px;"))
-        #expect(pagedCSS.contains("calc(342.00px / var(--figure-ratio))"))
+    @Test("A picture may be as large as the page's text area, along the lines' direction and across it", arguments: [
+        // 844 - 52 - 44 - 16 = 732 high, and the page's width less two margins of 24.
+        (BookEditionViewMode.oneEdition, BookLayoutMode.paged, 390.0, false, ["--figure-max-block": "732.00px"]),
+        (.oneEdition, .scroll, 1032, false, ["--figure-max-block": "732.00px"]),
+        (.interlinear, .paged, 1032, false, ["--figure-max-block": "732.00px"]),
+        (.compare, .paged, 1032, false, ["--figure-max-block": "732.00px"]),
+        (.oneEdition, .paged, 390, true, ["--figure-max-block": "342.00px", "--figure-max-inline": "732.00px"]),
+        (.oneEdition, .scroll, 1032, true, ["--figure-max-block": "984.00px", "--figure-max-inline": "732.00px"]),
+        // Two pages side by side, each half as wide.
+        (.oneEdition, .paged, 1032, true, ["--figure-max-block": "468.00px", "--figure-max-inline": "732.00px"]),
+    ])
+    func aPictureMayBeAsLargeAsTheTextArea(
+        mode: BookEditionViewMode, layoutMode: BookLayoutMode, width: Double, isVertical: Bool, limits: [String: String]
+    ) {
+        let preferences = BookReaderPreferences(marginSize: .normal, layoutMode: layoutMode)
+        #expect(Self.geometry(mode, preferences, width: width, isVertical: isVertical).figures == limits)
+    }
 
-        let scrollPrefs = BookReaderPreferences(marginSize: .normal, layoutMode: .scroll)
-        let scrollCSS = TaiyakuBookHTMLGenerator.makeStyleCSS(
+    @Test("A picture's limits are not less than 120 points")
+    func aPicturesLimitsHaveALeastSize() {
+        let geometry = TaiyakuBookHTMLGenerator.makePageGeometry(
             mode: .oneEdition,
-            preferences: scrollPrefs,
-            viewport: viewport,
-            isVertical: true,
+            preferences: BookReaderPreferences(marginSize: .extraWide, layoutMode: .paged),
+            viewport: BookViewportMetrics(width: 200, height: 200, topInset: 52, bottomInset: 44),
+            isVertical: true
+        )
+        #expect(geometry.figures == ["--figure-max-block": "120.00px", "--figure-max-inline": "120.00px"])
+    }
+
+    @Test("The stylesheet reads the limits of a picture from its figure", arguments: [false, true])
+    func theStylesheetReadsThePicturesLimits(isVertical: Bool) throws {
+        let css = TaiyakuBookHTMLGenerator.makeStyleCSS(
+            mode: .oneEdition,
+            preferences: BookReaderPreferences(layoutMode: .paged),
+            viewport: BookViewportMetrics(width: 390, height: 844, topInset: 52, bottomInset: 44),
+            isVertical: isVertical,
             hideInterlinearTranslation: false,
             reduceMotion: false
         )
-        #expect(scrollCSS.contains("max-inline-size: 732.00px;"))
-        #expect(scrollCSS.contains("max-block-size: 342.00px;"))
-        #expect(!scrollCSS.contains("max-block-size: 732.00px;"))
+        func rule(_ selector: String) throws -> String {
+            let start = try #require(css.range(of: "\n\(selector) {"), "no rule for \(selector)")
+            return String(css[start.upperBound...].prefix { $0 != "}" })
+        }
+        // WebKit takes a declaration with a name that nobody sets for none at all, and the picture then has no limit.
+        let picture = try rule(".taiyaku-figure img")
+        #expect(picture.contains("max-block-size: var(--figure-max-block);"))
+        #expect(picture.contains("max-inline-size: \(isVertical ? "var(--figure-max-inline)" : "100%");"))
+        let page = try rule(".taiyaku-figure[data-page-image=\"1\"]")
+        #expect(page.contains(" block-size: var(--figure-max-block);"))
+        // The ratio is the width by the height, and the lines of a vertical book run along the height.
+        #expect(css.contains("calc(var(--figure-max-block) \(isVertical ? "/" : "*") var(--figure-ratio))"))
+    }
+
+    @Test("The stylesheet has the same text at every size and with all safe areas", arguments: [
+        (BookEditionViewMode.oneEdition, false),
+        (.oneEdition, true),
+        (.interlinear, false),
+        (.compare, false),
+    ], BookLayoutMode.allCases)
+    func theStylesheetHasTheSameTextAtEverySize(_ kind: (BookEditionViewMode, Bool), _ layoutMode: BookLayoutMode) {
+        let (mode, isVertical) = kind
+        // Compare has a stylesheet for editions side by side and another for stacked ones.
+        let layouts = mode == .compare ? [[1376.0, 1032, 760], [759.9, 672, 390]] : [[1376, 1032, 760, 759.9, 390]]
+        for widths in layouts {
+            var sheets: Set<String> = []
+            for width in widths {
+                for (height, top, bottom) in [(844.0, 52.0, 44.0), (1376, 16, 16), (1376, 40, 49), (300, 40, 16)] {
+                    sheets.insert(TaiyakuBookHTMLGenerator.makeStyleCSS(
+                        mode: mode,
+                        preferences: BookReaderPreferences(layoutMode: layoutMode),
+                        viewport: BookViewportMetrics(width: width, height: height, topInset: top, bottomInset: bottom),
+                        isVertical: isVertical,
+                        hideInterlinearTranslation: false,
+                        reduceMotion: false
+                    ))
+                }
+            }
+            #expect(sheets.count == 1, "from \(widths)")
+        }
+    }
+
+    @Test("Every figure of the document has the limits of its picture", arguments: [
+        BookEditionViewMode.oneEdition, .interlinear, .compare,
+    ])
+    func everyFigureHasTheLimitsOfItsPicture(_ mode: BookEditionViewMode) {
+        func edition(_ language: String) -> TaiyakuBookEdition {
+            TaiyakuBookEdition(
+                label: language,
+                language: language,
+                blocks: [TaiyakuBookBlock(text: "One.", heading: false, sentences: [[0, 4]])],
+                documentStarts: [0],
+                figures: [
+                    TaiyakuBookFigure(before: 0, image: 1, alt: "", isFullPage: true),
+                    TaiyakuBookFigure(before: 1, image: 2, alt: "", width: 300, height: 600),
+                ]
+            )
+        }
+        let html = TaiyakuBookHTMLGenerator.renderDocument(
+            book: TaiyakuBookDocument(
+                title: "Book",
+                hub: "en",
+                editions: ["en": edition("en"), "fr": edition("fr")],
+                alignments: [TaiyakuBookAlignment(to: "fr", links: [[0, 1, 0, 1]], sentences: [], pins: [])]
+            ),
+            mode: mode,
+            activeEditionKey: "en",
+            companionEditionKey: "fr",
+            preferences: BookReaderPreferences(marginSize: .normal, layoutMode: .paged),
+            viewport: BookViewportMetrics(width: 1032, height: 844, topInset: 52, bottomInset: 44),
+            isVertical: false,
+            schemeHost: "host",
+            hideInterlinearTranslation: false,
+            reduceMotion: false
+        )
+        let figures = html.components(separatedBy: "<figure ").dropFirst()
+        #expect(figures.count == (mode == .compare ? 4 : 2))
+        for figure in figures {
+            let tag = figure.prefix { $0 != ">" }
+            #expect(tag.hasSuffix(" style=\"--figure-max-block: 732.00px !important\""), "\(tag)")
+        }
+    }
+
+    @Test("A paged horizontal book has two columns from 760 points", arguments: [
+        (BookEditionViewMode.oneEdition, 1032.0, true, "468.00px"),
+        (.oneEdition, 760, true, "332.00px"),
+        (.oneEdition, 759.9, true, "711.90px"),
+        (.oneEdition, 1032, false, "984.00px"),
+        (.interlinear, 1032, true, "984.00px"),
+        (.compare, 1032, true, "984.00px"),
+    ])
+    func aPagedHorizontalBookHasTwoColumnsFrom760Points(
+        mode: BookEditionViewMode, width: Double, allowsTwoColumns: Bool, columnWidth: String
+    ) {
+        let preferences = BookReaderPreferences(
+            marginSize: .normal, layoutMode: .paged, twoColumnOnWideScreens: allowsTwoColumns
+        )
+        let geometry = Self.geometry(mode, preferences, width: width)
+        #expect(geometry.html == ["height": "844.00px"])
+        #expect(geometry.body == Self.padding(sides: "24.00px").merging([
+            "width": String(format: "%.2fpx", width),
+            "height": "844.00px",
+            "column-width": columnWidth,
+            "column-gap": "48.00px",
+        ]) { $1 })
+    }
+
+    @Test("Wider margins narrow the columns and widen the gap between them")
+    func widerMarginsNarrowTheColumns() {
+        let geometry = Self.geometry(.oneEdition, BookReaderPreferences(marginSize: .wide), width: 1032)
+        #expect(geometry.body["padding-left"] == "38.00px")
+        #expect(geometry.body["padding-right"] == "38.00px")
+        #expect(geometry.body["column-width"] == "440.00px")
+        #expect(geometry.body["column-gap"] == "76.00px")
+    }
+
+    @Test("A paged vertical book has half the page's width when two pages stand side by side", arguments: [
+        (1032.0, true, "516.00px"),
+        (1032, false, "1032.00px"),
+        (759.9, true, "759.90px"),
+    ])
+    func aPagedVerticalBookHasHalfThePagesWidth(width: Double, allowsTwoColumns: Bool, bodyWidth: String) {
+        let preferences = BookReaderPreferences(
+            marginSize: .normal, layoutMode: .paged, twoColumnOnWideScreens: allowsTwoColumns
+        )
+        let geometry = Self.geometry(.oneEdition, preferences, width: width, isVertical: true)
+        #expect(geometry.html == ["width": String(format: "%.2fpx", width), "height": "844.00px"])
+        #expect(geometry.body == Self.padding(sides: "24.00px").merging([
+            "width": bodyWidth,
+            "height": "844.00px",
+            "column-gap": "48.00px",
+        ]) { $1 })
+    }
+
+    @Test("A scrolling vertical book has the page's height and no width")
+    func aScrollingVerticalBookHasThePagesHeight() {
+        let preferences = BookReaderPreferences(marginSize: .normal, layoutMode: .scroll)
+        let geometry = Self.geometry(.oneEdition, preferences, width: 1032, isVertical: true)
+        #expect(geometry.html == ["height": "844.00px"])
+        #expect(geometry.body == Self.padding(sides: "24.00px").merging(["height": "844.00px"]) { $1 })
+    }
+
+    @Test("The document has the page's geometry inline, and not in its stylesheet", arguments: [760.0, 759.9])
+    func theDocumentHasThePagesGeometryInline(width: Double) throws {
+        let edition = TaiyakuBookEdition(
+            label: "English",
+            language: "en",
+            blocks: [TaiyakuBookBlock(text: "One.", heading: false, sentences: [[0, 4]])],
+            documentStarts: [0]
+        )
+        let preferences = BookReaderPreferences(marginSize: .normal, layoutMode: .paged)
+        let viewport = BookViewportMetrics(width: width, height: 844, topInset: 52, bottomInset: 44)
+        let html = TaiyakuBookHTMLGenerator.renderDocument(
+            book: TaiyakuBookDocument(title: "Book", hub: "en", editions: ["en": edition], alignments: []),
+            mode: .compare,
+            activeEditionKey: "en",
+            companionEditionKey: nil,
+            preferences: preferences,
+            viewport: viewport,
+            isVertical: false,
+            schemeHost: "host",
+            hideInterlinearTranslation: false,
+            reduceMotion: false
+        )
+        #expect(html.contains("<html lang=\"en\" style=\"height: 844.00px !important\">"))
+        let column = width == 760 ? "712.00px" : "711.90px"
+        #expect(html.contains(
+            "<body data-mode=\"compare\" data-paged=\"1\" style=\"column-gap: 48.00px !important; "
+                + "column-width: \(column) !important; height: 844.00px !important; "
+                + "padding-bottom: 44.00px !important; padding-left: 24.00px !important; "
+                + "padding-right: 24.00px !important; padding-top: 52.00px !important; "
+                + "width: \(width == 760 ? "760.00px" : "759.90px") !important\">"
+        ))
+        let styleElement = "<style id=\"\(TaiyakuBookHTMLGenerator.styleElementID)\">"
+        let css = try #require(html.components(separatedBy: styleElement).last?.components(separatedBy: "</style>").first)
+        // The bridge leaves the stylesheet alone as long as its text is this one.
+        #expect(css == TaiyakuBookHTMLGenerator.makeStyleCSS(
+            mode: .compare,
+            preferences: preferences,
+            viewport: viewport,
+            isVertical: false,
+            hideInterlinearTranslation: false,
+            reduceMotion: false
+        ))
+        for length in ["844.00px", "24.00px", "48.00px"] {
+            #expect(!css.contains(length), "\(length) is in the stylesheet")
+        }
+    }
+
+    private static func geometry(
+        _ mode: BookEditionViewMode,
+        _ preferences: BookReaderPreferences,
+        width: Double,
+        isVertical: Bool = false
+    ) -> BookPageGeometry {
+        TaiyakuBookHTMLGenerator.makePageGeometry(
+            mode: mode,
+            preferences: preferences,
+            viewport: BookViewportMetrics(width: width, height: 844, topInset: 52, bottomInset: 44),
+            isVertical: isVertical
+        )
+    }
+
+    private static func padding(sides: String) -> [String: String] {
+        ["padding-top": "52.00px", "padding-right": sides, "padding-bottom": "44.00px", "padding-left": sides]
     }
 
     @Test func testRubySplitAcrossSentencesRendersReadingOnceAndEncodesEditionURLSegment() {
@@ -1262,6 +1475,56 @@ struct TaiyakuBookHTMLGeneratorTests {
         #expect(context.evaluateScript("window.__taiyakuBookBridge.computeAnchor().editionKey")?.toString() == "en")
         #expect(context.evaluateScript("window.__taiyakuBookBridge.computeAnchor().blockIndex")?.toInt32() == 0)
         #expect(jsError == nil, "JS exception: \(jsError ?? "")")
+    }
+
+    @Test("A book without text is prepared at a width that is not the window's")
+    func aBookWithoutTextIsPrepared() {
+        let context = JSContext()!
+        var jsError: String?
+        context.exceptionHandler = { _, exc in
+            jsError = exc?.toString()
+        }
+        // The window has become wider while the book loaded, and the root is as wide as the window.
+        context.evaluateScript("""
+        var window = this;
+        var added = [];
+        var ready = [];
+        var root = {
+          scrollWidth: 1024, scrollHeight: 768, scrollLeft: 0, scrollTop: 0,
+          appendChild: function(el) { added.push(el.id); }
+        };
+        var body = {
+          scrollWidth: 672, scrollHeight: 768, lastElementChild: null,
+          appendChild: function(el) { added.push(el.id); }
+        };
+        var document = {
+          readyState: 'complete',
+          documentElement: root,
+          body: body,
+          getElementById: function() { return null; },
+          createElement: function() {
+            return { style: {}, setAttribute: function(name, value) { if (name === 'id') { this.id = value; } } };
+          }
+        };
+        window.innerWidth = 1024;
+        window.innerHeight = 768;
+        window.scrollX = 0;
+        window.scrollY = 0;
+        window.addEventListener = function() {};
+        window.webkit = { messageHandlers: { taiyakuBookEngine: { postMessage: function(message) {
+          if (message.type === 'ready') { ready.push(message.pageCount); }
+        } } } };
+        """)
+        context.evaluateScript(TaiyakuBookHTMLGenerator.makeBridgeScript())
+        context.evaluateScript("""
+        window.__taiyakuBookBridge.prepare({
+          viewportWidth: 672, viewportHeight: 768, isPaged: true, isVertical: false, mode: 'oneEdition'
+        });
+        """)
+        #expect(jsError == nil, "JS exception: \(jsError ?? "")")
+        // Once for the load and once when it is prepared.
+        #expect(context.evaluateScript("ready.join()")?.toString() == "1,2")
+        #expect(context.evaluateScript("added.join()")?.toString() == "taiyaku-book-col-pad,taiyaku-book-ltr-end")
     }
 
     @Test func testLiteralPercentInEditionKeyIsEncodedAndUnsafeLinksOmitDataLinkURL() {

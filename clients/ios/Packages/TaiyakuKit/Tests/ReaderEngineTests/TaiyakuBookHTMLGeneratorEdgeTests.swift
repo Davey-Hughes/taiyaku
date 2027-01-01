@@ -118,7 +118,9 @@ struct TaiyakuBookHTMLGeneratorEdgeTests {
             of: Self.book(["en": Self.edition([Self.block("One.")], figures: [figure])]),
             mode: .oneEdition
         )
-        #expect(body.contains("<figure class=\"taiyaku-figure\" data-figure=\"1\">\(opening)<img src="))
+        // The limits of the picture stand last in the figure's tag.
+        #expect(body.contains("<figure class=\"taiyaku-figure\" data-figure=\"1\" style=\"--figure-max-block: "))
+        #expect(body.contains(" !important\">\(opening)<img src="))
 
         let inText = Self.text(
             of: Self.block("One.", marks: [.image(start: 0, end: 0, image: 1, alt: alt, link: link)])
@@ -212,12 +214,23 @@ struct TaiyakuBookHTMLGeneratorEdgeTests {
         (.compare, 760, "1280px"),
     ])
     func scrolledTextIsNoWiderThanItCanBeRead(mode: BookEditionViewMode, width: Double, widest: String) {
-        let rules = Self.rules(
-            BookReaderPreferences(marginSize: .wide, layoutMode: .scroll), mode: mode, width: width
+        let preferences = BookReaderPreferences(marginSize: .wide, layoutMode: .scroll)
+        let geometry = TaiyakuBookHTMLGenerator.makePageGeometry(
+            mode: mode,
+            preferences: preferences,
+            viewport: BookViewportMetrics(width: width, height: 844, topInset: 60, bottomInset: 30),
+            isVertical: false
         )
-        #expect(rules["body"]?.contains("max-width: \(widest) !important;") == true)
+        #expect(geometry.html == [:])
+        #expect(geometry.body == [
+            "max-width": widest,
+            "padding-top": "60.00px",
+            "padding-right": "38.00px",
+            "padding-bottom": "30.00px",
+            "padding-left": "38.00px",
+        ])
+        let rules = Self.rules(preferences, mode: mode, width: width)
         #expect(rules["body"]?.contains("margin: 0 auto !important;") == true)
-        #expect(rules["body"]?.contains("padding: 60.00px 38.00px 30.00px 38.00px !important;") == true)
         #expect(rules["html"]?.contains("height: auto !important;") == true)
     }
 

@@ -2,6 +2,20 @@ import CoreModels
 import Foundation
 import TaiyakuAPI
 
+/// What of a page's style depends on its size, its margins or its columns.
+///
+/// It is set inline on `html` and `body` and is not in the stylesheet: WebKit restyles every element of the book for
+/// a stylesheet that is set anew, and for an inline declaration only the element that has it.
+struct BookPageGeometry: Equatable, Sendable {
+    /// Declarations by property. Only longhands, because WebKit lists an inline shorthand by its longhands, and the
+    /// bridge takes out what it finds there and not here.
+    let html: [String: String]
+    let body: [String: String]
+    /// Of every figure: how large its picture may get, as custom properties that the stylesheet reads. On `html` or
+    /// `body` every element of the book would inherit them, and WebKit would restyle all of it when they change.
+    let figures: [String: String]
+}
+
 /// Pure-Swift HTML, CSS, and JS bridge generator for sandboxed `/book` rendering inside `WKWebView`.
 ///
 /// The emitted HTML carries a strict `script-src 'none'` CSP and contains no `<script>` tags; the
@@ -84,6 +98,13 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
             hideInterlinearTranslation: hideInterlinearTranslation,
             reduceMotion: reduceMotion
         )
+        let geometry = makePageGeometry(
+            mode: mode,
+            preferences: preferences,
+            viewport: viewport,
+            isVertical: effectiveVertical
+        )
+        let figureStyle = styleAttribute(geometry.figures)
         let activeEdition = book.editions[activeEditionKey]
         let companionEdition = companionEditionKey.flatMap { book.editions[$0] }
         let bodyHTML: String
@@ -97,6 +118,7 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
                     schemeHost: schemeHost,
                     isVertical: effectiveVertical,
                     isPaged: preferences.layoutMode == .paged,
+                    figureStyle: figureStyle,
                     interlinearProvider: nil
                 )
             } else {
@@ -110,7 +132,8 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
                     activeEdition: activeEdition,
                     companionEditionKey: companionKey,
                     companionEdition: companionEdition,
-                    schemeHost: schemeHost
+                    schemeHost: schemeHost,
+                    figureStyle: figureStyle
                 )
             } else if let activeEdition {
                 bodyHTML = renderSingleEditionBody(
@@ -119,6 +142,7 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
                     schemeHost: schemeHost,
                     isVertical: false,
                     isPaged: preferences.layoutMode == .paged,
+                    figureStyle: figureStyle,
                     interlinearProvider: nil
                 )
             } else {
@@ -136,6 +160,7 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
                     schemeHost: schemeHost,
                     isVertical: false,
                     isPaged: preferences.layoutMode == .paged,
+                    figureStyle: figureStyle,
                     interlinearProvider: { sentenceIndex in
                         guard let range = TaiyakuBookEngine.interlinearTranslationRange(
                             map: map,
@@ -164,6 +189,7 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
                     schemeHost: schemeHost,
                     isVertical: false,
                     isPaged: preferences.layoutMode == .paged,
+                    figureStyle: figureStyle,
                     interlinearProvider: nil
                 )
             } else {
@@ -182,18 +208,18 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
         if mode == .interlinear && hideInterlinearTranslation {
             bodyAttributes += " data-hide-interlinear=\"1\""
         }
+        bodyAttributes += styleAttribute(geometry.body)
 
+        // No line break inside the style element: the bridge compares its text with the stylesheet it is given.
         return """
         <!DOCTYPE html>
-        <html\(rootLangAttr)>
+        <html\(rootLangAttr)\(styleAttribute(geometry.html))>
         <head>
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
         <meta http-equiv="Content-Security-Policy" content="\(escapeHTML(contentSecurityPolicy))">
         <title>\(escapeHTML(book.title))</title>
-        <style id="\(styleElementID)">
-        \(css)
-        </style>
+        <style id="\(styleElementID)">\(css)</style>
         <style id="\(loadingStyleElementID)">body{display:none !important}</style>
         </head>
         <body \(bodyAttributes)>
@@ -203,9 +229,9 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
         """
     }
 
-    /// Generates the stylesheet matching `BookTheme`, `BookFontFamily`, `BookMarginSize`,
-    /// `BookTextAlignment`, paged/scroll geometry, compare grid/stacked layout, interlinear bar,
-    /// sentence highlight, search match, and upright number styling.
+    /// Generates the stylesheet matching `BookTheme`, `BookFontFamily`, `BookTextAlignment`, paged/scroll
+    /// layout, compare grid/stacked layout, interlinear bar, sentence highlight, search match, and upright number
+    /// styling. The page's size and margins, and the limits they set to pictures, are in `makePageGeometry`.
     public static func makeStyleCSS(
         mode: BookEditionViewMode,
         preferences: BookReaderPreferences,
@@ -220,37 +246,9 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
         let safeLineSpacing = finiteClamp(preferences.lineSpacing, range: BookReaderPreferences.lineSpacingRange, fallback: 1.5)
         let fontSizeStr = format1(safeFontSize)
         let lineSpacingStr = format2(safeLineSpacing)
-        let margin = Double(preferences.marginSize.horizontalPaddingPX)
-        let maxMediaHeight = format2(max(viewport.height - viewport.topInset - viewport.bottomInset - 16, 120))
-        let allowTwoCol = TaiyakuBookPolicy.allowsTwoColumnOnWideScreens(
-            mode: mode,
-            layoutMode: preferences.layoutMode
-        )
-        let columns: Int
-        if allowTwoCol,
-           preferences.twoColumnOnWideScreens,
-           viewport.width.isFinite,
-           viewport.width >= TaiyakuBookPolicy.wideViewportMinWidth
-        {
-            columns = 2
-        } else {
-            columns = 1
-        }
-        let bodyWidth = (effectiveVertical && preferences.layoutMode == .paged && columns == 2)
-            ? (viewport.width / 2.0)
-            : viewport.width
-        let maxMediaWidth = format2(max(bodyWidth - (margin * 2.0), 120))
-        let maxMediaBlockLimit = effectiveVertical ? maxMediaWidth : maxMediaHeight
-        let maxMediaInlineLimit = effectiveVertical ? "\(maxMediaHeight)px" : "100%"
+        let maxMediaInlineLimit = effectiveVertical ? "var(--figure-max-inline)" : "100%"
 
-        let layoutCSS = makeLayoutCSS(
-            mode: mode,
-            layoutMode: preferences.layoutMode,
-            viewport: viewport,
-            margin: margin,
-            columns: columns,
-            isVertical: effectiveVertical
-        )
+        let layoutCSS = makeLayoutCSS(layoutMode: preferences.layoutMode, isVertical: effectiveVertical)
 
         let fontCSS: String
         if let stack = preferences.fontFamily.cssFontFamily {
@@ -353,14 +351,14 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
         let figurePageCSS: String
         if mode != .compare && preferences.layoutMode == .paged {
             let ratioCap = effectiveVertical
-                ? "calc(\(maxMediaBlockLimit)px / var(--figure-ratio))"
-                : "calc(\(maxMediaBlockLimit)px * var(--figure-ratio))"
+                ? "calc(var(--figure-max-block) / var(--figure-ratio))"
+                : "calc(var(--figure-max-block) * var(--figure-ratio))"
             figurePageCSS = """
             .taiyaku-figure[data-page-image="1"] {
               display: flex;
               align-items: center;
               justify-content: center;
-              block-size: \(maxMediaBlockLimit)px;
+              block-size: var(--figure-max-block);
               margin-block: 0;
               break-inside: avoid;
               -webkit-column-break-inside: avoid;
@@ -495,7 +493,7 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
         .taiyaku-figure img {
           display: block;
           max-inline-size: \(maxMediaInlineLimit);
-          max-block-size: \(maxMediaBlockLimit)px;
+          max-block-size: var(--figure-max-block);
           width: auto;
           height: auto;
           margin-inline: auto;
@@ -637,6 +635,19 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
             if (el && el.parentNode) { el.parentNode.removeChild(el); }
           }
 
+          // WebKit cuts off what the last column holds past the 1,048,576th point of the book's columns, laid one below
+          // the other: a block there has a box that is too short or has no size at all. A column after it gives the box
+          // back. A last block without a height does not tell, and counts as cut, and so does a book without any block.
+          function lastBoxIsCut() {
+            var last = document.body.lastElementChild;
+            if (!last || !last.offsetHeight) { return true; }
+            var rects = last.getClientRects();
+            var height = 0;
+            for (var i = 0; i < rects.length; i++) { height += rects[i].height; }
+            // `offsetHeight` is rounded to a whole number, so a whole box can be up to half a point shorter.
+            return height < last.offsetHeight - 0.5;
+          }
+
           function syncPagedWidth() {
             var body = document.body;
             var root = document.documentElement;
@@ -654,7 +665,10 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
               sentinel.setAttribute('aria-hidden', 'true');
               sentinel.style.cssText = 'position:absolute;top:0;left:' + (-(pages - 1) * ax.w) + 'px;width:1px;height:1px;pointer-events:none;visibility:hidden;';
               root.appendChild(sentinel);
-            } else if (!ax.isRTLAxis && (pages * ax.w) - sw > ax.w * 0.25) {
+            } else if (!ax.isRTLAxis && (pages * ax.w) - sw > ax.w * 0.25 && lastBoxIsCut()) {
+              // Not without need: WebKit lays the whole book out again for it. And only into an empty column of the
+              // last page: where the text fills all of them, it would add a blank page. A box that is cut off there
+              // stays so, and `rectOfBlock` goes by the text of a block that has lost its box (O1060).
               var pad = document.createElement('div');
               pad.setAttribute('id', 'taiyaku-book-col-pad');
               pad.setAttribute('aria-hidden', 'true');
@@ -1093,7 +1107,35 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
             return answer;
           }
 
-          function applyStyle(cssText, viewportWidth, viewportHeight, isPaged, isVertical, keepsPlace) {
+          // Sets what differs, and takes out what the page before had and this one has not. A declaration left behind
+          // would win over the stylesheet.
+          function setGeometry(geometry) {
+            // WebKit writes a value in its own way, "342px" for "342.00px". Set here, a value that is wanted is
+            // written like one that the page has. The property is taken out first, because WebKit keeps its value when
+            // it does not take the next one.
+            var written = document.createElement('div').style;
+            var parts = [[document.documentElement, geometry.html], [document.body, geometry.body]];
+            document.querySelectorAll('.taiyaku-figure').forEach(function (figure) {
+              parts.push([figure, geometry.figures]);
+            });
+            parts.forEach(function (part) {
+              var style = part[0].style;
+              var wanted = part[1];
+              Array.from(style).forEach(function (name) {
+                if (!Object.prototype.hasOwnProperty.call(wanted, name)) { style.removeProperty(name); }
+              });
+              Object.keys(wanted).forEach(function (name) {
+                written.removeProperty(name);
+                written.setProperty(name, wanted[name]);
+                if (style.getPropertyValue(name) !== written.getPropertyValue(name)) {
+                  style.setProperty(name, wanted[name], 'important');
+                }
+              });
+            });
+          }
+
+          // Without `geometry` the page keeps the one it has.
+          function applyStyle(cssText, viewportWidth, viewportHeight, isPaged, isVertical, keepsPlace, geometry) {
             if (!keepsPlace || !savedAnchor) {
               savePlace();
             }
@@ -1113,7 +1155,9 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
               styleEl.setAttribute('id', '\(styleElementID)');
               (document.head || document.documentElement).appendChild(styleEl);
             }
-            styleEl.textContent = cssText || '';
+            // Nothing between here and `syncPagedWidth` may read the layout, or the book is laid out twice.
+            if (styleEl.textContent !== (cssText || '')) { styleEl.textContent = cssText || ''; }
+            if (geometry) { setGeometry(geometry); }
             syncPagedWidth();
             // No text says where the page is that ends a book with a picture.
             if (savedAnchor.isBookEnd) {
@@ -1553,6 +1597,7 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
         schemeHost: String,
         isVertical: Bool,
         isPaged: Bool,
+        figureStyle: String,
         interlinearProvider: ((Int) -> String?)?
     ) -> String {
         let figuresByBefore = groupFigures(edition.figures)
@@ -1568,6 +1613,7 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
                             figure: figure,
                             editionKey: editionKey,
                             schemeHost: schemeHost,
+                            style: figureStyle,
                             allowAspectSizing: isPaged
                         )
                     )
@@ -1593,6 +1639,7 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
                         figure: figure,
                         editionKey: editionKey,
                         schemeHost: schemeHost,
+                        style: figureStyle,
                         allowAspectSizing: isPaged
                     )
                 )
@@ -1607,7 +1654,8 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
         activeEdition: TaiyakuBookEdition,
         companionEditionKey: String,
         companionEdition: TaiyakuBookEdition,
-        schemeHost: String
+        schemeHost: String,
+        figureStyle: String
     ) -> String {
         let rows = TaiyakuBookEngine.alignedRows(
             in: book,
@@ -1638,7 +1686,8 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
                 range: row.primary,
                 figuresByBefore: activeFigures,
                 sentenceStarts: activeSentenceStarts,
-                schemeHost: schemeHost
+                schemeHost: schemeHost,
+                figureStyle: figureStyle
             )
             let companionCell = renderCompareCellHTML(
                 columnName: "companion",
@@ -1647,7 +1696,8 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
                 range: row.companion,
                 figuresByBefore: companionFigures,
                 sentenceStarts: companionSentenceStarts,
-                schemeHost: schemeHost
+                schemeHost: schemeHost,
+                figureStyle: figureStyle
             )
             out.append(
                 "<div class=\"taiyaku-row\" data-row=\"\(rowIndex)\" data-block=\"\(row.primary.lowerBound)\"\(pinnedAttr)\(otherAttrs)>\(activeCell)\(companionCell)</div>"
@@ -1681,7 +1731,8 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
         range: Range<Int>,
         figuresByBefore: [Int: [TaiyakuBookFigure]],
         sentenceStarts: [Int],
-        schemeHost: String
+        schemeHost: String,
+        figureStyle: String
     ) -> String {
         let langAttr = languageAttribute(edition.language)
         let lo = max(0, min(range.lowerBound, edition.blocks.count))
@@ -1699,6 +1750,7 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
                             figure: figure,
                             editionKey: editionKey,
                             schemeHost: schemeHost,
+                            style: figureStyle,
                             allowAspectSizing: false
                         )
                     )
@@ -1723,6 +1775,7 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
                         figure: figure,
                         editionKey: editionKey,
                         schemeHost: schemeHost,
+                        style: figureStyle,
                         allowAspectSizing: false
                     )
                 )
@@ -1735,6 +1788,7 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
         figure: TaiyakuBookFigure,
         editionKey: String,
         schemeHost: String,
+        style: String,
         allowAspectSizing: Bool
     ) -> String {
         let pageAttr = figure.isFullPage ? " data-page-image=\"1\"" : ""
@@ -1763,7 +1817,7 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
         } else {
             inner = imgHTML
         }
-        return "<figure class=\"taiyaku-figure\" data-figure=\"1\"\(pageAttr)>\(inner)</figure>"
+        return "<figure class=\"taiyaku-figure\" data-figure=\"1\"\(pageAttr)\(style)>\(inner)</figure>"
     }
 
     private static func renderAnnotatedTextHTML(
@@ -2149,36 +2203,88 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
         return out
     }
 
-    private static func makeLayoutCSS(
+    private static func columnCount(
         mode: BookEditionViewMode,
-        layoutMode: BookLayoutMode,
-        viewport: BookViewportMetrics,
-        margin: Double,
-        columns: Int,
-        isVertical: Bool
-    ) -> String {
-        let widthStr = format2(viewport.width)
-        let heightStr = format2(viewport.height)
-        let topPad = format2(viewport.topInset)
-        let bottomPad = format2(viewport.bottomInset)
-        let marginStr = format2(margin)
+        preferences: BookReaderPreferences,
+        viewport: BookViewportMetrics
+    ) -> Int {
+        let allowsTwo = TaiyakuBookPolicy.allowsTwoColumnOnWideScreens(mode: mode, layoutMode: preferences.layoutMode)
+        let isWide = viewport.width.isFinite && viewport.width >= TaiyakuBookPolicy.wideViewportMinWidth
+        return allowsTwo && preferences.twoColumnOnWideScreens && isWide ? 2 : 1
+    }
 
+    static func makePageGeometry(
+        mode: BookEditionViewMode,
+        preferences: BookReaderPreferences,
+        viewport: BookViewportMetrics,
+        isVertical: Bool
+    ) -> BookPageGeometry {
+        let effectiveVertical = (mode == .oneEdition) && isVertical
+        let margin = Double(preferences.marginSize.horizontalPaddingPX)
+        let columns = columnCount(mode: mode, preferences: preferences, viewport: viewport)
+        let width = "\(format2(viewport.width))px"
+        let height = "\(format2(viewport.height))px"
+        let columnGap = "\(format2(margin * 2.0))px"
+        var html: [String: String] = [:]
+        var body = [
+            "padding-top": "\(format2(viewport.topInset))px",
+            "padding-right": "\(format2(margin))px",
+            "padding-bottom": "\(format2(viewport.bottomInset))px",
+            "padding-left": "\(format2(margin))px",
+        ]
+
+        switch (effectiveVertical, preferences.layoutMode) {
+        case (false, .paged):
+            let columnWidth = columns == 2
+                ? (viewport.width - (margin * 4.0)) / 2.0
+                : viewport.width - (margin * 2.0)
+            html["height"] = height
+            body["height"] = height
+            body["width"] = width
+            body["column-width"] = "\(format2(max(columnWidth, 120)))px"
+            body["column-gap"] = columnGap
+        case (false, .scroll):
+            let isSideBySide = TaiyakuBookPolicy.usesSideBySideColumns(mode: mode, viewportWidth: viewport.width)
+            body["max-width"] = isSideBySide ? "1280px" : "740px"
+        case (true, .paged):
+            html["height"] = height
+            html["width"] = width
+            body["height"] = height
+            body["width"] = "\(format2(columns == 2 ? viewport.width / 2.0 : viewport.width))px"
+            body["column-gap"] = columnGap
+        case (true, .scroll):
+            html["height"] = height
+            body["height"] = height
+        }
+
+        let bodyWidth = effectiveVertical && preferences.layoutMode == .paged && columns == 2
+            ? viewport.width / 2.0
+            : viewport.width
+        let maxPictureWidth = "\(format2(max(bodyWidth - margin * 2.0, 120)))px"
+        let maxPictureHeight = "\(format2(max(viewport.height - viewport.topInset - viewport.bottomInset - 16, 120)))px"
+        let figures = effectiveVertical
+            ? ["--figure-max-block": maxPictureWidth, "--figure-max-inline": maxPictureHeight]
+            : ["--figure-max-block": maxPictureHeight]
+        return BookPageGeometry(html: html, body: body, figures: figures)
+    }
+
+    /// Important, as in the bridge's `setGeometry`, so that no rule of the stylesheet stands above it.
+    private static func styleAttribute(_ declarations: [String: String]) -> String {
+        guard !declarations.isEmpty else { return "" }
+        let list = declarations.sorted { $0.key < $1.key }.map { "\($0.key): \($0.value) !important" }
+        return " style=\"\(escapeHTML(list.joined(separator: "; ")))\""
+    }
+
+    /// What of the page's layout is the same at every size and with all margins.
+    private static func makeLayoutCSS(layoutMode: BookLayoutMode, isVertical: Bool) -> String {
         switch (isVertical, layoutMode) {
         case (false, .paged):
-            let colGap = margin * 2.0
-            let colWidth: Double
-            if columns == 2 {
-                colWidth = max((viewport.width - (margin * 4.0)) / 2.0, 120)
-            } else {
-                colWidth = max(viewport.width - (margin * 2.0), 120)
-            }
             return """
             html, body {
               writing-mode: horizontal-tb !important;
               -webkit-writing-mode: horizontal-tb !important;
             }
             html {
-              height: \(heightStr)px !important;
               margin: 0 !important;
               padding: 0 !important;
               overflow-y: hidden !important;
@@ -2188,21 +2294,11 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
             body {
               box-sizing: border-box !important;
               margin: 0 !important;
-              padding: \(topPad)px \(marginStr)px \(bottomPad)px \(marginStr)px !important;
-              height: \(heightStr)px !important;
-              width: \(widthStr)px !important;
-              column-width: \(format2(colWidth))px !important;
-              -webkit-column-width: \(format2(colWidth))px !important;
-              column-gap: \(format2(colGap))px !important;
-              -webkit-column-gap: \(format2(colGap))px !important;
               column-fill: auto !important;
               overflow-wrap: break-word !important;
             }
             """
         case (false, .scroll):
-            let maxWidth = (mode == .compare && viewport.width >= TaiyakuBookPolicy.wideViewportMinWidth)
-                ? "1280px"
-                : "740px"
             return """
             html, body {
               writing-mode: horizontal-tb !important;
@@ -2219,8 +2315,6 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
             body {
               box-sizing: border-box !important;
               margin: 0 auto !important;
-              padding: \(topPad)px \(marginStr)px \(bottomPad)px \(marginStr)px !important;
-              max-width: \(maxWidth) !important;
               width: 100% !important;
               height: auto !important;
               column-width: auto !important;
@@ -2230,16 +2324,12 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
             }
             """
         case (true, .paged):
-            let bodyWidth = columns == 2 ? (viewport.width / 2.0) : viewport.width
-            let colGap = margin * 2.0
             return """
             html {
               writing-mode: vertical-rl !important;
               -webkit-writing-mode: vertical-rl !important;
               text-orientation: mixed !important;
               -webkit-text-orientation: mixed !important;
-              height: \(heightStr)px !important;
-              width: \(widthStr)px !important;
               margin: 0 !important;
               padding: 0 !important;
               overflow-y: hidden !important;
@@ -2251,14 +2341,9 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
               -webkit-writing-mode: vertical-rl !important;
               box-sizing: border-box !important;
               margin: 0 !important;
-              padding: \(topPad)px \(marginStr)px \(bottomPad)px \(marginStr)px !important;
-              height: \(heightStr)px !important;
-              width: \(format2(bodyWidth))px !important;
               -webkit-column-axis: horizontal !important;
               column-count: 1 !important;
               -webkit-column-count: 1 !important;
-              column-gap: \(format2(colGap))px !important;
-              -webkit-column-gap: \(format2(colGap))px !important;
               column-fill: auto !important;
               overflow-wrap: break-word !important;
             }
@@ -2270,7 +2355,6 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
               -webkit-writing-mode: vertical-rl !important;
               text-orientation: mixed !important;
               -webkit-text-orientation: mixed !important;
-              height: \(heightStr)px !important;
               margin: 0 !important;
               padding: 0 !important;
               overflow-y: hidden !important;
@@ -2281,8 +2365,6 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
               -webkit-writing-mode: vertical-rl !important;
               box-sizing: border-box !important;
               margin: 0 !important;
-              padding: \(topPad)px \(marginStr)px \(bottomPad)px \(marginStr)px !important;
-              height: \(heightStr)px !important;
               width: auto !important;
               max-width: none !important;
               column-width: auto !important;

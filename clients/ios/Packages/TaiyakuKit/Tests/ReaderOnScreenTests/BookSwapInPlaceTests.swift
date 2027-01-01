@@ -171,7 +171,7 @@ extension ReaderOnScreenTests {
             try await expectAPlaceOnThePage(answer, in: "ja", of: reader, sourceLocation: sourceLocation)
             #expect(try await reader.position() == position, sourceLocation: sourceLocation)
 
-            try await reader.applyTheSameStyle()
+            try await reader.layOutAnew()
             let now = try await reader.position()
             // A scrolling book puts the line of the place 24 points below the top.
             let allowed = layout == .paged ? 0.01 : 80
@@ -199,7 +199,7 @@ extension ReaderOnScreenTests {
             try await expectAPlaceOnThePage(answer, in: "ja", of: reader)
             #expect(try await reader.position() == position)
 
-            try await reader.applyTheSameStyle()
+            try await reader.layOutAnew()
             let now = try await reader.position()
             #expect(abs(now - position) < 40, "from \(position) to \(now)")
         }
@@ -223,7 +223,7 @@ extension ReaderOnScreenTests {
 
             let answer = try await reader.putFirst("en", language: "en")
             #expect(answer["exchanged"] as? Bool == false)
-            try await reader.applyTheSameStyle(and: "body { font-size: 30px !important; }")
+            try await reader.layOutAnew(and: "body { font-size: 30px !important; }")
 
             #expect(await reader.page(says: "parseFloat(getComputedStyle(document.body).fontSize) === 30"))
             #expect(try await reader.shows(place), "the page has left \(place)")
@@ -240,7 +240,7 @@ extension ReaderOnScreenTests {
             try #require(position != saved)
 
             _ = try await reader.putFirst("ja", language: "ja")
-            try await reader.applyTheSameStyle()
+            try await reader.layOutAnew()
 
             #expect(try await reader.position() == position)
         }
@@ -440,13 +440,44 @@ extension ReaderOnScreenTests {
                 return answer
             }
 
-            func applyTheSameStyle(and more: String = "") async throws {
-                _ = try await object("""
-                window.__taiyakuBookBridge.applyStyle(
-                  document.getElementById('\(TaiyakuBookHTMLGenerator.styleElementID)').textContent + '\(more)',
-                  undefined, undefined, \(layout == .paged), false, true
-                )
+            /// Lays the book out for a narrower page and then for its own again, each time with a stylesheet of another
+            /// text. What the page has already, the bridge leaves as it is, and then nothing would be laid out.
+            func layOutAnew(and more: String = "") async throws {
+                let found = try await object("""
+                (function () {
+                  var style = document.getElementById('\(TaiyakuBookHTMLGenerator.styleElementID)');
+                  var css = style.textContent + '\(more)';
+                  function declarations(element) {
+                    return Object.fromEntries(Array.from(element.style).map(function (name) {
+                      return [name, element.style.getPropertyValue(name)];
+                    }));
+                  }
+                  var html = declarations(document.documentElement);
+                  var body = declarations(document.body);
+                  var figure = document.querySelector('.taiyaku-figure');
+                  var figures = figure ? declarations(figure) : {};
+                  function apply(name, width, body) {
+                    var text = style.firstChild;
+                    window.__taiyakuBookBridge.applyStyle(
+                      css + ' /* ' + name + ' */', width, undefined, \(layout == .paged), false, true,
+                      { html: html, body: body, figures: figures }
+                    );
+                    return {
+                      hasNewText: style.firstChild !== text,
+                      rowWidth: parseFloat(getComputedStyle(document.querySelector('.taiyaku-row')).width)
+                    };
+                  }
+                  return {
+                    narrower: apply('narrower', 500, Object.assign({}, body, { width: '500px' })),
+                    own: apply('own', \(width), body)
+                  };
+                })()
                 """)
+                let narrower = try #require(found["narrower"] as? [String: Any])
+                let own = try #require(found["own"] as? [String: Any])
+                try #require(narrower["hasNewText"] as? Bool == true && own["hasNewText"] as? Bool == true)
+                let widths = try [narrower, own].map { try #require($0["rowWidth"] as? NSNumber).doubleValue }
+                try #require(widths[0] < widths[1], "the row is \(widths) wide, so the book was not laid out anew")
                 try await rest()
             }
 

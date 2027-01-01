@@ -397,7 +397,9 @@ public final class TaiyakuBookReaderViewController: UIViewController {
 
     private var currentDocumentURL: URL?
     /// What the document asked for last has been given, by its HTML or by a later style pass.
-    private var givenStyle: (css: String, metrics: BookViewportMetrics, hidesTranslation: Bool)?
+    private var givenStyle: (
+        css: String, geometry: BookPageGeometry, metrics: BookViewportMetrics, hidesTranslation: Bool
+    )?
     /// How the document asked for last is laid out. A change of either loads another one.
     private var documentLayout: (isPaged: Bool, isVertical: Bool)?
     private var pendingNavigationAnchor: TaiyakuBookAnchor?
@@ -1804,7 +1806,9 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         let host = schemeHandler.rotateHost()
         let metrics = resolvedViewportMetrics()
         resizeDebounceState.recordApplied(metrics)
-        givenStyle = (styleCSS(for: metrics), metrics, preferences.hideInterlinearTranslation)
+        givenStyle = (
+            styleCSS(for: metrics), pageGeometry(for: metrics), metrics, preferences.hideInterlinearTranslation
+        )
         let effectiveMode = effectiveViewMode()
         let isVertical = isVerticalMode(effectiveMode: effectiveMode)
         documentLayout = (preferences.layoutMode == .paged, isVertical)
@@ -1879,16 +1883,10 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         resizeDebounceState.recordApplied(metrics)
         let effectiveMode = effectiveViewMode()
         let isVertical = isVerticalMode(effectiveMode: effectiveMode)
-        let css = TaiyakuBookHTMLGenerator.makeStyleCSS(
-            mode: effectiveMode,
-            preferences: preferences,
-            viewport: metrics,
-            isVertical: isVertical,
-            hideInterlinearTranslation: preferences.hideInterlinearTranslation,
-            reduceMotion: UIAccessibility.isReduceMotionEnabled
-        )
+        let css = styleCSS(for: metrics)
+        let geometry = pageGeometry(for: metrics)
         // An exchange of the sides keeps the document, and compares what is wanted by then with what it has.
-        givenStyle = (css, metrics, preferences.hideInterlinearTranslation)
+        givenStyle = (css, geometry, metrics, preferences.hideInterlinearTranslation)
         let expectedGeneration = documentGeneration
         let isPaged = preferences.layoutMode == .paged
         isProgrammaticScroll = true
@@ -1901,7 +1899,8 @@ public final class TaiyakuBookReaderViewController: UIViewController {
           \(metrics.height),
           \(isPaged ? "true" : "false"),
           \(isVertical ? "true" : "false"),
-          \(keepsPlace ? "true" : "false")
+          \(keepsPlace ? "true" : "false"),
+          \(Self.jsLiteral(geometry))
         )
         """
         relayoutGeneration &+= 1
@@ -2193,8 +2192,9 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             metrics = given.metrics
         }
         let css = styleCSS(for: metrics)
-        givenStyle = (css, metrics, hidesTranslation)
-        guard metrics != given.metrics || css != given.css else {
+        let geometry = pageGeometry(for: metrics)
+        givenStyle = (css, geometry, metrics, hidesTranslation)
+        guard metrics != given.metrics || css != given.css || geometry != given.geometry else {
             // A size noted during the load would hide the same size from the next layout pass.
             resizeDebounceState.cancelPending()
             return false
@@ -2212,6 +2212,16 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             isVertical: isVerticalMode(effectiveMode: effectiveMode),
             hideInterlinearTranslation: preferences.hideInterlinearTranslation,
             reduceMotion: UIAccessibility.isReduceMotionEnabled
+        )
+    }
+
+    private func pageGeometry(for metrics: BookViewportMetrics) -> BookPageGeometry {
+        let effectiveMode = effectiveViewMode()
+        return TaiyakuBookHTMLGenerator.makePageGeometry(
+            mode: effectiveMode,
+            preferences: preferences,
+            viewport: metrics,
+            isVertical: isVerticalMode(effectiveMode: effectiveMode)
         )
     }
 
@@ -3546,6 +3556,15 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             return "\"\""
         }
         return String(arrayLiteral.dropFirst().dropLast())
+    }
+
+    private static func jsLiteral(_ geometry: BookPageGeometry) -> String {
+        func object(_ declarations: [String: String]) -> String {
+            let list = declarations.map { "\(jsStringLiteral($0.key)): \(jsStringLiteral($0.value))" }
+            return "{ \(list.joined(separator: ", ")) }"
+        }
+        return "{ html: \(object(geometry.html)), body: \(object(geometry.body)), "
+            + "figures: \(object(geometry.figures)) }"
     }
 
     private static func color(fromHex hex: String) -> UIColor {
