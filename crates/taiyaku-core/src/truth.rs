@@ -43,7 +43,7 @@
 //!
 //! **The open question, and it is not settled here.** What L2 pairing needs is a
 //! unit that is *consistent across editions* — a reader points at a balloon on
-//! the raw and lands on the English one, region to region. Consistency across
+//! the Japanese page and lands on the English one, region to region. Consistency across
 //! editions and one-box-per-balloon are not the same requirement, and they can
 //! disagree. Which one the convention should encode is deferred to a
 //! measurement rather than argued: see `model_experiment.rs`.

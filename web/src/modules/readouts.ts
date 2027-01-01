@@ -110,7 +110,7 @@ export function spokenPosition({
  * filename has one.
  *
  * A chapter's filename is typically parts joined by ` - ` with the code last
- * (`en-fan/Lanterns of Quillmere - Alt Translated - c005.5.cbz`), so the code
+ * (`en-alt/Lanterns of Quillmere - Alt Translated - c005.5.cbz`), so the code
  * is whatever comes after the last separator. The extension is
  * stripped by matching only the trailing `.<no dot or slash>+`, not the
  * first dot encountered, so a code that is itself dotted (`c005.5`) survives
@@ -156,9 +156,9 @@ export function chapterLine(chapter: Chapter | undefined): string {
  * without guessing is whether *any* alignment touching the hub is non-sound;
  * if one is, a chapter this sidecar can produce is not unconditionally
  * certain, and this marks it rather than presenting it clean. In this
- * corpus that is always true — `raw-mono → en-fan` is the sidecar's only
+ * corpus that is always true — `raw-mono → en-alt` is the sidecar's only
  * chapter-organised edge and it is `fragmented` — so every chapter shown
- * here carries the mark, on every edition, not only while viewing `en-fan`
+ * here carries the mark, on every edition, not only while viewing `en-alt`
  * itself. That is deliberately conservative: this cannot tell whether the
  * edition currently being viewed *is* the chapter edition (in which case
  * membership would be a plain fact about that edition, not a resolved one),

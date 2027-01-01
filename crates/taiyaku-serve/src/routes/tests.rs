@@ -3157,7 +3157,7 @@ async fn a_pdf_page_is_served_as_its_page_under_a_tagged_etag() {
 /// The half that makes this safe on every edition: a page already within
 /// the requested edge is handed back untouched rather than re-encoded, so
 /// asking for a size no larger than the source costs nothing and loses no
-/// quality. On the real corpus this is `raw-mono` and `en-fan`, which are
+/// quality. On the real corpus this is `raw-mono` and `en-alt`, which are
 /// frequently smaller than a viewport asks for.
 #[tokio::test]
 async fn a_width_larger_than_the_page_serves_the_original_bytes_untouched() {

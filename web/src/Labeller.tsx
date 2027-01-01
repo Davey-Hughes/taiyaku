@@ -404,7 +404,7 @@ export function Labeller({
           if (current && opened.info.editions.includes(current)) return current
           // The remembered edition, but only if this work actually has one by
           // that name: every sidecar in the corpus is `taiyaku.json`, so the
-          // work id cannot tell two volumes apart and a remembered `en-fan`
+          // work id cannot tell two volumes apart and a remembered `en-alt`
           // must not survive onto a work that has no such edition.
           const last = remembered.edition
           if (last && opened.info.editions.includes(last)) return last

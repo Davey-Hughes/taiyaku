@@ -43,7 +43,7 @@ fn a_work(conn: &Connection, root: &Path) -> (i64, PathBuf) {
     (work_id, path)
 }
 
-/// [`a_work`] with `full-color` and `en-fan` beside its edition: positions are
+/// [`a_work`] with `full-color` and `en-alt` beside its edition: positions are
 /// ordered by their times only among the editions their work has.
 fn a_work_in_three_editions(conn: &Connection, root: &Path) -> (i64, PathBuf) {
     let path = root.join("taiyaku.json");
@@ -53,7 +53,7 @@ fn a_work_in_three_editions(conn: &Connection, root: &Path) -> (i64, PathBuf) {
             {"path":"raw/v01.cbz","sha256":"deadbeef","pages":300}]},
           "full-color":{"label":"C","members":[
             {"path":"color/v01.cbz","sha256":"c0c0","pages":300}]},
-          "en-fan":{"label":"E","members":[
+          "en-alt":{"label":"E","members":[
             {"path":"en/v01.cbz","sha256":"eeee","pages":300}]}},
         "hub":"raw-mono","alignments":[]}"#;
     std::fs::write(&path, json).unwrap();
@@ -415,7 +415,7 @@ fn a_database_error_partway_through_a_progress_json_writes_nothing_and_is_retrie
              {"edition":"raw-mono","slot":7,"updated":"2026-08-27 09:00:00",
               "end":{"kind":"comic","at":{"sha256":"deadbeef","nth":0,"page":7}}},
              {"edition":"full-color","slot":33,"updated":"2026-08-27 09:24:41"},
-             {"edition":"en-fan","slot":2,"updated":"2026-08-27 09:30:00"}]}"#,
+             {"edition":"en-alt","slot":2,"updated":"2026-08-27 09:30:00"}]}"#,
     );
     conn.execute_batch(
         "CREATE TRIGGER refuse_full_color BEFORE INSERT ON progress
@@ -458,7 +458,7 @@ fn a_database_error_partway_through_a_progress_json_writes_nothing_and_is_retrie
     assert_eq!(
         by_edition,
         BTreeMap::from([
-            ("en-fan".to_string(), 2),
+            ("en-alt".to_string(), 2),
             ("full-color".to_string(), 33),
             ("raw-mono".to_string(), 7),
         ]),

@@ -2075,7 +2075,7 @@ describe('Series, the alignment panel', () => {
           slots: 180,
           paired: 178,
         },
-        { from: 'raw', to: 'en-fan', verdict: null, slots: null, paired: null },
+        { from: 'raw', to: 'en-alt', verdict: null, slots: null, paired: null },
       ],
     })
   })
@@ -2112,7 +2112,7 @@ describe('Series, the alignment panel', () => {
     const rows = [...host.querySelectorAll('.alignment-panel li')].map(
       (li) => li.textContent,
     )
-    expect(rows[1]).toContain('raw → en-fan')
+    expect(rows[1]).toContain('raw → en-alt')
     expect(rows[1]).toContain('not aligned')
     expect(rows[1]).not.toContain('null')
   })

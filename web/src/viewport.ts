@@ -792,7 +792,7 @@ function halfBox(half: 'L' | 'R' | undefined): Rect {
  * the wrong magnification, everything but the exact centre displaced. Without
  * `halfBox` as well, the same reading maps the spread's central band — the
  * fold — onto the other edition's whole page. Reachable on the primary corpus:
- * `en-mono` joins Go-Toubun v01's page 4 where the raw prints two pages.
+ * `en-mono` joins Go-Toubun v01's page 4 where the Japanese edition prints two pages.
  *
  * Derived from `halfBox` rather than written out as `frame.w / 2`, so the
  * frame `mapRect` reconciles and the box the rect is taken out of cannot drift

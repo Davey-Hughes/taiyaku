@@ -480,7 +480,7 @@ describe('groups, with slots set aside', () => {
   })
 
   it('measured: on the primary corpus this is the difference between working and not', () => {
-    // `en-fan`'s credit pages each sit at a chapter's end and so pair with an
+    // `en-alt`'s credit pages each sit at a chapter's end and so pair with an
     // ordinary page. This is that shape in miniature: every skipped slot is
     // the second of its would-be pair.
     const none = groups(slotsWith(8, []), 'two', 'rtl')

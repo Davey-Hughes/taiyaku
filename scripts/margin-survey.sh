@@ -40,7 +40,7 @@ row() {
 }
 
 # The member for an edition directory: the archive inside it if there is one,
-# otherwise the directory itself. Some raw series are stored as loose images
+# otherwise the directory itself. Some Japanese editions are stored as loose images
 # rather than archives, so both shapes have to work.
 member() {
     for f in "$1"/*.cbz; do
@@ -49,7 +49,7 @@ member() {
     printf '%s\n' "$1"
 }
 
-# --- confirmed good: every settled directory holding both a raw and an English
+# --- confirmed good: every settled directory holding both a Japanese and an English
 # --- edition. Discovered, so this needs no editing when the corpus grows.
 #
 # Named exactly, NOT globbed as raw-mono*: the sibling directories
@@ -83,14 +83,14 @@ row needle "jump-2021-31-to-op-v105" corpus/incoming/needles/op-jump-2021-31 -- 
 
 # --- subset: also a short A against a long B that must end up refused, but
 # --- not a needle. Kaguya volume 1 is chapters c1-c10, so this alt chapter
-# --- is a genuine piece of the raw volume rather than unrelated material
+# --- is a genuine piece of the Japanese volume rather than unrelated material
 # --- offered a lot of candidates, and its margin is real signal rather than
 # --- the noise a needle contributes. Surveyed anyway because a partial
 # --- alignment still has to be refused, and it is the corpus's only example
 # --- of that shape. See the notes, "The margin survey".
 # The `?` matches the space in "- v1 c1.cbz". A bare *c1.cbz would be fragile
 # against a series numbering past c10, and this is one chapter, not ten.
-row subset "one-chapter-to-volume" corpus/kaguya-v01/en-fan/*v1?c1.cbz -- corpus/kaguya-v01/raw-mono
+row subset "one-chapter-to-volume" corpus/kaguya-v01/en-alt/*v1?c1.cbz -- corpus/kaguya-v01/raw-mono
 
 # --- unrelated: already refused, and must stay so
 row unrel "gotoubun-raw-vs-kaguya-en" corpus/gotoubun-v01/raw-mono/*.cbz -- corpus/kaguya-v01/en-mono/*.cbz

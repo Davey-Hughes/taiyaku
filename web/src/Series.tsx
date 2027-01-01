@@ -78,7 +78,7 @@ interface Loaded {
  * the hub edition to the first member it resolves, so first-seen puts the
  * edition most of this series is held in on the left, where a reader scanning
  * for gaps looks first. Sorting by key would put `en` before `raw` on a shelf
- * that is mostly raw.
+ * that is mostly Japanese.
  *
  * The label travels with the key because a `WorkCard` carries only the
  * editions **this caller may see** — a grant can hide an edition from volume 1
@@ -132,7 +132,7 @@ function editionIn(params: URLSearchParams, works: WorkCard[]): string {
  * `data-unreadable` is the opposite: the edition exists (`held` is `Some`),
  * and some of the files that make it up are gone from disk since the last
  * scan (`held.missing > 0`). Conflating the two in one class or one word
- * would read a volume that never had a raw release the same as one whose raw
+ * would read a volume that never had a Japanese release the same as one whose Japanese
  * release just vanished, which are different repairs.
  *
  * **Two things for a phone** (spec 2026-09-17 §7.2): the table sits in a box

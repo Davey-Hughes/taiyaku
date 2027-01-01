@@ -141,7 +141,7 @@ export function Borrowed({
   // direction only.
   //
   // Labelled for a reader who has forgotten how they got here — "the borrowed
-  // page" names the thing returned to, where naming the lender ("back to raw
+  // page" names the thing returned to, where naming the lender ("back to Japanese
   // page 6") would read as a third offer beside `Gap`'s own two, which are
   // labelled with an edition and a page and go somewhere else entirely.
   //

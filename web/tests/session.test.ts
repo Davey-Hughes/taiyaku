@@ -235,12 +235,12 @@ describe('takeOffered', () => {
 describe('verdictFor', () => {
   const alignments: Alignment[] = [
     { from: 'raw-mono', to: 'en-mono', quality: { verdict: 'sound' } },
-    { from: 'raw-mono', to: 'en-fan', quality: { verdict: 'fragmented' } },
+    { from: 'raw-mono', to: 'en-alt', quality: { verdict: 'fragmented' } },
   ]
 
   it('finds the verdict regardless of which side is asked first', () => {
-    expect(verdictFor(alignments, 'raw-mono', 'en-fan')).toBe('fragmented')
-    expect(verdictFor(alignments, 'en-fan', 'raw-mono')).toBe('fragmented')
+    expect(verdictFor(alignments, 'raw-mono', 'en-alt')).toBe('fragmented')
+    expect(verdictFor(alignments, 'en-alt', 'raw-mono')).toBe('fragmented')
   })
 
   it('does not claim trouble for a sound pair', () => {
@@ -248,7 +248,7 @@ describe('verdictFor', () => {
   })
 
   it('is undefined where no direct edge is stored, rather than composing through the hub', () => {
-    expect(verdictFor(alignments, 'en-mono', 'en-fan')).toBeUndefined()
+    expect(verdictFor(alignments, 'en-mono', 'en-alt')).toBeUndefined()
   })
 })
 
@@ -331,17 +331,17 @@ describe('orderedEditions', () => {
   })
 
   it('sorts the rest alphabetically, not by input order', () => {
-    expect(orderedEditions('raw', ['en-mono', 'en-colour', 'en-fan'])).toEqual([
+    expect(orderedEditions('raw', ['en-mono', 'en-colour', 'en-alt'])).toEqual([
       'raw',
+      'en-alt',
       'en-colour',
-      'en-fan',
       'en-mono',
     ])
   })
 
   it('is stable across differently-ordered input, which is the point', () => {
-    const shuffled = orderedEditions('raw', ['en-fan', 'raw', 'en-mono'])
-    const alsoShuffled = orderedEditions('raw', ['en-mono', 'raw', 'en-fan'])
+    const shuffled = orderedEditions('raw', ['en-alt', 'raw', 'en-mono'])
+    const alsoShuffled = orderedEditions('raw', ['en-mono', 'raw', 'en-alt'])
     expect(shuffled).toEqual(alsoShuffled)
   })
 })

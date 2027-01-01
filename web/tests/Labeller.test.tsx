@@ -1022,7 +1022,7 @@ describe('Labeller with ports', () => {
     // two volumes apart: a remembered edition must not survive onto a work with
     // no such name, or the picker would show a value its own list lacks.
     savePrefs('labeller', {
-      edition: 'en-fan',
+      edition: 'en-alt',
       page: 0,
       kind: 'dialogue',
       axis: 'v',

@@ -225,7 +225,7 @@ describe('WorkCuration volume content matches, chapters, and Split/Undo with a r
             ? []
             : [
                 {
-                  key: 'en-fan',
+                  key: 'en-alt',
                   label: 'English (fan)',
                   is_chapter_edition: false,
                   matched: { id: 7, score: 0.88, accepted: false },
@@ -234,7 +234,7 @@ describe('WorkCuration volume content matches, chapters, and Split/Undo with a r
                   copies: [
                     makeCopy({
                       sha256: SHA_C,
-                      path: '/m/en-fan-v01.cbz',
+                      path: '/m/en-alt-v01.cbz',
                       shown: true,
                     }),
                   ],
@@ -359,7 +359,7 @@ describe('WorkCuration volume content matches, chapters, and Split/Undo with a r
     await real(() => userEvent.click(secondSplit))
     const group = need(host, '.split-confirm[role="group"]')
     expect(group.getAttribute('aria-label')).toBe(
-      'Split en-fan off this volume',
+      'Split en-alt off this volume',
     )
     expect(sent).toEqual([])
 
@@ -391,7 +391,7 @@ describe('WorkCuration volume content matches, chapters, and Split/Undo with a r
       {
         method: 'POST',
         url: '/api/library/matches/7/split',
-        body: { work: 'kagami-v01', edition: 'en-fan' },
+        body: { work: 'kagami-v01', edition: 'en-alt' },
       },
     ])
     expect(markLines(host)).toEqual([
@@ -410,7 +410,7 @@ describe('WorkCuration volume content matches, chapters, and Split/Undo with a r
 
     expect(markLines(host)).toEqual([
       'en matched by content · 0.93',
-      'en-fan matched by content · 0.88',
+      'en-alt matched by content · 0.88',
       'kept apart from Kagami no Kuni no Harisugawa v05 and Kagami no Kuni no Harisugawa (fan) v05',
     ])
     expect(host.querySelectorAll('button[name="undo-split"]')).toHaveLength(1)
@@ -429,7 +429,7 @@ describe('WorkCuration volume content matches, chapters, and Split/Undo with a r
     ])
     expect(markLines(host)).toEqual([
       'en matched by content · 0.93',
-      'en-fan matched by content · 0.88',
+      'en-alt matched by content · 0.88',
       'fr matched by content · 0.91',
     ])
   })
@@ -451,7 +451,7 @@ describe('WorkCuration volume content matches, chapters, and Split/Undo with a r
     expect(host.querySelector('[role="alert"]')?.textContent).toBe(REFUSED)
     const confirm = named(host, 'confirm-split')
     expect([confirm.textContent, holdOf(confirm)]).toEqual([
-      'Split en-fan',
+      'Split en-alt',
       'free',
     ])
 

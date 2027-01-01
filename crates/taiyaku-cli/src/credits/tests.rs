@@ -684,7 +684,7 @@ fn the_scan_field_precedes_work_so_a_group_name_with_spaces_cannot_shift_it() {
     // A group name holds spaces too - "Group A" - so `scan=` cannot be
     // last as well. It is quoted, and it sits before `work=`.
     let line = credits_line(
-        "en-fan",
+        "en-alt",
         "raw-mono",
         226,
         231,
@@ -808,12 +808,12 @@ fn a_row_carries_its_runs_length_and_the_recurrence_at_its_own_page() {
 fn the_gotoubun_fixture_reproduces_the_four_candidates_notes_md_records() {
     let fixture = CreditFixture::gotoubun_v01();
     assert_eq!(fixture.work, "gotoubun-v01");
-    assert_eq!(fixture.edition, "en-fan");
+    assert_eq!(fixture.edition, "en-alt");
     assert_eq!(fixture.against, "raw-mono");
     assert_eq!(
         (fixture.pages, fixture.slots),
         (235, 240),
-        "the project notes' `credits:` line for gotoubun-v01 en-fan against \
+        "the project notes' `credits:` line for gotoubun-v01 en-alt against \
              raw-mono, under \"The two `credits:` lines\""
     );
     assert!(
@@ -825,7 +825,7 @@ fn the_gotoubun_fixture_reproduces_the_four_candidates_notes_md_records() {
     assert_eq!(
         tally.candidates,
         vec![95, 168, 198, 225],
-        "signal 1's candidates on gotoubun-v01 en-fan are fixed by extraction, \
+        "signal 1's candidates on gotoubun-v01 en-alt are fixed by extraction, \
              not by whatever the rule currently emits"
     );
     assert_eq!(tally.hits, 4, "all four candidates are true positives");
@@ -859,7 +859,7 @@ fn the_kobayashi_fixture_reproduces_its_nine_candidates_and_the_run_of_two_it_ca
     assert_eq!(
         tally.candidates,
         vec![16, 31, 46, 59, 74, 91, 104, 119, 134],
-        "signal 1's candidates on kobayashi-v01 en-fan are fixed by \
+        "signal 1's candidates on kobayashi-v01 en-alt are fixed by \
              extraction, not by whatever the rule currently emits"
     );
     assert_eq!(tally.hits, 9, "all nine candidates are true positives");
@@ -879,7 +879,7 @@ fn the_kobayashi_v03_fixture_reproduces_its_eight_candidates_and_the_two_it_cann
     assert_eq!(
         tally.candidates,
         vec![20, 35, 48, 61, 76, 106, 121, 136],
-        "signal 1's candidates on kobayashi-v03 en-fan are fixed by \
+        "signal 1's candidates on kobayashi-v03 en-alt are fixed by \
              extraction, not by whatever the rule currently emits"
     );
     assert_eq!(tally.hits, 8, "all eight candidates are true positives");
@@ -903,7 +903,7 @@ fn the_kaguya_v08_fixture_reproduces_its_one_candidate_and_it_is_a_false_positiv
     assert_eq!(
         tally.candidates,
         vec![37],
-        "signal 1's one candidate on kaguya-v08 en-fan is fixed by \
+        "signal 1's one candidate on kaguya-v08 en-alt is fixed by \
              extraction, not by whatever the rule currently emits"
     );
     assert_eq!(
@@ -940,7 +940,7 @@ fn the_domestic_v01_fixture_is_a_direct_counterexample_to_the_first_index_claim(
     assert_eq!(
         tally.candidates,
         Vec::<u32>::new(),
-        "signal 1 proposes zero candidates on domestic-v01 en-fan"
+        "signal 1 proposes zero candidates on domestic-v01 en-alt"
     );
     assert_eq!(tally.hits, 0, "zero candidates, so zero hits");
     assert_eq!(
@@ -975,7 +975,7 @@ fn the_solo_leveling_v01_fixture_has_no_alignment_for_signal_1_to_read() {
     assert_eq!(
         tally.candidates,
         Vec::<u32>::new(),
-        "signal 1 proposes zero candidates on solo-leveling-v01 en-fan — \
+        "signal 1 proposes zero candidates on solo-leveling-v01 en-alt — \
              not because its rule misses these nine pages, but because the \
              alignment underneath it is REFUSED (0 of 321 slots paired), so \
              there is no meaningful unpaired-run input for signal 1 to read"
@@ -1060,7 +1060,7 @@ fn work_of_falls_back_to_the_whole_path_with_no_usable_parent() {
 #[test]
 fn an_emitted_fixture_leaves_the_verdicts_empty_for_a_person_to_fill() {
     let runs = vec![run(95, 51, 1, true), run(1, 1, 42, false)];
-    let json = emit_fixture_json("gotoubun-v01", "en-fan", "raw-mono", 235, 240, &runs);
+    let json = emit_fixture_json("gotoubun-v01", "en-alt", "raw-mono", 235, 240, &runs);
     let back: crate::credit_fixture::CreditFixture =
         serde_json::from_str(&json).expect("an emitted fixture must parse as one");
     assert_eq!(back.runs.len(), 2, "every run is emitted, candidate or not");

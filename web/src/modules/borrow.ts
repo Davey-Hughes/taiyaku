@@ -45,9 +45,9 @@ export const borrowModule: ReaderModule<BorrowPrefs> = {
  *
  * **Which third edition lends, where more than one could, is imperfect.** The
  * order among candidates is `order`'s own — hub first, then alphabetical —
- * and nothing distinguishes a same-language edition from a raw: the sidecar's
+ * and nothing distinguishes a same-language edition from a Japanese one: the sidecar's
  * `editions` block carries a free-text `label` and no language or kind field.
- * So an alphabetically-earlier raw can lend over a same-language edition that
+ * So an alphabetically-earlier Japanese one can lend over a same-language edition that
  * would have been the more useful page, decided by nothing meaningful. See
  * the design's §2.
  */

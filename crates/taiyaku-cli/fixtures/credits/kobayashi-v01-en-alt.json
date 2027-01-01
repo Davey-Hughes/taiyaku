@@ -12,7 +12,7 @@
     134,
     152
   ],
-  "edition": "en-fan",
+  "edition": "en-alt",
   "notes": "Ten credits cards, each at the end of a chapter. Signal 1 finds nine of the ten. THE MISS IS PAGE 152, and it is the corpus's first measured credits page inside a run longer than 1: c10 ends on a run of two, page 151 the publisher's greyscale colophon and page 152 a credits card, so MAX_CREDIT_RUN = 1 rejects both. Raising the bound to 2 would take this true positive and the colophon with it. Swept exhaustively: all 153 pages ranked by mean luminance and by standard deviation, and all 11 landscape pages enumerated - 10 cards and the dust jacket at page 0. The alignment this was surveyed through is FRAGMENTED (14 runs, average 11.8 slots), so these rows are evidence about positioning and weaker evidence about run length.",
   "pages": 153,
   "runs": [

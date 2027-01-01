@@ -176,7 +176,7 @@ fn label_of(path: &str) -> &str {
 ///
 /// `corpus/gotoubun-v01/taiyaku.json`'s immediate parent directory is
 /// `gotoubun-v01` — the slug the checked-in fixtures key on
-/// (`gotoubun-v01-en-fan.json` and `kaguya-v01-en-fan.json` both hold
+/// (`gotoubun-v01-en-alt.json` and `kaguya-v01-en-alt.json` both hold
 /// `"work": "gotoubun-v01"` / `"work": "kaguya-v01"`, and the
 /// `CreditFixture` test at `gotoubun_v01` asserts exactly that string).
 /// `doc.work.title` is a different, unrelated string — the human display

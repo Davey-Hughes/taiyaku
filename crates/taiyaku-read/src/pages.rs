@@ -141,7 +141,7 @@ pub fn is_page_name(name: &str) -> bool {
 
 /// Flatten an edition into one page sequence.
 ///
-/// An edition is a list of members, not a single file: one volume of the raw
+/// An edition is a list of members, not a single file: one Japanese volume
 /// corresponds to five or six chapter archives of an alt translation. Both
 /// sides flatten before anything else happens, so volume-against-chapters stops
 /// being a special case. Members are ordered naturally rather than as given,
@@ -206,7 +206,7 @@ pub fn read_members_in_order(members: &[PathBuf]) -> Result<Vec<Page>, String> {
 
 /// Read one member, which may be a cbz archive or a directory of page images.
 ///
-/// Directories are not an edge case: most of the raw editions in the test
+/// Directories are not an edge case: most of the Japanese editions in the test
 /// corpus are stored as loose images rather than as archives.
 fn read_member(path: &Path) -> Result<Vec<Page>, String> {
     let pages = if path.is_dir() {

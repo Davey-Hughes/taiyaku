@@ -15,7 +15,7 @@
 # at, and the reproducibility that the table in the project notes can be rebuilt rather
 # than retyped.
 #
-# Only `en-fan` is surveyed. An official edition has none of the pages this
+# Only `en-alt` is surveyed. An official edition has none of the pages this
 # looks for, and `raw-mono` is every corpus work's hub, which `credits` would
 # refuse for want of an `--against` anyway.
 set -euo pipefail
@@ -43,18 +43,18 @@ listing="$(find "$root" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort)"
 while IFS= read -r name; do
   [ -n "$name" ] || continue
   work="$root/$name"
-  edition="$work/en-fan"
+  edition="$work/en-alt"
 
   # Every work that cannot be surveyed is named, never silently dropped. A work
   # missing from the output is indistinguishable from a work with nothing to
   # report, and "the candidate that reached the threshold and then vanished" is
   # the silence this repository exists to avoid.
   if [ ! -d "$edition" ]; then
-    skipped+=("$name (no en-fan edition)")
+    skipped+=("$name (no en-alt edition)")
     continue
   fi
   if [ ! -f "$work/taiyaku.json" ]; then
-    skipped+=("$name (en-fan, but no taiyaku.json to align it against)")
+    skipped+=("$name (en-alt, but no taiyaku.json to align it against)")
     continue
   fi
 
@@ -63,11 +63,11 @@ while IFS= read -r name; do
     [ -f "$archive" ] && members+=("$archive")
   done
   if [ "${#members[@]}" -eq 0 ]; then
-    skipped+=("$name (en-fan holds no .cbz)")
+    skipped+=("$name (en-alt holds no .cbz)")
     continue
   fi
 
-  echo "== $name: en-fan, ${#members[@]} member(s)" >&2
+  echo "== $name: en-alt, ${#members[@]} member(s)" >&2
   # `|| true` on the grep, deliberately. `credits` prints its line last and
   # only after `--write` has done whatever it promised, so a run that failed
   # partway leaves nothing for grep to match — and a grep that matches nothing

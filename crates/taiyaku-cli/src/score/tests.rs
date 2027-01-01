@@ -531,8 +531,8 @@ const ONE_BOX_ON_PAGE_0: &str =
 /// what says these labels describe these pages. Handing the argv-ordered list
 /// to that element-wise check makes the two rules contradict each other.
 ///
-/// **Live on this corpus.** `corpus/gotoubun-v01`'s sidecar lists en-fan
-/// as `…c004, c005, c005.5`, while `en-fan/*.cbz` expands to `…c004,
+/// **Live on this corpus.** `corpus/gotoubun-v01`'s sidecar lists en-alt
+/// as `…c004, c005, c005.5`, while `en-alt/*.cbz` expands to `…c004,
 /// c005.5, c005` — `5` sorts before `c`. The fixture reproduces that
 /// shape: sidecar order `b, a`, command line `a, b`. A fixture whose two
 /// orders agreed could not tell the two lists apart at all.

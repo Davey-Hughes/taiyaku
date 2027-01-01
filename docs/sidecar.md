@@ -16,9 +16,9 @@ L2 fields it does not understand.
 
 ```
 taiyaku align  <a>... -- <b>... --write taiyaku.json \
-               --title NAME --name-a raw-mono --name-b en-mono
-taiyaku align  <a>... -- <c>... --write taiyaku.json --name-b en-fan
-taiyaku lookup taiyaku.json raw-mono en-mono 47 48
+               --title NAME --name-a ja-mono --name-b en-mono
+taiyaku align  <a>... -- <c>... --write taiyaku.json --name-b en-alt
+taiyaku lookup taiyaku.json ja-mono en-mono 47 48
 taiyaku verify <a>... -- <b>... --sidecar taiyaku.json --out report.html
 ```
 
@@ -54,7 +54,7 @@ It goes through the same routing a lookup does, so a **composed** pair renders
 too, and says so:
 
 ```
-alignment from taiyaku.json: en-mono -> en-color, composed through raw-mono (7 runs)
+alignment from taiyaku.json: en-mono -> en-color, composed through ja-mono (7 runs)
 7 runs | 192/194 pages paired (99.0%) | 3.6 runs per 100 pages | sound
 ```
 
@@ -87,26 +87,26 @@ does not do.
 
 `lookup` exists to prove the format carries what was solved: it reads the
 document with no archives present and no solving, and its answers match what
-`align` printed. On Go-Toubun volume 1, raw page 47 resolves to the right half
+`align` printed. On Go-Toubun volume 1, Japanese page 47 resolves to the right half
 of English page 45 either way.
 
 Every call also prints how far the answer can be trusted and by what path,
 alongside the title line. All four shapes, against the five-edition Go-Toubun
-document:
+document, under the keys this page uses in its examples:
 
 ```
-$ taiyaku lookup taiyaku.json raw-mono en-mono 47
+$ taiyaku lookup taiyaku.json ja-mono en-mono 47
 Go-Toubun no Hanayome | 5 editions | reading RightToLeft
-  alignment raw-mono -> en-mono: sound, average run 64.3
-  raw-mono   47 -> en-mono   45 right half
+  alignment ja-mono -> en-mono: sound, average run 64.3
+  ja-mono   47 -> en-mono   45 right half
 
-$ taiyaku lookup taiyaku.json en-mono raw-mono 45
-  alignment en-mono -> raw-mono: sound, average run 64.3, from the stored raw-mono -> en-mono edge
-  en-mono   45 -> raw-mono   47
+$ taiyaku lookup taiyaku.json en-mono ja-mono 45
+  alignment en-mono -> ja-mono: sound, average run 64.3, from the stored ja-mono -> en-mono edge
+  en-mono   45 -> ja-mono   47
 
-$ taiyaku lookup taiyaku.json en-mono en-fan 45
-  alignment en-mono -> en-fan: FRAGMENTED, average run 26.9, composed through raw-mono
-  en-mono   45 -> en-fan   85
+$ taiyaku lookup taiyaku.json en-mono en-alt 45
+  alignment en-mono -> en-alt: FRAGMENTED, average run 26.9, composed through ja-mono
+  en-mono   45 -> en-alt   85
 
 $ taiyaku lookup taiyaku.json en-mono en-mono 45
   alignment en-mono -> en-mono: identical edition
@@ -114,10 +114,10 @@ $ taiyaku lookup taiyaku.json en-mono en-mono 45
 ```
 
 The second and third answers are the ones only a hub makes possible, and the
-third is only as good as its weaker leg — `raw-mono -> en-fan` is the
+third is only as good as its weaker leg — `ja-mono -> en-alt` is the
 `FRAGMENTED` one, and the composed line says so rather than inheriting the
 `sound` of the other leg. Composition agrees with walking the legs by hand:
-en-mono 45 → raw-mono 47 → en-fan 85.
+en-mono 45 → ja-mono 47 → en-alt 85.
 
 The trust line is printed on every call, not only a bad one — a warning that
 appears sometimes teaches a reader to skip it. It reports rather than refuses: a
@@ -137,8 +137,8 @@ predicted hub-gap case rather than a broken tool.
     "reading": "rtl"
   },
   "editions": {
-    "raw-mono": {
-      "label": "Raw, monochrome",
+    "ja-mono": {
+      "label": "Japanese, monochrome",
       "members": [
         { "path": "Go-Toubun no Hanayome - v01.cbz", "sha256": "3f9a…", "pages": 195 }
       ],
@@ -152,10 +152,10 @@ predicted hub-gap case rather than a broken tool.
       "spreads": [4, 45, 46, 49, 90, 121, 152]
     }
   },
-  "hub": "raw-mono",
+  "hub": "ja-mono",
   "alignments": [
     {
-      "from": "raw-mono",
+      "from": "ja-mono",
       "to": "en-mono",
       "by": "solver",
       "solver": { "hash": "dhash-16", "floor": 0.69921875 },
@@ -258,14 +258,14 @@ The honest costs. A change to any member re-solves the work, though the
 fingerprint cache is keyed per member so only the changed one is re-read. And a
 sidecar for a multi-edition work cannot "sit beside the archives" in any
 meaningful sense, because the editions live in different trees — `Manga/`,
-`Manga (RAW)/`, `Manga (Chapters)/`. Paths stay relative to the sidecar, so
+`Manga (JA)/`, `Manga (Chapters)/`. Paths stay relative to the sidecar, so
 `../../Manga/…` is expected and fine; the natural homes are beside the hub
 edition or a central directory holding one file per work.
 
 ### Edition
 
 An edition is a named, ordered page sequence assembled by concatenating its
-`members`. One raw volume may correspond to six chapter archives on the other
+`members`. One Japanese volume may correspond to six chapter archives on the other
 side; both sides flatten before anything else happens, so volume-against-chapters
 is not a special case. A member is a volume, a chapter file, or a directory of
 pages — an edition is however many of them the work spans.
@@ -695,7 +695,7 @@ rows and drops every field it has no column for, and the bump is what lets it
 see the document is newer than it reads.
 
 **Portable progress.** `<stem>.progress.json` still reads the bare
-`{"edition":"raw","slot":193}` form. Version 1 keeps a `positions` array of
+`{"edition":"ja","slot":193}` form. Version 1 keeps a `positions` array of
 edition, slot and `updated` time. Both forms restore a resume position only,
 even if that slot is at the end. Export writes version 1 unless at least one
 position carries an end observation, in which case it writes version 2:
@@ -704,7 +704,7 @@ position carries an end observation, in which case it writes version 2:
 {
   "taiyaku_progress": 2,
   "positions": [
-    { "edition": "raw", "slot": 193, "updated": "2026-08-27 09:00:00",
+    { "edition": "ja", "slot": 193, "updated": "2026-08-27 09:00:00",
       "end": { "kind": "comic", "at": { "sha256": "deadbeef", "nth": 0, "page": 192, "half": "left" } } },
     { "edition": "book", "slot": 11, "updated": "2026-08-27 09:24:41",
       "end": { "kind": "epub", "revision": "epub-v1:cafe:12" } }

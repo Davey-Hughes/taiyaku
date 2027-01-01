@@ -70,7 +70,7 @@ export interface CreditsPanelProps {
  *
  * The empty case is a sentence rather than an empty box, following
  * `chapterLine`'s rule that "an empty readout reads as a bug, a labelled one
- * reads as a fact about this particular work". It is the common case: a raw
+ * reads as a fact about this particular work". It is the common case: a Japanese
  * edition has no translation credits at all.
  */
 export function CreditsPanel({

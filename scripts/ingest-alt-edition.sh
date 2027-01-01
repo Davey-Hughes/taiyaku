@@ -35,7 +35,7 @@ work="${3:?usage: ingest-alt-edition.sh <source-dir> <name-filter> <corpus-work>
 [ -d "$src" ] || { echo "error: $src is not a directory" >&2; exit 2; }
 [ -d "$work" ] || { echo "error: $work is not a corpus work directory" >&2; exit 2; }
 
-dest="$work/en-fan"
+dest="$work/en-alt"
 # `${dest:?}` rather than `$dest`: the colon form aborts when the variable is
 # set but empty, which `set -u` does not catch and quoting does not fix. The
 # suffix is the whole danger - bare "$dest" is harmless when empty, "$dest"/*
@@ -50,7 +50,7 @@ mkdir -p "${dest:?}"
 # year later. The rows alone are hash + filename, which says what a file is and
 # not where it came from - and "which member of a large archive" is precisely
 # the expensive question corpus/README.md says these docs exist to answer.
-printf '# ingest %s\n# from   %s\n# filter %s\n' "$work/en-fan" "$src" "$filter"
+printf '# ingest %s\n# from   %s\n# filter %s\n' "$work/en-alt" "$src" "$filter"
 
 copied=0
 while IFS= read -r -d '' file; do

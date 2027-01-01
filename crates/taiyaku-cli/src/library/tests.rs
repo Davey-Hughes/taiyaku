@@ -1189,7 +1189,7 @@ fn round_trip_export_wipe_the_database_and_reimport_recovers_the_same_state() {
             "editions":{
               "raw":{"label":"R","members":[
                 {"path":"raw/v01.cbz","sha256":"dd44","pages":300}]},
-              "en-fan":{"label":"E","members":[
+              "en-alt":{"label":"E","members":[
                 {"path":"en/v01.cbz","sha256":"ee55","pages":300}]}},
             "hub":"raw","alignments":[]}"#,
     )
@@ -1210,13 +1210,13 @@ fn round_trip_export_wipe_the_database_and_reimport_recovers_the_same_state() {
         // `web/src/api.ts`'s `getProgress` resumes into the head, so a round
         // trip that restamped every reimported row with `datetime('now')` ties
         // them and the alphabet decides — this reader, 190 slots into `raw`,
-        // comes back into `en-fan` at slot 2.
+        // comes back into `en-alt` at slot 2.
         taiyaku_library::state::put_progress(
             &conn,
             work_id_a,
             1,
             &taiyaku_library::Progress {
-                edition: "en-fan".to_string(),
+                edition: "en-alt".to_string(),
                 slot: 2,
             },
         )
@@ -1235,7 +1235,7 @@ fn round_trip_export_wipe_the_database_and_reimport_recovers_the_same_state() {
         // Backdating one is what gives the pair an order to survive.
         conn.execute(
             "UPDATE progress SET updated = '2026-08-01 09:00:00'
-              WHERE work_id = ?1 AND edition = 'en-fan'",
+              WHERE work_id = ?1 AND edition = 'en-alt'",
             [work_id_a],
         )
         .expect("backdating the older reading");
@@ -1295,7 +1295,7 @@ fn round_trip_export_wipe_the_database_and_reimport_recovers_the_same_state() {
             .iter()
             .map(|p| (p.edition.as_str(), p.slot))
             .collect::<Vec<_>>(),
-        vec![("raw", 190), ("en-fan", 2)],
+        vec![("raw", 190), ("en-alt", 2)],
         "both reading positions round-tripped, newest first — the order \
          `getProgress` resumes into"
     );

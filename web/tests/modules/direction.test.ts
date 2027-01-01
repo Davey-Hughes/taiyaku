@@ -42,16 +42,16 @@ describe('setOverride', () => {
   })
 
   it("leaves another edition's override intact — App.tsx used to inline this merge, untested", () => {
-    const prefs: DirectionPrefs = { override: { 'en-fan': 'rtl' } }
+    const prefs: DirectionPrefs = { override: { 'en-alt': 'rtl' } }
     expect(setOverride(prefs, 'en-mono', 'ltr')).toEqual({
-      override: { 'en-fan': 'rtl', 'en-mono': 'ltr' },
+      override: { 'en-alt': 'rtl', 'en-mono': 'ltr' },
     })
   })
 
   it('does not mutate the prefs object passed in', () => {
-    const prefs: DirectionPrefs = { override: { 'en-fan': 'rtl' } }
+    const prefs: DirectionPrefs = { override: { 'en-alt': 'rtl' } }
     setOverride(prefs, 'en-mono', 'ltr')
-    expect(prefs).toEqual({ override: { 'en-fan': 'rtl' } })
+    expect(prefs).toEqual({ override: { 'en-alt': 'rtl' } })
   })
 })
 

@@ -9,16 +9,16 @@ volume to keep.
 ## Pairing two editions
 
 ```sh
-# pair a Japanese edition (`raw` here) with an English one and write the sidecar
-taiyaku align raw-v01.cbz -- en-v01.cbz \
-    --name-a raw --name-b en --write taiyaku.json
+# pair a Japanese edition (`ja` here) with an English one and write the sidecar
+taiyaku align ja-v01.cbz -- en-v01.cbz \
+    --name-a ja --name-b en --write taiyaku.json
 
 # one volume against the seven chapter files it corresponds to
-taiyaku align raw-v01.cbz -- en-c001.cbz en-c002.cbz en-c003.cbz
+taiyaku align ja-v01.cbz -- en-c001.cbz en-c002.cbz en-c003.cbz
 
-# add an alt edition, a translation other than the publisher's (`en-fan` here),
+# add an alt edition, a translation other than the publisher's (`en-alt` here),
 # to the same document — --write merges
-taiyaku align raw-v01.cbz -- en-fan-c001.cbz --name-b en-fan --write taiyaku.json
+taiyaku align ja-v01.cbz -- en-alt-c001.cbz --name-b en-alt --write taiyaku.json
 ```
 
 Several members on either side of the `--` are concatenated before solving,
@@ -42,7 +42,7 @@ numbers.
 ## Checking what it decided
 
 ```sh
-taiyaku verify raw-v01.cbz -- en-v01.cbz --out report.html
+taiyaku verify ja-v01.cbz -- en-v01.cbz --out report.html
 ```
 
 `verify` shows what the alignment decided, in the report `--out` names.
@@ -51,10 +51,10 @@ taiyaku verify raw-v01.cbz -- en-v01.cbz --out report.html
 
 ```sh
 # reading page 47 of the Japanese edition, which English page is in front of you?
-taiyaku lookup taiyaku.json raw en 47
+taiyaku lookup taiyaku.json ja en 47
 
 # and between two editions that were never aligned to each other directly
-taiyaku lookup taiyaku.json en en-fan 45
+taiyaku lookup taiyaku.json en en-alt 45
 ```
 
 ## More than two editions
@@ -76,9 +76,9 @@ lost to it — which is why it reports 2.12% on that same volume against the
 ## Credit pages and text regions
 
 ```sh
-taiyaku credits en-fan-c*.cbz --sidecar taiyaku.json
-taiyaku regions raw-v01.cbz --sidecar taiyaku.json
-taiyaku score --sidecar taiyaku.json raw-v01.cbz
+taiyaku credits en-alt-c*.cbz --sidecar taiyaku.json
+taiyaku regions ja-v01.cbz --sidecar taiyaku.json
+taiyaku score --sidecar taiyaku.json ja-v01.cbz
 ```
 
 `credits` answers which of an edition's pages are credits rather than the
@@ -106,7 +106,7 @@ neither moves, renames nor deletes anything:
 taiyaku inventory volumes/
 
 # for one such set, which copy is worth keeping?
-taiyaku duplicates v001-c0 -- v001-c1 --against raw-v01.cbz
+taiyaku duplicates v001-c0 -- v001-c1 --against ja-v01.cbz
 ```
 
 They print what they found and leave the acting to a person. `inventory`

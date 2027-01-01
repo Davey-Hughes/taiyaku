@@ -96,7 +96,7 @@ describe('chapterLine', () => {
       chapterLine({
         member: 6,
         of: 7,
-        path: 'en-fan/Lanterns of Quillmere - Alt Translated - c005.5.cbz',
+        path: 'en-alt/Lanterns of Quillmere - Alt Translated - c005.5.cbz',
       }),
     ).toBe('c005.5 · 7 of 7')
   })
@@ -286,7 +286,7 @@ describe('chapterReadout', () => {
 describe('healthReadout', () => {
   const alignments: Alignment[] = [
     { from: 'raw-mono', to: 'en-mono', quality: { verdict: 'sound' } },
-    { from: 'raw-mono', to: 'en-fan', quality: { verdict: 'fragmented' } },
+    { from: 'raw-mono', to: 'en-alt', quality: { verdict: 'fragmented' } },
   ]
 
   it('is silent while viewing the hub itself — there is no pair to judge', () => {
@@ -298,13 +298,13 @@ describe('healthReadout', () => {
   })
 
   it('names a fragmented edge', () => {
-    expect(healthReadout(alignments, 'raw-mono', 'en-fan')).toBe(
+    expect(healthReadout(alignments, 'raw-mono', 'en-alt')).toBe(
       'fragmented pair',
     )
   })
 
   it('reports unknown for a spoke-to-spoke pair with no stored edge', () => {
-    expect(healthReadout(alignments, 'en-mono', 'en-fan')).toBe(
+    expect(healthReadout(alignments, 'en-mono', 'en-alt')).toBe(
       'verdict unknown',
     )
   })
@@ -313,7 +313,7 @@ describe('healthReadout', () => {
 describe('gapHealth', () => {
   const alignments: Alignment[] = [
     { from: 'raw-mono', to: 'en-mono', quality: { verdict: 'sound' } },
-    { from: 'raw-mono', to: 'en-fan', quality: { verdict: 'fragmented' } },
+    { from: 'raw-mono', to: 'en-alt', quality: { verdict: 'fragmented' } },
   ]
 
   it('says a sound pairing still has no counterpart here', () => {
@@ -327,7 +327,7 @@ describe('gapHealth', () => {
   })
 
   it('names a fragmented pairing and the absence together', () => {
-    expect(gapHealth(alignments, 'raw-mono', 'en-fan')).toBe(
+    expect(gapHealth(alignments, 'raw-mono', 'en-alt')).toBe(
       'fragmented pair · no counterpart here',
     )
   })
@@ -337,7 +337,7 @@ describe('gapHealth', () => {
     // `sound`. A spoke-to-spoke pair has no stored edge in a hub-and-spoke
     // sidecar, and guessing at a composed verdict is the one thing
     // `verdictFor` refuses to do.
-    expect(gapHealth(alignments, 'en-mono', 'en-fan')).toBe('verdict unknown')
+    expect(gapHealth(alignments, 'en-mono', 'en-alt')).toBe('verdict unknown')
   })
 
   it('speaks even where the viewed edition is the hub', () => {
@@ -348,7 +348,7 @@ describe('gapHealth', () => {
     // directly beneath that sentence is the contradiction this exists to
     // prevent.
     expect(healthReadout(alignments, 'raw-mono', 'raw-mono')).toBeUndefined()
-    expect(gapHealth(alignments, 'en-fan', 'raw-mono')).toBe(
+    expect(gapHealth(alignments, 'en-alt', 'raw-mono')).toBe(
       'fragmented pair · no counterpart here',
     )
   })

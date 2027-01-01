@@ -191,7 +191,7 @@ describe('withFieldValue', () => {
 
 describe('nestedCount', () => {
   it('counts the entries of a per-edition record', () => {
-    expect(nestedCount({ 'en-mono': 'ltr', 'en-fan': 'rtl' })).toBe(2)
+    expect(nestedCount({ 'en-mono': 'ltr', 'en-alt': 'rtl' })).toBe(2)
   })
 
   it('is zero for an empty record', () => {

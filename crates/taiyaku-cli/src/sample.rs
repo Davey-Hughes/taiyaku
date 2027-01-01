@@ -12,7 +12,7 @@
 pub const DEV_EDITIONS: &[(&str, &str)] = &[
     ("gotoubun-v01", "raw-mono"),
     ("gotoubun-v01", "en-mono"),
-    ("gotoubun-v01", "en-fan"),
+    ("gotoubun-v01", "en-alt"),
     ("kaguya-v01", "raw-mono"),
     ("kaguya-v01", "en-mono"),
     ("oshinoko-v01", "raw-mono"),

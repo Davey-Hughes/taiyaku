@@ -110,74 +110,74 @@ impl CreditFixture {
     // A walk that resolves to nothing reads exactly like a corpus with nothing
     // to report, which is the silence this repository exists to avoid.
     pub fn gotoubun_v01() -> Self {
-        Self::from_json(include_str!("../fixtures/credits/gotoubun-v01-en-fan.json"))
+        Self::from_json(include_str!("../fixtures/credits/gotoubun-v01-en-alt.json"))
     }
 
     pub fn kaguya_v01() -> Self {
-        Self::from_json(include_str!("../fixtures/credits/kaguya-v01-en-fan.json"))
+        Self::from_json(include_str!("../fixtures/credits/kaguya-v01-en-alt.json"))
     }
 
     pub fn kobayashi_v01() -> Self {
         Self::from_json(include_str!(
-            "../fixtures/credits/kobayashi-v01-en-fan.json"
+            "../fixtures/credits/kobayashi-v01-en-alt.json"
         ))
     }
 
     pub fn kobayashi_v03() -> Self {
         Self::from_json(include_str!(
-            "../fixtures/credits/kobayashi-v03-en-fan.json"
+            "../fixtures/credits/kobayashi-v03-en-alt.json"
         ))
     }
 
     pub fn kobayashi_v08() -> Self {
         Self::from_json(include_str!(
-            "../fixtures/credits/kobayashi-v08-en-fan.json"
+            "../fixtures/credits/kobayashi-v08-en-alt.json"
         ))
     }
 
     pub fn kaguya_v03() -> Self {
-        Self::from_json(include_str!("../fixtures/credits/kaguya-v03-en-fan.json"))
+        Self::from_json(include_str!("../fixtures/credits/kaguya-v03-en-alt.json"))
     }
 
     pub fn kaguya_v08() -> Self {
-        Self::from_json(include_str!("../fixtures/credits/kaguya-v08-en-fan.json"))
+        Self::from_json(include_str!("../fixtures/credits/kaguya-v08-en-alt.json"))
     }
 
     pub fn oshinoko_v01() -> Self {
-        Self::from_json(include_str!("../fixtures/credits/oshinoko-v01-en-fan.json"))
+        Self::from_json(include_str!("../fixtures/credits/oshinoko-v01-en-alt.json"))
     }
 
     pub fn oshinoko_v03() -> Self {
-        Self::from_json(include_str!("../fixtures/credits/oshinoko-v03-en-fan.json"))
+        Self::from_json(include_str!("../fixtures/credits/oshinoko-v03-en-alt.json"))
     }
 
     pub fn oshinoko_v08() -> Self {
-        Self::from_json(include_str!("../fixtures/credits/oshinoko-v08-en-fan.json"))
+        Self::from_json(include_str!("../fixtures/credits/oshinoko-v08-en-alt.json"))
     }
 
     // Wave 2: aligned against an official English edition rather than
-    // raw-mono, since none of these three series has a raw in the corpus.
+    // raw-mono, since none of these three series has a Japanese edition in the corpus.
     // Loading is unaffected — a fixture carries page indices and run shapes,
     // never images or a corpus path.
     pub fn dungeon_meshi_v01() -> Self {
         Self::from_json(include_str!(
-            "../fixtures/credits/dungeon-meshi-v01-en-fan.json"
+            "../fixtures/credits/dungeon-meshi-v01-en-alt.json"
         ))
     }
 
     pub fn frieren_v01() -> Self {
-        Self::from_json(include_str!("../fixtures/credits/frieren-v01-en-fan.json"))
+        Self::from_json(include_str!("../fixtures/credits/frieren-v01-en-alt.json"))
     }
 
     pub fn domestic_v01() -> Self {
-        Self::from_json(include_str!("../fixtures/credits/domestic-v01-en-fan.json"))
+        Self::from_json(include_str!("../fixtures/credits/domestic-v01-en-alt.json"))
     }
 
     // Wave 3: a Korean webtoon whose alignment is REFUSED, so signal 1 has no
     // unpaired-run input at all — an absence of input, not a miss.
     pub fn solo_leveling_v01() -> Self {
         Self::from_json(include_str!(
-            "../fixtures/credits/solo-leveling-v01-en-fan.json"
+            "../fixtures/credits/solo-leveling-v01-en-alt.json"
         ))
     }
 

@@ -527,7 +527,7 @@ async fn a_real_multi_member_edition_downloads_as_a_readable_cbz() {
         return;
     };
     // Whichever corpus edition has more than one member. `gotoubun-v01`'s
-    // `en-fan` holds chapter files; if that stops being true,
+    // `en-alt` holds chapter files; if that stops being true,
     // `a_corpus_edition_with_members`'s panic reports it rather than this
     // check silently testing the single-member path twice under a
     // misleading name.

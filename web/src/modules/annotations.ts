@@ -40,7 +40,7 @@ export const REDO_INTENT = 'annotations:redo'
 /**
  * Notes on the page, and the gestures they need.
  *
- * `travel` defaults on because a note written on the raw being readable while
+ * `travel` defaults on because a note written on the Japanese page being readable while
  * reading the English is the entire feature — the one thing no other reader
  * can offer, and the sidecar earning its keep a second time. `reveal` defaults
  * off: always-tinted regions are intrusive on a busy page, which is why the

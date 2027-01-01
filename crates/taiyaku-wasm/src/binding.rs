@@ -381,7 +381,7 @@ pub(crate) const CHAPTERED_FIXTURE: &str = r#"{
   ]
 }"#;
 
-/// Go-Toubun no Hanayome volume 1, raw against English — the same document
+/// Go-Toubun no Hanayome volume 1, Japanese against English — the same document
 /// as `taiyaku_core::sidecar`'s `REAL`, duplicated rather than imported
 /// because that constant is `pub(crate)` to `taiyaku-core` and this crate
 /// sits on the far side of that boundary. It is real solver output, not a

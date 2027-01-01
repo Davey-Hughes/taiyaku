@@ -319,8 +319,8 @@ pub fn progress_clear_in(
 /// exported from this very column. Stamping *those* now lands every position
 /// a reader holds in the same second, which collapses [`progress`]'s order to
 /// alphabetical — and that head is what `web/src/api.ts`'s `getProgress`
-/// resumes into, so a reader 190 slots into `raw-mono` and 2 into `en-fan`
-/// reopens in `en-fan`. The document records when each position was reached;
+/// resumes into, so a reader 190 slots into `raw-mono` and 2 into `en-alt`
+/// reopens in `en-alt`. The document records when each position was reached;
 /// honouring it is the difference between restoring a reading and restoring a
 /// set of slots.
 ///

@@ -41,7 +41,7 @@ pub struct UnpairedRun {
     /// alt edition all sit at a member's *start*, where the last-index
     /// version this field implements catches none. Where an edition prints
     /// its credits is its own habit, not a property of the shape. See
-    /// `taiyaku-cli/fixtures/credits/domestic-v01-en-fan.json`.
+    /// `taiyaku-cli/fixtures/credits/domestic-v01-en-alt.json`.
     pub at_member_end: bool,
 }
 

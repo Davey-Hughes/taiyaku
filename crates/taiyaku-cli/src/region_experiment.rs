@@ -102,9 +102,9 @@ use crate::fingerprint::decode_luma;
 const EDITIONS: [(&str, &str, Axis); 9] = [
     ("gotoubun-v01", "raw-mono", Axis::Vertical),
     ("gotoubun-v01", "en-mono", Axis::Horizontal),
-    ("gotoubun-v01", "en-fan", Axis::Horizontal),
+    ("gotoubun-v01", "en-alt", Axis::Horizontal),
     ("kaguya-v01", "raw-mono", Axis::Vertical),
-    ("kaguya-v01", "en-fan", Axis::Horizontal),
+    ("kaguya-v01", "en-alt", Axis::Horizontal),
     ("oshinoko-v01", "raw-mono", Axis::Vertical),
     ("oshinoko-v01", "en-mono", Axis::Horizontal),
     ("kobayashi-v01", "raw-mono", Axis::Vertical),
@@ -883,7 +883,7 @@ fn region_experiment_reproduces_the_filter_pipeline() {
             for s in &row.survivors {
                 // The block's own axis, not the page's: that is what
                 // `detect_page` stamps, and "WRONG" here means this block reads
-                // across the edition's grain — which on a raw is an ordinary
+                // across the edition's grain — which on a Japanese page is an ordinary
                 // horizontal sound effect as often as an error, and is why this
                 // column is printed rather than asserted on.
                 let axis_note = if s.axis == e.expected_axis {
@@ -947,11 +947,11 @@ fn region_experiment_reproduces_the_filter_pipeline() {
     // The two Task 9 acceptance checks, computed directly rather than left
     // for a person to eyeball out of the tables above: `blocks_per_page`
     // above 2 (the design's own bar) and the v/h split following the edition
-    // — a majority-vertical raw and a majority-horizontal English edition —
+    // — a majority-vertical Japanese and a majority-horizontal English edition —
     // on both editions of at least one work. See the L2A Task 9 brief.
     println!("\n-- Task 9 acceptance check --");
     println!(
-        "{:<12} {:>8} {:>8} {:>7}  works where raw is majority-v and some en edition is majority-h",
+        "{:<12} {:>8} {:>8} {:>7}  works where Japanese is majority-v and some en edition is majority-h",
         "rule", "min b/p", "mean b/p", "n>2/9"
     );
     for rule in ScaleRule::ALL {

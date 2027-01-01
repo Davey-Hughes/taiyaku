@@ -14,7 +14,7 @@ fn a_work(conn: &Connection) -> i64 {
     crate::import::sidecar(conn, &doc, Path::new("/x/taiyaku.json")).expect("import")
 }
 
-/// A work with two editions — `raw-mono` (member `3f9a`) and `en-fan`
+/// A work with two editions — `raw-mono` (member `3f9a`) and `en-alt`
 /// (member `eeff`) — for tests that need two of `edition.kind` or two
 /// distinct edition-scoped credit lists at once, which `a_work`'s single
 /// edition cannot carry.
@@ -23,7 +23,7 @@ fn a_work_with_two_editions(conn: &Connection) -> i64 {
         "editions":{
           "raw-mono":{"label":"R","members":[
             {"path":"raw/v01.cbz","sha256":"3f9a","pages":300}]},
-          "en-fan":{"label":"E","members":[
+          "en-alt":{"label":"E","members":[
             {"path":"en/v01.cbz","sha256":"eeff","pages":300}]}
         },
         "hub":"raw-mono","alignments":[]}"#;
@@ -1139,7 +1139,7 @@ fn applying_metadata_for_an_unknown_edition_is_refused() {
     let work_id = a_work(&conn);
     let mut doc = LibraryDoc::from_json(FIXTURE).expect("parses");
     let meta = doc.editions.remove("raw-mono").expect("fixture has it");
-    doc.editions.insert("en-fan".to_string(), meta);
+    doc.editions.insert("en-alt".to_string(), meta);
 
     let result = apply(&conn, work_id, &doc);
     assert!(
@@ -1351,7 +1351,7 @@ fn every_remaining_closed_set_variant_round_trips_through_the_database() {
                 },
             ),
             (
-                "en-fan".to_string(),
+                "en-alt".to_string(),
                 EditionMeta {
                     label: None,
                     language: None,
@@ -1394,7 +1394,7 @@ fn every_remaining_closed_set_variant_round_trips_through_the_database() {
     assert!(kinds.contains(&TitleKind::Alt));
 
     assert_eq!(back.editions["raw-mono"].kind, Some(EditionKind::Official));
-    assert_eq!(back.editions["en-fan"].kind, Some(EditionKind::Fan));
+    assert_eq!(back.editions["en-alt"].kind, Some(EditionKind::Fan));
 
     let raw_roles: Vec<CreditRole> = back.editions["raw-mono"]
         .credits
@@ -1403,7 +1403,7 @@ fn every_remaining_closed_set_variant_round_trips_through_the_database() {
         .collect();
     assert!(raw_roles.contains(&CreditRole::Author));
     assert!(raw_roles.contains(&CreditRole::Translator));
-    let fan_roles: Vec<CreditRole> = back.editions["en-fan"]
+    let fan_roles: Vec<CreditRole> = back.editions["en-alt"]
         .credits
         .iter()
         .map(|c| c.role)

@@ -41,7 +41,7 @@ use crate::score::resolve_labelled;
 const EDITIONS: [(&str, &str); 9] = [
     ("gotoubun-v01", "raw-mono"),
     ("gotoubun-v01", "en-mono"),
-    ("gotoubun-v01", "en-fan"),
+    ("gotoubun-v01", "en-alt"),
     ("kaguya-v01", "raw-mono"),
     ("kaguya-v01", "en-mono"),
     ("kobayashi-v01", "raw-mono"),
@@ -343,9 +343,9 @@ fn what_text_is_made_of() {
         .unwrap_or_else(|e| panic!("{work}/{edition}: {e}"));
 
         // Per edition as well as globally, because the global row cannot
-        // separate two explanations of the raw editions' zero dialogue recall
+        // separate two explanations of the Japanese editions' zero dialogue recall
         // in the dev-set scores: "vertical type does not smear into one block"
-        // and "the raw editions are scanned at a different size". `BAND`'s
+        // and "the Japanese editions are scanned at a different size". `BAND`'s
         // `lo` is a fraction of page height, and a single page-height range
         // over all 45 pages cannot tell them apart. Per edition it can: if the
         // zero tracks page height, the two stay entangled; if it does not, the

@@ -12,7 +12,7 @@
     136,
     152
   ],
-  "edition": "en-fan",
+  "edition": "en-alt",
   "notes": "Ten cards. SIGNAL 1 FINDS EIGHT OF THE TEN. It misses page 91 and page 152, and NOT for kobayashi-v01's reason: neither sits in any unpaired run, so no bound could admit them. The solver paired both, and signal 1 only ever reads unpaired runs. That is gotoubun-v01 page 43's ceiling, and these are its second and third measured instances - so the paired-credits-page ceiling is a recurring shape rather than a one-off. All ten were flagged by both the area and aspect size tests. NOT EXHAUSTIVELY SWEPT: only pages some rule flagged were viewed (plus every chapter-final page on kobayashi-v08, kaguya-v03 and kaguya-v08), so this edition contributes to precision and its credit_pages is a floor, not a proven denominator. See the design's section 8.",
   "pages": 153,
   "runs": [

@@ -423,7 +423,7 @@ pub(crate) fn resolve_labelled(
     // element-wise, deliberately, because content-in-order is what says the
     // labels describe these pages. Feeding argv order to an element-wise
     // comparison makes the two rules contradict each other, and a shell glob
-    // is exactly where they disagree: `en-fan/*.cbz` expands to
+    // is exactly where they disagree: `en-alt/*.cbz` expands to
     // `…c004, c005.5, c005` (`5` sorts before `c`) while the sidecar
     // lists `…c004, c005, c005.5`.
     if labelled.is_stale_for(&ordered_digests) {

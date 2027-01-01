@@ -466,7 +466,7 @@ pub fn merge_along(strokes: &[Bounds], axis: Axis, gap: u32) -> Vec<Bounds> {
 ///
 /// Text smears into fewer pieces along its own reading direction. That is the
 /// whole rule, it needs no knowledge of either language, and it is why nothing
-/// here has to be told which edition is the raw. A tie reads as vertical, so a
+/// here has to be told which edition is Japanese. A tie reads as vertical, so a
 /// single isolated glyph has a stable answer rather than one that follows
 /// iteration order.
 ///

@@ -142,7 +142,7 @@ fn composing_through_the_hub_agrees_with_a_direct_solve() {
     };
     let volume = root.join("gotoubun-v01");
     let hub = "raw-mono";
-    let spokes = ["raw-color", "en-mono", "en-color", "en-fan"];
+    let spokes = ["raw-color", "en-mono", "en-color", "en-alt"];
 
     // The cache belongs beside the corpus, not in the working directory, which
     // for `cargo test -p` is the crate directory rather than the repository
@@ -662,7 +662,7 @@ fn read_sidecar(volume: &Path) -> Sidecar {
 
 /// Go-Toubun v01's **hub** reports the pages its English edition never reaches.
 ///
-/// The other two credits checks in this file both ask `("en-fan", "raw-mono")`
+/// The other two credits checks in this file both ask `("en-alt", "raw-mono")`
 /// — the `to` side of a stored edge — because that is the direction a reader
 /// asks about a spoke. This one asks the `from` side (O38). A defect whose
 /// failure mode is "prints nothing" needs a check that expects something.
@@ -724,11 +724,11 @@ fn gotoubun_alt_edition_classifies_four_credit_pages() {
     };
     let doc = read_sidecar(&root.join("gotoubun-v01"));
 
-    let runs = taiyaku_core::unpaired_runs(&doc, "en-fan", "raw-mono").expect("aligned");
+    let runs = taiyaku_core::unpaired_runs(&doc, "en-alt", "raw-mono").expect("aligned");
     let pages = crate::credits::credit_pages(&runs);
 
     println!(
-        "gotoubun en-fan: {} unpaired runs, classified {:?}",
+        "gotoubun en-alt: {} unpaired runs, classified {:?}",
         runs.len(),
         pages
     );
@@ -776,11 +776,11 @@ fn kaguya_alt_edition_classifies_what_the_survey_measured() {
     };
     let doc = read_sidecar(&root.join("kaguya-v01"));
 
-    let runs = taiyaku_core::unpaired_runs(&doc, "en-fan", "raw-mono").expect("aligned");
+    let runs = taiyaku_core::unpaired_runs(&doc, "en-alt", "raw-mono").expect("aligned");
     let pages = crate::credits::credit_pages(&runs);
 
     println!(
-        "kaguya en-fan: {} unpaired runs, classified {:?} (page 212 is a KNOWN FALSE POSITIVE \
+        "kaguya en-alt: {} unpaired runs, classified {:?} (page 212 is a KNOWN FALSE POSITIVE \
          — a publisher promo, not a credits page)",
         runs.len(),
         pages

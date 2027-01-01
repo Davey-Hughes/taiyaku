@@ -14,7 +14,7 @@
 //!
 //! Every matching rule applies, in `ordinal` order, and a later rule
 //! overrides **only the fields it actually sets**. "Everything under this
-//! root is raw" and "except these are the colour edition" are two rules
+//! root is Japanese" and "except these are the colour edition" are two rules
 //! rather than four, because the second sets `edition_key` and nothing else —
 //! the first rule's `language` survives it. First-match-wins was rejected
 //! because every exception would have to restate the general case;
@@ -90,7 +90,7 @@
 //! # Seven kinds
 //!
 //! - [`RuleKind::Prefix`] — the one-click case, "this whole directory is
-//!   raw": `pattern` is tested as a literal prefix of whichever string
+//!   Japanese": `pattern` is tested as a literal prefix of whichever string
 //!   `match_on` names, and only the `set_*` columns apply. No pattern to
 //!   write for the general case.
 //! - [`RuleKind::Regex`] — `pattern` is a compiled [`regex::Regex`], matched

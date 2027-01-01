@@ -316,22 +316,22 @@ fn progress_is_empty_when_nothing_recorded() {
 ///
 /// This test exercises the primary key (`updated DESC`) by choosing edition
 /// names whose alphabetical order is the *opposite* of their recency order.
-/// `"en-fan"` is written first and aged to 2020; `"raw-mono"` is written
+/// `"en-alt"` is written first and aged to 2020; `"raw-mono"` is written
 /// last as newest. With correct `ORDER BY updated DESC, edition ASC`, the
-/// result is `["raw-mono", "en-fan"]` (newest first). With a broken query
+/// result is `["raw-mono", "en-alt"]` (newest first). With a broken query
 /// that had lost the `updated DESC` key — leaving only `ORDER BY edition ASC`
-/// — the result would be `["en-fan", "raw-mono"]` (alphabetical). Only the
+/// — the result would be `["en-alt", "raw-mono"]` (alphabetical). Only the
 /// correct sort produces the asserted order, so this test can fail.
 #[test]
 fn positions_come_back_newest_first() {
     let library = Library::open_in_memory().expect("library");
     let conn = library.conn();
-    // Create a work with a second edition so we can write to "en-fan".
+    // Create a work with a second edition so we can write to "en-alt".
     // The standard a_work has only "raw-mono", so we construct directly.
     let json = r#"{"taiyaku":1,"work":{"title":"T","reading":"rtl"},
         "editions":{"raw-mono":{"label":"R","members":[
           {"path":"raw/v01.cbz","sha256":"deadbeef","pages":300}]},
-        "en-fan":{"label":"F","members":[
+        "en-alt":{"label":"F","members":[
           {"path":"en/v01.cbz","sha256":"cafebabe","pages":300}]}},
         "hub":"raw-mono","alignments":[]}"#;
     let doc = taiyaku_core::Sidecar::from_json(json).expect("parses");
@@ -343,7 +343,7 @@ fn positions_come_back_newest_first() {
         work_id,
         1,
         &Progress {
-            edition: "en-fan".into(),
+            edition: "en-alt".into(),
             slot: 1,
         },
     )
@@ -351,7 +351,7 @@ fn positions_come_back_newest_first() {
     // `updated` defaults to `datetime('now')`, whose resolution is one
     // second, so the two rows are separated by hand rather than by waiting.
     conn.execute(
-        "UPDATE progress SET updated = '2020-01-01 00:00:00' WHERE edition = 'en-fan'",
+        "UPDATE progress SET updated = '2020-01-01 00:00:00' WHERE edition = 'en-alt'",
         [],
     )
     .expect("ageing the first row");
@@ -369,9 +369,9 @@ fn positions_come_back_newest_first() {
     let held = progress(&conn, work_id, 1).expect("reading back");
     assert_eq!(
         held.iter().map(|p| p.edition.as_str()).collect::<Vec<_>>(),
-        vec!["raw-mono", "en-fan"],
+        vec!["raw-mono", "en-alt"],
         "the most recently updated position comes first; edition names are chosen \
-         so alphabetical order (en-fan < raw-mono) and recency order are opposite, \
+         so alphabetical order (en-alt < raw-mono) and recency order are opposite, \
          so only a correct ORDER BY updated DESC produces this result"
     );
 }
@@ -395,7 +395,7 @@ fn positions_with_the_same_updated_come_back_in_ascending_edition_order() {
     let json = r#"{"taiyaku":1,"work":{"title":"T","reading":"rtl"},
         "editions":{"raw-mono":{"label":"R","members":[
           {"path":"raw/v01.cbz","sha256":"deadbeef","pages":300}]},
-        "en-fan":{"label":"F","members":[
+        "en-alt":{"label":"F","members":[
           {"path":"en/v01.cbz","sha256":"cafebabe","pages":300}]}},
         "hub":"raw-mono","alignments":[]}"#;
     let doc = taiyaku_core::Sidecar::from_json(json).expect("parses");
@@ -417,7 +417,7 @@ fn positions_with_the_same_updated_come_back_in_ascending_edition_order() {
         work_id,
         1,
         &Progress {
-            edition: "en-fan".into(),
+            edition: "en-alt".into(),
             slot: 2,
         },
     )
@@ -434,7 +434,7 @@ fn positions_with_the_same_updated_come_back_in_ascending_edition_order() {
     let held = progress(&conn, work_id, 1).expect("reading back");
     assert_eq!(
         held.iter().map(|p| p.edition.as_str()).collect::<Vec<_>>(),
-        vec!["en-fan", "raw-mono"],
+        vec!["en-alt", "raw-mono"],
         "with identical updated timestamps, positions come back in ascending edition order; \
          only ORDER BY edition ASC makes this happen"
     );

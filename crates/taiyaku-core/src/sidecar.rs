@@ -1900,8 +1900,8 @@ fn carry_hand_runs(
     Ok(out)
 }
 
-/// The document from `docs/sidecar.md`, verbatim: the real alignment of
-/// Go-Toubun volume 1.
+/// The document from `docs/sidecar.md` with its Japanese edition under the key
+/// `raw-mono`: the real alignment of Go-Toubun volume 1.
 ///
 /// Shared with `route.rs`, whose tests resolve pages through it. Parsing it,
 /// writing it back, and parsing that again has to give the same thing, or a

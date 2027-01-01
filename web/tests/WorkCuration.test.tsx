@@ -2561,7 +2561,7 @@ describe('WorkCuration volume matches, Split…, and Kept apart', () => {
           series: 'Frieren (fan)',
           volume: 10.5,
           volume_end: 12,
-          slug: 'frieren-fan-v10-12',
+          slug: 'frieren-alt-v10-12',
         },
         {
           kind: 'volume',

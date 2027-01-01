@@ -8,7 +8,7 @@
 //!
 //! Each side of an alignment is an *edition*: one or more archives or
 //! directories that flatten into a single page sequence. `--` separates the
-//! two, so a raw volume can be aligned against the several chapter files that
+//! two, so a Japanese volume can be aligned against the several chapter files that
 //! make it up.
 //!
 //! Fingerprints are cached under `.taiyaku-cache/` by member content hash, so

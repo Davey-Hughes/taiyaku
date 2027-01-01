@@ -146,17 +146,17 @@ fn the_verdict_column_names_both_rules_only_when_they_disagree() {
 /// directions: `quality_of` on a composed pair finds no edge and says the
 /// document does not say, about a pairing the document says plenty about.
 ///
-/// `en-fan` and `en-mono` are the two spokes of this fixture's star, so
+/// `en-alt` and `en-mono` are the two spokes of this fixture's star, so
 /// nothing joins them directly and the difference between the two rules is
 /// the difference between an answer and no answer at all.
 #[test]
 fn a_composed_route_is_judged_by_its_weaker_leg_and_a_stored_one_by_itself() {
     let doc = three_editions_one_hand_corrected();
 
-    let composed = route_verdict(&doc, &Via::Hub("raw".into()), "en-fan", "en-mono");
+    let composed = route_verdict(&doc, &Via::Hub("raw".into()), "en-alt", "en-mono");
     assert_eq!(
         composed,
-        doc.trust("en-fan", "en-mono"),
+        doc.trust("en-alt", "en-mono"),
         "a composed pair is only as good as its worse leg"
     );
     assert!(
@@ -164,22 +164,22 @@ fn a_composed_route_is_judged_by_its_weaker_leg_and_a_stored_one_by_itself() {
         "the fixture must actually compose, or nothing above can fail"
     );
     assert_eq!(
-        doc.quality_of("en-fan", "en-mono"),
+        doc.quality_of("en-alt", "en-mono"),
         None,
         "and asking for a stored edge between two spokes finds none, \
              which is what makes the arm above load-bearing"
     );
 
-    let stored = route_verdict(&doc, &Via::Direct, "raw", "en-fan");
+    let stored = route_verdict(&doc, &Via::Direct, "raw", "en-alt");
     assert_eq!(
         stored,
-        doc.quality_of("raw", "en-fan").map(|q| q.verdict),
+        doc.quality_of("raw", "en-alt").map(|q| q.verdict),
         "a stored edge answers for itself"
     );
     assert!(stored.is_some(), "and this fixture stores one");
     assert_eq!(
-        route_verdict(&doc, &Via::Inverted, "en-fan", "raw"),
-        doc.quality_of("en-fan", "raw").map(|q| q.verdict),
+        route_verdict(&doc, &Via::Inverted, "en-alt", "raw"),
+        doc.quality_of("en-alt", "raw").map(|q| q.verdict),
         "so does the same edge read backwards"
     );
 }
@@ -733,8 +733,8 @@ fn three_editions_one_hand_corrected() -> Sidecar {
               "members": [{ "path": "r.cbz", "sha256": "r0", "pages": 8 }],
               "spreads": []
             },
-            "en-fan": {
-              "label": "en-fan",
+            "en-alt": {
+              "label": "en-alt",
               "members": [{ "path": "f.cbz", "sha256": "f0", "pages": 8 }],
               "spreads": []
             },
@@ -746,7 +746,7 @@ fn three_editions_one_hand_corrected() -> Sidecar {
           },
           "hub": "raw",
           "alignments": [
-            { "from": "raw", "to": "en-fan", "by": "solver",
+            { "from": "raw", "to": "en-alt", "by": "solver",
               "runs": [{"a":"0-3","b":"0-3"},{"a":"4-7","b":"4-7","by":"hand"}] },
             { "from": "raw", "to": "en-mono", "by": "solver",
               "runs": [{"a":"0-7","b":"0-7"}] }
@@ -933,7 +933,7 @@ fn align_refuses_a_name_b_key_that_is_not_url_safe_before_touching_any_archive()
         "--",
         "does-not-exist-b.cbz",
         "--name-b",
-        "en/fan",
+        "en/alt",
     ]
     .iter()
     .map(ToString::to_string)
@@ -943,7 +943,7 @@ fn align_refuses_a_name_b_key_that_is_not_url_safe_before_touching_any_archive()
 
     assert_eq!(
         err,
-        "edition key `en/fan` is not URL-safe (`/` at position 2); try `en-fan`"
+        "edition key `en/alt` is not URL-safe (`/` at position 2); try `en-alt`"
     );
 }
 
@@ -1589,8 +1589,8 @@ fn lookup_fixture() -> Sidecar {
               "members": [{ "path": "r.cbz", "sha256": "r0", "pages": 8 }],
               "spreads": []
             },
-            "en-fan": {
-              "label": "en-fan",
+            "en-alt": {
+              "label": "en-alt",
               "members": [{ "path": "f.cbz", "sha256": "f0", "pages": 8 }],
               "spreads": []
             },
@@ -1612,7 +1612,7 @@ fn lookup_fixture() -> Sidecar {
           },
           "hub": "raw",
           "alignments": [
-            { "from": "raw", "to": "en-fan", "by": "solver",
+            { "from": "raw", "to": "en-alt", "by": "solver",
               "runs": [{"a":"0-7","b":"0-7"}] },
             { "from": "raw", "to": "en-mono", "by": "solver",
               "runs": [{"a":"0-7","b":"0-7"}] },
@@ -1630,7 +1630,7 @@ fn lookup_fixture() -> Sidecar {
 #[test]
 fn lookup_reports_a_direct_edge() {
     let doc = lookup_fixture();
-    let route = taiyaku_core::route(&doc, "raw", "en-fan").expect("a direct edge is stored");
+    let route = taiyaku_core::route(&doc, "raw", "en-alt").expect("a direct edge is stored");
     assert_eq!(route.via, Via::Direct);
     assert_eq!(
         route.resolve(0),
@@ -1649,7 +1649,7 @@ fn lookup_reports_a_direct_edge() {
 
     let fixture_dir = TempDir::new("lookup-direct");
     let path = write_fixture(&fixture_dir, &doc);
-    assert_eq!(lookup(&argv(&[&path, "raw", "en-fan", "0", "7"])), Ok(()));
+    assert_eq!(lookup(&argv(&[&path, "raw", "en-alt", "0", "7"])), Ok(()));
 }
 
 /// The reverse of a stored edge, walked without a second edge ever being
@@ -1661,7 +1661,7 @@ fn lookup_reports_a_direct_edge() {
 fn lookup_reports_an_inverted_edge() {
     let doc = lookup_fixture();
     let route =
-        taiyaku_core::route(&doc, "en-fan", "raw").expect("the raw -> en-fan edge reverses");
+        taiyaku_core::route(&doc, "en-alt", "raw").expect("the raw -> en-alt edge reverses");
     assert_eq!(route.via, Via::Inverted);
     assert_eq!(
         route.resolve(0),
@@ -1673,10 +1673,10 @@ fn lookup_reports_an_inverted_edge() {
 
     let fixture_dir = TempDir::new("lookup-inverted");
     let path = write_fixture(&fixture_dir, &doc);
-    assert_eq!(lookup(&argv(&[&path, "en-fan", "raw", "0"])), Ok(()));
+    assert_eq!(lookup(&argv(&[&path, "en-alt", "raw", "0"])), Ok(()));
 }
 
-/// Neither `en-fan` nor `en-mono` has a direct edge to the other; both
+/// Neither `en-alt` nor `en-mono` has a direct edge to the other; both
 /// have one to the hub, so the route composes through it. Pinned against
 /// `route` so a composition that quietly failed and left the pages
 /// unresolved — indistinguishable from success through `lookup`'s
@@ -1684,7 +1684,7 @@ fn lookup_reports_an_inverted_edge() {
 #[test]
 fn lookup_reports_a_hub_composed_route() {
     let doc = lookup_fixture();
-    let route = taiyaku_core::route(&doc, "en-fan", "en-mono").expect("both spokes reach the hub");
+    let route = taiyaku_core::route(&doc, "en-alt", "en-mono").expect("both spokes reach the hub");
     assert_eq!(route.via, Via::Hub("raw".to_string()));
     assert_eq!(
         route.resolve(0),
@@ -1696,7 +1696,7 @@ fn lookup_reports_a_hub_composed_route() {
 
     let fixture_dir = TempDir::new("lookup-hub");
     let path = write_fixture(&fixture_dir, &doc);
-    assert_eq!(lookup(&argv(&[&path, "en-fan", "en-mono", "0"])), Ok(()));
+    assert_eq!(lookup(&argv(&[&path, "en-alt", "en-mono", "0"])), Ok(()));
 }
 
 /// Pinned against `route` so an identity route that quietly resolved
@@ -1775,7 +1775,7 @@ fn lookup_reports_that_an_unrelated_pair_has_nothing_stored() {
 fn lookup_refuses_a_page_that_does_not_parse() {
     let fixture_dir = TempDir::new("lookup-badpage");
     let path = write_fixture(&fixture_dir, &lookup_fixture());
-    let err = lookup(&argv(&[&path, "raw", "en-fan", "not-a-number"])).unwrap_err();
+    let err = lookup(&argv(&[&path, "raw", "en-alt", "not-a-number"])).unwrap_err();
     assert_eq!(err, "not a page: not-a-number");
 }
 

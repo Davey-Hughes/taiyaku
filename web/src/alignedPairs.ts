@@ -26,7 +26,7 @@ import type { Position, Resolver } from './resolver'
  * **Deriving each *spoke's* parity from the hub's own natural grouping, and
  * leaving the hub alone, is not enough.** It fails where a spoke's spreads
  * force boundaries the hub has no way to follow: `en-mono` joins pages 45 and
- * 46 back to back, which raw splits into four ordinary pages. Unioning the
+ * 46 back to back, which the Japanese edition splits into four ordinary pages. Unioning the
  * forced boundaries fixes that case and, because the hub can move too, needs
  * *fewer* solo groups to do it.
  *

@@ -11,7 +11,7 @@
     59,
     60
   ],
-  "edition": "en-fan",
+  "edition": "en-alt",
   "notes": "NINE cards in 61 pages, THREE per chapter: at local 0 (1778x1000), n-2 (900x1440) and n-1 (1575x1050). The pages at n-2 were found in a second pass, when a threshold sweep flagged one as a false positive and it turned out not to be one. SIGNAL 1 CANNOT WORK HERE AT ALL: the alignment is REFUSED - 0 whole pairings of 321 slots - because 61 vertical scroll strips do not correspond to 314 print pages. Not a miss, an absence of the input it needs. THE SIZE RULE MISSES ALL SIX cards at local 0 and n-1. Tall strips make the median page 2.39 MPx, so cards at 1.65-1.78 MPx are 0.69-0.74x median - above the 0.5x cut - and the area half cannot fire. An unusually LARGE median page defeats the rule exactly as a small card does. Aspect alone catches all six; the conjunction catches none, so the precision the conjunction buys costs recall on formats like this. NOT exhaustively swept.",
   "pages": 61,
   "runs": [

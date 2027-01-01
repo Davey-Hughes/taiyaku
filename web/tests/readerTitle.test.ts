@@ -71,7 +71,7 @@ describe('titleLines', () => {
   })
 
   it('falls back to the key for an edition the library did not list', () => {
-    expect(titleLines(detail(), 'en-fan').editionLine).toBe('Vol. 1 · en-fan')
+    expect(titleLines(detail(), 'en-alt').editionLine).toBe('Vol. 1 · en-alt')
   })
 })
 

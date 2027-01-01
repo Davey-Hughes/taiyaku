@@ -15,7 +15,7 @@
 //! sometimes draws **one box over two adjacent balloons** where the labeller
 //! drew two. Whether that costs anything is not a labelling question, it is a
 //! pairing question: L2 maps region to region, so a merge the model makes on
-//! the raw **and** on the English page costs nothing — both sides agree and a
+//! the Japanese **and** on the English page costs nothing — both sides agree and a
 //! reader pointing at a balloon still lands on the right one. A merge on one
 //! side only breaks the pairing, and **no amount of relabelling would fix it**,
 //! because it is model behaviour rather than a labelling convention. So this
@@ -31,12 +31,12 @@
 //!     expands `spreads`, so a joined double page counts as *two* slots and
 //!     every slot index after it is one ahead of the file page number. On this
 //!     corpus the `raw-mono` editions carry no spreads at all, so slot index
-//!     equals page index on the raw side today, and the test **asserts** that
-//!     rather than assuming it. A raw edition that ever gains a spread would
+//!     equals page index on the Japanese side today, and the test **asserts** that
+//!     rather than assuming it. A Japanese edition that ever gains a spread would
 //!     otherwise shift the whole measurement by one page with nothing to show
 //!     for it.
 //!   - **A counterpart landing on a spread is skipped and counted**, not split.
-//!     Which half of a joined page a raw page corresponds to is decided by
+//!     Which half of a joined page a Japanese page corresponds to is decided by
 //!     reading direction, and getting it backwards would compare two unrelated
 //!     pages and report the disagreement as the model's. For the handful of
 //!     pages involved that risk is not worth taking; the skip count is printed
@@ -200,7 +200,7 @@ const BLK_STRIDE: usize = 7;
 const EDITIONS: [(&str, &str); 9] = [
     ("gotoubun-v01", "raw-mono"),
     ("gotoubun-v01", "en-mono"),
-    ("gotoubun-v01", "en-fan"),
+    ("gotoubun-v01", "en-alt"),
     ("kaguya-v01", "raw-mono"),
     ("kaguya-v01", "en-mono"),
     ("kobayashi-v01", "raw-mono"),
@@ -881,20 +881,20 @@ struct Agreement {
     spread: usize,
     raw_regions: usize,
     en_regions: usize,
-    /// Raw centroids by how many English regions contain them: 0, 1, 2+.
+    /// Japanese centroids by how many English regions contain them: 0, 1, 2+.
     forward: [usize; 3],
-    /// English centroids by how many raw regions contain them: 0, 1, 2+.
+    /// English centroids by how many Japanese regions contain them: 0, 1, 2+.
     reverse: [usize; 3],
-    /// Raw regions holding two or more English centroids.
+    /// Japanese regions holding two or more English centroids.
     raw_merges: usize,
-    /// English regions holding two or more raw centroids.
+    /// English regions holding two or more Japanese centroids.
     en_merges: usize,
     /// Of `raw_merges`, those whose held centroids are not all one region's
     /// twins — the grouping disagreements proper.
     raw_distinct: usize,
     /// Of `en_merges`, the same.
     en_distinct: usize,
-    /// Raw regions that have a near-identical twin on their own page.
+    /// Japanese regions that have a near-identical twin on their own page.
     raw_dupes: usize,
     /// English regions that have a near-identical twin on their own page.
     en_dupes: usize,
@@ -1104,7 +1104,7 @@ fn the_models_grouping_across_both_editions() {
             assert_eq!(
                 (slot.page as usize, slot.half),
                 (index, None),
-                "{work}/{RAW}: slot {index} is not whole page {index} — a spread on the raw \
+                "{work}/{RAW}: slot {index} is not whole page {index} — a spread on the Japanese \
                  side puts every later page number one behind its slot index, and this \
                  measurement would compare the wrong pages while still printing a table"
             );
@@ -1116,7 +1116,7 @@ fn the_models_grouping_across_both_editions() {
         let stored = doc.runs_of(edge).unwrap_or_else(|e| panic!("{work}: {e}"));
         // `edge_between` answers in whichever direction the document stores the
         // alignment, and `runs_of` indexes by that alignment's own `from` side.
-        // Every sidecar in this corpus stores raw→en, so the second arm is
+        // Every sidecar in this corpus stores Japanese→English, so the second arm is
         // untaken today — leaving it out would make a document storing the edge
         // the other way resolve every counterpart backwards, in silence.
         let runs = if edge.from == RAW {
@@ -1145,7 +1145,7 @@ fn the_models_grouping_across_both_editions() {
         let raw_wanted: Vec<u32> = pairs.iter().map(|&(raw, _)| raw).collect();
         let mut en_wanted: Vec<u32> = pairs.iter().map(|&(_, en)| en).collect();
         en_wanted.sort_unstable();
-        // The alignment is strictly 1:1 in slots, so two raw pages cannot claim
+        // The alignment is strictly 1:1 in slots, so two Japanese pages cannot claim
         // one whole English page. Asserted because `model_pages` indexes by
         // position and a repeat would silently shift every later lookup.
         let mut unique = en_wanted.clone();
@@ -1153,7 +1153,7 @@ fn the_models_grouping_across_both_editions() {
         assert_eq!(
             unique.len(),
             en_wanted.len(),
-            "{work}: two raw pages resolved to one `{EN}` page"
+            "{work}: two Japanese pages resolved to one `{EN}` page"
         );
 
         let raw_found = model_pages(&plan, &doc, &root, work, RAW, &raw_wanted);
@@ -1163,7 +1163,7 @@ fn the_models_grouping_across_both_editions() {
             let raw_at = raw_wanted
                 .iter()
                 .position(|&p| p == raw_page)
-                .expect("every paired raw page was asked for");
+                .expect("every paired Japanese page was asked for");
             let en_at = en_wanted
                 .iter()
                 .position(|&p| p == en_page)
@@ -1256,12 +1256,12 @@ fn the_models_grouping_across_both_editions() {
     }
 
     println!(
-        "\nforward: of {} raw regions, {} have their centre in no English region, \
+        "\nforward: of {} Japanese regions, {} have their centre in no English region, \
          {} in exactly one, {} in two or more",
         total.raw_regions, total.forward[0], total.forward[1], total.forward[2]
     );
     println!(
-        "reverse: of {} English regions, {} have their centre in no raw region, \
+        "reverse: of {} English regions, {} have their centre in no Japanese region, \
          {} in exactly one, {} in two or more",
         total.en_regions, total.reverse[0], total.reverse[1], total.reverse[2]
     );
@@ -1269,7 +1269,7 @@ fn the_models_grouping_across_both_editions() {
     // The twin count comes before the headline, because it is what the headline
     // has to be read against — see `duplicated`.
     println!(
-        "\ntwins: {} of {} raw regions and {} of {} English regions have a near-identical \
+        "\ntwins: {} of {} Japanese regions and {} of {} English regions have a near-identical \
          twin on their own page, at the model's own NMS threshold of {BLK_IOU}. Both were \
          nonzero until suppression became class-agnostic — 0 of 147 and 40 of 161, measured \
          2026-08-12 — so a standing zero here is what says that fix still holds.",
@@ -1277,12 +1277,12 @@ fn the_models_grouping_across_both_editions() {
     );
 
     println!(
-        "\nheadline: {} of {} raw regions hold two or more English centroids; {} of those \
-         hold two that are not twins of each other — merged on the raw, split on the English",
+        "\nheadline: {} of {} Japanese regions hold two or more English centroids; {} of those \
+         hold two that are not twins of each other — merged on the Japanese page, split on the English",
         total.raw_merges, total.raw_regions, total.raw_distinct
     );
     println!(
-        "          {} of {} English regions hold two or more raw centroids, {} of those \
+        "          {} of {} English regions hold two or more Japanese centroids, {} of those \
          not twins — the mirror case",
         total.en_merges, total.en_regions, total.en_distinct
     );
