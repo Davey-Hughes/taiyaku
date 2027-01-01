@@ -9,6 +9,22 @@ struct OPDSSeriesList: Sendable {
     /// Can have books that name another series.
     let books: [OPDSPublication]
     let nextPage: URL?
+    /// The addresses of the pages that `books` are from, in the form in which `OPDSNavigationLinkFilter` compares them.
+    var addressesRead: Set<String> = []
+
+    /// The series that the list gives `book`.
+    func seriesID(of book: OPDSPublication, sourceID: String) -> String {
+        OPDSAdapter.seriesID(
+            sourceID: sourceID, publication: book, contextID: series.id, contextTitle: series.title
+        )
+    }
+
+    /// The series that the books go into which the list has in one series with `book`. `savedSeriesID` is the one in which
+    /// the library has `book`, or gets it. A book that is saved by itself has that from its own entry, where the others do
+    /// not belong, so they go into the series of the list.
+    func sharedSeriesID(with book: OPDSPublication, savedIn savedSeriesID: String, sourceID: String) -> String {
+        [savedSeriesID, seriesID(of: book, sourceID: sourceID)].first { $0.hasPrefix("\(sourceID):series:") } ?? savedSeriesID
+    }
 
     /// Whether `book` names this series, or none. The link to the list can have an ID that the book does not give, so the
     /// title counts too.
@@ -59,6 +75,7 @@ final class OPDSFeedPage {
     private var furtherNavigation: [OPDSLink] = []
     private var furtherGroups: [OPDSGroup] = []
     private var furtherPublications: [OPDSPublication] = []
+    private var furtherPageURLs: [URL] = []
     /// The request for a further page of the list that is shown. One whose list was replaced since is no longer here.
     private var furtherPageOnItsWay: UUID?
     /// The last load that has begun, until it ends.
@@ -158,7 +175,12 @@ final class OPDSFeedPage {
     /// The list of that series, which a book is opened from.
     var seriesList: OPDSSeriesList? {
         seriesOfBooks.map {
-            OPDSSeriesList(series: $0, books: publications + groups.flatMap(\.publications), nextPage: nextPageURL)
+            OPDSSeriesList(
+                series: $0, books: publications + groups.flatMap(\.publications), nextPage: nextPageURL,
+                addressesRead: Set(
+                    ([loadedURL].compactMap { $0 } + furtherPageURLs).map(OPDSNavigationLinkFilter.normalizedURLString)
+                )
+            )
         }
     }
 
@@ -321,6 +343,7 @@ final class OPDSFeedPage {
             furtherNavigation.append(contentsOf: loaded.navigation)
             furtherGroups.append(contentsOf: loaded.groups)
             furtherPublications.append(contentsOf: loaded.publications)
+            furtherPageURLs.append(nextPageURL)
             self.nextPageURL = loaded.nextURL
         } catch {
             guard takesAnswer(for: target), furtherPageOnItsWay == id, !AppEnvironment.isCancellationError(error)
@@ -347,5 +370,6 @@ final class OPDSFeedPage {
         furtherNavigation = []
         furtherGroups = []
         furtherPublications = []
+        furtherPageURLs = []
     }
 }

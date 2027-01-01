@@ -246,6 +246,11 @@ extension CatalogStore {
         }
     }
 
+    /// Whether a refresh has found a volume. One that a person only opened from a list of its server is there without that.
+    public func hasBeenFound(volumeID: String) throws -> Bool {
+        try database.dbQueue.read { try $0.hasSighting(ofVolume: volumeID) }
+    }
+
     /// Where the refreshes last saw the volumes of a source, by the IDs of the volumes. One that no refresh has found is not
     /// among them.
     public func opdsSightings(sourceID: String) async throws -> [OPDSSighting] {

@@ -30,6 +30,7 @@ struct OPDSSeriesListTests {
         #expect(list.series == MovingLibrary.moonTide)
         #expect(list.books.map(\.title) == ["Volume 1", "Volume 2", "Volume 3"])
         #expect(list.nextPage?.path == "/list/3")
+        #expect(list.addressesRead.compactMap { URL(string: $0)?.path }.sorted() == ["/list", "/list/2"])
         #expect(try library.pageOfSeries(MovingLibrary.moonTide, isOfSeries: false).seriesList == nil)
     }
 
@@ -414,8 +415,10 @@ struct OPDSSeriesListTests {
             == (isFromItsSeries ? library.newServer : library.server).host)
     }
 
-    @Test("A download that waits is fetched from the address that the list has")
-    func addressOfAWaitingDownload() async throws {
+    @Test("A download that waits is fetched from the address that the list has, also on a later page", arguments: [
+        false, true,
+    ])
+    func addressOfAWaitingDownload(isOnALaterPage: Bool) async throws {
         let library = try await MovingLibrary()
         try await library.browseLive()
         library.serveList(Self.books)
@@ -423,7 +426,11 @@ struct OPDSSeriesListTests {
         let volume = try library.volume("Moon Tide/Volume 2")
         try await library.put(.paused, on: volume)
         try await library.edit(baseURL: library.newServer.url("/opds"))
-        library.serveList(Self.books, on: library.newServer)
+        if isOnALaterPage {
+            library.servePages(Self.books.map { [$0.entry(below: "")] }, on: library.newServer)
+        } else {
+            library.serveList(Self.books, on: library.newServer)
+        }
 
         try await library.take(Self.books[0], from: try await library.listOfSeries())
 
@@ -446,6 +453,291 @@ struct OPDSSeriesListTests {
         #expect(library.environment.lastErrorMessage?.isEmpty == false)
         #expect(try library.rows() == [])
     }
+
+    // MARK: The rest of the list
+
+    @Test("The reader does not wait, and the next volume is offered when it is on a later page of the list", arguments: [
+        false, true,
+    ], [false, true])
+    func laterPages(isLive: Bool, isDownload: Bool) async throws {
+        let library = try await MovingLibrary()
+        let environment = library.environment
+        if isLive { try await library.browseLive() }
+        let unopenable = #"{"metadata":{"identifier":"none","title":"Volume 9"},"links":[]}"#
+        let another = Book(8, "Volume 8", series: "Night Ferry", identifier: "book-8")
+        library.servePages([
+            [Self.books[0].entry(below: "")], [another.entry(below: ""), Self.books[1].entry(below: ""), unopenable],
+            [],
+        ])
+        library.server["/list/3"] = .feed("""
+        {"metadata":{"title":"Feed"},"links":[],
+         "groups":[{"metadata":{"title":"More"},"publications":[\(Self.books[2].entry(below: ""))]}]}
+        """)
+        let gate = library.server.hold("/list/2")
+        defer { gate.open() }
+
+        try await library.take(Self.books[0], from: try await library.listOfSeries(), isDownload: isDownload)
+        await gate.reached()
+
+        let volume = if isDownload {
+            try library.volume("Moon Tide/Volume 1")
+        } else {
+            try #require(environment.activeReaderSession).volume
+        }
+        #expect(library.transport.started.count == (isDownload ? 1 : 0))
+        #expect(library.next(after: volume) == nil)
+        // The reader looks for the next volume again when this changes.
+        let version = environment.dataVersion
+        gate.open()
+        await environment.seriesListsAreRead()
+
+        #expect(library.next(after: volume) == "Volume 2")
+        #expect(environment.dataVersion == version + 1)
+        #expect(try library.volumes().keys.sorted() == (1...3).map { "Moon Tide/Volume \($0)" })
+        #expect(environment.series.map(\.volumeCount) == [3])
+        let signIns = library.server.requests.filter { $0.url?.path.hasPrefix("/list") == true }
+            .map { $0.value(forHTTPHeaderField: "Authorization") }
+        #expect(signIns.count == 3)
+        #expect(signIns.allSatisfy { $0 != nil && $0 == signIns.first })
+        #expect(environment.lastErrorMessage == nil)
+    }
+
+    @Test("An EPUB's list is read on too")
+    func laterPageOfAnEPUB() async throws {
+        let library = try await MovingLibrary()
+        let books = (1...2).map { Book($0, "Volume \($0)", isEPUB: true, identifier: "book-\($0)") }
+        library.servePages(books.map { [$0.entry(below: "")] })
+        try await library.take(books[0], from: try await library.listOfSeries())
+        await library.environment.seriesListsAreRead()
+        #expect(library.next(after: try #require(library.environment.activeReaderSession).volume) == "Volume 2")
+    }
+
+    @Test("It stops after 20 pages")
+    func mostPages() async throws {
+        let library = try await MovingLibrary()
+        let books = (1...30).map { Book($0, "Volume \($0)", identifier: "book-\($0)") }
+        library.servePages(books.map { [$0.entry(below: "")] })
+        try await library.take(books[0], from: try await library.listOfSeries())
+        await library.environment.seriesListsAreRead()
+        #expect(library.pagesAskedFor() == ["/list"] + (2...21).map { "/list/\($0)" })
+        #expect(try library.allVolumes().count == 21)
+    }
+
+    @Test("It stops where the pages lead back to an earlier one", arguments: ["/list/", "/list/2", "/list/3#top", "/list/4"])
+    func pagesInACircle(next: String) async throws {
+        let library = try await MovingLibrary()
+        let books = (1...4).map { Book($0, "Volume \($0)", identifier: "book-\($0)") }
+        library.servePages(books.map { [$0.entry(below: "")] }, next: next)
+        // The second page is on screen too.
+        let page = try library.pageOfSeries()
+        await page.loadIfNeeded()
+        await page.loadMore()
+        let list = try #require(page.seriesList)
+        try await library.take(books[0], from: list)
+        await library.environment.seriesListsAreRead()
+        #expect(library.pagesAskedFor() == ["/list", "/list/2", "/list/3", "/list/4"])
+        #expect(try library.allVolumes().count == 4)
+    }
+
+    enum Failure: CaseIterable { case answer, connection, content, save }
+
+    @Test("A page that fails ends it without a word, and the pages before it are saved", arguments: Failure.allCases, [
+        false, true,
+    ])
+    func failingPage(_ failure: Failure, isDownload: Bool) async throws {
+        let library = try await MovingLibrary()
+        let books = (1...4).map { Book($0, "Volume \($0)", identifier: "book-\($0)") }
+        library.servePages(books.map { [$0.entry(below: "")] })
+        switch failure {
+        case .answer: library.server["/list/3"] = .status(500)
+        case .connection: library.server["/list/3"] = .failure(.notConnectedToInternet)
+        case .content: library.server["/list/3"] = .feed("no feed")
+        case .save:
+            try library.execute("""
+            CREATE TRIGGER no BEFORE INSERT ON volumes WHEN NEW.title = 'Volume 3' BEGIN SELECT RAISE(ABORT, 'no'); END
+            """)
+        }
+        try await library.take(books[0], from: try await library.listOfSeries(), isDownload: isDownload)
+        await library.environment.seriesListsAreRead()
+        // An open reader holds a message back, so only the download proves that there is none.
+        #expect(library.environment.lastErrorMessage == nil)
+        #expect(library.environment.activeReaderSession?.volume.title == (isDownload ? nil : "Volume 1"))
+        #expect(try library.volumes().keys.sorted() == ["Moon Tide/Volume 1", "Moon Tide/Volume 2"])
+        #expect(library.environment.series.map(\.volumeCount) == [2])
+        #expect(library.pagesAskedFor() == ["/list", "/list/2", "/list/3"])
+    }
+
+    @Test("The rest of the list of a book that could not be saved is not asked for")
+    func bookThatCouldNotBeSaved() async throws {
+        let library = try await MovingLibrary()
+        library.servePages(Self.books.map { [$0.entry(below: "")] })
+        try library.execute("""
+        CREATE TRIGGER no BEFORE INSERT ON volumes WHEN NEW.title = 'Volume 1' BEGIN SELECT RAISE(ABORT, 'no'); END
+        """)
+        try await library.take(Self.books[0], from: try await library.listOfSeries())
+        await library.environment.seriesListsAreRead()
+        #expect(library.pagesAskedFor() == ["/list"])
+        #expect(try library.rows() == [])
+    }
+
+    enum Change: CaseIterable { case address, name, toLive, toCopy, deletion }
+
+    @Test("After an edit, a switch or a deletion nothing more is asked or saved", arguments: Change.allCases, [
+        false, true,
+    ])
+    func changeMeanwhile(_ change: Change, isBeforeTheFirstRequest: Bool) async throws {
+        let library = try await MovingLibrary()
+        let environment = library.environment
+        if change == .toCopy { try await library.browseLive() }
+        library.servePages(Self.books.map { [$0.entry(below: "")] })
+        let list = try await library.listOfSeries()
+        let gate = library.server.hold("/list/2")
+        defer { gate.open() }
+        try await library.take(Self.books[0], from: list)
+        if !isBeforeTheFirstRequest { await gate.reached() }
+
+        switch change {
+        case .address: try await library.edit(baseURL: library.newServer.url("/opds"))
+        case .name:
+            _ = try await environment.saveSource(
+                existingID: library.source.id, kind: .opds, name: "Another", baseURL: library.source.baseURL,
+                sourceCredentials: nil, replaceCredentials: false
+            )
+        case .toLive: try await library.browseLive()
+        case .toCopy: try await library.edit(baseURL: library.source.baseURL, browsesLive: false)
+        case .deletion: try environment.deleteSource(library.source)
+        }
+        gate.open()
+        await environment.seriesListsAreRead()
+
+        #expect(!library.pagesAskedFor().contains("/list/3"))
+        // Only the deletion comes at once. An edit lets the request begin before it.
+        if isBeforeTheFirstRequest, change == .deletion { #expect(library.pagesAskedFor() == ["/list"]) }
+        #expect(try library.volumes().keys.sorted() == (change == .deletion ? [] : ["Moon Tide/Volume 1"]))
+        #expect(environment.lastErrorMessage == nil)
+    }
+
+    @Test("An edit ends the request that is under way")
+    func requestAtAnEdit() async throws {
+        let library = try await MovingLibrary()
+        library.servePages(Self.books.map { [$0.entry(below: "")] })
+        let gate = library.server.hold("/list/2")
+        defer { gate.open() }
+        try await library.take(Self.books[0], from: try await library.listOfSeries())
+        await gate.reached()
+        try await library.edit(baseURL: library.newServer.url("/opds"))
+        try await eventually("The request goes on") {
+            library.server.requestsEndedEarly.map(\.url?.path) == ["/list/2"]
+        }
+        await library.environment.seriesListsAreRead()
+        #expect(try library.volumes().keys.sorted() == ["Moon Tide/Volume 1"])
+    }
+
+    @Test("A list of the server's old address is not read on", arguments: [false, true])
+    func restOfAnOutdatedList(isDownload: Bool) async throws {
+        let library = try await MovingLibrary()
+        library.servePages(Self.books.map { [$0.entry(below: "")] })
+        let (source, list) = (library.source, try await library.listOfSeries())
+        try await library.edit(baseURL: library.newServer.url("/opds"))
+        if isDownload {
+            try library.environment.enqueueOPDSPublicationDownload(list.books[0], source: source, from: list)
+        } else {
+            try await library.environment.openOPDSPublication(list.books[0], source: source, from: list)
+        }
+        await library.environment.seriesListsAreRead()
+        #expect(library.pagesAskedFor() == ["/list"])
+    }
+
+    @Test("A source with a copy that has the book is asked for nothing, and a live one is", arguments: [false, true])
+    func copyThatHasTheBook(isLive: Bool) async throws {
+        let library = try await MovingLibrary()
+        let book = Book(1, "Volume 1", series: "Moon Tide", identifier: "book-1")
+        library.server.serve([book])
+        try await library.refresh()
+        // It stays at the switch, because it is in use.
+        try library.read("Moon Tide/Volume 1", page: 2)
+        if isLive { try await library.browseLive() }
+        library.servePages([book, Self.books[1]].map { [$0.entry(below: "")] })
+        try await library.take(book, from: try await library.listOfSeries())
+        await library.environment.seriesListsAreRead()
+        #expect(library.pagesAskedFor() == (isLive ? ["/list", "/list/2"] : ["/list"]))
+    }
+
+    @Test("It ends when a refresh of a copy finds the book meanwhile")
+    func bookFoundMeanwhile() async throws {
+        let library = try await MovingLibrary()
+        let books = (1...3).map { Book($0, "Volume \($0)", series: "Moon Tide", identifier: "book-\($0)") }
+        library.server.serve([books[0]])
+        library.servePages(books.map { [$0.entry(below: "")] })
+        let gate = library.server.hold("/list/2")
+        defer { gate.open() }
+        try await library.take(books[0], from: try await library.listOfSeries())
+        await gate.reached()
+        try await library.refresh()
+        gate.open()
+        await library.environment.seriesListsAreRead()
+        #expect(library.pagesAskedFor() == ["/list", "/list/2"])
+        #expect(try library.volumes().keys.sorted() == ["Moon Tide/Volume 1"])
+    }
+
+    /// Two books that are saved alone in a copy have entries of their own, and the others go into one series all the same.
+    @Test("One at a time for each series, and a later opening reads the list again", arguments: [false, true])
+    func oneAtATime(areSavedAlone: Bool) async throws {
+        let library = try await MovingLibrary()
+        if areSavedAlone {
+            library.server.serve(Self.books)
+            for book in Self.books.prefix(2) { try await library.take(book, from: nil) }
+        }
+        library.servePages([Array(Self.books.prefix(2)), [Self.books[2]]].map { $0.map { $0.entry(below: "") } })
+        let list = try await library.listOfSeries()
+        let gate = library.server.hold("/list/2")
+        defer { gate.open() }
+        try await library.take(Self.books[0], from: list)
+        await gate.reached()
+        try await library.take(Self.books[1], from: list)
+        #expect(library.environment.seriesListReadings.count == 1)
+        gate.open()
+        await library.environment.seriesListsAreRead()
+        #expect(library.pagesAskedFor() == ["/list", "/list/2"])
+        #expect(try library.volumes().keys.contains("Moon Tide/Volume 3"))
+
+        try await library.take(Self.books[0], from: list)
+        await library.environment.seriesListsAreRead()
+        #expect(library.pagesAskedFor() == ["/list", "/list/2", "/list/2"])
+    }
+
+    @Test("A live source's book of a later page that was saved alone moves into the series, and its entry goes")
+    func bookSavedAloneOnALaterPage() async throws {
+        let library = try await MovingLibrary()
+        try await library.browseLive()
+        library.server.serve(Self.books)
+        try await library.take(Self.books[1], from: nil)
+        try library.read("Volume 2", page: 4)
+        library.servePages(Self.books.map { [$0.entry(below: "")] })
+        library.environment.librarySearchText = "volume"
+        let shown = library.environment.librarySearchRequest
+        try await library.take(Self.books[0], from: try await library.listOfSeries())
+        await library.environment.seriesListsAreRead()
+        #expect(try library.contents()["Moon Tide/Volume 2"] == Content(page: 4))
+        #expect(library.environment.series.map(\.title) == ["Moon Tide"])
+        #expect(!library.environment.librarySearchRequest.canHoldResults(of: shown))
+    }
+
+    @Test("The series keeps the cover that an earlier page has given it")
+    func coverFromALaterPage() async throws {
+        let library = try await MovingLibrary()
+        try await library.browseLive()
+        library.serveList(Array(Self.books.prefix(2)))
+        try await library.take(Self.books[1], from: try await library.listOfSeries())
+        #expect(library.environment.series.map(\.coverURL?.host) == [library.server.host])
+        try await library.edit(baseURL: library.newServer.url("/opds"))
+        // The series has the cover of the second book, which is at another address now.
+        library.servePages(Self.books.map { [$0.entry(below: "")] }, on: library.newServer)
+        try await library.take(Self.books[0], from: try await library.listOfSeries())
+        await library.environment.seriesListsAreRead()
+        #expect(try library.allVolumes().count == 3)
+        #expect(library.environment.series.map(\.coverURL?.host) == [library.newServer.host])
+    }
 }
 
 extension MovingLibrary {
@@ -458,6 +750,21 @@ extension MovingLibrary {
     /// The list of a series that its books do not name.
     fileprivate func serveList(_ books: [Book], on server: CatalogServer? = nil) {
         (server ?? self.server)["/list"] = .feed(CatalogServer.feed(volumes: books.map { $0.entry(below: "") }))
+    }
+
+    /// The list of a series in pages with these entries: "/list", "/list/2" and so on. The last leads to `next`.
+    fileprivate func servePages(_ pages: [[String]], next: String? = nil, on server: CatalogServer? = nil) {
+        for (index, entries) in pages.enumerated() {
+            let isLast = index == pages.count - 1
+            (server ?? self.server)[index == 0 ? "/list" : "/list/\(index + 1)"] = .feed(
+                CatalogServer.feed(volumes: entries, next: isLast ? next : "/list/\(index + 2)")
+            )
+        }
+    }
+
+    /// The pages of that list that the first server was asked for.
+    fileprivate func pagesAskedFor() -> [String] {
+        server.requests.compactMap { $0.url?.path }.filter { $0.hasPrefix("/list") }
     }
 
     /// The page at "/list", or one whose books are of no series.

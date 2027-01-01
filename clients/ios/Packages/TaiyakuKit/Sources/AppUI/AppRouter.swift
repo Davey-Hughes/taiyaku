@@ -1882,6 +1882,8 @@ public final class AppEnvironment {
     /// Those of `nextVolumeTasks` that a refresh began, by source ID: one for each source at most, so that an older one
     /// does not ask beside the next.
     @ObservationIgnored private var nextVolumeRounds: [String: UUID] = [:]
+    /// The lists that are read on after one of their books was opened or queued. Each stays until its task has ended.
+    @ObservationIgnored var seriesListReadings: [UUID: SeriesListReading] = [:]
     @ObservationIgnored private(set) var activeForegroundActivation: ActiveRefresh?
     @ObservationIgnored internal var localBookPreparationGracePeriod: Duration = LocalBookOpeningRace.defaultGracePeriod
     /// The last edit of each source that is not saved yet, by source ID.
@@ -2219,7 +2221,7 @@ public final class AppEnvironment {
         reloadFromStore(preservingLibraryMembership: false)
     }
 
-    private func reloadFromStore(preservingLibraryMembership: Bool) {
+    func reloadFromStore(preservingLibraryMembership: Bool) {
         let start = ContinuousClock.now
         credentialsCache.removeAll(keepingCapacity: true)
         if !preservingLibraryMembership {
@@ -2723,7 +2725,7 @@ public final class AppEnvironment {
     ///
     /// The path counts too: one host can run two servers under different paths, and a position sent to the
     /// old one would never reach the new one. So does a trailing slash, which an OPDS address can need.
-    private func hasMoved(_ source: Source) -> Bool {
+    func hasMoved(_ source: Source) -> Bool {
         let stored = ((try? catalogStore.fetchSources()) ?? sources).first { $0.id == source.id }
         return stored?.baseURL != source.baseURL
     }
@@ -3443,6 +3445,7 @@ public final class AppEnvironment {
         endingOPDSRefreshes[id] = nil
         activeTaiyakuRefreshes[id] = nil
         cancelNextVolumeRound(ofSourceID: id)
+        for reading in seriesListReadings.values where reading.sourceID == id { reading.task.cancel() }
         activeReads[id] = nil
         readsAndEdits[id, default: 0] += 1
         dropResult(of: id)
@@ -9722,7 +9725,7 @@ public final class AppEnvironment {
     /// Streams or opens an `OPDSPublication` from the catalog browser or a search of Library, fetching
     /// its WebPub/Divina manifest first for comics or creating an EPUB reader session backed by
     /// the publication's acquisition URL. Also saves the book when the library lacks it, and with it the books of its
-    /// series in `list`, so that the reader can go on to the next one.
+    /// series in `list`, so that the reader can go on to the next one. The rest of the list is read afterwards.
     ///
     /// `list` is that of the series in which the book was found, if it was found in one. While reading is locked, this
     /// returns at once, before it asks the server or saves anything.
@@ -9799,6 +9802,7 @@ public final class AppEnvironment {
                 directionContext: directionContext,
                 directionChoice: directionChoice
             )
+            if let list { readOn(list, of: source, intoSeries: seriesID, after: publication) }
             return
         }
 
@@ -9879,6 +9883,7 @@ public final class AppEnvironment {
             directionContext: directionContext,
             directionChoice: directionChoice
         )
+        if let list { readOn(list, of: source, intoSeries: seriesID, after: publication) }
     }
 
     /// Gives a comic that is being opened the place and the page layout that are stored under the ID in its manifest. A
@@ -9968,28 +9973,27 @@ public final class AppEnvironment {
     /// Without a list it is the book alone. Returns whether Library has anything new to show, and whether a book that was
     /// saved by itself moved into its series.
     ///
-    /// `volumeID` and `seriesID` are the IDs that the book has in the library, or gets there.
-    private func saveSeriesList(
+    /// `volumeID` and `seriesID` are the IDs that the book has in the library, or gets there. With `isFurtherPage`, `list`
+    /// has only the books of a later page, and the book itself, which is saved already, is not saved again.
+    func saveSeriesList(
         _ publication: OPDSPublication, from list: OPDSSeriesList?, source: Source, isLive: Bool, volumeID: String,
-        seriesID: String, fileURL: URL?
+        seriesID: String, fileURL: URL?, isFurtherPage: Bool = false
     ) throws -> (isChanged: Bool, movesABook: Bool) {
-        func seriesIDInList(of book: OPDSPublication) -> String {
-            OPDSAdapter.seriesID(
-                sourceID: source.id, publication: book, contextID: list?.series.id, contextTitle: list?.series.title
-            )
-        }
-        let listedSeriesID = seriesIDInList(of: publication)
-        let seriesPrefix = "\(source.id):series:"
-        // A book that is saved by itself has `seriesID` from its own entry, where the others do not belong. They go into
-        // the series of the list, and in a live source the book follows. Without a list nothing moves.
-        let sharedSeriesID = list == nil
-            ? seriesID : [seriesID, listedSeriesID].first { $0.hasPrefix(seriesPrefix) } ?? seriesID
+        let listedSeriesID = list?.seriesID(of: publication, sourceID: source.id)
+        // In a live source a book that is saved by itself follows the others there. Without a list nothing moves.
+        let sharedSeriesID = list?.sharedSeriesID(with: publication, savedIn: seriesID, sourceID: source.id) ?? seriesID
         // The list can have books of other series, and the library can have the book in another one. The cover of the
         // list is not theirs.
         let context = list.flatMap { sharedSeriesID == listedSeriesID && $0.isOfSameSeries(as: publication) ? $0.series : nil }
         var series = opdsCatalogEntry(
             for: publication, in: context, source: source, volumeID: volumeID, seriesID: sharedSeriesID, fileURL: fileURL
         ).series
+        if isFurtherPage, isLive,
+           let stored = try catalogStore.fetchSeries(sourceID: source.id).first(where: { $0.id == series.id })
+        {
+            // Library is not reloaded between the pages, and an earlier one can have given the series another cover.
+            series.coverURL = stored.coverURL
+        }
         if isLive, let coverURL = context?.coverURL { series.coverURL = coverURL }
 
         func volume(of book: OPDSPublication, fileURL: URL?) -> Volume {
@@ -9999,9 +10003,11 @@ public final class AppEnvironment {
             )
         }
         // The book itself comes first, because its direction goes before those of the others.
-        var volumes = [volume(of: publication, fileURL: fileURL)]
+        var volumes = isFurtherPage ? [] : [volume(of: publication, fileURL: fileURL)]
         var ids: Set<String> = [publication.id]
-        for book in list?.books ?? [] where seriesIDInList(of: book) == listedSeriesID && ids.insert(book.id).inserted {
+        for book in list?.books ?? []
+            where list?.seriesID(of: book, sourceID: source.id) == listedSeriesID && ids.insert(book.id).inserted
+        {
             guard OPDSPublicationActions.canOpenForReading(book) || OPDSPublicationActions.canDownload(book) else { continue }
             volumes.append(volume(of: book, fileURL: book.primaryAcquisitionLink?.href))
         }
@@ -10022,7 +10028,8 @@ public final class AppEnvironment {
                 do {
                     try await self?.moveDownloads(of: changedIDs, in: source)
                 } catch {
-                    self?.tell(error.localizedDescription)
+                    // Nobody has asked for the further pages.
+                    if !isFurtherPage { self?.tell(error.localizedDescription) }
                 }
             }
         }
@@ -10030,7 +10037,8 @@ public final class AppEnvironment {
     }
 
     /// Enqueues a raw `OPDSPublication` for offline download and persists it in `CatalogStore`
-    /// so it appears cleanly in both Downloads and Library. Saves the other books of its series in `list` too.
+    /// so it appears cleanly in both Downloads and Library. Saves the other books of its series in `list` too, and reads
+    /// the rest of the list afterwards.
     ///
     /// `list` is that of the series in which the book was found, if it was found in one.
     func enqueueOPDSPublicationDownload(
@@ -10085,6 +10093,7 @@ public final class AppEnvironment {
         }
         try enqueueDownload(volume: volume, editions: volume.editions)
         reloadFromStore()
+        if let list { readOn(list, of: source, intoSeries: seriesID, after: publication) }
     }
 
     /// What the library is to have of a publication: its volume and its series, under the IDs given.
