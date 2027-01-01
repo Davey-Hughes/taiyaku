@@ -802,6 +802,9 @@ struct SourceEditorSheet: View {
     @State private var connectionTestTask: Task<Void, Never>?
     @State private var saveTask: Task<Void, Never>?
     @State private var connectionTestID = UUID()
+    /// Asked by Save, and saves only when the person says so.
+    @State private var liveQuestion: LiveSwitchQuestion?
+    @State private var liveQuestionModalID: UUID?
 
     init(
         kind: SourceKind,
@@ -948,7 +951,7 @@ struct SourceEditorSheet: View {
                     }
                 }
 
-                if kind == .opds && existingSource == nil {
+                if liveChoice.showsSwitch {
                     Section {
                         Toggle("Browse Live", isOn: $browsesLive)
                             .disabled(isSaving)
@@ -1006,8 +1009,11 @@ struct SourceEditorSheet: View {
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button(isSaving ? "Saving…" : "Save") {
-                        saveTask?.cancel()
-                        saveTask = Task { await save() }
+                        if let question = liveSwitchQuestion() {
+                            liveQuestion = question
+                        } else {
+                            startSave()
+                        }
                     }
                     .fontWeight(.semibold)
                     .disabled(parsedURL == nil || isSaving)
@@ -1035,6 +1041,21 @@ struct SourceEditorSheet: View {
                     handleScannedQR(rawPayload)
                 }
             }
+            .alert(
+                liveQuestion?.title ?? "",
+                isPresented: isAskingAboutLive,
+                presenting: liveQuestion
+            ) { _ in
+                Button("Browse Live") { startSave() }
+                Button("Cancel", role: .cancel) {}
+            } message: { question in
+                Text(question.message)
+            }
+            .coordinatedChildModal(
+                isPresented: isAskingAboutLive,
+                activeModalID: $liveQuestionModalID,
+                environment: environment
+            )
         }
         .interactiveDismissDisabled(isSaving)
     }
@@ -1238,6 +1259,37 @@ struct SourceEditorSheet: View {
         }
     }
 
+    private var liveChoice: LiveBrowsingChoice {
+        LiveBrowsingChoice(kind: kind, existing: storedSource, isOn: browsesLive)
+    }
+
+    /// The source as it is stored now, which can have changed since the sheet was opened.
+    private var storedSource: Source? {
+        existingSource.map { environment.source(id: $0.id) ?? $0 }
+    }
+
+    private var isAskingAboutLive: Binding<Bool> {
+        Binding(
+            get: { liveQuestion != nil },
+            set: { if !$0 { liveQuestion = nil } }
+        )
+    }
+
+    /// What to ask before this save. It counts for the stored source, since the save lets go of what that one has.
+    private func liveSwitchQuestion() -> LiveSwitchQuestion? {
+        guard liveChoice.turnsLive, let stored = storedSource else { return nil }
+        let typedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return LiveSwitchQuestion(
+            name: typedName.isEmpty ? stored.name : typedName,
+            seriesLeaving: environment.seriesLeaving(whenLive: stored)
+        )
+    }
+
+    private func startSave() {
+        saveTask?.cancel()
+        saveTask = Task { await save() }
+    }
+
     private func save() async {
         cancelConnectionTest()
         guard let url = parsedURL else { return }
@@ -1269,8 +1321,7 @@ struct SourceEditorSheet: View {
                     baseURL: url,
                     sourceCredentials: resolution.effectiveCredentials,
                     replaceCredentials: resolution.shouldReplace,
-                    // An edit has no switch for it, and keeps what the source has.
-                    browsesLive: existingSource == nil ? browsesLive : nil
+                    browsesLive: liveChoice.valueToSave
                 )
             }
             didSave = true

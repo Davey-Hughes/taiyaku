@@ -301,6 +301,36 @@ public struct SourceEditorInitialState: Sendable, Equatable {
     }
 }
 
+/// What the sheet decides about live browsing, outside the view so that tests reach it.
+struct LiveBrowsingChoice: Equatable {
+    let showsSwitch: Bool
+    /// What the save says about live browsing. Nil for a kind that cannot be browsed live.
+    let valueToSave: Bool?
+    /// Whether the save switches a source that is there already to live browsing, at which series can leave Library.
+    let turnsLive: Bool
+
+    init(kind: SourceKind, existing: Source?, isOn: Bool) {
+        showsSwitch = kind == .opds
+        valueToSave = showsSwitch ? isOn : nil
+        turnsLive = showsSwitch && isOn && existing?.browsesLive == false
+    }
+}
+
+/// What is asked before a switch to live browsing lets series leave Library.
+struct LiveSwitchQuestion: Equatable {
+    let title: String
+    let message: String
+
+    /// Nil when no series would leave, so there is nothing to ask.
+    init?(name: String, seriesLeaving: Int) {
+        guard seriesLeaving > 0 else { return nil }
+        title = "Browse “\(name)” live?"
+        let leave = seriesLeaving == 1 ? "leaves" : "leave"
+        message = "\(seriesLeaving) series that you haven't read or downloaded \(leave) Library. "
+            + "Your places and downloads stay."
+    }
+}
+
 /// Injectable secret storage abstraction so the app shell can wire iOS Keychain without `AppUI`
 /// coupling directly to Security framework APIs.
 public protocol CredentialProvider: Sendable {

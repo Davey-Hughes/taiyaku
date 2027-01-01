@@ -416,6 +416,57 @@ struct LiveSwitchTests {
     }
 }
 
+/// What the sheet of a source decides about its switch and asks before series leave Library.
+struct LiveSwitchSheetTests {
+    private static func source(_ kind: SourceKind, isLive: Bool = false) -> Source {
+        Source(id: "s", kind: kind, name: "Shelf", baseURL: URL(string: "https://books.example"), browsesLive: isLive)
+    }
+
+    @Test("The switch is there for every OPDS source and no other", arguments: [SourceKind.taiyaku, .opds, .local])
+    func switchShown(kind: SourceKind) {
+        for existing in [nil, Self.source(kind)] {
+            #expect(LiveBrowsingChoice(kind: kind, existing: existing, isOn: false).showsSwitch == (kind == .opds))
+        }
+    }
+
+    @Test("An edit saves what the switch says", arguments: [false, true], [false, true])
+    func savedValue(wasLive: Bool, isOn: Bool) {
+        let edit = LiveBrowsingChoice(kind: .opds, existing: Self.source(.opds, isLive: wasLive), isOn: isOn)
+        #expect(edit.valueToSave == isOn)
+        #expect(LiveBrowsingChoice(kind: .opds, existing: nil, isOn: isOn).valueToSave == isOn)
+        #expect(LiveBrowsingChoice(kind: .taiyaku, existing: nil, isOn: isOn).valueToSave == nil)
+    }
+
+    @Test("Only a source that is not live yet can turn live")
+    func turningLive() {
+        func turnsLive(_ kind: SourceKind, _ existing: Source?, isOn: Bool = true) -> Bool {
+            LiveBrowsingChoice(kind: kind, existing: existing, isOn: isOn).turnsLive
+        }
+        #expect(turnsLive(.opds, Self.source(.opds)))
+        #expect(!turnsLive(.opds, Self.source(.opds), isOn: false))
+        #expect(!turnsLive(.opds, Self.source(.opds, isLive: true)))
+        #expect(!turnsLive(.opds, nil))
+        #expect(!turnsLive(.taiyaku, Self.source(.taiyaku)))
+    }
+
+    @Test("The question counts the series")
+    func question() {
+        #expect(LiveSwitchQuestion(name: "Shelf", seriesLeaving: 0) == nil)
+        let one = LiveSwitchQuestion(name: "Shelf", seriesLeaving: 1)
+        #expect(one?.title == "Browse “Shelf” live?")
+        #expect(
+            one?.message
+                == "1 series that you haven't read or downloaded leaves Library. Your places and downloads stay."
+        )
+        let many = LiveSwitchQuestion(name: "Shelf", seriesLeaving: 412)
+        #expect(many?.title == "Browse “Shelf” live?")
+        #expect(
+            many?.message
+                == "412 series that you haven't read or downloaded leave Library. Your places and downloads stay."
+        )
+    }
+}
+
 private extension OPDSLibrary {
     /// Saves the source as the sheet does.
     @discardableResult

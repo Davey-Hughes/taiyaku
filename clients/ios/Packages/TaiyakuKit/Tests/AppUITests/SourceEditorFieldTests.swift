@@ -45,6 +45,26 @@ struct SourceEditorFieldTests {
         #expect(example.attribute(.link, at: 0, effectiveRange: nil) == nil)
     }
 
+    @Test("The sheet of a source that is there has the switch, as the source is stored", arguments: [false, true])
+    func switchOfAnExistingSource(isLive: Bool) async throws {
+        let source = Source(
+            id: "s", kind: .opds, name: "Shelf", baseURL: URL(string: "https://books.home.example"), browsesLive: isLive
+        )
+        let (window, defaults) = try showForm(SourceEditorDraft(authMode: .none), kind: .opds, existing: source)
+        defer {
+            window.isHidden = true
+            defaults.cleanup()
+        }
+        func toggles(in view: UIView) -> [UISwitch] {
+            (view as? UISwitch).map { [$0] } ?? view.subviews.flatMap(toggles)
+        }
+        for _ in 0..<500 where toggles(in: window).isEmpty {
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(toggles(in: window).map(\.isOn) == [isLive])
+    }
+
     private struct Row: Equatable {
         let height: CGFloat
         let textHeight: CGFloat
@@ -74,6 +94,7 @@ struct SourceEditorFieldTests {
     private func showForm(
         _ draft: SourceEditorDraft,
         kind: SourceKind = .taiyaku,
+        existing: Source? = nil,
         textSize: DynamicTypeSize = .large
     ) throws -> (window: UIWindow, defaults: EphemeralUserDefaults) {
         let defaults = EphemeralUserDefaults()
@@ -81,7 +102,7 @@ struct SourceEditorFieldTests {
         // Taller than a phone: a form makes only the rows that fit.
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 402, height: 1600))
         window.rootViewController = UIHostingController(
-            rootView: SourceEditorSheet(kind: kind, existingSource: nil, initialDraft: draft, persistsDraft: false)
+            rootView: SourceEditorSheet(kind: kind, existingSource: existing, initialDraft: draft, persistsDraft: false)
                 .environment(environment)
                 .environment(\.dynamicTypeSize, textSize)
         )
