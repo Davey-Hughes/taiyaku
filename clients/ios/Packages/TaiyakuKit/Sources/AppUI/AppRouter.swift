@@ -3263,10 +3263,16 @@ public final class AppEnvironment {
         }
         if source.isReadByRefresh, previous == nil || wasLive {
             unfinishedFirstReads.insert(sourceID)
-            if wasLive, (try? catalogStore.hasSeries(sourceID: sourceID)) == false {
-                // Where the source was before leads to no book then, and would keep this read from having batches.
-                formerAddresses[sourceID] = nil
-                clearServerMove(ofSourceID: sourceID)
+            if wasLive {
+                if (try? catalogStore.hasSeries(sourceID: sourceID)) == false {
+                    // Where the source was before leads to no book then, and would keep this read from having batches.
+                    formerAddresses[sourceID] = nil
+                    clearServerMove(ofSourceID: sourceID)
+                } else if let address = previous?.baseURL {
+                    // Books were opened there. A read that ends early may note no address, and an edit of a copy notes
+                    // none if another is noted.
+                    noteAddress(address, ofSourceID: sourceID)
+                }
             }
         } else if turnsLive {
             unfinishedFirstReads.remove(sourceID)
@@ -3556,7 +3562,7 @@ public final class AppEnvironment {
     /// The addresses at which refreshes found the books of OPDS sources, by source ID, those of the present ones
     /// included. After a server has moved, they tell which path it was under. An address that a person mistyped
     /// is not among them, because it would tell a wrong one. No refresh reads a live source, so of that one each address
-    /// that it left is among them.
+    /// that it left is among them, and the one at which it became a copy again.
     private var formerAddresses: [String: [String]] {
         get { userDefaults.dictionary(forKey: Self.formerAddressesDefaultsKey) as? [String: [String]] ?? [:] }
         set { userDefaults.set(newValue, forKey: Self.formerAddressesDefaultsKey) }

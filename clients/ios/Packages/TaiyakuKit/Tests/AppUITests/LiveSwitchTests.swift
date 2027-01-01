@@ -321,6 +321,63 @@ struct LiveSwitchTests {
         #expect(library.environment.unfinishedFirstReads.isEmpty)
     }
 
+    /// The books at the second address are under a path that the third does not have, and only an address that was noted
+    /// tells that.
+    @Test("A book keeps its place when the address changes again before the read after the switch has ended")
+    func editBeforeTheReadEnds() async throws {
+        let library = try await MovingLibrary()
+        let (second, third) = (library.newServer, CatalogServer())
+        let books = (1...3).map { Book($0, "Book \($0)") }
+        library.server.serve(books)
+        try await library.refresh()
+        try library.read("Book 1", page: 5)
+        try await library.edit(baseURL: library.source.baseURL, browsesLive: true)
+        second.serve(books, below: "/b")
+        try await library.edit(baseURL: second.url("/b/opds"))
+        try await library.open(books[1], from: second)
+        library.environment.activeReaderSession = nil
+        library.environment.reloadFromStore()
+        try library.read("Book 2", page: 6)
+
+        let gate = second.hold("/b/opds")
+        defer { gate.open() }
+        try await library.edit(baseURL: library.source.baseURL, browsesLive: false)
+        let refresh = RefreshUnderWay { try await library.refresh() }
+        await gate.reached()
+        third.serve(books)
+        try await library.edit(baseURL: third.url("/opds"))
+        gate.open()
+        _ = try await refresh.end()
+
+        for _ in 1...2 {
+            try await library.refresh()
+            #expect(try library.allVolumes().count == 3)
+            #expect(try library.contents() == [
+                "Book 1": Content(page: 5), "Book 2": Content(page: 6), "Book 3": Content(),
+            ])
+        }
+    }
+
+    /// An address other than the present one would keep the read from having batches.
+    @Test("Back to a copy at the address where its books were saved, a source that was live from the start is read in batches")
+    func batchesWithASavedSeries() async throws {
+        let library = try await OPDSLibrary()
+        library.environment.firstReadBatchSleep = { _ in try Task.checkCancellation() }
+        try await library.edit(browsesLive: true)
+        try library.addUnusedSeries("a")
+        library.server.countOPDSSeries(["a", "b", "last"])
+        let gate = library.server.hold("/series/last")
+        defer { gate.open() }
+
+        try await library.edit(browsesLive: false)
+        await gate.reached()
+        try await eventually("No series is shown before the end") { library.seriesTitles == ["a", "b"] }
+
+        gate.open()
+        try await eventually("The source is not read") { library.environment.unfinishedFirstReads.isEmpty }
+        #expect(library.seriesTitles == ["a", "b", "last"])
+    }
+
     /// Both of the addresses it goes to are names of one server, whose links have a third. Books that were opened under
     /// that while the source was live do not make it another server than the one left.
     @Test("A book keeps its place when the source moved twice while it was live, to a server whose links name another host")
