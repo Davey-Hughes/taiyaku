@@ -100,6 +100,8 @@ function plan({ settings, lane, colour, commit }) {
     TaiyakuTryLane: lane,
     TaiyakuTryAccent: colour?.accent,
     TaiyakuTryReaderAccent: colour?.readerAccent,
+    // The App Store version locks reading, and comes from the App Store alone.
+    TaiyakuAppStore: undefined,
   }
   if (colour === null) {
     wanted.TaiyakuGitDirty = false

@@ -8,6 +8,7 @@ public struct AppBuildInfo: Sendable, Equatable {
     public static let commitInfoKey = "TaiyakuGitCommit"
     public static let dirtyInfoKey = "TaiyakuGitDirty"
     public static let tryLaneInfoKey = "TaiyakuTryLane"
+    public static let appStoreInfoKey = "TaiyakuAppStore"
 
     public let shortVersion: String
     public let buildNumber: String
@@ -16,6 +17,8 @@ public struct AppBuildInfo: Sendable, Equatable {
     public let repositoryURL: URL
     /// The lane a try app was built from; `nil` in a regular build.
     public let tryLane: String?
+    /// Whether this is the App Store version, which alone sells the unlock.
+    public let isAppStoreBuild: Bool
 
     public init(
         shortVersion: String,
@@ -23,7 +26,8 @@ public struct AppBuildInfo: Sendable, Equatable {
         commit: String?,
         isDirty: Bool,
         repositoryURL: URL = defaultRepositoryURL,
-        tryLane: String? = nil
+        tryLane: String? = nil,
+        isAppStoreBuild: Bool = false
     ) {
         let validCommit = Self.validFullHash(commit)
         self.shortVersion = shortVersion
@@ -33,6 +37,7 @@ public struct AppBuildInfo: Sendable, Equatable {
         self.isDirty = validCommit != nil ? isDirty : false
         self.repositoryURL = repositoryURL
         self.tryLane = tryLane
+        self.isAppStoreBuild = isAppStoreBuild
     }
 
     public init(
@@ -50,7 +55,8 @@ public struct AppBuildInfo: Sendable, Equatable {
             commit: commit,
             isDirty: dirty,
             repositoryURL: repositoryURL,
-            tryLane: Self.nonEmptyString(infoDictionary?[Self.tryLaneInfoKey])
+            tryLane: Self.nonEmptyString(infoDictionary?[Self.tryLaneInfoKey]),
+            isAppStoreBuild: Self.isBooleanTrue(infoDictionary?[Self.appStoreInfoKey])
         )
     }
 
@@ -132,6 +138,13 @@ public struct AppBuildInfo: Sendable, Equatable {
         }
         let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Takes neither text nor a number, which Swift would turn into a Boolean: a copy that is taken for the App Store
+    /// version by mistake would lock.
+    private static func isBooleanTrue(_ value: Any?) -> Bool {
+        guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else { return false }
+        return number.boolValue
     }
 
     private static func parseBool(_ value: Any?) -> Bool {

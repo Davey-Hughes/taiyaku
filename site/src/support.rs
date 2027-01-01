@@ -66,6 +66,20 @@ pub(crate) fn SupportPage() -> impl IntoView {
                     <p>
                         "In Sources, tap Import Local Books & Comics. The app makes a copy and leaves your file as it is."
                     </p>
+                    <h3>"I have bought the unlock, or have a code. Why is the app locked?"</h3>
+                    <p>
+                        "Tap Restore Purchases if you have bought it, or Redeem Code if you have a code. Both are in Settings, under Trial and Unlock, and on the screen that offers the unlock. Use the Apple Account that bought the unlock on each of your devices."
+                    </p>
+                    <h3>"How do I get a refund?"</h3>
+                    <p>
+                        "Only Apple can give one. Ask at "
+                        <a href="https://reportaproblem.apple.com/">"reportaproblem.apple.com"</a>
+                        "."
+                    </p>
+                    <h3>"I built the app from its source code. Where is the trial?"</h3>
+                    <p>
+                        "It has none, and no unlock and no lock either. It opens every book."
+                    </p>
                     <h3>"How do I delete my data?"</h3>
                     <p>
                         "Delete a source in Sources, and its downloads, reading positions and sign-in details go from your device. Nothing on the server is deleted. The "

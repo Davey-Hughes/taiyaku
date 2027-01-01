@@ -50,6 +50,16 @@ if [[ -n "${TAIYAKU_TRY_LANE:-}" ]] && ! ( export LC_ALL=C; [[ "${TAIYAKU_TRY_LA
   exit 1
 fi
 
+# Only the exact word, so that no copy sells the unlock by accident.
+IS_APP_STORE="false"
+if [[ "${TAIYAKU_APP_STORE:-}" == "YES" ]]; then
+  IS_APP_STORE="true"
+fi
+if [[ "${IS_APP_STORE}" == "true" && -n "${TAIYAKU_TRY_LANE:-}" ]]; then
+  echo "error: TAIYAKU_APP_STORE=YES does not go with TAIYAKU_TRY_LANE: a try app sells nothing" >&2
+  exit 1
+fi
+
 # Xcode takes whatever PNGs are there, and a try render that was cut short leaves its colour, or a mix.
 # TARGET_BUILD_DIR is Xcode's: a plist given by hand comes with no icons.
 if [[ -n "${TARGET_BUILD_DIR:-}" ]]; then
@@ -79,6 +89,7 @@ PLIST_BUDDY="/usr/libexec/PlistBuddy"
 "${PLIST_BUDDY}" -c "Delete :TaiyakuTryLane" "${PLIST}" 2>/dev/null || true
 "${PLIST_BUDDY}" -c "Delete :TaiyakuTryAccent" "${PLIST}" 2>/dev/null || true
 "${PLIST_BUDDY}" -c "Delete :TaiyakuTryReaderAccent" "${PLIST}" 2>/dev/null || true
+"${PLIST_BUDDY}" -c "Delete :TaiyakuAppStore" "${PLIST}" 2>/dev/null || true
 
 is_full_hash() {
   ( export LC_ALL=C; [[ "$1" =~ ^[0-9a-f]{40}$ ]] )
@@ -119,6 +130,10 @@ fi
 if [[ -n "${COMMIT_HASH}" ]]; then
   "${PLIST_BUDDY}" -c "Add :TaiyakuGitCommit string ${COMMIT_HASH}" "${PLIST}"
   "${PLIST_BUDDY}" -c "Add :TaiyakuGitDirty bool ${IS_DIRTY}" "${PLIST}"
+fi
+
+if [[ "${IS_APP_STORE}" == "true" ]]; then
+  "${PLIST_BUDDY}" -c "Add :TaiyakuAppStore bool true" "${PLIST}"
 fi
 
 if [[ -n "${TAIYAKU_TRY_LANE:-}" ]]; then

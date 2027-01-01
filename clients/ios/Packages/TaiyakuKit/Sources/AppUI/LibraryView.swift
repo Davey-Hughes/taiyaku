@@ -872,6 +872,8 @@ public struct LibraryView: View {
     /// Opens the book of a hit, under the ID of the hit.
     @State private var opener = PublicationOpener()
     @State private var keptLiveCatalog = KeptLiveCatalog()
+    /// Kept here, because a search takes the view away that needs them and brings it back under a small title.
+    @State private var largestTitles: [TitledScreen: CGFloat] = [:]
 
     /// The source whose saved series this shows, on a page on top of its own. Nil for Library itself, which shows what
     /// is chosen.
@@ -996,7 +998,8 @@ public struct LibraryView: View {
                         libraryScrollView(snapshot: snapshot, request: request, isSelecting: false)
                     }
                 }
-            } else if snapshot != nil && environment.sources.isEmpty && environment.series.isEmpty {
+            } else if savedSourceID == nil, snapshot != nil,
+                      environment.sources.isEmpty && environment.series.isEmpty {
                 emptyNoSourcesView
             } else {
                 libraryScrollView(
@@ -1888,6 +1891,31 @@ public struct LibraryView: View {
     // MARK: - Empty States
 
     private var emptyNoSourcesView: some View {
+        CurrentReadingLockText(lock: environment.readingLock) { text in
+            if text.introduction == nil {
+                sourcesInvitation
+            } else {
+                // The introduction makes it higher than a phone in landscape or one with large text. Only there does
+                // it scroll: on an iPad a scroll view would shrink the title of the screen from the start.
+                ScrollsWhereTooHigh(largestTitles: $largestTitles) { introducedInvitation }
+            }
+        }
+        .background(TaiyakuTheme.surfaceGrouped.ignoresSafeArea())
+    }
+
+    private var introducedInvitation: some View {
+        // Far enough apart that the introduction does not look like a part of the message.
+        VStack(spacing: 28) {
+            ReadingLockIntroduction()
+                .scenePadding(.horizontal)
+            sourcesInvitation
+        }
+        .padding(.vertical, 12)
+        // So that no text can give up lines to fit the height of the screen.
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var sourcesInvitation: some View {
         ContentUnavailableView {
             Label("Your Library is Empty", systemImage: "books.vertical")
         } description: {
@@ -1902,7 +1930,6 @@ public struct LibraryView: View {
             .taiyakuGlassButtonStyle(prominent: true)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(TaiyakuTheme.surfaceGrouped.ignoresSafeArea())
     }
 
     private func emptyView(_ state: LibraryEmptyState, searchedGroup: String? = nil) -> some View {
@@ -3024,6 +3051,38 @@ private struct LibrarySearchBarSyncer: UIViewControllerRepresentable {
                 return searchBar
             }
             return navigationController?.viewControllers.first?.navigationItem.searchController?.searchBar
+        }
+    }
+}
+
+/// A size of the screen and of the text, for which the title of the screen has one height at its largest.
+private struct TitledScreen: Hashable {
+    let width: CGFloat
+    let textSize: DynamicTypeSize
+}
+
+/// Puts its content into a scroll view where it does not fit under the title of the screen at its largest, and only there.
+///
+/// A pull or a search makes the title small, which gives the content more room for a while. If the scroll view went and came
+/// with that, the content would jump under the finger, or stand too low with its end under the tab bar.
+private struct ScrollsWhereTooHigh<Content: View>: View {
+    @Binding var largestTitles: [TitledScreen: CGFloat]
+    @ViewBuilder let content: Content
+    @Environment(\.dynamicTypeSize) private var textSize
+
+    var body: some View {
+        GeometryReader { geometry in
+            let title = geometry.safeAreaInsets.top
+            let screen = TitledScreen(width: geometry.size.width, textSize: textSize)
+            let largest = max(title, largestTitles[screen] ?? 0)
+            ViewThatFits(in: .vertical) {
+                content.padding(.top, largest - title)
+                ScrollView { content }
+            }
+            .frame(width: geometry.size.width, height: geometry.size.height)
+            .onGeometryChange(for: [TitledScreen: CGFloat].self) { _ in [screen: largest] } action: {
+                largestTitles.merge($0, uniquingKeysWith: max)
+            }
         }
     }
 }

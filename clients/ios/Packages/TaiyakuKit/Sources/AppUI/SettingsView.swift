@@ -9,6 +9,11 @@ public struct SettingsView: View {
     @Environment(AppEnvironment.self) private var environment
 
     @State private var cacheClearedBanner = false
+    @State private var isRedeemingCode = false
+    /// Whether the section of the trial and the unlock stands above About instead of first. Settled each time Settings
+    /// appears, so that whoever pays, restores or redeems a code here reads the outcome where they are looking. A return
+    /// from a page inside Settings counts as well, because the outcome has been read by then.
+    @State private var isPassNearEnd: Bool?
     @State private var iconModel = AppIconPickerModel(controller: SystemAppIconController())
 
     private let buildInfo: AppBuildInfo
@@ -17,6 +22,8 @@ public struct SettingsView: View {
     public init(buildInfo: AppBuildInfo = .main) {
         self.buildInfo = buildInfo
     }
+
+    private var ownsUnlock: Bool { environment.readingLock.access == .unlocked }
 
     private var offlineBytes: Int64 {
         environment.downloadManager.completedDownloads.values.reduce(0) { total, record in
@@ -29,8 +36,14 @@ public struct SettingsView: View {
 
     public var body: some View {
         @Bindable var env = environment
+        let isNearEnd = isPassNearEnd ?? ownsUnlock
 
         Form {
+            // First while there is something to begin or to buy, so that nobody has to look for it.
+            if !isNearEnd {
+                ReadingLockSettingsSection(isRedeemingCode: $isRedeemingCode)
+            }
+
             Section {
                 NavigationLink {
                     DirectionSettingsView()
@@ -197,6 +210,10 @@ public struct SettingsView: View {
                 Text("Clearing the cache removes cached cover thumbnails, streamed EPUBs, and HTTP responses. Downloaded volumes are untouched.")
             }
 
+            if isNearEnd {
+                ReadingLockSettingsSection(isRedeemingCode: $isRedeemingCode)
+            }
+
             Section("About") {
                 if let tryLane = buildInfo.tryLane {
                     LabeledContent("Try build", value: tryLane)
@@ -247,8 +264,10 @@ public struct SettingsView: View {
                 }
             }
         }
+        .servesReadingLockSection(isRedeemingCode: $isRedeemingCode, environment: environment)
         .navigationTitle("Settings")
         .onAppear {
+            isPassNearEnd = ownsUnlock
             iconModel.refresh()
         }
     }

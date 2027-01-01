@@ -253,6 +253,8 @@ public struct SourcesView: View {
     public var body: some View {
         List {
             if environment.sources.isEmpty {
+                ReadingLockIntroduction(isInList: true)
+
                 Section {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("No Sources Configured")

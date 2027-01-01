@@ -351,7 +351,7 @@ xcodegen generate --spec clients/ios/project.yml
 
 ## Privacy Manifest
 
-`App/PrivacyInfo.xcprivacy` tells Apple why the app uses certain system features, and that it neither tracks people nor collects data. Apple counts data as collected only when the developer or a partner can get at it; the app sends reading places and sign-in details only to the servers a person adds. App Store Connect refuses an upload that uses one of these features without a reason. Apple lists [the calls that need one](https://developer.apple.com/documentation/bundleresources/app-privacy-configuration/nsprivacyaccessedapitypes/nsprivacyaccessedapitype) and [the reasons it accepts](https://developer.apple.com/documentation/bundleresources/app-privacy-configuration/nsprivacyaccessedapitypes/nsprivacyaccessedapitypereasons).
+`App/PrivacyInfo.xcprivacy` tells Apple why the app uses certain system features, and that it neither tracks people nor collects data. Apple counts data as collected only when the developer or a partner can get at it; the app sends reading places and sign-in details only to the servers a person adds, and what the App Store tells it of the trial and the unlock to nobody. App Store Connect refuses an upload that uses one of these features without a reason. Apple lists [the calls that need one](https://developer.apple.com/documentation/bundleresources/app-privacy-configuration/nsprivacyaccessedapitypes/nsprivacyaccessedapitype) and [the reasons it accepts](https://developer.apple.com/documentation/bundleresources/app-privacy-configuration/nsprivacyaccessedapitypes/nsprivacyaccessedapitypereasons).
 
 | Feature | Reason | What the app does with it |
 |---|---|---|
@@ -449,6 +449,35 @@ Limits:
 - Signing needs the Mac's screen unlocked. While it is locked, a build can fail with `No Accounts`, although Xcode has your account.
 - An install needs the device connected or paired over Wi-Fi, unlocked and awake.
 
+## Building for the App Store
+
+Only the version for the App Store asks for the [trial and the unlock](#trial-and-unlock), and only the build setting `TAIYAKU_APP_STORE=YES` makes that version. Without it, or with any other value, the build succeeds too and locks nothing, so check the archive before every upload.
+
+1. Generate the project and archive it, from the repository's root:
+   ```bash
+   xcodegen generate --spec clients/ios/project.yml
+   xcodebuild archive -project clients/ios/Taiyaku.xcodeproj -scheme Taiyaku \
+     -destination 'generic/platform=iOS' -archivePath <directory>/Taiyaku.xcarchive \
+     -allowProvisioningUpdates CODE_SIGN_STYLE=Automatic DEVELOPMENT_TEAM=<Team ID> \
+     TAIYAKU_APP_STORE=YES
+   ```
+2. Look for the mark in the archived app:
+   ```bash
+   plutil -extract TaiyakuAppStore raw <directory>/Taiyaku.xcarchive/Products/Applications/Taiyaku.app/Info.plist
+   ```
+   It has to print `true`. If it prints an error instead, do not upload that archive.
+3. Upload the archive from Xcode's Organizer.
+4. Install the build from TestFlight and check by hand what no test can. Purchases in TestFlight are tests and cost nothing; [Apple's page on the sandbox](https://developer.apple.com/documentation/storekit/testing-in-app-purchases-with-sandbox) says how to use test accounts there. Begin with an account that has neither the trial nor the unlock, and keep to this order: once the app has seen the unlock it stays unlocked, and a check that needs it locked would pass without testing anything.
+   1. **A cancelled restore:** with the app locked, tap **Settings → Restore Purchases** and cancel the question for the password. No message appears, and the app stays locked.
+   2. **A code:** make a sandbox offer code for the unlock in App Store Connect. Tap a locked book, choose **Redeem Code** on the screen that comes, and enter it. Apple's sheet stays until you close it, and then the book opens. Near the end of Settings is a section “Lifetime Pass”. Look also whether Apple's sheet shows the app's icon: for a copy that is not in the App Store it shows an empty frame there.
+   3. **Without a connection:** close the app, turn on airplane mode and open it again. A downloaded or imported book opens.
+   4. **Installing again:** delete the app and install it again under the same account. At its first launch, import a book and tap it at once. If the screen with the unlock comes at all, it goes by itself, and the book opens without **Restore Purchases**.
+   5. **Another Apple Account:** delete the app, change to an account that has not bought the unlock, and install it again. Settings must begin with “Trial and Unlock” and have no “Lifetime Pass”. Then change to the account that has bought it and tap **Restore Purchases**. Now Settings has “Lifetime Pass”.
+
+After the release, redeem one real code yourself before you give any out.
+
+A try app never sells anything: a build with both `TAIYAKU_APP_STORE=YES` and `TAIYAKU_TRY_LANE` stops with an error, and `scripts/try-app.mjs` installs no app that has the mark.
+
 ## Timing page turns in the comic reader
 
 An app launched with `TAIYAKU_PAINT_BENCH` in its environment turns and flips the pages of each comic you open by itself, and prints how long each press took to paint. Only Debug builds can do this. For times close to a Release build's, build Debug with optimisation, and give it a bundle identifier of its own so that it installs beside the app you use:
@@ -534,6 +563,51 @@ STEP 2 swipes forward on a slant of 13 degrees: expected 2, got 2; reader at pag
 To run some of the steps, put parts of their names in front of `xcodebuild`, as in `TEST_RUNNER_PROBE_ONLY='paced,swipes forward'`. A test with no such step is skipped. `TEST_RUNNER_PROBE_REQUIRED=1` leaves the printed steps out, with or without `TEST_RUNNER_PROBE_ONLY`. `TEST_RUNNER_PROBE_TRANSITION=instant` or `fade` changes how a tap turns the page; without it, pages slide. With either, the step whose swipes begin during a slide is left out, and its line says so. Any other value fails the test. With Reduce Motion on in the simulator no page slides whatever the transition, and that step is left out as well.
 
 `XCUICoordinate.tap()` waits for the app to be idle before each tap, so it cannot keep a pace. The steps that need one send their touches together, as one event. The simulator plays the fingers of an event one after another and leaves out the time between them, so a pause is a finger on a spot of the app's that the reader is not told of. These steps use two event classes of XCUIAutomation's that Apple does not declare, `XCPointerEventPath` and `XCSynthesizedEventRecord`. If an Xcode release drops one of them, the test fails and names it.
+
+## Trial and unlock
+
+The version for the App Store opens books for free for 7 days and then needs one purchase, for life. A copy that you build from source and a [try app](#trying-a-branch-on-a-device) have neither: they open every book, show nothing of it and never call StoreKit.
+
+In the App Store version:
+
+- **Someone without sources reads of the trial and the price first**, on the empty Library and Sources screens. It is not there during the trial or once the unlock is owned, and comes back when the trial ends without a source.
+- **Settings begins with the section “Trial and Unlock”.** Its first row says how the trial stands and what the unlock costs. The whole section has the same tint as the notice for someone without sources. Once the unlock is owned, the section is “Lifetime Pass”, and from the next visit to Settings on it stands above About.
+- **Only opening a book is locked**, wherever the book is, downloads and local imports included. Browsing, sources, refreshes, downloads, marks and saved places work without the trial or the unlock. A book that is open when the trial ends stays open, and its reader still goes on to the next volume.
+- **The trial** begins when someone starts it, not when the app is installed. It lasts 7 times 24 hours and belongs to the Apple Account, so a new install does not begin it again.
+- **The app keeps the App Store's last answer** in `UserDefaults`, under `readingLock.purchases`, so reading works offline. An empty answer does not take the unlock away; only a refund, or Apple's revoking it, does.
+- **Both are non-consumable products** in App Store Connect: `taiyaku.trial.7day`, which is free, and `taiyaku.unlock.lifetime`. If the App Store does not return the unlock, or the trial while it is still on offer, the screen says that the App Store can't be reached.
+
+Limits:
+
+- Setting the device's clock back lengthens a trial.
+- A refunded free trial may be started again. A device that knows when the first one began goes on counting from then, but a new install may not.
+- Once the app has seen the unlock it trusts it, with or without a connection, until Apple reports a refund or takes it back.
+- After a change of Apple Account, the date on which an earlier account's trial began stays until the app is deleted and installed again.
+
+[The guide](../../docs/guide/reading.md#the-trial-and-the-unlock-in-the-ios-app) says what a reader sees of it. To make this version, see [Building for the App Store](#building-for-the-app-store).
+
+### Testing the purchases
+
+`swift test` covers the rules and the screens with a stub in place of the App Store. The UI tests in `StoreTests` buy, refund and restore against StoreKit's own test server. They need an iPhone simulator, not a device, and [Node](#trying-a-branch-on-a-device), but no App Store Connect. No CI job runs them, so run them after a change to the purchases, to their section in Settings or to what the empty Library says of them:
+
+```bash
+cd clients/ios
+xcodegen generate
+xcrun simctl bootstatus '<an iPhone simulator>' -b
+xcodebuild test -project Taiyaku.xcodeproj -scheme TaiyakuStore \
+  -destination 'platform=iOS Simulator,name=<an iPhone simulator>' \
+  TAIYAKU_APP_STORE=YES
+```
+
+- **With the setting** 14 tests run, on the App Store version. **Without it** the one other test runs, on any other copy, which must have no such section in Settings and say nothing of a trial in the empty Library. Run both.
+- **Boot the simulator first**, as above. A run that has to start it can end with “Application failed preflight checks” before any test begins.
+
+StoreKit on the simulator takes a test session only from an app that claims the entitlement `get-task-allow`, and wants it of the app and of the test runner. `project.yml` gives it to the app, in a debug build for the simulator with the setting and in no other. Xcode has no setting for the runner, which it copies ready made, so `scripts/allow-storekit-tests.mjs` adds a section with the claim to the build's copy and signs that again. Xcode's own file stays as it is. The script stops the build when it cannot do that:
+
+- `the executable has no room for another section`: the runner of this version of Xcode leaves too little space for the section.
+- `not a 64-bit Mach-O executable` or `the executable has no __TEXT segment`: the runner is no longer in the format that the script reads.
+
+In each case the script needs a change for that version of Xcode. The app itself is not affected.
 
 ## Reading progress sync
 

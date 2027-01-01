@@ -122,9 +122,41 @@ public enum TaiyakuTheme: Sendable {
     public static let coverBorder = Color.primary.opacity(0.10)
 }
 
+public extension TaiyakuTheme {
+    /// The smaller words on `offerSurface`, where the system's secondary colour is too pale to read.
+    static let offerDetail = Color.primary.opacity(0.7)
+}
+
 #if canImport(UIKit)
 public extension TaiyakuTheme {
     static let surfaceSecondary = Color(uiColor: .secondarySystemGroupedBackground)
     static let surfaceGrouped = Color(uiColor: .systemGroupedBackground)
+    /// Under what tells of the trial and the unlock, so that it is one family and apart from the plain surfaces beside it.
+    static let offerSurface = Color(uiColor: UIColor { traits in
+        UIColor.secondarySystemGroupedBackground.resolvedColor(with: traits)
+            .mixed(with: UIColor(accent), share: traits.userInterfaceStyle == .dark ? 0.18 : 0.1)
+    })
+    /// The accent for text on `offerSurface`, on which the accent itself is too pale or too dark to read.
+    static let offerLink = Color(uiColor: UIColor { traits in
+        let isDark = traits.userInterfaceStyle == .dark
+        return UIColor(accent).mixed(with: isDark ? .white : .black, share: isDark ? 0.4 : 0.2)
+    })
+}
+
+private extension UIColor {
+    func mixed(with other: UIColor, share: CGFloat) -> UIColor {
+        func channels(_ color: UIColor) -> [CGFloat] {
+            var (red, green, blue): (CGFloat, CGFloat, CGFloat) = (0, 0, 0)
+            color.getRed(&red, green: &green, blue: &blue, alpha: nil)
+            return [red, green, blue]
+        }
+        let mixed = zip(channels(self), channels(other)).map { $0 * (1 - share) + $1 * share }
+        return UIColor(red: mixed[0], green: mixed[1], blue: mixed[2], alpha: 1)
+    }
+}
+#else
+public extension TaiyakuTheme {
+    static let offerSurface = accent.opacity(0.1)
+    static let offerLink = accent
 }
 #endif

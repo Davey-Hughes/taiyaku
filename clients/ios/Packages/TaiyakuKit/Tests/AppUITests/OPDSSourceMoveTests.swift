@@ -1779,16 +1779,20 @@ final class MovingLibrary {
     let defaults: UserDefaults
     private let suiteName = "taiyaku.test.\(UUID().uuidString)"
     private let credentials = InMemoryCredentialProvider()
+    private let readingLock: ReadingLock
     private var requestCountAtTheMove = 0
 
     private var databaseURL: URL { directory.appendingPathComponent("taiyaku.sqlite") }
     private var downloads: URL { directory.appendingPathComponent("Downloads", isDirectory: true) }
 
-    init(_ move: Move = .host) async throws {
+    init(_ move: Move = .host, readingLock: ReadingLock = .open) async throws {
         self.move = move
+        self.readingLock = readingLock
         directory = FileManager.default.temporaryDirectory.appendingPathComponent(suiteName, isDirectory: true)
         defaults = InMemoryUserDefaults(suiteName: suiteName)
-        environment = try Self.launch(in: directory, defaults: defaults, credentials: credentials, transport: transport)
+        environment = try Self.launch(
+            in: directory, defaults: defaults, credentials: credentials, transport: transport, readingLock: readingLock
+        )
         source = try await environment.saveSource(
             kind: .opds, name: "Komga", baseURL: URL(string: "http://\(server.host):25600\(move.oldPath)/opds"),
             sourceCredentials: .basic(username: "reader", password: "hunter2")
@@ -1800,7 +1804,8 @@ final class MovingLibrary {
     }
 
     private static func launch(
-        in directory: URL, defaults: UserDefaults, credentials: InMemoryCredentialProvider, transport: StubTransport
+        in directory: URL, defaults: UserDefaults, credentials: InMemoryCredentialProvider, transport: StubTransport,
+        readingLock: ReadingLock
     ) throws -> AppEnvironment {
         let database = try DatabaseManager.onDisk(url: directory.appendingPathComponent("taiyaku.sqlite"))
         let manager = DownloadManager(
@@ -1817,7 +1822,7 @@ final class MovingLibrary {
             database: database, downloadManager: manager, credentials: credentials,
             localStorageDirectory: directory.appendingPathComponent("LocalLibrary", isDirectory: true),
             epubCacheDirectory: directory.appendingPathComponent("EPUBCache", isDirectory: true),
-            userDefaults: defaults, urlSession: CatalogServer.session()
+            userDefaults: defaults, urlSession: CatalogServer.session(), readingLock: readingLock
         )
     }
 
@@ -1826,7 +1831,9 @@ final class MovingLibrary {
         // An app that ends does not go on writing in the background.
         try environment.database.dbQueue.close()
         transport = StubTransport(running: ids)
-        environment = try Self.launch(in: directory, defaults: defaults, credentials: credentials, transport: transport)
+        environment = try Self.launch(
+            in: directory, defaults: defaults, credentials: credentials, transport: transport, readingLock: readingLock
+        )
     }
 
     func refresh() async throws {

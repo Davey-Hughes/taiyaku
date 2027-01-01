@@ -8,10 +8,10 @@ import OPDSClient
 import os
 import ReaderEngine
 import Storage
+import SwiftUI
 import TaiyakuAPI
 
 #if canImport(UIKit)
-import SwiftUI
 import TaiyakuDesign
 import UIKit
 #endif
@@ -1321,6 +1321,29 @@ public final class AppEnvironment {
     /// Monotonic counter incremented on every reader-open request so slow async OPDS opens
     /// cannot replace or hijack a newer reader session.
     @ObservationIgnored private var readerOpenGeneration: UInt64 = 0
+    /// Asked whenever a book is about to open. A book that is open stays open, and so does moving on inside the reader.
+    public let readingLock: ReadingLock
+    /// What the root presents over a book that may not open, or for Settings.
+    var lockScreen: LockScreenRequest?
+    /// A lock screen that waits until every child modal has gone, such as the edition picker in which the book was chosen.
+    /// SwiftUI would hold it back itself, but not let go of it: a sheet whose item goes while it waits can still come up,
+    /// and the picker's dismissal is then never told.
+    private(set) var deferredLockScreen: LockScreenRequest?
+    /// The book that waited behind the lock screen, from the unlock until nothing is in the way of its reader, and the
+    /// `readerOpenGeneration` of the unlock. A link or another book that comes in between raises that, and wins.
+    @ObservationIgnored private var unlockedBook: (request: ReadingRequest, generation: UInt64)?
+    /// Whether the lock screen has appeared and has not gone yet. SwiftUI presents it only after `lockScreen` is set.
+    @ObservationIgnored private(set) var isLockScreenUp = false
+    /// Whether the system's sheet for a code is open over the lock screen. The screen stays under it, because the sheet can
+    /// still have its confirmation to show when the unlock arrives. The system sets this to false when it dismisses the
+    /// sheet.
+    var isCodeSheetOverLockScreen = false {
+        didSet {
+            if !isCodeSheetOverLockScreen, isUnlockedUnderCodeSheet { closeLockScreen() }
+        }
+    }
+    /// Whether the lock screen has only the sheet for a code to wait for. Not Now closes it all the same.
+    @ObservationIgnored private var isUnlockedUnderCodeSheet = false
     public var progressSyncDebounceInterval: Duration
     public private(set) var sourceEditorDrafts: [SourceKind: SourceEditorDraft] = [:]
     public var pendingConnectRequest: PendingConnectRequest?
@@ -1414,6 +1437,7 @@ public final class AppEnvironment {
     /// Whether a cover, sheet or alert is open, about to open or not gone yet.
     private var isModalInTheWay: Bool {
         activeReaderSession != nil
+            || lockScreen != nil
             || pendingConnectRequest != nil
             || deferredConnectRequest != nil
             || isAwaitingReaderDismiss
@@ -1450,10 +1474,11 @@ public final class AppEnvironment {
         activeChildModalIDs.insert(id)
     }
 
-    /// Unregisters a child modal sheet after dismissal and promotes any deferred connect request.
+    /// Unregisters a child modal sheet after dismissal and promotes any deferred connect request or lock screen.
     public func unregisterChildModal(_ id: UUID) {
         activeChildModalIDs.remove(id)
         presentDeferredConnectRequestIfNeeded()
+        presentDeferredLockScreenIfNeeded()
         tellHeldBackFailures()
     }
 
@@ -1495,6 +1520,111 @@ public final class AppEnvironment {
         tellHeldBackFailures()
     }
 
+    /// Shows the lock screen that waited for the child modals, or opens its book if the unlock came first.
+    private func presentDeferredLockScreenIfNeeded() {
+        guard activeChildModalIDs.isEmpty else { return }
+        if let deferred = deferredLockScreen {
+            deferredLockScreen = nil
+            lockScreen = deferred
+        } else if unlockedBook != nil, !isLockScreenUp {
+            didDismissLockScreen()
+        }
+    }
+
+    /// Shows the lock screen without a book, for Settings. A copy that sells nothing has nothing to show there.
+    func showLockScreen() {
+        guard readingLock.access != .notForSale else { return }
+        presentLockScreen(for: nil)
+    }
+
+    /// Shows the lock screen in place of the book, if reading is locked. Returns whether it did.
+    private func holdBack(_ book: ReadingRequest) -> Bool {
+        guard !readingLock.access.mayRead else { return false }
+        presentLockScreen(for: book)
+        return true
+    }
+
+    private func presentLockScreen(for book: ReadingRequest?) {
+        // A slower opening that is under way would put its reader over the screen.
+        readerOpenGeneration &+= 1
+        readingLock.clearMessage()
+        if lockScreen != nil {
+            lockScreen?.book = book
+        } else if activeChildModalIDs.isEmpty {
+            lockScreen = LockScreenRequest(book: book)
+        } else {
+            deferredLockScreen = LockScreenRequest(book: book)
+        }
+    }
+
+    /// Notes that the lock screen really appeared, so that the book behind it waits for its dismissal.
+    func didPresentLockScreen() {
+        // SwiftUI can bring up a screen that was taken away meanwhile, and need not tell of its dismissal.
+        guard lockScreen != nil else { return }
+        isLockScreenUp = true
+    }
+
+    /// Closes the lock screen once reading is allowed and no sheet for a code is over it. Nothing else lets the book behind
+    /// it open: the screen also goes by Not Now, a swipe or a link.
+    func readingLockDidChange() {
+        guard readingLock.access.mayRead, let screen = lockScreen ?? deferredLockScreen else { return }
+        unlockedBook = screen.book.map { ($0, readerOpenGeneration) }
+        if isCodeSheetOverLockScreen, lockScreen != nil {
+            isUnlockedUnderCodeSheet = true
+        } else {
+            closeLockScreen()
+        }
+    }
+
+    private func closeLockScreen() {
+        isUnlockedUnderCodeSheet = false
+        lockScreen = nil
+        if deferredLockScreen != nil {
+            // The book needs the child modals gone as much as the screen did.
+            deferredLockScreen = nil
+        } else if !isLockScreenUp {
+            // A screen that has not appeared never will, and no dismissal follows.
+            didDismissLockScreen()
+        }
+    }
+
+    /// Opens the book that waited, now that the lock screen has gone. UIKit drops a cover that is presented over a sheet
+    /// on its way out. `unregisterChildModal` does what else follows a dismissal.
+    ///
+    /// Returns the task that opens a publication, for which tests wait.
+    @discardableResult
+    func didDismissLockScreen() -> Task<Void, Never>? {
+        isLockScreenUp = false
+        // In this order, because the end of the sheet would otherwise close the screen once more.
+        isUnlockedUnderCodeSheet = false
+        isCodeSheetOverLockScreen = false
+        readingLock.clearMessage()
+        guard let (book, generation) = unlockedBook else { return nil }
+        unlockedBook = nil
+        guard generation == readerOpenGeneration else { return nil }
+        switch book {
+        case .volume(let volume, let editionKey, let page):
+            openReader(volume: volume, editionKey: editionKey, page: page)
+            return nil
+        case .download(let record, let catalogVolume):
+            openDownloadedRecord(record, catalogVolume: catalogVolume)
+            return nil
+        case .publication(let publication, let source, let series):
+            return Task {
+                // A link or another book can come before the task begins.
+                guard generation == readerOpenGeneration else { return }
+                do {
+                    try await openOPDSPublication(publication, source: source, in: series)
+                } catch {
+                    // The opening itself raises the number once. Any more is a link, another book or another lock
+                    // screen, and whoever went on to that no longer waits for this book.
+                    guard readerOpenGeneration == generation &+ 1, !Self.isCancellationError(error) else { return }
+                    tell(error.localizedDescription)
+                }
+            }
+        }
+    }
+
     /// Marks root error alert dismissal complete and promotes any deferred connect request.
     public func didDismissRootAlert() {
         rootAlertDismissTask?.cancel()
@@ -1521,6 +1651,9 @@ public final class AppEnvironment {
             return false
         }
         readerOpenGeneration &+= 1
+        // At once and not only by `modalDismissGeneration`, so that an unlock before the view follows opens nothing.
+        lockScreen = nil
+        deferredLockScreen = nil
 
         let payload: TaiyakuConnectPayload
         let serverURL: URL
@@ -1879,9 +2012,11 @@ public final class AppEnvironment {
         epubCacheLimitBytes: Int64 = AppEnvironment.defaultEPUBCacheLimitBytes,
         userDefaults: UserDefaults,
         urlSession: URLSession? = nil,
-        progressSyncDebounceInterval: Duration = .milliseconds(450)
+        progressSyncDebounceInterval: Duration = .milliseconds(450),
+        readingLock: ReadingLock = .open
     ) {
         self.database = database
+        self.readingLock = readingLock
         let localDirectory = localStorageDirectory ?? Self.defaultLocalStorageDirectory()
         let resolvedDownloadsDirectory = downloadManager?.downloadsDirectory ?? DownloadManager.defaultDownloadsDirectory()
         let resolvedEPUBCacheDirectory = epubCacheDirectory ?? Self.defaultEPUBCacheDirectory()
@@ -1976,6 +2111,9 @@ public final class AppEnvironment {
             self.taiyakuSyncDates = dates.compactMapValues { $0 as? Date }
         }
 
+        if readingLock !== ReadingLock.open {
+            readingLock.didChange = { [weak self] in self?.readingLockDidChange() }
+        }
         foregroundGate.didChange = { [weak self] in self?.updateScreenAwake() }
         backgroundRefresh.didChange = { [weak self] in
             guard let self, !isInFront else { return }
@@ -6034,6 +6172,7 @@ public final class AppEnvironment {
     }
 
     public func openDownloadedRecord(_ record: DownloadRecord, catalogVolume: Volume? = nil) {
+        guard !holdBack(.download(record, catalogVolume: catalogVolume)) else { return }
         if let catalogVolume {
             openReader(volume: catalogVolume, editionKey: record.editionKey)
             return
@@ -9455,6 +9594,7 @@ public final class AppEnvironment {
     }
 
     public func openReader(volume: Volume, editionKey: String? = nil, page: Int? = nil) {
+        guard !holdBack(.volume(volume, editionKey: editionKey, page: page)) else { return }
         readerOpenGeneration &+= 1
         activeReaderSession = makeReaderSession(
             volume: volume,
@@ -9501,13 +9641,15 @@ public final class AppEnvironment {
     /// its WebPub/Divina manifest first for comics or creating an EPUB reader session backed by
     /// the publication's acquisition URL. Also saves the book when the library lacks it.
     ///
-    /// `series` is the one whose list the book was found in, if any.
+    /// `series` is the one whose list the book was found in, if any. While reading is locked, this returns at once, before
+    /// it asks the server or saves anything.
     func openOPDSPublication(
         _ publication: OPDSPublication,
         source: Source,
         in series: OPDSSeriesContext? = nil
     ) async throws {
         guard !Task.isCancelled else { return }
+        guard !holdBack(.publication(publication, source: source, series: series)) else { return }
         readerOpenGeneration &+= 1
         let openGeneration = readerOpenGeneration
 
@@ -12230,6 +12372,7 @@ public struct RootNavigationView: View {
                 environment.didPresentConnectSheet()
             }
         }
+        .readingLockScreen(of: environment)
         .alert(
             environment.rootAlertTitle,
             isPresented: Binding(
@@ -14202,18 +14345,20 @@ private struct ReaderPresentationView: View {
 
 extension View {
     /// Coordinates a child `.sheet(item:)` with `AppEnvironment` so incoming deep links and root alerts
-    /// dismiss the child modal and wait for its UIKit dismissal before presenting root UI.
+    /// dismiss the child modal and wait for its UIKit dismissal before presenting root UI. `onDismiss` runs after that.
     @MainActor
     func coordinatedChildSheet<Item: Identifiable, SheetContent: View>(
         item: Binding<Item?>,
         activeModalID: Binding<UUID?>,
         environment: AppEnvironment,
+        onDismiss: @escaping () -> Void = {},
         @ViewBuilder content: @escaping (Item) -> SheetContent
     ) -> some View {
         sheet(
             item: item,
             onDismiss: {
                 environment.unregisterChildModal(from: &activeModalID.wrappedValue)
+                onDismiss()
             },
             content: content
         )
@@ -14230,7 +14375,10 @@ extension View {
             environment.unregisterChildModal(from: &activeModalID.wrappedValue)
         }
     }
+}
+#endif
 
+extension View {
     /// Coordinates a child modal lacking an `onDismiss` callback (such as `.fileImporter` or `.alert`)
     /// with `AppEnvironment` so incoming deep links dismiss it and wait one UIKit transition beat
     /// before switching tabs or presenting root UI.
@@ -14292,4 +14440,3 @@ private struct CoordinatedChildModalModifier: ViewModifier {
             }
     }
 }
-#endif

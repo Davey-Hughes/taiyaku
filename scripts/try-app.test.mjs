@@ -739,11 +739,13 @@ describe('either app', { timeout: 120_000 }, () => {
       [[], { without: ['TaiyakuTryAccent'] }],
       [[], { without: ['CFBundleDisplayName'] }],
       [[], { plist: { CFBundleURLTypes: [{ CFBundleURLSchemes: ['taiyaku'] }] } }],
+      [[], { plist: { TaiyakuAppStore: true } }],
       // The second build, for a device the profile lacks, is checked as the first is.
       [[], { devices: ['DEVICE-2'], again: { plist: { TaiyakuGitCommit: other } } }],
       [['--main'], { plist: { CFBundleIdentifier: `${REGULAR}.blue` } }],
       [['--main'], { plist: { TaiyakuGitCommit: other } }],
       [['--main'], { plist: { TaiyakuGitDirty: true } }],
+      [['--main'], { plist: { TaiyakuAppStore: true } }],
       [['--main'], { plist: { TaiyakuTryLane: 'ios-lane' } }],
       [['--main'], { plist: { TaiyakuTryAccent: '#159084' } }],
       [['--main'], { plist: { TaiyakuTryReaderAccent: '#32ccb4' } }],

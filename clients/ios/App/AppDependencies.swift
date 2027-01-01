@@ -37,6 +37,7 @@ final class AppDependencies {
     private(set) var environment: AppEnvironment?
     private(set) var startupError: String?
 
+    private let readingLock: ReadingLock
     @ObservationIgnored private let userDefaults: UserDefaults
     @ObservationIgnored private let fileManager: FileManager
     @ObservationIgnored private var pendingIncomingURL: URL?
@@ -51,9 +52,19 @@ final class AppDependencies {
             sessionIdentifier: sessionIdentifier
         )
         self.keychainStore = KeychainStore(service: keychainService)
+        self.readingLock = Self.makeReadingLock(userDefaults: userDefaults)
         self.userDefaults = userDefaults
         self.fileManager = fileManager
         initializeEnvironment()
+    }
+
+    /// Made once, at launch, so that the lock follows the App Store even while the database will not open. Only the App
+    /// Store version sells anything: every other copy has the lock that never closes, and never calls StoreKit.
+    private static func makeReadingLock(userDefaults: UserDefaults) -> ReadingLock {
+        guard AppBuildInfo.main.isAppStoreBuild else { return .open }
+        let lock = ReadingLock(store: StoreKitPurchaseStore(), userDefaults: userDefaults)
+        lock.start()
+        return lock
     }
 
     /// Re-attempts opening the on-disk SQLite store after a startup error.
@@ -152,7 +163,8 @@ final class AppDependencies {
                 downloadManager: downloadManager,
                 credentials: keychainStore,
                 localStorageDirectory: localLibraryURL,
-                userDefaults: userDefaults
+                userDefaults: userDefaults,
+                readingLock: readingLock
             )
             if #available(iOS 26.0, *), let bundleID = Bundle.main.bundleIdentifier {
                 environment.allowBackgroundRefresh(through: ContinuedProcessing(bundleID: bundleID))

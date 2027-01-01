@@ -170,6 +170,21 @@ struct AppAboutTests {
         #expect(AppBuildInfo(infoDictionary: info).isTryApp == isTryApp)
     }
 
+    @Test("Only a build with the marker is the App Store's")
+    func isAppStoreBuild() {
+        #expect(AppBuildInfo(infoDictionary: ["TaiyakuAppStore": true]).isAppStoreBuild)
+        #expect(!AppBuildInfo(infoDictionary: ["TaiyakuAppStore": false]).isAppStoreBuild)
+        // As a property list gives a number, which Swift takes for a Boolean when asked.
+        #expect(!AppBuildInfo(infoDictionary: ["TaiyakuAppStore": NSNumber(value: 1)]).isAppStoreBuild)
+        #expect(!AppBuildInfo(infoDictionary: ["CFBundleVersion": "1"]).isAppStoreBuild)
+        #expect(!AppBuildInfo(infoDictionary: nil).isAppStoreBuild)
+    }
+
+    @Test("Only a Boolean marks the App Store's build", arguments: ["1", "true", "yes", "YES"])
+    func isAppStoreBuildByABooleanAlone(text: String) {
+        #expect(!AppBuildInfo(infoDictionary: ["TaiyakuAppStore": text]).isAppStoreBuild)
+    }
+
     @Test("The support page's address, and how About shows it")
     func supportAddress() {
         #expect(AppBuildInfo.supportURL == URL(string: "https://taiyaku.app/support"))
@@ -455,6 +470,49 @@ struct InjectBuildInfoScriptTests {
             #expect(result.errText.hasPrefix("error: TAIYAKU_TRY_LANE"))
             #expect(try Data(contentsOf: plistURL) == original)
         }
+    }
+
+    @Test("Only YES marks an App Store build, and the next build without it loses the marker")
+    func appStoreMarker() throws {
+        let workspace = try makeTempWorkspace()
+        defer { try? FileManager.default.removeItem(at: workspace) }
+
+        let plistURL = workspace.appending(path: "Info.plist", directoryHint: .notDirectory)
+        try writePlist(["CFBundleShortVersionString": "0.1.0"], to: plistURL)
+
+        for other in [nil, "", "NO", "yes", "1", "true", "YES "] {
+            try runInjectScript(plistURL: plistURL, repoURL: workspace, extraEnv: ["TAIYAKU_APP_STORE": "YES"])
+            var dict = try readPlist(at: plistURL)
+            #expect(dict["TaiyakuAppStore"] as? Bool == true)
+            #expect(AppBuildInfo(infoDictionary: dict).isAppStoreBuild)
+
+            try runInjectScript(
+                plistURL: plistURL,
+                repoURL: workspace,
+                extraEnv: other.map { ["TAIYAKU_APP_STORE": $0] } ?? [:]
+            )
+            dict = try readPlist(at: plistURL)
+            #expect(dict["TaiyakuAppStore"] == nil, "\(other ?? "unset") left the marker")
+        }
+    }
+
+    @Test("A try app of the App Store version is refused, and the plist is left alone")
+    func appStoreLaneRefused() throws {
+        let workspace = try makeTempWorkspace()
+        defer { try? FileManager.default.removeItem(at: workspace) }
+
+        let plistURL = workspace.appending(path: "Info.plist", directoryHint: .notDirectory)
+        try writePlist(["TaiyakuTryLane": "earlier"], to: plistURL)
+        let original = try Data(contentsOf: plistURL)
+
+        let result = try launch(
+            injectScriptURL().path(),
+            arguments: ["--plist", plistURL.path(), "--repo", workspace.path()],
+            extraEnv: ["TAIYAKU_APP_STORE": "YES", "TAIYAKU_TRY_LANE": "ios-lane"]
+        )
+        #expect(result.status == 1)
+        #expect(result.errText.hasPrefix("error: TAIYAKU_APP_STORE"))
+        #expect(try Data(contentsOf: plistURL) == original)
     }
 
     @Test("Explicit TAIYAKU_COMMIT overrides dirty git repo and forces dirty to false")
@@ -756,6 +814,7 @@ struct InjectBuildInfoScriptTests {
 
         var env = ProcessInfo.processInfo.environment
         for key in [
+            "TAIYAKU_APP_STORE",
             "TAIYAKU_COMMIT",
             "TAIYAKU_TRY_LANE",
             "TAIYAKU_TRY_ACCENT",

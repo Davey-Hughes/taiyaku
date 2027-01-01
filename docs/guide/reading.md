@@ -3,8 +3,8 @@
 `taiyaku serve` hands a reader the sidecar, its pages and where you were, over
 HTTP. This page covers starting it from the command line, importing and
 exporting sidecars, what the web app shows, reading progress in the iOS app,
-and running the web app from a clone. For the container image, see
-[Running it on a server](server.md).
+its trial and unlock, and running the web app from a clone. For the container
+image, see [Running it on a server](server.md).
 
 ## Serving a sidecar
 
@@ -491,6 +491,49 @@ or percent, and a series tile never has a line. Once you open the volume on
 this device, it shows this device's position. A book the server has not scanned
 since the server gained reading progress has no server place, so it shows no
 line for reading done elsewhere until it is scanned again.
+
+## The trial and the unlock in the iOS app
+
+This is about the version for the App Store, which is not out yet. A copy built
+from source has no trial and no lock: it opens every book.
+
+Before you add your first source, the Library and **Sources** screens say that
+the app is free for 7 days, what it costs after that, and that the trial has not
+begun. If the trial has ended by then, they say that instead. **Learn More**
+there opens the screen with the offer. That screen also comes the first time you
+tap a book. It offers two things:
+
+- **Start 7-Day Trial** is free and opens every book for 7 days. They begin when
+  you start the trial, not when you install the app. You can start it once.
+- **Unlock** is a single payment; the button shows the price where you are. You
+  keep it for life. It is not a subscription.
+
+After the trial, tapping a book brings up the same screen without the trial.
+Only reading locks. Your libraries, sources, downloads, marks and places stay,
+and you can go on browsing and downloading. **Not Now** closes the screen. A
+book you have open when the trial ends stays open until you close it.
+
+Starting the trial and buying the unlock need a connection. After that, reading
+works offline as before. If a purchase needs someone's approval, as a child's
+can, the app says that it is waiting and unlocks by itself once it is approved.
+
+The first section in **Settings** is **Trial and Unlock**, which says how many
+days are left and what the unlock costs, and offers it during the trial too.
+Once you have the unlock, the section is named **Lifetime Pass** instead, and
+the next time you open Settings it stands near the end, above **About**. Until
+then, two more buttons are there and on the screen itself:
+
+- **Restore Purchases** finds an unlock you have already bought, for example on
+  another device. Usually you don't need it: the app looks by itself each time
+  it starts and when it offers you the unlock. Both devices have to use the same
+  Apple Account for the App Store. The unlock is not shared through Family
+  Sharing.
+- **Redeem Code** takes a code that unlocks the app for free. You can also
+  redeem the code in the App Store.
+
+The trial and the unlock belong to your Apple Account, so both are still there
+after you delete the app and install it again. If Apple refunds the unlock,
+reading locks again, unless your trial is still running.
 
 ## Running the web app from a clone
 

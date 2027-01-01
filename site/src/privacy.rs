@@ -2,7 +2,7 @@ use crate::layout::{Contact, Document, Wordmark};
 use leptos::prelude::*;
 
 /// The day this text went live. Change it with the text.
-const UPDATED: &str = "31 December 2026";
+const UPDATED: &str = "1 January 2027";
 
 /// Who publishes the app, as the App Store shows it.
 const PUBLISHER: &str = "Davey Hughes";
@@ -77,12 +77,18 @@ fn IosApp() -> impl IntoView {
         <section id="ios">
             <h2>"Taiyaku for iOS"</h2>
             <p>
-                "In short: the app sends us nothing about you or what you read. It has no ads, no analytics and no tracking. It talks to the servers you add."
+                "In short: the app sends us nothing about you or what you read. It has no ads, no analytics and no tracking. It talks to the servers you add and, if it has the trial and the unlock, to Apple about those."
             </p>
             <p>
                 "If you have chosen in the iOS settings to share data with app developers, Apple may send us crash reports and usage figures. "
                 <a href="https://www.apple.com/legal/privacy/">"Apple’s privacy policy"</a>
                 " covers those."
+            </p>
+            <p>
+                "If you test the app through TestFlight, Apple sends us crash reports and usage figures in any case, and any feedback you send there. If we invited you by email, we also see there the name and email address we invited you with."
+            </p>
+            <p>
+                "Only the version from the App Store, and its test version from TestFlight, have the free trial and the unlock, which opens books after the trial. A copy built from the source code has neither, keeps nothing about them and does not ask Apple about them."
             </p>
             <h3>"What it keeps on your device"</h3>
             <ul>
@@ -97,6 +103,9 @@ fn IosApp() -> impl IntoView {
                     "Books and comics you download or import."
                 </li>
                 <li>"A cache of covers and recently opened books."</li>
+                <li>
+                    "If the app has the trial and the unlock: when your trial began, and whether you own the unlock."
+                </li>
             </ul>
             <p>
                 "A backup of your device can include all of this except downloaded books and the cache. The Keychain details in it work only on this device. A key or password inside an address works anywhere."
@@ -113,6 +122,15 @@ fn IosApp() -> impl IntoView {
             </p>
             <p>
                 "If a server’s address starts with http rather than https, what the app sends to it is not encrypted."
+            </p>
+            <h3>"The trial and the unlock"</h3>
+            <p>
+                "If the app has the trial and the unlock, it asks Apple whether your Apple Account has started the trial or bought the unlock, and what the unlock costs. When you start the trial, buy the unlock, restore it or redeem a code, Apple handles that, and any payment, under "
+                <a href="https://www.apple.com/legal/privacy/">"its privacy policy"</a>
+                ". The app never sees how you pay. It tells Apple nothing about your servers or what you read, and it tells neither us nor your servers about the trial or the unlock."
+            </p>
+            <p>
+                "Apple shows us sales figures for the trial and the unlock, such as how many there were on a day, in which country, on what kind of device, and how many were refunded or came from a code. They do not say who you are. If we gave you a code ourselves, we may be able to work out from them that you used it."
             </p>
             <h3>"What a server you add receives"</h3>
             <ul>
@@ -173,7 +191,7 @@ fn IosApp() -> impl IntoView {
                 <li><strong>"The cache: "</strong> "Settings > Clear Cache."</li>
                 <li>
                     <strong>"Everything: "</strong>
-                    "delete the app. iOS can keep Keychain items after an app is deleted, so delete your servers in the app first if you want the sign-in details gone."
+                    "delete the app. iOS can keep Keychain items after an app is deleted, so delete your servers in the app first if you want the sign-in details gone. Apple keeps its own record of the trial and the unlock, so the app finds them again if you install it again."
                 </li>
             </ul>
         </section>

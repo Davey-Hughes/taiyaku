@@ -56,6 +56,9 @@ comes next. This file adds the conventions and traps they leave out.
   it by hand: `xcodegen generate`, then the `xcodebuild` command that
   [clients/ios/README.md](clients/ios/README.md#testing-the-book-reader-with-real-touches)
   gives, with `build-for-testing` in place of `test`.
+- No CI job runs the UI tests of the iOS trial and unlock (scheme
+  `TaiyakuStore`). Run them by hand after a change to the purchases
+  ([clients/ios/README.md](clients/ios/README.md#testing-the-purchases)).
 - Before trusting a new test, apply the defect it names by hand and watch it
   fail (docs/ci.md, "Hand-mutation, and the two ways it lies").
 - `scripts/mutants.sh --since main` mutation-tests the branch and is not a

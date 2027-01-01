@@ -302,7 +302,10 @@ Use `FUZZ_SKEW`, `FUZZ_RANGE`, `FUZZ_SEEDS`, `FUZZ_LOG`, `Y_KIND`, `Y_SKEW`,
 `Y_RANGE`, `Y_SEQ`, `Y_LOG`, or `TAIYAKU_PROBE_SUMMARY=1` to narrow or log a
 run (`clients/ios/README.md`). iOS Simulator tests
 are not run in CI because the runner's sandbox blocks `CoreSimulatorService`;
-they remain a local check, for which "The iOS gate" below has a command.
+they remain a local check, for which "The iOS gate" below has a command. That
+command leaves out the UI tests of the trial and the unlock, scheme
+`TaiyakuStore`, and so does the app build here, which uses the scheme `Taiyaku`
+(`clients/ios/README.md`, "Testing the purchases").
 `ios.yml` is its own workflow, and never a required status on `main`, so an
 offline macOS runner never blocks pull requests or `ci.yml`'s `docker` job.
 `concurrency` cancels superseded runs on the same pull request or branch so
