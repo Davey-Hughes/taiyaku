@@ -360,6 +360,77 @@ struct OPDSSeriesListTests {
         #expect(library.environment.series.map(\.title) == ["First"])
     }
 
+    /// Some servers write "{series} {number}: {title}" there.
+    @Test("From a mixed list a live source's book keeps its title and its place in its series", arguments: [
+        "Moon Tide 2: Chapter 2", "Moon Tide Vol. 9 - Chapter 2",
+    ], [false, true])
+    func mixedListKeepsTheOrder(title: String, isDownload: Bool) async throws {
+        let library = try await MovingLibrary()
+        try await library.browseLive()
+        let books = (1...3).map { Book($0, "Chapter \($0)", identifier: "book-\($0)") }
+        library.serveList(books)
+        try await library.take(books[0], from: try await library.listOfSeries())
+        let mixed = Book(2, title, identifier: "book-2")
+        library.server.serve([mixed])
+
+        try await library.take(mixed, from: nil, isDownload: isDownload)
+
+        #expect(try library.volumes().keys.sorted() == (1...3).map { "Moon Tide/Chapter \($0)" })
+        #expect(library.next(after: try library.volume("Moon Tide/Chapter 2")) == "Chapter 3")
+        #expect(library.next(after: try library.volume("Moon Tide/Chapter 1")) == "Chapter 2")
+    }
+
+    @Test("A book that was saved alone has the title and number of its series' list once it is opened from there", arguments: [
+        false, true,
+    ])
+    func numberFromAMixedList(isRenamedBefore: Bool) async throws {
+        let library = try await MovingLibrary()
+        try await library.browseLive()
+        let mixed = Book(5, "Tin Harbour Vol. 2 - Issue 5", identifier: "book-5")
+        library.server.serve([mixed])
+        try await library.take(mixed, from: nil)
+        #expect(try library.volume("Tin Harbour Vol. 2 - Issue 5").volumeNumber == 2)
+        let books = (4...6).map { Book($0, "Issue \($0)", identifier: "book-\($0)") }
+        if isRenamedBefore {
+            library.server.serve(books)
+            try await library.take(books[1], from: nil)
+            #expect(try library.volumes().keys.sorted() == ["Issue 5"])
+        }
+        library.serveList(books)
+
+        try await library.take(books[1], from: try await library.listOfSeries())
+
+        #expect(try library.volume("Moon Tide/Issue 5").volumeNumber == nil)
+        #expect(library.next(after: try library.volume("Moon Tide/Issue 4")) == "Issue 5")
+        #expect(library.next(after: try library.volume("Moon Tide/Issue 5")) == "Issue 6")
+    }
+
+    @Test("After a new address, a book of a series that is opened from a mixed list opens from Continue Reading too")
+    func mixedListAfterANewAddress() async throws {
+        let library = try await MovingLibrary()
+        let environment = library.environment
+        try await library.browseLive()
+        library.serveList(Self.books)
+        try await library.take(Self.books[0], from: try await library.listOfSeries())
+        environment.activeReaderSession = nil
+        library.read(try library.volume("Moon Tide/Volume 1"), page: 5)
+        try await library.edit(baseURL: library.newServer.url("/opds"))
+        let mixed = Book(1, "Moon Tide 1: Volume 1", identifier: "book-1")
+        library.newServer.serve([mixed])
+
+        try await library.take(mixed, from: nil)
+        environment.activeReaderSession = nil
+
+        let volume = try #require(environment.continueReading.first)
+        #expect(volume.title == "Volume 1")
+        #expect(volume.progress?.pageIndex == 5)
+        #expect(volume.coverURL?.host == library.newServer.host)
+        environment.openReader(volume: volume)
+        let edition = try #require(environment.activeReaderSession?.editions.first)
+        #expect(edition.remoteURL?.host == library.newServer.host)
+        #expect(edition.streamMetadata?.readingOrder.map(\.url.host) == [library.newServer.host])
+    }
+
     @Test("A download that is under way goes on and ends in the series", arguments: [false, true])
     func downloadUnderWay(isDownload: Bool) async throws {
         let library = try await MovingLibrary()

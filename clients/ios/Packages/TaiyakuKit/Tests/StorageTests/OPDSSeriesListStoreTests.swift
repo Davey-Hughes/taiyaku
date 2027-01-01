@@ -269,15 +269,76 @@ struct OPDSSeriesListStoreTests {
         #expect(try choices() == expected)
     }
 
-    @Test func aVolumeInAnotherSeriesStaysThere() throws {
+    /// The list is not that of the series which has the volume.
+    @Test func aVolumeInAnotherSeriesStaysThereWithItsTitle() throws {
         let other = Series(id: "\(Self.sourceID):series:ferry", sourceID: Self.sourceID, title: "Night Ferry", volumeCount: 1)
-        try store([Self.volume("1", in: other.id)], in: other)
-        let changed = try catalog.saveSeriesList(
-            [Self.volume("1", title: "New"), Self.volume("2")], in: Self.series, ofLiveSource: true
-        )
+        try store([Self.volume("1", number: 1, in: other.id)], in: other)
+        let listed = Self.volume("1", title: "New", number: 2, file: Self.url("new.cbz"))
+        let changed = try catalog.saveSeriesList([listed, Self.volume("2")], in: Self.series, ofLiveSource: true)
         #expect(changed == [Self.id("1"), Self.id("2")])
-        #expect(try volumes(in: other.id).map(\.title) == ["New"])
+        let stored = try volumes(in: other.id)
+        #expect(stored.map(\.title) == ["1"])
+        #expect(stored.map(\.volumeNumber) == [1])
+        #expect(stored.map { $0.editions.first?.remoteURL } == [Self.url("new.cbz")])
         #expect(try volumes().map(\.id) == [Self.id("2")])
+    }
+
+    /// The volumes of a series go by number and title, and a mixed list can write both in another way.
+    @Test func aVolumeOfASeriesKeepsTitleAndNumberInAMixedList() throws {
+        try store([Self.volume("1", title: "Chapter 1", cover: Self.url("covers/1"), file: Self.url("1.cbz"))])
+        func listed(on host: String) -> Volume {
+            Self.volume(
+                "1", title: "Moon Tide Vol. 9 - Chapter 1", number: 9, cover: Self.url("covers/1", on: host),
+                file: Self.url("1.cbz", on: host)
+            )
+        }
+        func save(_ volume: Volume) throws -> Set<String> {
+            try catalog.saveSeriesList([volume], in: Self.series, ofLiveSource: true, isListOfSeries: false)
+        }
+
+        #expect(try save(listed(on: "books.example")) == [])
+        #expect(try save(listed(on: "new.example")) == [Self.id("1")])
+
+        let stored = try #require(try volumes().first)
+        #expect(stored.title == "Chapter 1")
+        #expect(stored.volumeNumber == nil)
+        #expect(stored.coverURL == Self.url("covers/1", on: "new.example"))
+        #expect(stored.editions == listed(on: "new.example").editions)
+    }
+
+    @Test func aBookThatStandsByItselfTakesOverOnlyTheTitleFromAMixedList() throws {
+        let id = try storeAlone("1")
+        let series = try #require(try allSeries()[id])
+        let changed = try catalog.saveSeriesList(
+            [Self.volume("1", title: "New Vol. 9", number: 9, in: id)], in: series, ofLiveSource: true, isListOfSeries: false
+        )
+        #expect(changed == [Self.id("1")])
+        #expect(try volumes(in: id).map(\.title) == ["New Vol. 9"])
+        #expect(try volumes(in: id).map(\.volumeNumber) == [nil])
+        #expect(try allSeries().mapValues(\.title) == [id: "New Vol. 9"])
+    }
+
+    /// The number before can be from a mixed list that the volume was saved from.
+    @Test(arguments: [nil, 5.0])
+    func aNewTitleInTheListOfTheSeriesBringsTheNumberOfThatList(number: Double?) throws {
+        try store([Self.volume("1", title: "Tin Harbour Vol. 2 - Issue 5", number: 2)])
+        let listed = Self.volume("1", title: "Issue 5", number: number)
+        #expect(try catalog.saveSeriesList([listed], in: Self.series, ofLiveSource: true) == [Self.id("1")])
+        #expect(try volumes().map(\.title) == ["Issue 5"])
+        #expect(try volumes().map(\.volumeNumber) == [number])
+    }
+
+    /// The other volumes have theirs from the same list. A book by itself can have had its new title from a mixed list
+    /// before, and its number from the title before that.
+    @Test(arguments: ["Issue 5", "Tin Harbour Vol. 2 - Issue 5"])
+    func aVolumeThatMovesHasTheNumberOfTheList(title: String) throws {
+        let id = "\(Self.sourceID):standalone:1"
+        try store([Self.volume("1", title: title, number: 2, in: id)], in: Series(
+            id: id, sourceID: Self.sourceID, title: title, volumeCount: 1, itemKind: .book, standaloneVolumeID: Self.id("1")
+        ))
+        _ = try catalog.saveSeriesList([Self.volume("1", title: "Issue 5")], in: Self.series, ofLiveSource: true)
+        #expect(try volumes().map(\.title) == ["Issue 5"])
+        #expect(try volumes().map(\.volumeNumber) == [nil])
     }
 
     @Test func aCopyKeepsItsSavedVolumesAsTheyAre() throws {

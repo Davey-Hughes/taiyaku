@@ -9986,7 +9986,7 @@ public final class AppEnvironment {
         // In a live source a book that is saved by itself follows the others there. Without a list nothing moves.
         let sharedSeriesID = list?.sharedSeriesID(with: publication, savedIn: seriesID, sourceID: source.id) ?? seriesID
         // The list can have books of other series, and the library can have the book in another one. The cover of the
-        // list is not theirs.
+        // list is not theirs, and its titles need not be like those of their own list.
         let context = list.flatMap { sharedSeriesID == listedSeriesID && $0.isOfSameSeries(as: publication) ? $0.series : nil }
         var series = opdsCatalogEntry(
             for: publication, in: context, source: source, volumeID: volumeID, seriesID: sharedSeriesID, fileURL: fileURL
@@ -10014,7 +10014,9 @@ public final class AppEnvironment {
             guard OPDSPublicationActions.canOpenForReading(book) || OPDSPublicationActions.canDownload(book) else { continue }
             volumes.append(volume(of: book, fileURL: book.primaryAcquisitionLink?.href))
         }
-        let changedIDs = try catalogStore.saveSeriesList(volumes, in: series, ofLiveSource: isLive)
+        let changedIDs = try catalogStore.saveSeriesList(
+            volumes, in: series, ofLiveSource: isLive, isListOfSeries: context != nil
+        )
         // Library still has the entries from before the save.
         let movesABook = list != nil && self.series.contains { entry in
             entry.standaloneVolumeID.map(changedIDs.contains) ?? false

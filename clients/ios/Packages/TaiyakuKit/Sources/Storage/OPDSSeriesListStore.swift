@@ -11,7 +11,13 @@ extension CatalogStore {
     /// its refresh knows more of a book than one list does. Nothing but such a list ever corrects a live source, so there a
     /// saved volume takes over what the list has of it, and one that is saved by itself moves into `series`. Of two such
     /// volumes, the first gives the series its direction. A volume that is in another series stays there.
-    public func saveSeriesList(_ volumes: [Volume], in series: Series, ofLiveSource: Bool) throws -> Set<String> {
+    ///
+    /// `isListOfSeries` is false for a mixed list, such as the answer to a search. Its titles can be unlike those of the
+    /// series' own list, with the series before them or a number that is not the volume's. The volumes of a series go by
+    /// number and title, so one that is in a series keeps both there.
+    public func saveSeriesList(
+        _ volumes: [Volume], in series: Series, ofLiveSource: Bool, isListOfSeries: Bool = true
+    ) throws -> Set<String> {
         try database.dbQueue.write { db in
             var added: [Volume] = []
             var saved: [(present: PresentVolume, listed: Volume)] = []
@@ -56,8 +62,12 @@ extension CatalogStore {
                 }
             }
             for (present, listed) in saved {
-                let isTakenOver = try takeOver(listed, for: present, db: db)
-                if isTakenOver || seriesToEmpty.contains(present.seriesID) { changed.insert(present.id) }
+                let moves = seriesToEmpty.contains(present.seriesID)
+                let isTakenOver = try takeOver(
+                    listed, for: present, moves: moves,
+                    isFromItsList: isListOfSeries && present.seriesID == series.id, db: db
+                )
+                if isTakenOver || moves { changed.insert(present.id) }
             }
             if !added.isEmpty || !seriesToEmpty.isEmpty {
                 try Self.recalculateSeriesCounts(seriesID: series.id, db: db)
@@ -66,20 +76,32 @@ extension CatalogStore {
         }
     }
 
-    /// Gives a saved volume the title, number, cover and addresses that a list has for it. What the list does not say
-    /// stays. Returns whether that changed anything.
-    private func takeOver(_ listed: Volume, for present: PresentVolume, db: Database) throws -> Bool {
-        let number = listed.volumeNumber ?? present.number
+    /// Gives a saved volume the cover and addresses that a list has for it, and the title and number as far as the list
+    /// decides them. What the list does not say stays, but for the number of a volume that `moves` into the series of the
+    /// list, where all the others have theirs from there. Returns whether that changed anything.
+    private func takeOver(
+        _ listed: Volume, for present: PresentVolume, moves: Bool, isFromItsList: Bool, db: Database
+    ) throws -> Bool {
+        let title = isFromItsList || present.isAlone ? listed.title : present.title
+        let number: Double? = if moves {
+            listed.volumeNumber
+        } else if isFromItsList {
+            // With a new title the number goes by the list even when that gives none. The one that is saved can be from the
+            // title before, in a mixed list.
+            listed.volumeNumber ?? (title == present.title ? present.number : nil)
+        } else {
+            present.number
+        }
         let cover = listed.coverURL.map(files.storedURLString) ?? present.cover
-        let isRenamed = listed.title != present.title || number != present.number || cover != present.cover
+        let isRenamed = title != present.title || number != present.number || cover != present.cover
         if isRenamed {
             try db.execute(
                 sql: "UPDATE volumes SET title = ?, volumeNumber = ?, coverURL = ? WHERE id = ?",
-                arguments: [listed.title, number, cover, present.id]
+                arguments: [title, number, cover, present.id]
             )
             // The entry of a single book shows the book, and a series can have the cover of one of its volumes.
             try db.execute(
-                sql: "UPDATE series SET title = ? WHERE standaloneVolumeID = ?", arguments: [listed.title, present.id]
+                sql: "UPDATE series SET title = ? WHERE standaloneVolumeID = ?", arguments: [title, present.id]
             )
             try db.execute(
                 sql: """
