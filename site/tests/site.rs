@@ -83,12 +83,43 @@ async fn the_style_sheet_knows_each_text_page() {
 }
 
 #[tokio::test]
-async fn the_server_section_links_to_the_demo() {
+async fn the_server_section_links_directly_to_the_demo_subdomain() {
+    for (host, expected) in [
+        ("site.example.org:4100", "https://demo.site.example.org/"),
+        ("taiyaku.app", "https://demo.taiyaku.app/"),
+        ("127.0.0.1:4100", "https://demo.taiyaku.app/"),
+        ("[::1]:4100", "https://demo.taiyaku.app/"),
+    ] {
+        let request = Request::get("/")
+            .header(header::HOST, host)
+            .body(Body::empty())
+            .expect("a request");
+        let (status, _, body) = fetch(request).await;
+        assert_eq!(status, StatusCode::OK);
+        let page = String::from_utf8(body).expect("home page");
+        let (_, section) = page.split_once("Your own server").expect("the section");
+        let (section, _) = section.split_once("</dd>").expect("end of section");
+        assert!(
+            section.contains(&format!(r#"href="{expected}""#)),
+            "{host}: {section}"
+        );
+        assert!(section.contains("Try the demo"), "{section}");
+    }
+}
+
+#[tokio::test]
+async fn the_setup_guide_and_demo_open_in_new_tabs() {
     let (_, _, page) = get("/").await;
-    let (_, section) = page.split_once("Your own server").expect("the section");
-    let section = section.split("</dd>").next().expect("a first part");
-    assert!(section.contains(r#"href="/demo""#), "{section}");
-    assert!(section.contains("Try the demo"), "{section}");
+    for label in ["Set up your server", "Try the demo"] {
+        let link = page
+            .split("<a ")
+            .skip(1)
+            .filter_map(|part| part.split_once('>'))
+            .find_map(|(attrs, text)| text.starts_with(label).then_some(attrs))
+            .expect("homepage link");
+        assert!(link.contains(r#"target="_blank""#), "{link}");
+        assert!(link.contains(r#"rel="noopener""#), "{link}");
+    }
 }
 
 #[tokio::test]
@@ -180,7 +211,7 @@ async fn a_shared_link_has_a_preview() {
         ("og:url", "https://taiyaku.app/".to_owned()),
         (
             "og:title",
-            "taiyaku: read the same page in two editions".to_owned(),
+            "taiyaku: a server for ebooks, comics and manga".to_owned(),
         ),
         // A whole address: the apps that read it do not resolve a relative one.
         (
@@ -189,6 +220,11 @@ async fn a_shared_link_has_a_preview() {
         ),
         ("og:image:width", width.to_string()),
         ("og:image:height", height.to_string()),
+        (
+            "og:image:alt",
+            "A server for ebooks, comics and manga. A comic panel in English and Japanese."
+                .to_owned(),
+        ),
     ] {
         let tag = format!(r#"<meta property="{property}" content="{content}""#);
         assert!(page.contains(&tag), "{tag} is not in {page}");
@@ -210,10 +246,11 @@ async fn the_swap_starts_in_english() {
         .split("<input")
         .skip(1)
         .map(|rest| rest.split('>').next().expect("a first part"))
+        .filter(|input| input.contains(r#"name="edition""#))
         .collect();
-    assert_eq!(inputs.len(), 2, "{inputs:?}");
+    assert_eq!(inputs.len(), 3, "{inputs:?}");
     for input in &inputs {
-        assert!(input.contains(r#"name="edition""#), "{input}");
+        assert!(input.contains(r#"type="radio""#), "{input}");
         assert!(input.contains(r#"autocomplete="off""#), "{input}");
     }
     let checked: Vec<&&str> = inputs
@@ -222,6 +259,89 @@ async fn the_swap_starts_in_english() {
         .collect();
     assert_eq!(checked.len(), 1, "{inputs:?}");
     assert!(checked[0].contains(r#"id="edition-en""#), "{checked:?}");
+}
+
+#[tokio::test]
+async fn the_text_sample_pairs_the_translation_with_each_original_passage() {
+    let (_, _, page) = get("/").await;
+    let (_, _, css) = get("/assets/site.css").await;
+    assert!(page.contains(r#"id="sample-text""#));
+    assert!(page.contains(r#"for="sample-text""#));
+    let (_, credits) = page
+        .split_once(r#"class="book-credit">"#)
+        .expect("book credits");
+    let (credits, _) = credits.split_once("</figcaption>").expect("end of credits");
+    let (english, japanese) = credits
+        .split_once(r#"<span lang="ja">"#)
+        .expect("Japanese credit");
+    assert!(english.contains("I Am a Cat by Natsume Soseki, 1905."));
+    assert!(japanese.contains("『吾輩は猫である』夏目漱石（1905年）"));
+    let pairs: Vec<_> = page.split("<blockquote>").skip(1).collect();
+    assert!(pairs.len() > 1, "expected a sequence of paired passages");
+    for pair in pairs {
+        let (pair, _) = pair.split_once("</blockquote>").expect("end of passage");
+        let (before, after) = pair.split_once(r#"</p><p lang="ja">"#).expect("original");
+        let english = before
+            .strip_prefix(r#"<p lang="en">"#)
+            .expect("English first");
+        let japanese = after.strip_suffix("</p>").expect("end of original");
+        assert_ne!(english, "");
+        assert_ne!(japanese, "");
+        assert_eq!(pair.matches("<p ").count(), 2);
+    }
+    for (selector, declaration) in [
+        (
+            "#sample-text:not(:checked) ~ .frame .passage",
+            "display: none",
+        ),
+        ("#sample-text:checked ~ .frame img", "visibility: hidden"),
+        (
+            ".swap:has(#sample-text:not(:checked)) .book-credit",
+            "visibility: hidden",
+        ),
+        (
+            ".swap:has(#sample-text:checked) .comic-credit",
+            "visibility: hidden",
+        ),
+    ] {
+        let (_, rest) = css.split_once(selector).expect(selector);
+        let rule = rest.split('}').next().expect("the rest of the rule");
+        assert!(rule.contains(declaration), "{selector}{rule}");
+    }
+}
+
+#[tokio::test]
+async fn the_excerpt_starts_on_page_one_and_each_number_selects_a_page() {
+    let (_, _, html) = get("/").await;
+    let (_, _, css) = get("/assets/site.css").await;
+    let pages: Vec<_> = html
+        .split("<input")
+        .skip(1)
+        .filter(|part| part.starts_with(r#" type="radio" name="page""#))
+        .collect();
+    assert!(pages.len() > 1, "expected page choices");
+    for (index, page) in pages.iter().enumerate() {
+        let n = index + 1;
+        let (input, rest) = page.split_once('>').expect("end of input");
+        assert!(input.contains(&format!(r#"id="p{n}""#)));
+        assert!(input.contains(r#"autocomplete="off""#));
+        assert_eq!(input.contains(" checked"), n == 1);
+        assert!(rest.starts_with(&format!(r#"<label for="p{n}">{n}</label><div>"#)));
+        assert!(rest.contains("<blockquote>"));
+    }
+    // Tab scrolls to the invisible input, so it must sit in the row with the page numbers.
+    let (_, inputs) = css.split_once(".passage input {").expect("page inputs");
+    let (position, _) = inputs.split_once('}').expect("end of rule");
+    assert!(position.contains("grid-row: 2"), "{position}");
+    let (_, rule) = css
+        .split_once(".passage input:not(:checked) + label + div")
+        .expect("hide other pages");
+    assert!(
+        rule.split('}')
+            .next()
+            .unwrap()
+            .contains("visibility: hidden")
+    );
 }
 
 /// The page and the style sheet have to agree on these names: if they part, both editions
@@ -244,6 +364,48 @@ async fn choosing_an_edition_hides_the_other() {
         let rule = rest.split('}').next().expect("a first part");
         assert!(rule.contains("visibility: hidden"), "{selector}{rule}");
     }
+}
+
+#[tokio::test]
+async fn choosing_an_edition_hides_only_the_other_credit() {
+    let (_, _, page) = get("/").await;
+    let (_, _, css) = get("/assets/site.css").await;
+    let (_, swap) = page
+        .split_once(r#"<figure class="swap">"#)
+        .expect("the swap");
+    let (swap, _) = swap.split_once("</figure>").expect("the end of the swap");
+    let (choices, caption) = swap.split_once("<figcaption>").expect("the caption");
+    let (caption, _) = caption
+        .split_once("</figcaption>")
+        .expect("the end of the caption");
+    for (lang, credit) in [
+        ("en", "Sho-chan by Shosei Oda"),
+        ("ja", "『正チャン』作：織田小星"),
+    ] {
+        assert!(choices.contains(&format!(r#"id="edition-{lang}""#)));
+        let credit = format!(r#"<span lang="{lang}">{credit}"#);
+        assert!(caption.contains(&credit), "{credit} is not in {caption}");
+    }
+
+    let hiding_selectors = BTreeSet::from([
+        r#".swap:has(#edition-ja:checked) figcaption [lang="en"]"#,
+        r#".swap:has(#edition-en:checked) figcaption [lang="ja"]"#,
+    ]);
+    let css = without_comments(&css);
+    let hiding_rule = css
+        .split('}')
+        .filter_map(|rule| rule.split_once('{'))
+        .find_map(|(selectors, declarations)| {
+            let selectors = selectors.split(',').map(str::trim).collect::<BTreeSet<_>>();
+            (selectors == hiding_selectors).then_some(declarations)
+        })
+        .expect("the rule targeting only the other edition's credit in each language");
+    assert!(
+        hiding_rule
+            .split(';')
+            .any(|declaration| declaration.trim() == "visibility: hidden"),
+        "{hiding_rule}"
+    );
 }
 
 #[tokio::test]

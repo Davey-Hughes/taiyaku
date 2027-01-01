@@ -1,5 +1,7 @@
 # Running it on a server
 
+> **Note:** These setup instructions are being rewritten.
+
 `ghcr.io/davey-hughes/taiyaku` is the server and the web app it serves, in one
 image. It runs on x86-64 (amd64) machines only. The server listens on port 8484
 and runs as uid 99, gid 100, Unraid's `nobody:users`; [Running as another

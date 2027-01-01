@@ -2,9 +2,11 @@
 
 The home page of [taiyaku](../README.md), made for [taiyaku.app](https://taiyaku.app). It is a program of its own, and the app neither contains nor needs it.
 
-The page shows the swap on a panel of a 1926 Japanese comic, *Sho-chan no Sonogo*, in English and in Japanese. The switch is two radio buttons and a few lines of CSS: the page has no JavaScript.
+Choose **English** or **日本語** to see a panel from the 1926 comic *Sho-chan no Sonogo* in either language. Choose **Text** to read the opening of *I Am a Cat* in two pages. Select a page number below the excerpt, or focus the numbers and use the arrow keys. Each English passage appears beside the Japanese original, or above it on a narrow screen. The controls use HTML and CSS alone.
 
-A small Rust server renders the page once, when it starts, with [Leptos](https://leptos.dev/), and serves it from memory with [Axum](https://github.com/tokio-rs/axum). The style sheet, fonts and pictures are built into the binary.
+On tablets and desktops, the controls line up with the edges of the comic or excerpt. On a phone held sideways, choosing **Text** expands the excerpt across the screen. On phones and portrait tablets, the three feature descriptions sit below the reading sample, followed by **Set up your server**. Both the setup guide and **Try the demo** open in a new tab so you can keep your place.
+
+A small Rust server renders the pages with [Leptos](https://leptos.dev/) at startup and serves them from memory with [Axum](https://github.com/tokio-rs/axum). It renders the home page again only when another domain needs its own demo link. The style sheet, fonts and pictures are built into the binary.
 
 ## Running it
 
@@ -29,11 +31,13 @@ One environment variable changes how it runs:
 | --- | --- | --- |
 | `SITE_ADDR` | `127.0.0.1:4100`, or `0.0.0.0:8080` in the image | The IP address and port to listen on. An empty value is an error, so leave it out to get the default. |
 
-"Try the demo" needs no setting: it goes to the `demo` subdomain of the domain the site is asked for, so on taiyaku.app it goes to `https://demo.taiyaku.app/`. A proxy in front has to pass the `Host` header on unchanged. At an IP address there is no such subdomain, and the link is a 404.
+**Try the demo** links directly to the `demo` subdomain over HTTPS. For example, `site.example.org:4100` links to `https://demo.site.example.org/`. A proxy in front has to pass the `Host` header on unchanged. On taiyaku.app and in previews served at an IP address, the link goes to `https://demo.taiyaku.app/`. Bookmarks to `/demo` still redirect on named hosts.
 
-## The artwork
+## The reading samples
 
 The panel is from page 6 of 正チャンの其後 (*Sho-chan no Sonogo*, 1926), written by Shosei Oda and drawn by Katsuichi Kabashima, from [the scan at Japan's National Diet Library](https://dl.ndl.go.jp/info:ndljp/pid/1717943). The Japanese is the book's own lettering, and the English was made for this site. [`art/README.md`](art/README.md) says how both pictures are made.
+
+The passage opens Natsume Soseki’s *I Am a Cat* (吾輩は猫である). [Aozora Bunko](https://www.aozora.gr.jp/cards/000148/files/789_14547.html) supplies the Japanese text, first published in 1905. The English translation was made for this site.
 
 ## Licences
 

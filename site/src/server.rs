@@ -29,10 +29,18 @@ const SECURITY_HEADERS: [(HeaderName, &str); 3] = [
     (header::REFERRER_POLICY, "no-referrer"),
 ];
 
-/// The whole site. Its pages are rendered here, once: nothing in them depends on the
-/// request.
+/// Only a different demo domain needs a fresh rendering of the home page.
 pub fn router() -> Router {
     let home = Bytes::from(page::render_home());
+    let index = |request: HeaderMap| async move {
+        let document = match demo_address(&request) {
+            Some(address) if address != page::DEMO => {
+                Bytes::from(page::render_home_with_demo(address))
+            }
+            _ => home,
+        };
+        html(StatusCode::OK, document)
+    };
     let licence = Bytes::from(page::render_licence());
     let privacy = Bytes::from(page::render_privacy());
     let support = Bytes::from(page::render_support());
@@ -61,7 +69,7 @@ pub fn router() -> Router {
     let compressible = DefaultPredicate::new().and(NotForContentType::const_new(assets::WOFF2));
 
     let mut router = Router::new()
-        .route("/", get(|| async { html(StatusCode::OK, home) }))
+        .route("/", get(index))
         .route("/licence", get(|| async { html(StatusCode::OK, licence) }))
         // The American spelling, for somebody who types the address.
         .route(

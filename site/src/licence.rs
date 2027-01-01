@@ -3,6 +3,7 @@ use leptos::prelude::*;
 
 const FULL_TEXT: &str = "https://github.com/Davey-Hughes/taiyaku/blob/main/LICENSE";
 const SCAN: &str = "https://dl.ndl.go.jp/info:ndljp/pid/1717943";
+const CAT: &str = "https://www.aozora.gr.jp/cards/000148/files/789_14547.html";
 
 /// The works the app lists on its own licence page, one `name | licence` a line, with
 /// taiyaku itself first. `tests/app.rs` writes the file and checks it against the app.
@@ -109,13 +110,7 @@ pub(crate) fn LicencePage() -> impl IntoView {
                     <dl>
                         <dt>"Code"</dt>
                         <dd>{env!("CARGO_PKG_LICENSE")}</dd>
-                        <dt>"Artwork"</dt>
-                        <dd>
-                            <cite lang="ja">"正チャンの其後"</cite>
-                            " (Sho-chan no Sonogo), page 6, written by Shosei Oda and drawn by Katsuichi Kabashima, published in 1926. Public domain: Oda died in 1967 and Kabashima in 1965. From "
-                            <a href=SCAN>"the scan at Japan’s National Diet Library"</a>
-                            ". The Japanese is the book’s own lettering. The English was translated and lettered for this site."
-                        </dd>
+                        <ReadingSamples />
                         <dt>"Fonts"</dt>
                         <dd>
                             {FONTS
@@ -136,5 +131,23 @@ pub(crate) fn LicencePage() -> impl IntoView {
                 </section>
             </main>
         </Document>
+    }
+}
+
+#[component]
+fn ReadingSamples() -> impl IntoView {
+    view! {
+        <dt>"Artwork"</dt>
+        <dd>
+            <cite lang="ja">"正チャンの其後"</cite>
+            " (Sho-chan no Sonogo), page 6, written by Shosei Oda and drawn by Katsuichi Kabashima, published in 1926. Public domain: Oda died in 1967 and Kabashima in 1965. From "
+            <a href=SCAN>"the scan at Japan’s National Diet Library"</a>
+            ". The Japanese is the book’s own lettering. The English was translated and lettered for this site."
+        </dd>
+        <dt>"Book excerpt"</dt>
+        <dd>
+            <a href=CAT lang="ja"><cite>"吾輩は猫である"</cite></a>
+            " (I Am a Cat) by Natsume Soseki. The opening appeared in 1905. The Japanese text is in the public domain and comes from Aozora Bunko. The English translation was made for this site."
+        </dd>
     }
 }

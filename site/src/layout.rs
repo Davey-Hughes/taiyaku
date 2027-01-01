@@ -40,7 +40,8 @@ fn LinkPreview(
         ("og:image:height", "630".to_owned()),
         (
             "og:image:alt",
-            "Read the same page in two editions. The same piece of a comic panel, in English and in Japanese.".to_owned(),
+            "A server for ebooks, comics and manga. A comic panel in English and Japanese."
+                .to_owned(),
         ),
     ];
     view! {
