@@ -21,7 +21,8 @@ extension AppEnvironment {
     /// has it in. Of each page the books are saved that the list has in one series with it, as for the first pages.
     ///
     /// Returns at once, and tells no failure: the next volume is then offered as far as the list was read. The reader goes
-    /// by `dataVersion`, so it offers what comes from here at the reload after the last page.
+    /// by `dataVersion`, so it offers what comes from here at the reload after the first page that brings something, and
+    /// the rest at the one after the last page.
     func readOn(_ list: OPDSSeriesList, of source: Source, intoSeries seriesID: String, after book: OPDSPublication) {
         let revision = sourceRevision(for: source.id)
         let sharedSeriesID = list.sharedSeriesID(with: book, savedIn: seriesID, sourceID: source.id)
@@ -49,7 +50,9 @@ extension AppEnvironment {
         of list: OPDSSeriesList, sourceID: String, revision: Int?, seriesID: String, after book: OPDSPublication
     ) async {
         var (nextPage, addressesRead) = (list.nextPage, list.addressesRead)
+        // What Library does not show yet.
         var (isChanged, movesABook) = (false, false)
+        var isReloaded = false
         do {
             for _ in 0..<Self.mostPagesReadOn {
                 // Nothing may wait between the look at the source and the request: an address from before an edit could get
@@ -72,6 +75,12 @@ extension AppEnvironment {
                 )
                 isChanged = isChanged || saved.isChanged
                 movesABook = movesABook || saved.movesABook
+                // The next volume is mostly on the first page that brings something, and the person can be at the end of
+                // the book already. A reload after each page would hold up the reader as often.
+                if isChanged, !isReloaded {
+                    reloadFromStore(preservingLibraryMembership: !movesABook)
+                    (isChanged, movesABook, isReloaded) = (false, false, true)
+                }
                 nextPage = feed.nextURL
             }
         } catch {

@@ -564,7 +564,7 @@ struct OPDSSeriesListTests {
         await environment.seriesListsAreRead()
 
         #expect(library.next(after: volume) == "Volume 2")
-        #expect(environment.dataVersion == version + 1)
+        #expect(environment.dataVersion == version + 2)
         #expect(try library.volumes().keys.sorted() == (1...3).map { "Moon Tide/Volume \($0)" })
         #expect(environment.series.map(\.volumeCount) == [3])
         let signIns = library.server.requests.filter { $0.url?.path.hasPrefix("/list") == true }
@@ -572,6 +572,47 @@ struct OPDSSeriesListTests {
         #expect(signIns.count == 3)
         #expect(signIns.allSatisfy { $0 != nil && $0 == signIns.first })
         #expect(environment.lastErrorMessage == nil)
+    }
+
+    /// The first further page brings nothing new, so that it is the next one that Library is reloaded after.
+    @Test("The next volume is offered as soon as its page is read, and a long list reloads Library twice")
+    func reloadsOfALongList() async throws {
+        let library = try await MovingLibrary()
+        let environment = library.environment
+        let books = (1...6).map { Book($0, "Volume \($0)", identifier: "book-\($0)") }
+        library.servePages(([books[0]] + books).map { [$0.entry(below: "")] })
+        let gate = library.server.hold("/list/4")
+        defer { gate.open() }
+        try await library.take(books[0], from: try await library.listOfSeries())
+        let volume = try #require(environment.activeReaderSession).volume
+        let version = environment.dataVersion
+
+        await gate.reached()
+        #expect(library.next(after: volume) == "Volume 2")
+        #expect(environment.dataVersion == version + 1)
+        #expect(environment.series.map(\.volumeCount) == [2])
+        gate.open()
+        await environment.seriesListsAreRead()
+
+        #expect(library.pagesAskedFor().count == 7)
+        #expect(environment.dataVersion == version + 2)
+        #expect(environment.series.map(\.volumeCount) == [6])
+    }
+
+    @Test("Library is reloaded once when only one further page brings something, and not at all when none does", arguments: [
+        false, true,
+    ])
+    func reloadsOfAListWithLittleNew(hasNewBook: Bool) async throws {
+        let library = try await MovingLibrary()
+        library.servePages([
+            [Self.books[0].entry(below: "")], [(hasNewBook ? Self.books[1] : Self.books[0]).entry(below: "")],
+            [Self.books[0].entry(below: "")],
+        ])
+        try await library.take(Self.books[0], from: try await library.listOfSeries())
+        let version = library.environment.dataVersion
+        await library.environment.seriesListsAreRead()
+        #expect(library.pagesAskedFor() == ["/list", "/list/2", "/list/3"])
+        #expect(library.environment.dataVersion == version + (hasNewBook ? 1 : 0))
     }
 
     @Test("An EPUB's list is read on too")
@@ -846,11 +887,13 @@ struct OPDSSeriesListTests {
         try await library.take(Self.books[1], from: try await library.listOfSeries())
         #expect(library.environment.series.map(\.coverURL?.host) == [library.server.host])
         try await library.edit(baseURL: library.newServer.url("/opds"))
-        // The series has the cover of the second book, which is at another address now.
-        library.servePages(Self.books.map { [$0.entry(below: "")] }, on: library.newServer)
+        // The series has the cover of the second book, which is at another address now. Library is reloaded after the
+        // page before it.
+        let order = [Self.books[0], Self.books[2], Self.books[1], Book(4, "Volume 4", identifier: "book-4")]
+        library.servePages(order.map { [$0.entry(below: "")] }, on: library.newServer)
         try await library.take(Self.books[0], from: try await library.listOfSeries())
         await library.environment.seriesListsAreRead()
-        #expect(try library.allVolumes().count == 3)
+        #expect(try library.allVolumes().count == 4)
         #expect(library.environment.series.map(\.coverURL?.host) == [library.newServer.host])
     }
 }

@@ -9994,7 +9994,7 @@ public final class AppEnvironment {
         if isFurtherPage, isLive,
            let stored = try catalogStore.fetchSeries(id: series.id, sourceID: source.id)
         {
-            // Library is not reloaded between the pages, and an earlier one can have given the series another cover.
+            // Library is not reloaded after each page, and an earlier one can have given the series another cover.
             series.coverURL = stored.coverURL
         }
         if isLive, let coverURL = context?.coverURL { series.coverURL = coverURL }
