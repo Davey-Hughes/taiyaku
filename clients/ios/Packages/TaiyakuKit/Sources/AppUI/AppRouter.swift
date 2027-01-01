@@ -3822,7 +3822,7 @@ public final class AppEnvironment {
         await task.value
     }
 
-    private func isCoolingDown(at now: Date, since last: Date?) -> Bool {
+    func isCoolingDown(at now: Date, since last: Date?) -> Bool {
         guard let last else { return false }
         // A refresh from the future means that the clock was set back.
         return now >= last && now.timeIntervalSince(last) < autoRefreshCooldown

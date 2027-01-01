@@ -277,6 +277,27 @@ struct LiveSourceTests {
         #expect(catalog.rows(in: environment) == LiveCatalogRows(savedSeries: 1, below: .failed(message)))
     }
 
+    @Test("The first list is before the person when neither a search, a book nor another app covers it")
+    func firstListInView() async throws {
+        let environment = try Self.environment()
+        let server = CatalogServer()
+        let source = try await Self.addSource(to: environment, on: server, browsesLive: true)
+        let catalog = try #require(LiveCatalog(environment: environment, source: source))
+        func isInView(query: String? = "", isAppActive: Bool = true) -> Bool {
+            catalog.isFirstListInView(query: query, isAppActive: isAppActive, in: environment)
+        }
+        #expect(isInView())
+        #expect(!isInView(query: "moon"))
+        // A search of everything covers the page.
+        #expect(!isInView(query: nil))
+        #expect(!isInView(isAppActive: false))
+
+        try await Self.openBook("a", of: source, on: server, in: environment)
+        #expect(!isInView())
+        environment.activeReaderSession = nil
+        #expect(isInView())
+    }
+
     @Test("The saved row does not depend on what comes of the server", arguments: [false, true])
     func rowsOfThePage(isSaved: Bool) async throws {
         let environment = try Self.environment()

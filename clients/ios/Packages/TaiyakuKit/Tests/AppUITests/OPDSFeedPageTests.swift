@@ -576,6 +576,274 @@ struct OPDSFeedPageTests {
         #expect(!page.isLoading)
     }
 
+    // MARK: - Asking again by itself
+
+    /// When the answer that a page has now is older than the cooldown.
+    private static var later: Date { Date().addingTimeInterval(61) }
+
+    @Test("A list older than the cooldown is asked for again, and stands until the answer, without a sign of it")
+    func oldList() async throws {
+        let shelf = try await Shelf()
+        shelf.server["/opds"] = .feed(CatalogServer.volumes(["a"]))
+        let page = shelf.page()
+        await page.loadIfNeeded()
+        let covers = page.loadGeneration
+        shelf.server["/opds"] = .feed(CatalogServer.volumes(["b"], next: "/opds?page=2"))
+        let gate = shelf.server.hold("/opds")
+        defer { gate.open() }
+
+        let work = RefreshUnderWay { await page.reloadIfOld(now: Self.later) }
+        await gate.reached()
+        #expect(page.publications.map(\.id) == ["a"])
+        #expect(!page.isLoading)
+        gate.open()
+        _ = try await work.end()
+
+        #expect(page.publications.map(\.id) == ["b"])
+        #expect(page.nextPageURL == shelf.server.url("/opds?page=2"))
+        #expect(!page.isLoading)
+        // The covers on screen would be asked for again with another number.
+        #expect(page.loadGeneration == covers)
+        await page.reloadIfOld(now: Date().addingTimeInterval(30))
+        #expect(shelf.server.requests.count == 2)
+    }
+
+    @Test("It goes on when the caller is cancelled")
+    func oldListOfACancelledCaller() async throws {
+        let shelf = try await Shelf()
+        shelf.server["/opds"] = .feed(CatalogServer.volumes(["a"]))
+        let page = shelf.page()
+        await page.loadIfNeeded()
+        shelf.server["/opds"] = .feed(CatalogServer.volumes(["b"]))
+        let gate = shelf.server.hold("/opds")
+        defer { gate.open() }
+        let caller = Task { await page.reloadIfOld(now: Self.later) }
+        await gate.reached()
+        caller.cancel()
+        gate.open()
+        await caller.value
+        #expect(page.publications.map(\.id) == ["b"])
+    }
+
+    @Test("The age counts from the answer, and an answer from the future is old")
+    func ageOfAList() async throws {
+        let shelf = try await Shelf()
+        shelf.server["/opds"] = .feed(CatalogServer.volumes(["a"]))
+        let page = shelf.page()
+        let gate = shelf.server.hold("/opds")
+        defer { gate.open() }
+        let begin = Date()
+        let load = RefreshUnderWay { await page.loadIfNeeded() }
+        await gate.reached()
+        try await Task.sleep(for: .milliseconds(200))
+        gate.open()
+        _ = try await load.end()
+
+        await page.reloadIfOld(now: begin.addingTimeInterval(60.19))
+        #expect(shelf.server.requests.count == 1)
+        await page.reloadIfOld(now: begin.addingTimeInterval(-1))
+        #expect(shelf.server.requests.count == 2)
+    }
+
+    enum NoReload: CaseIterable { case noList, failedList, furtherPage, furtherPageOnItsWay, pull, otherTab, movedSource }
+
+    @Test("It is not asked for without a list, with further pages, during a load or after a new address",
+          arguments: NoReload.allCases)
+    func noReload(_ reason: NoReload) async throws {
+        let shelf = try await Shelf()
+        shelf.server["/opds"] = .feed(CatalogServer.navigation(
+            [], links: [("Home", "/opds"), ("New", "/new")], next: "/opds?page=2"
+        ))
+        shelf.server["/opds?page=2"] = .feed(CatalogServer.volumes(["b"]))
+        if reason == .failedList { shelf.server["/opds"] = .status(500) }
+        let page = shelf.page()
+        if reason != .noList { await page.loadIfNeeded() }
+        let gate = shelf.server.hold(reason == .pull ? "/opds" : "/opds?page=2")
+        defer { gate.open() }
+        var work: RefreshUnderWay?
+        switch reason {
+        case .noList, .failedList: break
+        case .furtherPage:
+            gate.open()
+            await page.loadMore()
+        case .furtherPageOnItsWay:
+            work = RefreshUnderWay { await page.loadMore() }
+            await gate.reached()
+        case .pull:
+            work = RefreshUnderWay { await page.reload() }
+            await gate.reached()
+        case .otherTab: page.choose(tab: try #require(page.tabs.last))
+        case .movedSource:
+            _ = try await shelf.environment.saveSource(
+                existingID: shelf.source.id, kind: .opds, name: shelf.source.name,
+                baseURL: CatalogServer().url("/opds"), sourceCredentials: nil, replaceCredentials: false
+            )
+        }
+        let count = shelf.server.requests.count
+
+        await page.reloadIfOld(now: Self.later)
+
+        #expect(shelf.server.requests.count == count)
+        gate.open()
+        _ = try await work?.end()
+    }
+
+    @Test("When it fails, the list stays and nothing is said", arguments: [nil, "Queued Moon Tide for offline download."], [
+        CatalogServer.Answer.status(500), .failure(.notConnectedToInternet), .failure(.cancelled),
+    ])
+    func oldListFails(status: String?, answer: CatalogServer.Answer) async throws {
+        let shelf = try await Shelf()
+        shelf.server["/opds"] = .feed(CatalogServer.volumes(["a"]))
+        let page = shelf.page()
+        await page.loadIfNeeded()
+        if let status { page.show(status: status) }
+        shelf.server["/opds"] = answer
+
+        await page.reloadIfOld(now: Self.later)
+
+        #expect(shelf.server.requests.count > 1)
+        #expect(page.publications.map(\.id) == ["a"])
+        #expect(page.statusMessage == status)
+        #expect(page.reloadError == nil && page.errorMessage == nil)
+        #expect(!page.isLoading)
+        // It is as old as before, so it is asked for at the next occasion.
+        shelf.server["/opds"] = .feed(CatalogServer.volumes(["b"]))
+        await page.reloadIfOld(now: Self.later)
+        #expect(page.publications.map(\.id) == ["b"])
+    }
+
+    @Test("Its answer takes away only what was said of a load that failed")
+    func statusAfterAReload() async throws {
+        let shelf = try await Shelf()
+        shelf.server["/opds"] = .feed(CatalogServer.volumes(["a"], next: "/opds?page=2"))
+        shelf.server["/opds?page=2"] = .status(500)
+        let page = shelf.page()
+        await page.loadIfNeeded()
+        let feed = shelf.server["/opds"]
+        for isFurtherPage in [false, true] {
+            if isFurtherPage {
+                await page.loadMore()
+            } else {
+                shelf.server["/opds"] = .status(500)
+                await page.reload()
+                shelf.server["/opds"] = feed
+            }
+            try #require(page.statusMessage != nil)
+            await page.reloadIfOld(now: Self.later)
+            #expect(page.statusMessage == nil)
+            #expect(page.reloadError == nil)
+        }
+
+        page.show(status: "Queued Moon Tide for offline download.")
+        await page.reloadIfOld(now: Self.later)
+        #expect(page.statusMessage == "Queued Moon Tide for offline download.")
+        await page.reload()
+        #expect(page.statusMessage == nil)
+    }
+
+    @Test("Two calls ask once")
+    func oldListTwice() async throws {
+        let shelf = try await Shelf()
+        shelf.server["/opds"] = .feed(CatalogServer.volumes(["a"]))
+        let page = shelf.page()
+        await page.loadIfNeeded()
+        let gate = shelf.server.hold("/opds")
+        defer { gate.open() }
+        let first = RefreshUnderWay { await page.reloadIfOld(now: Self.later) }
+        await gate.reached()
+        let second = RefreshUnderWay { await page.reloadIfOld(now: Self.later) }
+        _ = try await second.end()
+        gate.open()
+        _ = try await first.end()
+        #expect(shelf.server.requests.count == 2)
+    }
+
+    @Test("The chosen tab is asked for, and the tabs stay")
+    func oldListOfATab() async throws {
+        let shelf = try await Shelf()
+        shelf.server["/opds"] = .feed(CatalogServer.navigation([], links: [("Home", "/opds"), ("New", "/new")]))
+        shelf.server["/new"] = .feed(CatalogServer.volumes(["a"]))
+        let page = shelf.page()
+        await page.loadIfNeeded()
+        page.choose(tab: try #require(page.tabs.last))
+        await page.loadIfNeeded()
+        shelf.server["/new"] = .feed(CatalogServer.volumes(["b"]))
+
+        await page.reloadIfOld(now: Self.later)
+
+        #expect(page.publications.map(\.id) == ["b"])
+        #expect(page.tabs.map(\.title) == ["Home", "New"])
+        #expect(page.isActive(page.tabs[1]))
+        #expect(shelf.server.requestCount(for: "/opds") == 1)
+        #expect(shelf.server.requestCount(for: "/new") == 2)
+    }
+
+    @Test("A pull meanwhile waits for the same answer, and is told like any other", arguments: [false, true])
+    func pullDuringAReloadByItself(fails: Bool) async throws {
+        let shelf = try await Shelf()
+        shelf.server["/opds"] = .feed(CatalogServer.volumes(["a"]))
+        let page = shelf.page()
+        await page.loadIfNeeded()
+        page.show(status: "Queued Moon Tide for offline download.")
+        let covers = page.loadGeneration
+        shelf.server["/opds"] = fails ? .status(500) : .feed(CatalogServer.volumes(["b"]))
+        let gate = shelf.server.hold("/opds")
+        defer { gate.open() }
+        let byItself = RefreshUnderWay { await page.reloadIfOld(now: Self.later) }
+        await gate.reached()
+
+        let pull = RefreshUnderWay { await page.reload() }
+        try await eventually("The pull is not seen") { page.isLoading }
+        #expect(page.loadGeneration == covers + 1)
+        #expect(pull.result == nil)
+        gate.open()
+        _ = try await pull.end()
+        _ = try await byItself.end()
+
+        #expect(shelf.server.requests.count == 2)
+        #expect(page.publications.map(\.id) == (fails ? ["a"] : ["b"]))
+        #expect(page.statusMessage?.hasPrefix("Refresh failed: ") == (fails ? true : nil))
+        #expect((page.reloadError != nil) == fails)
+        #expect(!page.isLoading)
+    }
+
+    enum FurtherPage: CaseIterable { case loaded, onItsWay, failed }
+
+    @Test("A further page that is asked for meanwhile stays, and only a pull replaces it",
+          arguments: FurtherPage.allCases, [false, true])
+    func furtherPageDuringAReloadByItself(_ further: FurtherPage, isPulled: Bool) async throws {
+        let shelf = try await Shelf()
+        shelf.server["/opds"] = .feed(CatalogServer.volumes(["a"], next: "/opds?page=2"))
+        shelf.server["/opds?page=2"] = further == .failed ? .status(500) : .feed(CatalogServer.volumes(["b"]))
+        let page = shelf.page()
+        await page.loadIfNeeded()
+        shelf.server["/opds"] = .feed(CatalogServer.volumes(["c"]))
+        let (first, second) = (shelf.server.hold("/opds"), shelf.server.hold("/opds?page=2"))
+        defer {
+            first.open()
+            second.open()
+        }
+        let byItself = RefreshUnderWay { await page.reloadIfOld(now: Self.later) }
+        await first.reached()
+        let more = RefreshUnderWay { await page.loadMore() }
+        await second.reached()
+        if further != .onItsWay {
+            second.open()
+            _ = try await more.end()
+        }
+        let pull = isPulled ? RefreshUnderWay { await page.reload() } : nil
+        if isPulled { try await eventually("The pull is not seen") { page.isLoading } }
+        first.open()
+        _ = try await byItself.end()
+        _ = try await pull?.end()
+        second.open()
+        _ = try await more.end()
+
+        #expect(page.publications.map(\.id) == (isPulled ? ["c"] : further == .failed ? ["a"] : ["a", "b"]))
+        #expect((page.statusMessage != nil) == (further == .failed && !isPulled))
+        #expect(!page.isLoading && !page.isLoadingMore)
+    }
+
     // MARK: - What the first list says of its server
 
     @Test("The first list of a live source tells how it is searched, and its version, until the source is edited")

@@ -63,13 +63,17 @@ final class OPDSFeedPage {
     /// Why there is no feed to show.
     private(set) var loadError: (any Error)?
     var errorMessage: String? { loadError?.localizedDescription }
-    /// Why the last reload has left the feed as it was.
+    /// Why the last reload has left the feed as it was. That of `reloadIfOld` does not tell.
     @ObservationIgnored private(set) var reloadError: (any Error)?
     /// What is said above the feed that is shown.
     private(set) var statusMessage: String?
     private(set) var nextPageURL: URL?
-    /// Counts the loads that have begun, so that an answer to an earlier one is known, and covers are asked for again.
+    /// Counts the loads that a person knows of, by which covers are asked for again.
     private(set) var loadGeneration: UInt64 = 0
+    /// Whether `statusMessage` tells of a load that failed, which is no longer true once the list has come.
+    @ObservationIgnored private var statusIsOfAFailure = false
+    /// When the first page of the list that is shown came.
+    @ObservationIgnored private var answerDate: Date?
 
     private var loadedURL: URL?
     private var furtherNavigation: [OPDSLink] = []
@@ -78,15 +82,21 @@ final class OPDSFeedPage {
     private var furtherPageURLs: [URL] = []
     /// The request for a further page of the list that is shown. One whose list was replaced since is no longer here.
     private var furtherPageOnItsWay: UUID?
+    /// Counts the loads that have begun, so that an answer to an earlier one is known.
+    @ObservationIgnored private var lastLoad: UInt64 = 0
     /// The last load that has begun, until it ends.
     @ObservationIgnored private var loadUnderWay: LoadUnderWay?
 
     private struct LoadUnderWay {
-        /// Its number in `loadGeneration`.
-        let generation: UInt64
+        /// Its number in `lastLoad`.
+        let number: UInt64
         let url: URL
         let revision: Int?
         let keepsList: Bool
+        /// Whether nobody has asked for it, so that nothing may show that it goes on or has failed.
+        var isSilent: Bool
+        /// Whether a further page was asked for since it began.
+        var isBehindFurtherPage = false
         let task: Task<Void, Never>
     }
 
@@ -215,6 +225,12 @@ final class OPDSFeedPage {
     /// Says something above the feed, in the place of what was said there before.
     func show(status: String) {
         statusMessage = status
+        statusIsOfAFailure = false
+    }
+
+    private func show(failure: String) {
+        statusMessage = failure
+        statusIsOfAFailure = true
     }
 
     // MARK: - Asking the server
@@ -248,7 +264,24 @@ final class OPDSFeedPage {
     /// and a second call for the same list waits for the first.
     func reload() async {
         let earlier = loadUnderWay?.keepsList == true ? loadToJoin : nil
+        if earlier != nil, loadUnderWay?.isSilent == true {
+            // Whoever pulls gets an answer, also if it is that the load has failed.
+            loadUnderWay?.isSilent = false
+            showThatALoadBegins()
+        }
         await (earlier ?? beginLoad(keepingList: true))?.value
+    }
+
+    /// Asks for the list again, and keeps what is shown, if its answer is older than the cooldown of refreshes. Nothing
+    /// shows that it goes on, and a failure is not told, because nobody has asked for it. Goes on when the caller is
+    /// cancelled.
+    ///
+    /// Not with further pages, because the list would shrink under the person who reads on in it.
+    func reloadIfOld(now: Date = Date()) async {
+        guard loadedURL == activeURL, loadUnderWay == nil, furtherPageURLs.isEmpty, !isLoadingMore,
+              !environment.isCoolingDown(at: now, since: answerDate)
+        else { return }
+        await beginLoad(keepingList: true, isSilent: true)?.value
     }
 
     /// The load under way for the active list. Not one from before an edit of the source, because that can fail for a
@@ -266,15 +299,13 @@ final class OPDSFeedPage {
         activeURL = tab.href
     }
 
-    private func beginLoad(keepingList: Bool) -> Task<Void, Never>? {
+    private func beginLoad(keepingList: Bool, isSilent: Bool = false) -> Task<Void, Never>? {
         guard !isStale else { return nil }
-        loadGeneration &+= 1
-        let (target, generation) = (activeURL, loadGeneration)
+        lastLoad &+= 1
+        let (target, number) = (activeURL, lastLoad)
         // Any edit drops what is known of the server, and only an answer to a later request may bring it back.
         let revision = environment.sourceRevision(for: source.id)
-        isLoading = true
-        loadError = nil
-        reloadError = nil
+        if !isSilent { showThatALoadBegins() }
         if !keepingList {
             feed = nil
             loadedURL = nil
@@ -283,29 +314,42 @@ final class OPDSFeedPage {
             statusMessage = nil
         }
         let task = Task {
-            await load(target, generation: generation, revision: revision)
-            if loadUnderWay?.generation == generation { loadUnderWay = nil }
+            await load(target, number: number, revision: revision)
+            if loadUnderWay?.number == number { loadUnderWay = nil }
         }
         loadUnderWay = LoadUnderWay(
-            generation: generation, url: target, revision: revision, keepsList: keepingList, task: task
+            number: number, url: target, revision: revision, keepsList: keepingList, isSilent: isSilent, task: task
         )
         return task
     }
 
-    private func load(_ target: URL, generation: UInt64, revision: Int?) async {
+    private func showThatALoadBegins() {
+        loadGeneration &+= 1
+        isLoading = true
+        loadError = nil
+        reloadError = nil
+    }
+
+    private func load(_ target: URL, number: UInt64, revision: Int?) async {
         defer {
-            if generation == loadGeneration, target == activeURL { isLoading = false }
+            if number == lastLoad, target == activeURL, isLoading { isLoading = false }
         }
 
         do {
             let (version, loaded) = try await fetch(target)
-            guard takesAnswer(for: target), generation == loadGeneration else { return }
+            guard takesAnswer(for: target), number == lastLoad else { return }
+            let isSilent = loadUnderWay?.isSilent == true
+            // The list would shrink, as in `reloadIfOld`.
+            if isSilent, loadUnderWay?.isBehindFurtherPage == true { return }
             self.version = version
             feed = loaded
             loadedURL = target
+            answerDate = Date()
             dropFurtherPages()
             nextPageURL = loaded.nextURL
-            statusMessage = nil
+            reloadError = nil
+            // Anything else that is said there still holds, and can be news.
+            if !isSilent || statusIsOfAFailure { statusMessage = nil }
             if isRoot, tabs.isEmpty {
                 tabs = OPDSRootSectionTabs.buildTabs(rootFeedURL: url, rootFeed: loaded)
             }
@@ -315,24 +359,25 @@ final class OPDSFeedPage {
                 environment.noteFirstFeed(loaded, version: version, ofSourceID: source.id)
             }
         } catch {
-            guard takesAnswer(for: target), generation == loadGeneration else { return }
+            guard takesAnswer(for: target), number == lastLoad else { return }
             if feed == nil {
                 // Also one that the system has ended, or the page would wait with nothing under way.
                 loadError = error
-            } else if !AppEnvironment.isCancellationError(error) {
+            } else if loadUnderWay?.isSilent != true, !AppEnvironment.isCancellationError(error) {
                 reloadError = error
-                statusMessage = "Refresh failed: \(error.localizedDescription)"
+                show(failure: "Refresh failed: \(error.localizedDescription)")
             }
         }
     }
 
     /// Adds the next page, unless one is on its way. A reload that is under way does not hold it up, but the answer to
-    /// the reload takes its place.
+    /// the reload takes its place, unless nobody has asked for the reload.
     func loadMore() async {
         guard let nextPageURL, furtherPageOnItsWay == nil, !isStale else { return }
         let target = activeURL
         let id = UUID()
         furtherPageOnItsWay = id
+        loadUnderWay?.isBehindFurtherPage = true
         defer {
             if furtherPageOnItsWay == id { furtherPageOnItsWay = nil }
         }
@@ -348,7 +393,7 @@ final class OPDSFeedPage {
         } catch {
             guard takesAnswer(for: target), furtherPageOnItsWay == id, !AppEnvironment.isCancellationError(error)
             else { return }
-            statusMessage = "Failed to load next page: \(error.localizedDescription)"
+            show(failure: "Failed to load next page: \(error.localizedDescription)")
         }
     }
 

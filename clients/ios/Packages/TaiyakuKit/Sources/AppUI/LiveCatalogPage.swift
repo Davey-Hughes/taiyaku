@@ -128,6 +128,12 @@ extension LiveCatalog {
         guard let query else { return false }
         return search.contents(for: query) == nil
     }
+
+    /// Whether the person has the first list before them, when its page is on screen. The page goes on below a book and
+    /// while another app is in front.
+    func isFirstListInView(query: String?, isAppActive: Bool, in environment: AppEnvironment) -> Bool {
+        showsFirstList(for: query) && isAppActive && environment.activeReaderSession == nil
+    }
 }
 
 /// Keeps the lists of the live source that was last on screen, so that they are there again after a search of
@@ -173,8 +179,12 @@ struct LiveCatalogPage: View {
     let showsChips: Bool
 
     @Environment(AppEnvironment.self) private var environment
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
+        let isFirstListInView = catalog.isFirstListInView(
+            query: query, isAppActive: scenePhase == .active, in: environment
+        )
         let found = query.flatMap { catalog.search.contents(for: $0) }
         let isSearching = query?.isEmpty == false
         let showsFirstList = catalog.showsFirstList(for: query)
@@ -205,6 +215,10 @@ struct LiveCatalogPage: View {
         }
         .task(id: query) {
             if let query { await catalog.search.run(query) }
+        }
+        // Begins each time that the page appears, so a return from another page or source is an occasion too.
+        .task(id: isFirstListInView) {
+            if isFirstListInView { await catalog.root.reloadIfOld() }
         }
         .opacity(query == nil ? 0 : 1)
         .allowsHitTesting(query != nil)
