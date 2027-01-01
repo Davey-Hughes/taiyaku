@@ -304,15 +304,17 @@ public struct SourceEditorInitialState: Sendable, Equatable {
 /// What the sheet decides about live browsing, outside the view so that tests reach it.
 struct LiveBrowsingChoice: Equatable {
     let showsSwitch: Bool
-    /// What the save says about live browsing. Nil for a kind that cannot be browsed live.
+    /// What the save says about live browsing. Nil for a kind that cannot be browsed live, and for an edit that leaves the
+    /// switch alone: the source can have been switched elsewhere while the sheet was open, and then stays as it is.
     let valueToSave: Bool?
     /// Whether the save switches a source that is there already to live browsing, at which series can leave Library.
     let turnsLive: Bool
 
-    init(kind: SourceKind, existing: Source?, isOn: Bool) {
+    /// `existing` is the source as it is stored now, and `isOnAtFirst` what the switch said when the sheet was opened.
+    init(kind: SourceKind, existing: Source?, isOn: Bool, isOnAtFirst: Bool) {
         showsSwitch = kind == .opds
-        valueToSave = showsSwitch ? isOn : nil
-        turnsLive = showsSwitch && isOn && existing?.browsesLive == false
+        valueToSave = showsSwitch && (existing == nil || isOn != isOnAtFirst) ? isOn : nil
+        turnsLive = valueToSave == true && existing?.browsesLive == false
     }
 }
 
@@ -6516,7 +6518,8 @@ public final class AppEnvironment {
             refreshUI: false,
             debounceSync: false
         )
-        recordSeriesProgressChange(seriesID: volume.seriesID)
+        // As in `finishReaderSession(of:)`.
+        recordSeriesProgressChange(seriesID: currentSeriesID(for: volume))
     }
 
     /// Refreshes series unread counts and library/continue-reading snapshots when the reader closes.
@@ -6524,6 +6527,12 @@ public final class AppEnvironment {
         activeReaderSession = nil
         recordSeriesProgressChange(seriesID: seriesID)
         askForNextVolume(inSeries: seriesID)
+    }
+
+    /// As `finishReaderSession(seriesID:)`, for the series that the library has `volume` in now. A later page of a list can
+    /// have moved it there while it was open.
+    func finishReaderSession(of volume: Volume) {
+        finishReaderSession(seriesID: currentSeriesID(for: volume))
     }
 
     /// Waits for all currently scheduled remote progress sync and library mark tasks to finish, and for what they and a
@@ -13093,7 +13102,7 @@ private struct ReaderSessionHostView: View {
     private func finishSessionOnce() {
         guard !didFinishSession else { return }
         didFinishSession = true
-        environment.finishReaderSession(seriesID: handoffState.activeSession.volume.seriesID)
+        environment.finishReaderSession(of: handoffState.activeSession.volume)
     }
 }
 

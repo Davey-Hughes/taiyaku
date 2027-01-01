@@ -879,6 +879,49 @@ struct OPDSSeriesListTests {
         #expect(!library.environment.librarySearchRequest.canHoldResults(of: shown))
     }
 
+    /// The reader goes on with the series that the book had when it was opened.
+    @Test("A book that moves into its series while it is open is counted there when it has been read", arguments: [
+        false, true,
+    ])
+    func bookThatMovesWhileItIsOpen(goesOnToTheNext: Bool) async throws {
+        let library = try await MovingLibrary()
+        let environment = library.environment
+        try await library.browseLive()
+        library.server.serve(Self.books)
+        try await library.take(Self.books[1], from: nil)
+        library.servePages(Self.books.map { [$0.entry(below: "")] })
+        let gate = library.server.hold("/list/2")
+        defer { gate.open() }
+        try await library.take(Self.books[0], from: try await library.listOfSeries())
+        await gate.reached()
+        try await library.take(Self.books[1], from: nil)
+        let open = try #require(environment.activeReaderSession).volume
+        gate.open()
+        await environment.seriesListsAreRead()
+        try #require(try library.volume("Moon Tide/Volume 2").id == open.id)
+        #expect(open.seriesID != (try library.volume("Moon Tide/Volume 2").seriesID))
+        #expect(environment.series.map(\.unreadCount) == [3])
+
+        if goesOnToTheNext {
+            environment.completeVolumeForHandoff(
+                volume: open, editionKey: "default", mediaKind: .comic, totalPages: 10, finalChapterIndex: nil
+            )
+        } else {
+            // As the reader saves a turn.
+            environment.saveProgress(
+                ReadingProgress(
+                    volumeID: open.id, editionKey: "default", pageIndex: 9, totalPages: 10, isCompleted: true
+                ),
+                sourceID: open.sourceID, seriesID: open.seriesID, refreshUI: false
+            )
+            environment.finishReaderSession(of: open)
+            #expect(environment.activeReaderSession == nil)
+        }
+
+        #expect(environment.series.map(\.title) == ["Moon Tide"])
+        #expect(environment.series.map(\.unreadCount) == [2])
+    }
+
     @Test("The series keeps the cover that an earlier page has given it")
     func coverFromALaterPage() async throws {
         let library = try await MovingLibrary()

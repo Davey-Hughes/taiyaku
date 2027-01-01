@@ -791,6 +791,8 @@ struct SourceEditorSheet: View {
     @State private var password: String
     @State private var deviceKeyName: String
     @State private var browsesLive: Bool
+    /// State, because the sheet is made anew with the source as it is then when that changes.
+    @State private var browsesLiveAtFirst: Bool
     @State private var shouldAutoTestOnAppear: Bool
     @State private var isShowingQRScanner = false
     @State private var didPrefillExisting = false
@@ -833,6 +835,7 @@ struct SourceEditorSheet: View {
         _password = State(initialValue: initial.password)
         _deviceKeyName = State(initialValue: initial.deviceKeyName)
         _browsesLive = State(initialValue: initial.browsesLive)
+        _browsesLiveAtFirst = State(initialValue: initial.browsesLive)
         _shouldAutoTestOnAppear = State(initialValue: initial.shouldAutoTestOnAppear)
     }
 
@@ -1260,7 +1263,9 @@ struct SourceEditorSheet: View {
     }
 
     private var liveChoice: LiveBrowsingChoice {
-        LiveBrowsingChoice(kind: kind, existing: storedSource, isOn: browsesLive)
+        LiveBrowsingChoice(
+            kind: kind, existing: storedSource, isOn: browsesLive, isOnAtFirst: browsesLiveAtFirst
+        )
     }
 
     /// The source as it is stored now, which can have changed since the sheet was opened.

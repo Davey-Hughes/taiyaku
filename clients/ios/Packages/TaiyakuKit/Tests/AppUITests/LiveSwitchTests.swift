@@ -15,6 +15,34 @@ struct LiveSwitchTests {
         case library, source, all
     }
 
+    /// Another window can switch a source while its sheet is open.
+    @Test("A save of the name alone leaves the source as it was switched meanwhile", arguments: [false, true], [false, true])
+    func nameAlone(isLiveAtFirst: Bool, isSwitchedMeanwhile: Bool) async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        library.serveSeries(["a"])
+        try await library.refresh()
+        try library.read("a-1", page: 4)
+        if isLiveAtFirst { try await library.edit(browsesLive: true) }
+        let isLiveNow = isLiveAtFirst != isSwitchedMeanwhile
+        if isSwitchedMeanwhile {
+            if isLiveNow { try await library.edit(browsesLive: true) } else { try await library.switchBack() }
+        }
+        let stored = try #require(environment.source(id: library.source.id))
+        let choice = LiveBrowsingChoice(kind: .opds, existing: stored, isOn: isLiveAtFirst, isOnAtFirst: isLiveAtFirst)
+
+        #expect(!choice.turnsLive)
+        let edited = try await environment.saveSource(
+            existingID: stored.id, kind: .opds, name: "Another", baseURL: stored.baseURL, sourceCredentials: nil,
+            replaceCredentials: false, browsesLive: choice.valueToSave
+        )
+
+        #expect(edited.name == "Another")
+        #expect(edited.browsesLive == isLiveNow)
+        #expect(environment.unfinishedFirstReads.isEmpty)
+        #expect(library.seriesTitles == ["a"])
+    }
+
     // MARK: - To live
 
     @Test("Live, a source keeps the series in use and asks its server for nothing")
@@ -425,22 +453,31 @@ struct LiveSwitchSheetTests {
     @Test("The switch is there for every OPDS source and no other", arguments: [SourceKind.taiyaku, .opds, .local])
     func switchShown(kind: SourceKind) {
         for existing in [nil, Self.source(kind)] {
-            #expect(LiveBrowsingChoice(kind: kind, existing: existing, isOn: false).showsSwitch == (kind == .opds))
+            let choice = LiveBrowsingChoice(kind: kind, existing: existing, isOn: false, isOnAtFirst: false)
+            #expect(choice.showsSwitch == (kind == .opds))
         }
     }
 
-    @Test("An edit saves what the switch says", arguments: [false, true], [false, true])
-    func savedValue(wasLive: Bool, isOn: Bool) {
-        let edit = LiveBrowsingChoice(kind: .opds, existing: Self.source(.opds, isLive: wasLive), isOn: isOn)
-        #expect(edit.valueToSave == isOn)
-        #expect(LiveBrowsingChoice(kind: .opds, existing: nil, isOn: isOn).valueToSave == isOn)
-        #expect(LiveBrowsingChoice(kind: .taiyaku, existing: nil, isOn: isOn).valueToSave == nil)
+    /// The stored source can have been switched elsewhere since the sheet was opened.
+    @Test("An edit saves what the switch says only when the person has changed it", arguments: [false, true], [false, true])
+    func savedValue(isOnAtFirst: Bool, isOn: Bool) {
+        func choice(_ kind: SourceKind, _ existing: Source?) -> LiveBrowsingChoice {
+            LiveBrowsingChoice(kind: kind, existing: existing, isOn: isOn, isOnAtFirst: isOnAtFirst)
+        }
+        for isLiveNow in [false, true] {
+            let edit = choice(.opds, Self.source(.opds, isLive: isLiveNow))
+            #expect(edit.valueToSave == (isOn == isOnAtFirst ? nil : isOn))
+            #expect(edit.turnsLive == (isOn && !isOnAtFirst && !isLiveNow))
+        }
+        // A draft of a new source can have the switch on from the start.
+        #expect(choice(.opds, nil).valueToSave == isOn)
+        #expect(choice(.taiyaku, nil).valueToSave == nil)
     }
 
     @Test("Only a source that is not live yet can turn live")
     func turningLive() {
         func turnsLive(_ kind: SourceKind, _ existing: Source?, isOn: Bool = true) -> Bool {
-            LiveBrowsingChoice(kind: kind, existing: existing, isOn: isOn).turnsLive
+            LiveBrowsingChoice(kind: kind, existing: existing, isOn: isOn, isOnAtFirst: false).turnsLive
         }
         #expect(turnsLive(.opds, Self.source(.opds)))
         #expect(!turnsLive(.opds, Self.source(.opds), isOn: false))
