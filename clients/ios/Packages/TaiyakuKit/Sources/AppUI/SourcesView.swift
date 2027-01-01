@@ -791,7 +791,8 @@ struct SourceEditorSheet: View {
     @State private var password: String
     @State private var deviceKeyName: String
     @State private var browsesLive: Bool
-    /// State, because the sheet is made anew with the source as it is then when that changes.
+    /// What the switch said when the sheet was opened. A save hands over only a change from that, so that it does not undo
+    /// a switch that was made elsewhere meanwhile.
     @State private var browsesLiveAtFirst: Bool
     @State private var shouldAutoTestOnAppear: Bool
     @State private var isShowingQRScanner = false

@@ -400,7 +400,7 @@ struct LiveSwitchTests {
     // MARK: - Without a switch
 
     @Test("An edit of the name alone switches nothing", arguments: [false, true], [false, true])
-    func nameAlone(isLive: Bool, isGiven: Bool) async throws {
+    func editOfTheNameAlone(isLive: Bool, isGiven: Bool) async throws {
         let library = try await OPDSLibrary()
         library.serveSeries(["a"])
         try await library.refresh()
