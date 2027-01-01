@@ -189,7 +189,7 @@ fn IosApp() -> impl IntoView {
                 <li>"Your sign-in details for that server."</li>
                 <li>"Which lists, covers, pages and files the app asks for, and when."</li>
                 <li>
-                    "The words you search your library for, if the server has a search. A search of one library on an OPDS server stays on your device."
+                    "The words you search your library for, if the server has a search. A search of one library on an OPDS server stays on your device. If you browse a source live, every search on its page goes to its server, whatever tab is open."
                 </li>
             </ul>
             <p>"A Taiyaku server also receives:"</p>
