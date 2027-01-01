@@ -94,6 +94,27 @@ struct LiveSwitchTests {
         #expect(environment.opdsLibraries(for: library.source.id).isEmpty)
     }
 
+    @Test("A switch that cannot be stored leaves the copy, with what any edit keeps of its refreshes")
+    func switchThatFails() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        library.server["/opds"] = .status(500)
+        await #expect(throws: (any Error).self) { try await library.refresh() }
+        try library.addUnusedSeries("a")
+        let record = try #require(environment.opdsRefreshRecords[library.source.id]?.afterEdit)
+        try await environment.database.dbQueue.write { db in
+            try db.execute(sql: "CREATE TRIGGER fail BEFORE DELETE ON series BEGIN SELECT RAISE(ABORT, 'no'); END")
+        }
+
+        await #expect(throws: DatabaseError.self) { try await library.edit(browsesLive: true) }
+
+        #expect(environment.source(id: library.source.id)?.browsesLive == false)
+        #expect(environment.opdsRefreshRecords == [library.source.id: record])
+        #expect(environment.unfinishedFirstReads == [library.source.id])
+        environment.reloadFromStore()
+        #expect(library.seriesTitles == ["a"])
+    }
+
     @Test("The page of a library becomes that of the source, and only there what was typed is gone", arguments: Page.allCases)
     func chosenPage(page: Page) async throws {
         let library = try await OPDSLibrary()
@@ -272,29 +293,80 @@ struct LiveSwitchTests {
         #expect(library.environment.unfinishedFirstReads.isEmpty)
     }
 
-    @Test("A direction stays when the last server has only a book that was saved at the second")
-    func directionAfterTwoOtherHosts() async throws {
+    /// Both of the addresses it goes to are names of one server, whose links have a third. Books that were opened under
+    /// that while the source was live do not make it another server than the one left.
+    @Test("A book keeps its place when the source moved twice while it was live, to a server whose links name another host")
+    func linksWithAnotherHost() async throws {
         let library = try await MovingLibrary()
         let (second, third) = (library.newServer, CatalogServer())
-        let books = (1...2).map { Book($0, "Volume \($0)", series: "Alpha") }
+        let books = [Book(1, "First"), Book(2, "Second")]
         library.server.serve([books[0]])
         try await library.refresh()
-        try library.read("Alpha/Volume 1", page: 5)
-        try library.choose(.ltr, for: library.volume("Alpha/Volume 1"))
+        try library.read("First", page: 5)
         try await library.edit(baseURL: library.source.baseURL, browsesLive: true)
-        second.serve(books)
+        let links = "http://\(CatalogServer().host):25600"
+        let feed = CatalogServer.feed(volumes: books.map { $0.entry(below: links) })
+        for server in [second, third] { server["/opds"] = .feed(feed) }
+
         try await library.edit(baseURL: second.url("/opds"))
         try await library.open(books[1], from: second)
         library.environment.activeReaderSession = nil
         library.environment.reloadFromStore()
-        try library.read("Alpha/Volume 2", page: 6)
-
-        third.serve([books[1]])
+        try library.read("Second", page: 6)
+        try await library.edit(baseURL: third.url("/opds"))
         try await library.edit(baseURL: third.url("/opds"), browsesLive: false)
-        try await library.refresh()
 
-        #expect(try library.contents() == ["Alpha/Volume 1": Content(page: 5), "Alpha/Volume 2": Content(page: 6)])
-        #expect(library.choice(for: try library.volume("Alpha/Volume 2")) == .ltr)
+        for _ in 1...2 {
+            try await library.refresh()
+            #expect(try library.allVolumes().count == 2)
+            #expect(try library.contents() == ["First": Content(page: 5), "Second": Content(page: 6)])
+        }
+    }
+
+    /// Where the source was before, when no series is left of it.
+    enum EarlierAddress: CaseIterable {
+        /// Only the address noted then tells.
+        case beforeTheSwitch
+        /// Only the pending server move tells.
+        case anotherServerAndBack
+    }
+
+    @Test("Back to a copy without a series, the source is read in batches wherever it was before", arguments: EarlierAddress.allCases)
+    func backWithoutASeries(earlier: EarlierAddress) async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        environment.firstReadBatchSleep = { _ in try Task.checkCancellation() }
+        library.serveSeries(["a"])
+        try await library.refresh()
+        let other = CatalogServer()
+        other.listOPDSSeries(["a"])
+        let address: URL
+        switch earlier {
+        case .beforeTheSwitch:
+            address = other.url("/opds")
+            _ = try await environment.saveSource(
+                existingID: library.source.id, kind: .opds, name: "Komga", baseURL: address, sourceCredentials: nil,
+                replaceCredentials: false
+            )
+            try await library.refresh()
+            try await library.edit(address: address, browsesLive: true)
+        case .anotherServerAndBack:
+            address = library.server.url("/opds")
+            try await library.edit(address: other.url("/opds"), browsesLive: true)
+            try await library.edit(address: address, browsesLive: true)
+        }
+        #expect(library.seriesTitles.isEmpty)
+
+        let server = earlier == .beforeTheSwitch ? other : library.server
+        server.countOPDSSeries(["a", "last"])
+        let gate = server.hold("/series/last")
+        try await library.edit(address: address, browsesLive: false)
+        await gate.reached()
+        try await eventually("The first series is not shown") { library.seriesTitles == ["a"] }
+        #expect(environment.unfinishedFirstReads == [library.source.id])
+        gate.open()
+        try await eventually("The source is not read") { environment.unfinishedFirstReads.isEmpty }
+        #expect(library.seriesTitles == ["a", "last"])
     }
 
     // MARK: - Without a switch

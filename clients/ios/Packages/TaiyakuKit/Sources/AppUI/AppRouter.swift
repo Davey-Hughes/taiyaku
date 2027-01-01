@@ -3137,10 +3137,7 @@ public final class AppEnvironment {
         let turnsLive = previous != nil && !wasLive && source.browsesLive
         // Only now, because when the password cannot be saved the source stays as it was, and its refresh goes on.
         // Nothing can come between: this does not wait.
-        endWorkOnSource(
-            id: sourceID,
-            recordAfterwards: kind == .opds && !source.browsesLive ? opdsRefreshRecords[sourceID]?.afterEdit : nil
-        )
+        endWorkOnSource(id: sourceID, recordAfterwards: kind == .opds ? opdsRefreshRecords[sourceID]?.afterEdit : nil)
         let opdsServerChanged = previous?.kind == .opds && kind == .opds
             && previous?.baseURL.flatMap(WebOrigin.init) != baseURL.flatMap(WebOrigin.init)
         let previousURL = previous?.baseURL.map(DirectionScope.normalizeServerURL)
@@ -3176,9 +3173,8 @@ public final class AppEnvironment {
                     noteAddress(formerAddress, ofSourceID: sourceID)
                 }
             }
-            // While a source is live nothing confirms a move, and books can have been opened on each server it went to.
             let serversToMark: Set<WebOrigin>? = if opdsServerChanged,
-                wasLive || pendingServerMove(ofSourceID: sourceID)?.isConfirmed != false
+                pendingServerMove(ofSourceID: sourceID)?.isConfirmed != false
             {
                 try catalogStore.volumeServers(sourceID: sourceID)
             } else {
@@ -3230,8 +3226,15 @@ public final class AppEnvironment {
         }
         if source.isReadByRefresh, previous == nil || wasLive {
             unfinishedFirstReads.insert(sourceID)
+            if wasLive, (try? catalogStore.hasSeries(sourceID: sourceID)) == false {
+                // Where the source was before leads to no book then, and would keep this read from having batches.
+                formerAddresses[sourceID] = nil
+                clearServerMove(ofSourceID: sourceID)
+            }
         } else if turnsLive {
             unfinishedFirstReads.remove(sourceID)
+            // Only now, because a source whose switch could not be stored is still a copy and needs it.
+            if opdsRefreshRecords[sourceID] != nil { opdsRefreshRecords[sourceID] = nil }
             // No refresh does it later. A download whose context stays as it was still opens in the series' direction.
             try? refreshSavedDownloadDirectionContexts(for: source)
         }
