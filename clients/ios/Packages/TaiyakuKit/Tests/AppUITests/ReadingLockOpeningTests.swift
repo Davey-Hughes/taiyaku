@@ -175,6 +175,39 @@ struct ReadingLockOpeningTests {
         try await locked.library.expectOpened(way)
     }
 
+    @Test
+    func aBookOfAListComesWithItsSeriesOnceUnlocked() async throws {
+        let locked = try await LockedLibrary()
+        let (library, environment) = (locked.library, locked.environment)
+        let books = (11...13).map { Book($0, "Chapter \($0)").entry(below: "") }
+        library.server["/list"] = .feed(CatalogServer.feed(volumes: Array(books.prefix(2)), next: "/list/2"))
+        library.server["/list/2"] = .feed(CatalogServer.feed(volumes: Array(books.suffix(1))))
+        let page = OPDSFeedPage(
+            environment: environment, source: library.source, url: library.server.url("/list"),
+            series: OPDSSeriesContext(id: "boats", title: "Paper Boats", coverURL: nil), isRoot: false
+        )
+        await page.loadIfNeeded()
+        let list = try #require(page.seriesList)
+        let requests = library.server.requests.count
+        let volumes = try library.volumes()
+
+        try await environment.openOPDSPublication(try #require(list.books.first), source: library.source, from: list)
+        environment.didPresentLockScreen()
+        await environment.seriesListsAreRead()
+        #expect(environment.lockScreen?.book != nil)
+        #expect(library.server.requests.count == requests)
+        #expect(try library.volumes() == volumes)
+
+        await locked.answer(.owned)
+        await environment.didDismissLockScreen()?.value
+        #expect(environment.activeReaderSession?.volume.title == "Chapter 11")
+        // Those of the page that was on screen, before anything more is read.
+        #expect(try library.volumes().keys.filter { $0.hasPrefix("Paper Boats/") }.count >= 2)
+        await environment.seriesListsAreRead()
+        let added = Set(try library.volumes().keys).subtracting(volumes.keys)
+        #expect(added == ["Paper Boats/Chapter 11", "Paper Boats/Chapter 12", "Paper Boats/Chapter 13"])
+    }
+
     @Test(arguments: Way.allCases)
     fileprivate func aLateAnswerOpensTheBook(way: Way) async throws {
         let locked = try await LockedLibrary(hasAnswer: false)
