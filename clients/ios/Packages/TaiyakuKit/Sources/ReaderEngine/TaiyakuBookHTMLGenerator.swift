@@ -921,6 +921,41 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
             return computeMetrics();
           }
 
+          // The picture that an edition begins with: where it starts, and the offset that shows it. Null when its first
+          // text comes first. No text says where such a page is.
+          function leadingPicture(editionKey, ax) {
+            var text = findBlockElement(0, editionKey);
+            if (!text) { return null; }
+            var picture = (text.closest('.taiyaku-cell') || document).querySelector('.taiyaku-figure');
+            var isBefore = function(other) {
+              return !!picture && (picture.compareDocumentPosition(other) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+            };
+            if (!isBefore(text)) { return null; }
+            var start = ax.elementStart(picture.getBoundingClientRect());
+            var row = picture.closest('.taiyaku-row');
+            if (ax.isPaged) { return { start: start, offset: ax.pageAt(start) * ax.w, row: row }; }
+            // At the very top, pictures that take their size late push nothing down. In compared editions the other
+            // one's text can come first.
+            var isAtTheTop = isBefore(document.querySelector('p[data-block], h2[data-block]'));
+            return { start: start, offset: isAtTheTop ? 0 : Math.max(0, start - 24), row: row };
+          }
+
+          // The same, if the page that begins at `from` shows where the picture starts.
+          function leadingPictureOnPage(editionKey, from, ax) {
+            var picture = leadingPicture(editionKey, ax);
+            return picture && picture.start >= from - 1 && picture.start < from + ax.extent - 1 ? picture : null;
+          }
+
+          // The place to keep of a page that shows where an edition's leading picture starts. A text of the other
+          // edition is first on the page only when it stands above the picture, and then the page is kept by it. The
+          // picture is saved with its own edition, because each can have one.
+          function placeOfLeadingPicture(editionKey, from, ax) {
+            var text = placeOfOtherText(from, ax);
+            return text && text.editionKey !== editionKey
+              ? text
+              : { blockIndex: 0, charOffsetInBlock: 0, editionKey: editionKey, isBookStart: true };
+          }
+
           // Reads the place of a page that the reader has turned to, of an offset that they have scrolled to, or of
           // what is on screen after a jump, and keeps it. `computeAnchor` only reads.
           function savePlace(position) {
@@ -928,11 +963,13 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
             var from = typeof position !== 'number' ? startOfPage(ax) : ax.isPaged ? position * ax.w : position;
             var anchor = computeAnchor(position);
             var hasItsText = isOnPage(anchor, from, ax);
-            savedAnchor = hasItsText ? anchor : placeOfOtherText(from, ax) || Object.assign({
+            var place = hasItsText ? anchor : placeOfOtherText(from, ax) || Object.assign({
               isBookEnd: ax.isPaged && from >= ax.maxScroll() - 1
             }, anchor);
+            var isBookStart = !!leadingPictureOnPage(anchor.editionKey, from, ax);
+            savedAnchor = isBookStart ? placeOfLeadingPicture(anchor.editionKey, from, ax) : place;
             heldText = null;
-            return Object.assign({}, anchor, { isOnPage: hasItsText });
+            return Object.assign({}, anchor, { isBookStart: isBookStart, isOnPage: hasItsText });
           }
 
           // The first whole text on the page that begins at `from`, for a page without text of the active edition. It
@@ -961,11 +998,27 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
             savedAnchor = {
               blockIndex: blockIndex,
               charOffsetInBlock: charOffset,
-              editionKey: options && options.editionKey ? options.editionKey : null
+              editionKey: options && options.editionKey ? options.editionKey : null,
+              isBookStart: !!(options && options.isBookStart)
             };
             // The place can be on this very page, and the held text far from it.
             if (!options || !options.keepsText) { heldText = null; }
-            return scrollToBlock(blockIndex, charOffset, options);
+            return goToSavedAnchor();
+          }
+
+          function goToSavedAnchor() {
+            var ax = makeAxis();
+            var picture = savedAnchor.isBookStart ? leadingPicture(savedAnchor.editionKey, ax) : null;
+            // No text says where the page is that ends a book with a picture.
+            if (picture || savedAnchor.isBookEnd) {
+              ax.scrollToOffset(picture ? picture.offset : ax.maxScroll());
+              return computeMetrics();
+            }
+            return scrollToBlock(
+              savedAnchor.blockIndex,
+              savedAnchor.charOffsetInBlock,
+              savedAnchor.editionKey ? { editionKey: savedAnchor.editionKey } : null
+            );
           }
 
           function startOfPage(ax) {
@@ -1007,13 +1060,18 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
             var from = startOfPage(ax);
             var anchor = computeAnchor();
             var hasItsText = anchor.editionKey === editionKey && isOnPage(anchor, from, ax);
-            if (isToBeSaved && hasItsText) {
-              savedAnchor = anchor;
+            var isBookStart = !!leadingPictureOnPage(editionKey, from, ax);
+            if (isBookStart && isToBeSaved) {
+              savedAnchor = placeOfLeadingPicture(editionKey, from, ax);
             } else if (isToBeSaved) {
               // On a page of pictures alone the place saved before is nearer than any that could be read from it.
-              savedAnchor = placeOfOtherText(from, ax) || savedAnchor;
+              savedAnchor = hasItsText ? anchor : placeOfOtherText(from, ax) || savedAnchor;
             }
-            return Object.assign({}, anchor, { exchanged: isToBeSaved, isOnPage: hasItsText });
+            return Object.assign({}, anchor, {
+              isBookStart: isBookStart,
+              exchanged: isToBeSaved,
+              isOnPage: hasItsText
+            });
           }
 
           // The text that `putFirst` keeps on the page that begins at `from`: the first one, or the one before as long
@@ -1059,11 +1117,14 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
             var ax = makeAxis();
             var offset = 0;
             var text = null;
+            var pageLeft = 0;
+            var pictureLeft = null;
             var isUnmoved = toExchange.length === 0;
             if (toExchange.length > 0) {
-              offset = startOfPage(ax);
+              pageLeft = offset = startOfPage(ax);
               text = textToHold(offset, ax);
               isUnmoved = !!text && text === heldText;
+              pictureLeft = leadingPictureOnPage(toExchange[0].children[0].getAttribute('data-edition'), offset, ax);
             }
 
             clearSentenceHighlight();
@@ -1094,6 +1155,10 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
               text.start = startOfText(text.block, text.charOffset, ax);
               offset = placeOfStart(text.start, ax) - text.below;
             }
+            // The text held can be far below the picture, and in stacked rows it moves down by the whole other cell.
+            // A picture in another row is not what the reader looks at.
+            var picture = pictureLeft && leadingPicture(editionKey, ax);
+            if (picture && picture.row === pictureLeft.row) { offset = pageLeft + picture.offset - pictureLeft.offset; }
             offset = Math.max(0, Math.min(ax.isPaged ? (pages - 1) * ax.w : ax.maxScroll(), offset));
             // Compared with where the page stands now, because the book can have been shorter for a moment while
             // its width was measured, and WebKit then moves the last page.
@@ -1159,17 +1224,7 @@ public enum TaiyakuBookHTMLGenerator: Sendable {
             if (styleEl.textContent !== (cssText || '')) { styleEl.textContent = cssText || ''; }
             if (geometry) { setGeometry(geometry); }
             syncPagedWidth();
-            // No text says where the page is that ends a book with a picture.
-            if (savedAnchor.isBookEnd) {
-              var ax = makeAxis();
-              ax.scrollToOffset(ax.maxScroll());
-              return computeMetrics();
-            }
-            return scrollToBlock(
-              savedAnchor.blockIndex,
-              savedAnchor.charOffsetInBlock,
-              savedAnchor.editionKey ? { editionKey: savedAnchor.editionKey } : null
-            );
+            return goToSavedAnchor();
           }
 
           function clearSentenceHighlight() {

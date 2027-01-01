@@ -8,11 +8,15 @@ public struct TaiyakuBookAnchor: Sendable, Equatable {
     public let editionKey: String
     public let blockIndex: Int
     public let charOffsetInBlock: Int
+    /// Whether the place is the picture that the edition begins with, a cover say. It belongs to no block, so the block
+    /// alone would lead past it.
+    public let isBookStart: Bool
 
-    public init(editionKey: String, blockIndex: Int, charOffsetInBlock: Int = 0) {
+    public init(editionKey: String, blockIndex: Int, charOffsetInBlock: Int = 0, isBookStart: Bool = false) {
         self.editionKey = editionKey
         self.blockIndex = max(0, blockIndex)
         self.charOffsetInBlock = max(0, charOffsetInBlock)
+        self.isBookStart = isBookStart
     }
 }
 
@@ -638,7 +642,8 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         self.currentAnchor = TaiyakuBookAnchor(
             editionKey: self.activeEditionKey,
             blockIndex: startBlock,
-            charOffsetInBlock: startOffset
+            charOffsetInBlock: startOffset,
+            isBookStart: initialLocator == nil && Self.beginsWithAPicture(book.editions[self.activeEditionKey])
         )
         super.init(nibName: nil, bundle: nil)
         rebuildActiveIndices()
@@ -991,6 +996,9 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     }
 
     private func counterpart(of anchor: TaiyakuBookAnchor, in editionKey: String) -> TaiyakuBookAnchor {
+        if anchor.isBookStart, Self.beginsWithAPicture(book.editions[editionKey]) {
+            return TaiyakuBookAnchor(editionKey: editionKey, blockIndex: 0, isBookStart: true)
+        }
         let place = TaiyakuBookEngine.counterpartPlace(
             in: book,
             from: anchor.editionKey,
@@ -1003,6 +1011,10 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             blockIndex: Self.clampBlockIndex(place.blockIndex, blockCount: book.editions[editionKey]?.blocks.count ?? 0),
             charOffsetInBlock: place.utf16Offset
         )
+    }
+
+    private static func beginsWithAPicture(_ edition: TaiyakuBookEdition?) -> Bool {
+        edition?.figures.contains { $0.before == 0 } ?? false
     }
 
     /// Shows the edition that has just become the active one, at `currentAnchor`.
@@ -1045,7 +1057,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             unseenOffset: unseenOffset,
             waitingForAPaint: isPaintUnderWay
         ) { [weak self] in
-            self?.exchangeSides(unseenOffset: unseenOffset, goesBack: goesBack)
+            self?.exchangeSides(comingFrom: left.editionKey, unseenOffset: unseenOffset, goesBack: goesBack)
         }
     }
 
@@ -1205,19 +1217,21 @@ public final class TaiyakuBookReaderViewController: UIViewController {
     /// The page stays where it is, and the place in the active edition is read from it, unless the reader comes back to
     /// a page that has not changed. Where the page shows no text of that edition, the place stays the counterpart of the
     /// old one: the web page would answer with the next text, or the last before the end, which can be many pages off.
+    /// A page with the picture that the edition begins with is the place of that picture, and no other page is.
     ///
     /// - Parameters:
+    ///   - editionLeft: The edition that was the active one before.
     ///   - unseenOffset: Where the page is to stand for the exchange, if the web page may not know it.
     ///   - goesBack: Whether the reader comes back to a place they left. In pages, the text of stacked rows may have
     ///     moved to another page since, so the page of that place is opened. Side by side the page has not moved.
-    private func exchangeSides(unseenOffset: CGPoint?, goesBack: Bool) {
+    private func exchangeSides(comingFrom editionLeft: String, unseenOffset: CGPoint?, goesBack: Bool) {
         awaitedPageSize = nil
         let expectedGeneration = documentGeneration
         let edition = Self.jsStringLiteral(activeEditionKey)
         let language = book.editions[activeEditionKey]?.language.map(Self.jsStringLiteral) ?? "null"
         let place = currentAnchor
         let placeLeft = goesBack
-            ? "{ editionKey: \(edition), blockIndex: \(place.blockIndex), charOffsetInBlock: \(place.charOffsetInBlock) }"
+            ? "{ editionKey: \(edition), blockIndex: \(place.blockIndex), charOffsetInBlock: \(place.charOffsetInBlock), isBookStart: \(place.isBookStart) }"
             : "null"
         let js = """
         (function () {
@@ -1254,6 +1268,17 @@ public final class TaiyakuBookReaderViewController: UIViewController {
                 if !goesBack || dict["isUnmoved"] as? Bool != true {
                     self.currentAnchor = self.anchor(from: dict)
                 }
+            } else if !goesBack {
+                let showsThePicture = dict["isBookStart"] as? Bool ?? false
+                if showsThePicture {
+                    self.currentAnchor = TaiyakuBookAnchor(editionKey: self.activeEditionKey, blockIndex: 0, isBookStart: true)
+                } else if self.currentAnchor.isBookStart {
+                    // The place left was a cover too, and the first text is the one that follows it.
+                    let text = TaiyakuBookAnchor(editionKey: editionLeft, blockIndex: 0)
+                    self.currentAnchor = self.counterpart(of: text, in: self.activeEditionKey)
+                }
+            }
+            if self.placeIsOnPage || !goesBack {
                 self.pendingNavigationAnchor = self.currentAnchor
                 self.wayBack?.landed = self.currentAnchor
             }
@@ -1286,7 +1311,8 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         currentAnchor = TaiyakuBookAnchor(
             editionKey: activeEditionKey,
             blockIndex: Self.clampBlockIndex(currentAnchor.blockIndex, blockCount: activeBlockCount),
-            charOffsetInBlock: currentAnchor.charOffsetInBlock
+            charOffsetInBlock: currentAnchor.charOffsetInBlock,
+            isBookStart: currentAnchor.isBookStart
         )
         emitSnapshot()
         guard hasStartedInitialLoad else { return }
@@ -1299,6 +1325,15 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         recordBackStack: Bool = false,
         highlight: Bool = false
     ) {
+        navigate(
+            to: TaiyakuBookAnchor(editionKey: activeEditionKey, blockIndex: blockIndex, charOffsetInBlock: charOffset),
+            recordBackStack: recordBackStack,
+            highlight: highlight
+        )
+    }
+
+    /// - Parameter place: A place in the active edition.
+    private func navigate(to place: TaiyakuBookAnchor, recordBackStack: Bool, highlight: Bool) {
         markUserNavigationBegan()
         dropWaitingScrub()
         cancelScrollAnchorSync()
@@ -1307,12 +1342,11 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         if recordBackStack {
             pushBackStack(currentAnchor)
         }
-        let clampedBlock = Self.clampBlockIndex(blockIndex, blockCount: activeBlockCount)
-        let clampedOffset = max(0, charOffset)
         currentAnchor = TaiyakuBookAnchor(
             editionKey: activeEditionKey,
-            blockIndex: clampedBlock,
-            charOffsetInBlock: clampedOffset
+            blockIndex: Self.clampBlockIndex(place.blockIndex, blockCount: activeBlockCount),
+            charOffsetInBlock: place.charOffsetInBlock,
+            isBookStart: place.isBookStart
         )
         // The highlight match mode's pair stays lit, for the reader to come back to. A landing takes its place, and so
         // does one that has nothing to light.
@@ -1374,7 +1408,8 @@ public final class TaiyakuBookReaderViewController: UIViewController {
                 currentAnchor = TaiyakuBookAnchor(
                     editionKey: activeEditionKey,
                     blockIndex: Self.clampBlockIndex(previous.blockIndex, blockCount: activeBlockCount),
-                    charOffsetInBlock: previous.charOffsetInBlock
+                    charOffsetInBlock: previous.charOffsetInBlock,
+                    isBookStart: previous.isBookStart
                 )
                 currentSentenceHighlight = nil
                 progressReportGate.reset()
@@ -1396,12 +1431,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
             )
             return
         }
-        navigateToBlock(
-            previous.blockIndex,
-            charOffset: previous.charOffsetInBlock,
-            recordBackStack: false,
-            highlight: false
-        )
+        navigate(to: previous, recordBackStack: false, highlight: false)
     }
 
     public func navigateToSearchHit(_ hit: TaiyakuBookSearchHit, recordBackStack: Bool = true) {
@@ -1775,7 +1805,8 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         pendingNavigationAnchor = TaiyakuBookAnchor(
             editionKey: activeEditionKey,
             blockIndex: Self.clampBlockIndex(targetAnchor.blockIndex, blockCount: activeBlockCount),
-            charOffsetInBlock: max(0, targetAnchor.charOffsetInBlock)
+            charOffsetInBlock: max(0, targetAnchor.charOffsetInBlock),
+            isBookStart: targetAnchor.isBookStart
         )
         currentAnchor = pendingNavigationAnchor!
     }
@@ -2243,7 +2274,7 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         let escapedEdition = Self.jsStringLiteral(anchor.editionKey)
         // A swap back opens the page that the reader left, where the web page holds its text already. A jump is a move.
         let keepsText = !isDocumentReady && pageHoldsThePlace
-        let js = "window.__taiyakuBookBridge && window.__taiyakuBookBridge.scrollToBlock(\(anchor.blockIndex), \(anchor.charOffsetInBlock), { editionKey: \(escapedEdition), keepsText: \(keepsText) })"
+        let js = "window.__taiyakuBookBridge && window.__taiyakuBookBridge.scrollToBlock(\(anchor.blockIndex), \(anchor.charOffsetInBlock), { editionKey: \(escapedEdition), keepsText: \(keepsText), isBookStart: \(anchor.isBookStart) })"
         isProgrammaticScroll = true
         webView.evaluateJavaScript(js, in: nil, in: Self.bridgeWorld) { [weak self] result in
             guard let self, self.documentGeneration == expectedGeneration, !self.isCleanedUp else { return }
@@ -2417,7 +2448,8 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         return TaiyakuBookAnchor(
             editionKey: activeEditionKey,
             blockIndex: Self.clampBlockIndex(read.blockIndex, blockCount: activeBlockCount),
-            charOffsetInBlock: read.charOffsetInBlock
+            charOffsetInBlock: read.charOffsetInBlock,
+            isBookStart: read.isBookStart
         )
     }
 
@@ -2426,7 +2458,8 @@ public final class TaiyakuBookReaderViewController: UIViewController {
         TaiyakuBookAnchor(
             editionKey: (dict["editionKey"] as? String) ?? activeEditionKey,
             blockIndex: (dict["blockIndex"] as? NSNumber)?.intValue ?? currentAnchor.blockIndex,
-            charOffsetInBlock: (dict["charOffsetInBlock"] as? NSNumber)?.intValue ?? 0
+            charOffsetInBlock: (dict["charOffsetInBlock"] as? NSNumber)?.intValue ?? 0,
+            isBookStart: dict["isBookStart"] as? Bool ?? false
         )
     }
 
