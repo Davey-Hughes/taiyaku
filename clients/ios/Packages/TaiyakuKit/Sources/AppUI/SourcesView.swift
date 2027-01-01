@@ -774,6 +774,7 @@ struct SourceEditorSheet: View {
     let kind: SourceKind
     let existingSource: Source?
     let persistsDraft: Bool
+    private let scanner: @MainActor (@escaping (String) -> Void) -> AnyView
     private let shouldPrefillExistingCredentials: Bool
 
     private enum FocusedField: Hashable {
@@ -807,11 +808,13 @@ struct SourceEditorSheet: View {
         existingSource: Source?,
         initialDraft: SourceEditorDraft?,
         incomingConnectPayload: TaiyakuConnectPayload? = nil,
-        persistsDraft: Bool = true
+        persistsDraft: Bool = true,
+        scanner: @escaping @MainActor (@escaping (String) -> Void) -> AnyView = { AnyView(QRScannerSheet(onScanned: $0)) }
     ) {
         self.kind = kind
         self.existingSource = existingSource
         self.persistsDraft = persistsDraft
+        self.scanner = scanner
         let initial = SourceEditorInitialState.resolve(
             kind: kind,
             existingSource: existingSource,
@@ -1028,7 +1031,7 @@ struct SourceEditorSheet: View {
                 persistDraftIfNeeded()
             }
             .sheet(isPresented: $isShowingQRScanner) {
-                QRScannerSheet { rawPayload in
+                scanner { rawPayload in
                     handleScannedQR(rawPayload)
                 }
             }

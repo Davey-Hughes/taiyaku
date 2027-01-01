@@ -738,7 +738,7 @@ site's jobs".
 | web | four thresholds — `statements`/`branches`/`functions`/`lines` | four floors, and ≥161 files in the report | `web/vite.config.ts`; `scripts/coverage-floor.mjs` |
 | Rust | `--fail-under-lines 91` | one floor, on lines, ≥72 files in the report, and a file for every workspace crate | `ci.yml` and `check-all.sh`; `scripts/coverage-floor.mjs` |
 | iOS | 94, on lines | one floor, 65, on lines, ≥121 files in the report, and a file for every module of the package | `scripts/coverage-floor.mjs`, for both |
-| iOS-only code, **local** | 68, on lines | no floor; every source file with such code is in the report | `scripts/ios-simulator-coverage.mjs`, for both |
+| iOS-only code, **local** | 84, on lines | no floor; every source file with such code is in the report | `scripts/ios-simulator-coverage.mjs`, for both |
 
 Five steps, but **three kinds of failure**, and it is worth being plain about
 which catches what, because each is invisible to the others:
@@ -980,32 +980,38 @@ source file with such lines is missing from the report. **Run it before merging 
 change to such code or its tests**; `clients/ios/README.md`, "Unit Tests (SwiftPM)",
 says how.
 
-Measured on 2026-12-30 on an iPhone 17 Pro simulator with iOS 26.5: 70.42% of the
-iOS-only lines, 21,108 of 29,974, in 64 files, with 4,129 tests passed and 4 skipped.
+Measured on 2027-01-01 on an iPhone 17 Pro simulator with iOS 26.5: 86.53% of the
+iOS-only lines, 26,325 of 30,420, in 69 files, with 4,669 tests passed and 5 skipped.
 
 | Module | Covered | Lines |
 | ------ | ------- | ----- |
-| `ReaderEngine` | 84.64% | 16,267 of 19,219 |
-| `TaiyakuDesign` | 61.90% | 65 of 105 |
-| `DownloadEngine` | 52.05% | 38 of 73 |
-| `AppUI` | 44.79% | 4,738 of 10,577 |
+| `ReaderEngine` | 90.98% | 17,521 of 19,258 |
+| `AppUI` | 79.07% | 8,672 of 10,967 |
+| `DownloadEngine` | 68.49% | 50 of 73 |
+| `TaiyakuDesign` | 67.21% | 82 of 122 |
 
-The floor is 68, for the total alone: two points under the 70.42%, rounded down.
+The floor is 84, for the total alone: two points under the 86.53%, rounded down.
 Another model of iPhone may give another figure; none was measured. A file has no
-floor of its own yet. Nine files are at 0% and `SettingsView.swift` is at 1.12%, so
-one number for every file could only be 0. The 68 goes up with new tests of such
-code, in the pull request that adds them, and never goes down to let one pass.
+floor of its own. Three files are at 0%, so one number for every file could only be
+0: `QRScannerSheet.swift`, the camera behind the scanner, `ContinuedProcessing.swift`,
+iOS's background processing, and the part of `StoreKitPurchaseStore.swift` that talks
+to the App Store. Tests of a package on a simulator have none of the three. The UI
+tests in `clients/ios/StoreTests` buy and restore, outside this figure. The 84 goes up
+with new tests of such code, in the pull request that adds them, and never goes down
+to let one pass.
 
 **This floor sees only a large loss.** By arithmetic on that run, not by a run with
-tests taken out, 725 covered lines can go before the total is under 68%, which is
-3% of them. Seven files have more covered lines than that:
-`MangaReaderViewController.swift` (3,151), `BookReaderViewController.swift` (3,143),
-`TaiyakuBookReaderViewController.swift` (2,766), `TaiyakuBookReaderView.swift`
-(1,448), `LibraryView.swift` (1,237), `BookReaderView.swift` (1,136) and
-`MangaReaderView.swift` (816). If no test reached one of these any more, the
-command would fail. It would pass if that happened to any other file alone. So it
-does not see one small file lose its tests: with none of the 100 lines of `ChipStrip.swift` covered, the total is still 70.08%.
-Nor does it see 1,067 new lines that no test reaches. How many lines each suite alone
+tests taken out, 772 covered lines can go before the total is under 84%, which is
+3% of them. Ten files have more covered lines than that:
+`BookReaderViewController.swift` (3,362), `MangaReaderViewController.swift` (3,155),
+`TaiyakuBookReaderViewController.swift` (2,817), `TaiyakuBookReaderView.swift`
+(2,095), `AppRouter.swift` (1,432), `LibraryView.swift` (1,401),
+`BookReaderView.swift` (1,380), `SeriesDetailView.swift` (907),
+`MangaReaderView.swift` (861) and `SourcesView.swift` (858). If no test reached one
+of these any more, the command would fail. It would pass if that happened to any
+other file alone. So it does not see one small file lose its tests: with none of the
+100 lines of `ChipStrip.swift` covered, the total is still 86.20%. Nor does it see
+919 new lines that no test reaches. How many lines each suite alone
 reaches was not measured. The command prints the figure of every file and how many
 tests passed and were skipped, and only comparing those with an earlier run's shows
 such a loss. Nothing keeps them, so save the output of a run.

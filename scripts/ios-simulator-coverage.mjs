@@ -13,7 +13,7 @@ import { existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, wri
 import { basename, join } from 'node:path'
 
 // Two points under a green run, rounded down. It is for the total alone: whole files have no test yet.
-const FLOOR = 68
+const FLOOR = 84
 
 const USAGE = 'usage: scripts/ios-simulator-coverage.mjs [simulator]'
 const SIMULATOR = 'iPhone 17 Pro'
@@ -297,7 +297,7 @@ async function main(args) {
     const only = iosOnlySources(PACKAGE)
     const simulator = findSimulator(args[0] ?? SIMULATOR)
     lock = await claim()
-    console.log(`Testing on ${simulator.name}, iOS ${simulator.ios} (${simulator.udid}). This can take an hour.`)
+    console.log(`Testing on ${simulator.name}, iOS ${simulator.ios} (${simulator.udid}). This can take more than an hour.`)
     console.log(`The log is ${LOG}`)
     const tests = await runTests(simulator)
     const figure = coverage(PACKAGE, exportCoverage(simulator), only)
