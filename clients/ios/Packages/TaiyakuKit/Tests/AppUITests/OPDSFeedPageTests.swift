@@ -807,6 +807,124 @@ struct OPDSFeedPageTests {
         #expect(!page.isLoading)
     }
 
+    @Test("An answer that comes before the list of a tab that was chosen meanwhile is asked for changes nothing")
+    func tabDuringAReloadByItself() async throws {
+        let shelf = try await Shelf()
+        let links = [("Home", "/opds"), ("New", "/new")]
+        shelf.server["/opds"] = .feed(CatalogServer.volumes(["a"], links: links))
+        shelf.server["/new"] = .feed(CatalogServer.volumes(["new"]))
+        let page = shelf.page()
+        await page.loadIfNeeded()
+        shelf.server["/opds"] = .feed(CatalogServer.volumes(["b"], links: links))
+        let gate = shelf.server.hold("/opds")
+        defer { gate.open() }
+        let byItself = RefreshUnderWay { await page.reloadIfOld(now: Self.later) }
+        await gate.reached()
+
+        page.choose(tab: try #require(page.tabs.last))
+        gate.open()
+        _ = try await byItself.end()
+        #expect(page.publications.map(\.id) == ["a"])
+
+        await page.loadIfNeeded()
+        #expect(page.publications.map(\.id) == ["new"])
+        #expect(!page.isLoading)
+    }
+
+    @Test("After another tab and back, the list is loaded anew, whatever comes of the reload from before",
+          arguments: [false, true])
+    func tabAndBackDuringAReloadByItself(fails: Bool) async throws {
+        let shelf = try await Shelf()
+        let links = [("Home", "/opds"), ("New", "/new")]
+        shelf.server["/opds"] = .feed(CatalogServer.volumes(["a"], links: links))
+        shelf.server["/new"] = .feed(CatalogServer.volumes(["new"]))
+        let page = shelf.page()
+        await page.loadIfNeeded()
+        shelf.server["/opds"] = fails ? .status(500) : .feed(CatalogServer.volumes(["b"], links: links))
+        let earlier = shelf.server.hold("/opds")
+        defer { earlier.open() }
+        let byItself = RefreshUnderWay { await page.reloadIfOld(now: Self.later) }
+        await earlier.reached()
+
+        page.choose(tab: page.tabs[1])
+        await page.loadIfNeeded()
+        #expect(page.publications.map(\.id) == ["new"])
+        shelf.server["/opds"] = .feed(CatalogServer.volumes(["c"], links: links))
+        let later = shelf.server.hold("/opds")
+        defer { later.open() }
+        page.choose(tab: page.tabs[0])
+        let load = RefreshUnderWay { await page.loadIfNeeded() }
+        await later.reached()
+        earlier.open()
+        _ = try await byItself.end()
+        #expect(page.contents == .waiting)
+        #expect(page.isLoading)
+        later.open()
+        _ = try await load.end()
+
+        #expect(page.publications.map(\.id) == ["c"])
+        #expect(!page.isLoading)
+    }
+
+    /// Nil stands for a new address.
+    @Test("After an edit meanwhile, its answer tells nothing of the server, and is not shown if the address is another",
+          arguments: Edit.allCases.map(Optional.some) + [nil])
+    func editDuringAReloadByItself(edit: Edit?) async throws {
+        let shelf = try await Shelf(isLive: true, password: edit == .firstPassword ? nil : "hunter2")
+        shelf.server["/opds"] = .feed(CatalogServer.volumes(["a"]))
+        let page = shelf.page()
+        await page.loadIfNeeded()
+        shelf.serve(search: #"{"rel":"search","href":"/search{?query}","type":"application/opds+json","templated":true}"#)
+        let gate = shelf.server.hold("/opds")
+        defer { gate.open() }
+        let byItself = RefreshUnderWay { await page.reloadIfOld(now: Self.later) }
+        await gate.reached()
+
+        if let edit {
+            try await shelf.edit(edit)
+        } else {
+            _ = try await shelf.environment.saveSource(
+                existingID: shelf.source.id, kind: .opds, name: shelf.source.name,
+                baseURL: CatalogServer().url("/opds"), sourceCredentials: nil, replaceCredentials: false
+            )
+        }
+        gate.open()
+        _ = try await byItself.end()
+
+        #expect(page.publications.map(\.id) == (edit == nil ? ["a"] : []))
+        #expect(shelf.environment.opdsSearchSupport.isEmpty)
+        #expect(shelf.environment.opdsVersions.isEmpty)
+        #expect(page.statusMessage == nil)
+        #expect(!page.isLoading)
+    }
+
+    @Test("A pull after a new password does not wait for it, and the refusal of the old password is not told")
+    func pullAfterANewPasswordDuringAReloadByItself() async throws {
+        let shelf = try await Shelf()
+        shelf.server["/opds"] = .feed(CatalogServer.volumes(["a"]))
+        let page = shelf.page()
+        await page.loadIfNeeded()
+        shelf.server["/opds"] = .status(401)
+        let refusal = shelf.server.hold("/opds")
+        defer { refusal.open() }
+        let byItself = RefreshUnderWay { await page.reloadIfOld(now: Self.later) }
+        await refusal.reached()
+
+        try await shelf.edit(.password)
+        shelf.server["/opds"] = .feed(CatalogServer.volumes(["b"]))
+        shelf.server.hold("/opds").open()
+        let pull = RefreshUnderWay { await page.reload() }
+        _ = try await pull.end()
+        #expect(page.publications.map(\.id) == ["b"])
+        refusal.open()
+        _ = try await byItself.end()
+
+        #expect(page.publications.map(\.id) == ["b"])
+        #expect(page.statusMessage == nil)
+        #expect(page.reloadError == nil)
+        #expect(!page.isLoading)
+    }
+
     enum FurtherPage: CaseIterable { case loaded, onItsWay, failed }
 
     @Test("A further page that is asked for meanwhile stays, and only a pull replaces it",

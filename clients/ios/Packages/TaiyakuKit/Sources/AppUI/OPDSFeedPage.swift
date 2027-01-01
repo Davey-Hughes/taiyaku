@@ -63,7 +63,8 @@ final class OPDSFeedPage {
     /// Why there is no feed to show.
     private(set) var loadError: (any Error)?
     var errorMessage: String? { loadError?.localizedDescription }
-    /// Why the last reload has left the feed as it was. That of `reloadIfOld` does not tell.
+    /// Why the last reload has left the feed as it was. A failed `reloadIfOld` is not noted here, because nobody has asked
+    /// for it.
     @ObservationIgnored private(set) var reloadError: (any Error)?
     /// What is said above the feed that is shown.
     private(set) var statusMessage: String?
