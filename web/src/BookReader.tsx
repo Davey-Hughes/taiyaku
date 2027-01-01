@@ -152,6 +152,7 @@ import {
   rowStarts,
   textUnits,
 } from './bookFlows'
+import { chromeRequests, fontsReady, openingRequests } from './bookFonts'
 import { LookupPanel, type Looked } from './BookLookup'
 import { type LookupSide, seatLookup, unseatLookup } from './bookLookupSeat'
 import { saveFile } from './saveFile'
@@ -1089,16 +1090,7 @@ export function BookReader({
   // opens the bars or editions menu after a hard refresh does not flash
   // fallback glyphs while webfonts fetch.
   useEffect(() => {
-    if (!book || typeof document.fonts?.load !== 'function') return
-    const labels = Object.values(book.editions)
-      .map((ed) => ed.label)
-      .join('')
-    const titleText = book.title ?? ''
-    const uiSample = `LibraryOne editionCompare editionsInterlinearHide translationContentsSearchNotesLook up wordsBack·×…${titleText}${labels}`
-    void document.fonts.load('400 14px "Zen Kaku Gothic New"', uiSample)
-    void document.fonts.load('700 14px "Zen Kaku Gothic New"', 'Settings?')
-    void document.fonts.load('600 16px "Shippori Mincho B1"', `A${titleText}`)
-    void document.fonts.load('700 16px "Shippori Mincho B1"', `A${titleText}`)
+    if (book) void fontsReady(chromeRequests(book))
   }, [book])
 
   useEffect(() => {
@@ -1188,8 +1180,16 @@ export function BookReader({
   )
   // The layout a book opens in, read once its answers are in: choosing another
   // must not open it again.
-  const openingLayout = useRef({ mode, others })
-  openingLayout.current = { mode, others }
+  const opensIn = {
+    mode,
+    others,
+    paged: pagedPref,
+    typeface: typeset.typeface,
+    writingDirection: typeset.writingDirection,
+    furigana,
+  }
+  const openingLayout = useRef(opensIn)
+  openingLayout.current = opensIn
   // A swap to a compared edition puts it first and the one left in its place.
   const lastRead = useRef<string>(undefined)
   useLayoutEffect(() => {
@@ -1753,7 +1753,7 @@ export function BookReader({
       )
     opening.book ??= openBook(work, () => opening.live)
     Promise.all([opening.book, progressRead])
-      .then(([loaded, read]) => {
+      .then(async ([loaded, read]) => {
         if (!live) return
         if (read.authError) throw read.authError
         const { positions, cleared, failed: progressFailed } = read
@@ -1770,6 +1770,13 @@ export function BookReader({
             ? carriedEdition
             : undefined
         const key = asked ?? carried ?? (resumed ? saved.edition : loaded.hub)
+        // Only for pages, where each font that lands later has Firefox lay
+        // every page out again (O1075).
+        const opens = openingLayout.current
+        if (opens.paged) {
+          await fontsReady(openingRequests(loaded, key, opens))
+          if (!live) return
+        }
         const edition = loaded.editions[key]
         const last = Math.max(0, (edition?.blocks.length ?? 1) - 1)
         setBook(loaded)

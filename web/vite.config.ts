@@ -210,6 +210,10 @@ export default defineConfig(({ isSsrBuild }) => ({
                   launchOptions: {
                     firefoxUserPrefs: {
                       'dom.multiple_import_maps.enabled': false,
+                      // Firefox's own smooth scroll follows the system's
+                      // Reduce Motion, which Playwright's `reducedMotion`
+                      // leaves as it is, and a slide turn needs it to move.
+                      'ui.prefersReducedMotion': 0,
                     },
                   },
                 }),
