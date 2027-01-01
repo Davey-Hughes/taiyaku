@@ -321,9 +321,12 @@ struct LiveSwitchQuestion: Equatable {
     let title: String
     let message: String
 
-    /// Nil when no series would leave, so there is nothing to ask.
-    init?(name: String, seriesLeaving: Int) {
+    /// Nil when no series would leave, so there is nothing to ask. With an empty name field the question has the name
+    /// that the person knows the source by.
+    init?(typedName: String, storedName: String, seriesLeaving: Int) {
         guard seriesLeaving > 0 else { return nil }
+        let typedName = typedName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let name = typedName.isEmpty ? storedName : typedName
         title = "Browse “\(name)” live?"
         let leave = seriesLeaving == 1 ? "leaves" : "leave"
         message = "\(seriesLeaving) series that you haven't read or downloaded \(leave) Library. "
@@ -9989,7 +9992,7 @@ public final class AppEnvironment {
             for: publication, in: context, source: source, volumeID: volumeID, seriesID: sharedSeriesID, fileURL: fileURL
         ).series
         if isFurtherPage, isLive,
-           let stored = try catalogStore.fetchSeries(sourceID: source.id).first(where: { $0.id == series.id })
+           let stored = try catalogStore.fetchSeries(id: series.id, sourceID: source.id)
         {
             // Library is not reloaded between the pages, and an earlier one can have given the series another cover.
             series.coverURL = stored.coverURL
@@ -10112,7 +10115,7 @@ public final class AppEnvironment {
             .first { !$0.isEmpty } ?? publication.title
 
         let existingSeries = self.series.first { $0.id == seriesID }
-            ?? (try? catalogStore.fetchSeries(sourceID: source.id, includeEPUBOnly: true))?.first { $0.id == seriesID }
+            ?? (try? catalogStore.fetchSeries(id: seriesID, sourceID: source.id))
         let existingVolumes = (try? catalogStore.fetchVolumes(seriesID: seriesID, includeEPUB: true)) ?? []
         let alreadyIndexed = existingVolumes.contains { $0.id == volumeID }
         let volumeCount = max(existingSeries?.volumeCount ?? 0, existingVolumes.count + (alreadyIndexed ? 0 : 1))

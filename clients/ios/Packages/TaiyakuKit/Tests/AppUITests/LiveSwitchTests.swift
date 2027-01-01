@@ -451,19 +451,30 @@ struct LiveSwitchSheetTests {
 
     @Test("The question counts the series")
     func question() {
-        #expect(LiveSwitchQuestion(name: "Shelf", seriesLeaving: 0) == nil)
-        let one = LiveSwitchQuestion(name: "Shelf", seriesLeaving: 1)
+        func question(_ count: Int) -> LiveSwitchQuestion? {
+            LiveSwitchQuestion(typedName: "Shelf", storedName: "Shelf", seriesLeaving: count)
+        }
+        #expect(question(0) == nil)
+        let one = question(1)
         #expect(one?.title == "Browse “Shelf” live?")
         #expect(
             one?.message
                 == "1 series that you haven't read or downloaded leaves Library. Your places and downloads stay."
         )
-        let many = LiveSwitchQuestion(name: "Shelf", seriesLeaving: 412)
+        let many = question(412)
         #expect(many?.title == "Browse “Shelf” live?")
         #expect(
             many?.message
                 == "412 series that you haven't read or downloaded leave Library. Your places and downloads stay."
         )
+    }
+
+    @Test("The question has the name in the field, and the stored one when the field is empty", arguments: [
+        ("Attic", "Attic"), ("  Attic ", "Attic"), ("", "Shelf"), (" \n", "Shelf"),
+    ])
+    func nameInTheQuestion(typed: String, asked: String) {
+        let question = LiveSwitchQuestion(typedName: typed, storedName: "Shelf", seriesLeaving: 1)
+        #expect(question?.title == "Browse “\(asked)” live?")
     }
 }
 

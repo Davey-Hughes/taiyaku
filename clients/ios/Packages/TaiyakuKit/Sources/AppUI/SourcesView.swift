@@ -1278,10 +1278,8 @@ struct SourceEditorSheet: View {
     /// What to ask before this save. It counts for the stored source, since the save lets go of what that one has.
     private func liveSwitchQuestion() -> LiveSwitchQuestion? {
         guard liveChoice.turnsLive, let stored = storedSource else { return nil }
-        let typedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         return LiveSwitchQuestion(
-            name: typedName.isEmpty ? stored.name : typedName,
-            seriesLeaving: environment.seriesLeaving(whenLive: stored)
+            typedName: name, storedName: stored.name, seriesLeaving: environment.seriesLeaving(whenLive: stored)
         )
     }
 

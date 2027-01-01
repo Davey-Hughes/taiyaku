@@ -1,5 +1,6 @@
 import CoreModels
 import Foundation
+import GRDB
 import OPDSClient
 import Storage
 import Testing
@@ -565,6 +566,49 @@ struct OPDSSeriesListTests {
         #expect(try library.volumes().keys.sorted() == ["Moon Tide/Volume 1", "Moon Tide/Volume 2"])
         #expect(library.environment.series.map(\.volumeCount) == [2])
         #expect(library.pagesAskedFor() == ["/list", "/list/2", "/list/3"])
+    }
+
+    @Test("A waiting download that cannot be moved after a later page ends nothing, and nothing is said")
+    func waitingDownloadThatCannotBeMoved() async throws {
+        let library = try await MovingLibrary()
+        let environment = library.environment
+        try await library.browseLive()
+        library.serveList(Self.books)
+        try await library.take(Self.books[1], from: try await library.listOfSeries())
+        environment.activeReaderSession = nil
+        let waiting = try library.volume("Moon Tide/Volume 2")
+        try await library.put(.paused, on: waiting)
+        try await library.edit(baseURL: library.newServer.url("/opds"))
+        library.servePages(Self.books.map { [$0.entry(below: "")] }, on: library.newServer)
+        let isTried = AppUITestBox(false)
+        try await environment.database.dbQueue.write { db in
+            db.add(function: DatabaseFunction("refuse", argumentCount: 0) { _ in
+                isTried.set(true)
+                throw DatabaseError(message: "no")
+            })
+            try db.execute(sql: """
+            CREATE TRIGGER no BEFORE UPDATE OF remoteURL ON downloads
+            WHEN OLD.volumeID = '\(waiting.id)' BEGIN SELECT refuse(); END
+            """)
+        }
+
+        let gate = library.newServer.hold("/list/3")
+        defer { gate.open() }
+
+        // An open reader would hold a message back.
+        try await library.take(Self.books[0], from: try await library.listOfSeries(), isDownload: true)
+        await gate.reached()
+        try await eventually("The download is not moved") { isTried.get() }
+        try await Task.sleep(for: .milliseconds(50))
+        gate.open()
+        await environment.seriesListsAreRead()
+
+        #expect(environment.lastErrorMessage == nil)
+        #expect(library.newServer.requests.compactMap { $0.url?.path }.filter { $0.hasPrefix("/list") }
+            == ["/list", "/list/2", "/list/3"])
+        #expect(try library.volumes().values.allSatisfy {
+            $0.editions.first?.remoteURL?.host == library.newServer.host
+        })
     }
 
     @Test("The rest of the list of a book that could not be saved is not asked for")

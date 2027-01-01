@@ -300,6 +300,16 @@ struct OPDSSeriesListStoreTests {
         #expect(try choices() == [.localTitle("1"): .rtl])
     }
 
+    @Test func oneSeriesIsFoundByItsID() throws {
+        try storeAlone("1", cover: Self.url("cover"))
+        try store([Self.volume("2")])
+        for (id, series) in try allSeries() {
+            #expect(try catalog.fetchSeries(id: id, sourceID: Self.sourceID) == series)
+            #expect(try catalog.fetchSeries(id: id, sourceID: "another") == nil)
+        }
+        #expect(try catalog.fetchSeries(id: "\(Self.sourceID):series:none", sourceID: Self.sourceID) == nil)
+    }
+
     @Test func aFailureLeavesEverythingAsItWas() throws {
         try storeAlone("1", direction: .rtl)
         let series = try allSeries()

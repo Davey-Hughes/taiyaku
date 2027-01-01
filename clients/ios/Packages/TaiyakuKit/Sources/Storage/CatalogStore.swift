@@ -2724,6 +2724,22 @@ public struct CatalogStore: Sendable {
         }
     }
 
+    /// One series of a source, as `fetchSeries` has it without a library.
+    public func fetchSeries(id: String, sourceID: String) throws -> Series? {
+        try database.dbQueue.read { db in
+            try Row.fetchOne(
+                db,
+                sql: """
+                SELECT id, sourceID, title, coverURL, volumeCount, unreadCount, updatedAt, itemKind, editionCount,
+                       standaloneVolumeID, author, addedOrder, finishedCount
+                FROM series
+                WHERE id = ? AND sourceID = ?
+                """,
+                arguments: [id, sourceID]
+            ).map(decodeSeries(from:))
+        }
+    }
+
     public struct VolumeSearchMetadata: Sendable {
         public let seriesID: String
         public let title: String
