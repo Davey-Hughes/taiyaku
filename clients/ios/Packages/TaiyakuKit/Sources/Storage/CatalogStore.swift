@@ -65,9 +65,33 @@ public struct CatalogStore: Sendable {
     public func upsertSources(_ sources: [Source]) throws {
         try database.dbQueue.write { db in
             for source in sources {
-                try db.upsertSource(source)
+                try Self.upsertSource(source, db: db)
             }
         }
+    }
+
+    /// `INSERT OR REPLACE` would delete the source's catalog through the foreign keys.
+    static func upsertSource(_ source: Source, db: Database) throws {
+        try db.execute(
+            sql: """
+            INSERT INTO sources (id, kind, name, baseURL, authRef, browsesLive)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                kind = excluded.kind,
+                name = excluded.name,
+                baseURL = excluded.baseURL,
+                authRef = excluded.authRef,
+                browsesLive = excluded.browsesLive
+            """,
+            arguments: [
+                source.id,
+                source.kind.rawValue,
+                source.name,
+                source.baseURL?.absoluteString,
+                source.authRef,
+                source.browsesLive,
+            ]
+        )
     }
 
     /// Returns all configured sources with Taiyaku servers first, then OPDS, then Local,

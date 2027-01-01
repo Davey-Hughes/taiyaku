@@ -2,7 +2,11 @@ import CoreModels
 import GRDB
 
 /// What an OPDS source that is browsed live keeps in the library: the series with a volume in use or open in the
-/// reader. What is in use is read inside each write, because a download or a read can begin after a caller looked.
+/// reader.
+///
+/// Downloads and places are read inside each write, because one can begin after a caller looked. Only the app knows what
+/// is open, so that comes in as `openVolumeIDs`: call the two that write on the main actor, where nothing can open a
+/// volume between reading the set and the call. With an `await` between them, a series that was just opened could go.
 extension CatalogStore {
     /// How many series of the source have no volume in use.
     public func unusedSeriesCount(sourceID: String, openVolumeIDs: Set<String>) throws -> Int {
@@ -22,7 +26,8 @@ extension CatalogStore {
     }
 
     /// Stores a source as live and removes, in the same write, its unused series, its libraries and its entries.
-    /// A series that stays gets its direction from `directions`, by series ID, unless it has one of its own.
+    /// A series that stays gets its direction from `directions`, by series ID, unless it has one of its own. Look them up
+    /// before the call, which takes the directions of the libraries along.
     public func storeAsLive(
         _ source: Source, openVolumeIDs: Set<String>, directions: [String: ReadingDirection]
     ) throws {
@@ -30,7 +35,7 @@ extension CatalogStore {
         source.browsesLive = true
         let open = try Self.encodeJSONIDList(Array(openVolumeIDs))
         try database.dbQueue.write { db in
-            try db.upsertSource(source)
+            try Self.upsertSource(source, db: db)
             try Self.removeUnusedSeries(sourceID: source.id, openVolumeIDs: open, db: db)
 
             let protectedTargets = try db.directionTargetsOfDownloadsWithoutVolume(sourceID: source.id)
@@ -81,31 +86,5 @@ extension CatalogStore {
         )
         try db.deleteDirections(ofRemovedSeries: seriesIDs, sourceID: sourceID)
         return seriesIDs.count
-    }
-}
-
-extension Database {
-    /// Inserts or updates a source. `INSERT OR REPLACE` would delete its catalog through the foreign keys.
-    func upsertSource(_ source: Source) throws {
-        try execute(
-            sql: """
-            INSERT INTO sources (id, kind, name, baseURL, authRef, browsesLive)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                kind = excluded.kind,
-                name = excluded.name,
-                baseURL = excluded.baseURL,
-                authRef = excluded.authRef,
-                browsesLive = excluded.browsesLive
-            """,
-            arguments: [
-                source.id,
-                source.kind.rawValue,
-                source.name,
-                source.baseURL?.absoluteString,
-                source.authRef,
-                source.browsesLive,
-            ]
-        )
     }
 }

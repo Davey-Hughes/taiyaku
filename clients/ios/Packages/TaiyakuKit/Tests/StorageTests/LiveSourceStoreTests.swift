@@ -201,20 +201,28 @@ struct LiveSourceStoreTests {
         #expect(try choices() == [.localSeries("gone"): .rtl, .localLibrary("manga"): .rtl])
     }
 
-    @Test func aFailureInTheWriteLeavesTheWholeCopy() throws {
+    /// The second is the last step of the write, so that no step before it can be in a write of its own.
+    @Test(arguments: ["DELETE ON series", "INSERT ON direction_clean_choices"])
+    func aFailureInTheWriteLeavesTheWholeCopy(step: String) async throws {
         try addSeries("used")
         try read("used-1", page: 1)
         try addSeries("b")
         try addLibrary("manga", with: Self.seriesID("b"))
-        try execute("CREATE TRIGGER fail BEFORE DELETE ON series BEGIN SELECT RAISE(ABORT, 'no'); END")
+        try addEntry("b")
+        try choose(.rtl, .localLibrary("manga"))
+        try execute("CREATE TRIGGER fail BEFORE \(step) BEGIN SELECT RAISE(ABORT, 'no'); END")
 
         #expect(throws: DatabaseError.self) {
-            try catalog.storeAsLive(Self.source(Self.sourceID), openVolumeIDs: [], directions: [:])
+            try catalog.storeAsLive(
+                Self.source(Self.sourceID), openVolumeIDs: [], directions: [Self.seriesID("used"): .rtl]
+            )
         }
 
         #expect(try seriesIDs() == [Self.seriesID("used"), Self.seriesID("b")])
         #expect(try volumeIDs().count == 6)
         #expect(try catalog.fetchOPDSLibraries(sourceID: Self.sourceID).count == 1)
+        #expect(try await catalog.opdsEntries(sourceID: Self.sourceID).count == 1)
+        #expect(try choices() == [.localLibrary("manga"): .rtl])
         #expect(try browsesLive() == false)
     }
 
