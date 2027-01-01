@@ -357,17 +357,19 @@ extension CatalogStore {
     /// Forgets what the lists of a source said, so that every series counts as new, and in which of them each volume was,
     /// because the source can be on another server from now on. When each volume was found stays.
     public func deleteOPDSEntries(sourceID: String) throws {
-        try database.dbQueue.write { db in
-            try db.execute(sql: "DELETE FROM opds_series_entries WHERE sourceID = ?", arguments: [sourceID])
-            try db.execute(
-                sql: "UPDATE opds_volume_sightings SET address = NULL, goneAt = NULL WHERE sourceID = ?",
-                arguments: [sourceID]
-            )
-        }
+        try database.dbQueue.write { try $0.deleteOPDSEntries(sourceID: sourceID) }
     }
 }
 
 extension Database {
+    func deleteOPDSEntries(sourceID: String) throws {
+        try execute(sql: "DELETE FROM opds_series_entries WHERE sourceID = ?", arguments: [sourceID])
+        try execute(
+            sql: "UPDATE opds_volume_sightings SET address = NULL, goneAt = NULL WHERE sourceID = ?",
+            arguments: [sourceID]
+        )
+    }
+
     /// Whether a refresh has found a volume. One that a person only opened from a feed has none.
     func hasSighting(ofVolume id: String) throws -> Bool {
         try Bool.fetchOne(

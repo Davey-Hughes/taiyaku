@@ -761,6 +761,32 @@ extension Database {
         )
     }
 
+    /// Deletes the directions of series that are gone from the library, but for those that a download without a volume
+    /// opens in.
+    func deleteDirections(ofRemovedSeries ids: [String], sourceID: String) throws {
+        guard !ids.isEmpty else { return }
+        let protectedTargets = try directionTargetsOfDownloadsWithoutVolume(sourceID: sourceID)
+        for id in ids {
+            if DirectionTarget(opdsSeriesID: id, sourceID: sourceID).map({ !protectedTargets.contains($0) }) ?? true {
+                try deleteDirection(ofSeries: id, sourceID: sourceID)
+            }
+        }
+    }
+
+    /// Gives an OPDS series a direction, unless it has one of its own.
+    func addDirection(_ direction: ReadingDirection, ofSeries id: String, sourceID: String) throws {
+        guard let target = DirectionTarget(opdsSeriesID: id, sourceID: sourceID) else { return }
+        try cachedStatement(sql: """
+        INSERT OR IGNORE INTO direction_clean_choices (scopeKey, sourceID, targetKey, direction, revision)
+        VALUES (?, ?, ?, ?, NULL)
+        """).execute(
+            arguments: [
+                DirectionStore.encodeScopeKey(.local(sourceID: sourceID)), sourceID,
+                DirectionStore.encodeTargetKey(target), direction.rawValue,
+            ]
+        )
+    }
+
     func deleteDirection(ofOPDSLibrary remoteKey: String, sourceID: String) throws {
         try cachedStatement(sql: "DELETE FROM direction_clean_choices WHERE scopeKey = ? AND targetKey = ?").execute(
             arguments: [

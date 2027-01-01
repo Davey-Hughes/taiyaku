@@ -65,26 +65,7 @@ public struct CatalogStore: Sendable {
     public func upsertSources(_ sources: [Source]) throws {
         try database.dbQueue.write { db in
             for source in sources {
-                try db.execute(
-                    sql: """
-                    INSERT INTO sources (id, kind, name, baseURL, authRef, browsesLive)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(id) DO UPDATE SET
-                        kind = excluded.kind,
-                        name = excluded.name,
-                        baseURL = excluded.baseURL,
-                        authRef = excluded.authRef,
-                        browsesLive = excluded.browsesLive
-                    """,
-                    arguments: [
-                        source.id,
-                        source.kind.rawValue,
-                        source.name,
-                        source.baseURL?.absoluteString,
-                        source.authRef,
-                        source.browsesLive,
-                    ]
-                )
+                try db.upsertSource(source)
             }
         }
     }
@@ -1398,14 +1379,7 @@ public struct CatalogStore: Sendable {
                 ]
             )
             let emptySeriesOfGone = emptySeriesIDs.filter { seriesIDsOfGone.contains($0) }
-            if !emptySeriesOfGone.isEmpty {
-                let protectedTargets = try db.directionTargetsOfDownloadsWithoutVolume(sourceID: sourceID)
-                for id in emptySeriesOfGone {
-                    if DirectionTarget(opdsSeriesID: id, sourceID: sourceID).map({ !protectedTargets.contains($0) }) ?? true {
-                        try db.deleteDirection(ofSeries: id, sourceID: sourceID)
-                    }
-                }
-            }
+            try db.deleteDirections(ofRemovedSeries: emptySeriesOfGone, sourceID: sourceID)
             let changedSeriesIDs = try String.fetchAll(
                 db,
                 sql: """
