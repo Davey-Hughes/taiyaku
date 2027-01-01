@@ -29,11 +29,13 @@
  * out with the name by a screen reader.
  *
  * The OPDS catalog's address, and whether it can be copied, are
- * `CatalogAddress`'s.
+ * `CatalogAddress`'s. A demo's visitor has no row for it: a reading app signs
+ * in with a password or an API key, and a visitor has neither.
  */
 import { Link } from 'react-router'
 import { type About as AboutAnswer, shortCommit } from './about'
 import { CatalogAddress } from './CatalogAddress'
+import { useGate } from './gate'
 import { reasonOf } from './message'
 import { ABOUT } from './pageReads'
 import { PageHeader, PageLoading, Section } from './settingsLayout'
@@ -52,6 +54,7 @@ export function About({ catalogOrigin }: { catalogOrigin?: string } = {}) {
     failures: [failed],
     loadingDrawn,
   } = usePage<[AboutAnswer]>([ABOUT])
+  const visitor = useGate()?.who.visitor === true
   const failure =
     failed === undefined
       ? undefined
@@ -89,16 +92,18 @@ export function About({ catalogOrigin }: { catalogOrigin?: string } = {}) {
                   <a href={answer.repository}>{answer.repository}</a>
                 </dd>
               </div>
-              <div>
-                <dt>OPDS catalog</dt>
-                <dd>
-                  <CatalogAddress
-                    catalog={answer.catalog}
-                    origin={catalogOrigin}
-                    keepsButtonRoom
-                  />
-                </dd>
-              </div>
+              {!visitor && (
+                <div>
+                  <dt>OPDS catalog</dt>
+                  <dd>
+                    <CatalogAddress
+                      catalog={answer.catalog}
+                      origin={catalogOrigin}
+                      keepsButtonRoom
+                    />
+                  </dd>
+                </div>
+              )}
             </dl>
           </Section>
           <Section level={2} title="Formats">

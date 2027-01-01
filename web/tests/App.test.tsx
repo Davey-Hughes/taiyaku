@@ -3050,6 +3050,147 @@ describe('the note editor', () => {
     logged.mockRestore()
   })
 
+  describe('where a write was refused', () => {
+    const REFUSED = 'writing notes: 413 larger than 64 KiB'
+    const editor = (host: HTMLElement) => dialog(host, 'Note')?.textContent
+    const write = async (host: HTMLElement, body: string) => {
+      type(host.querySelector('textarea') as HTMLTextAreaElement, body)
+      await advance(700)
+    }
+    beforeEach(() => {
+      ports.putNotes.mockRejectedValueOnce(new Error(REFUSED))
+    })
+
+    it.each([
+      ['an ordinary account', undefined],
+      ['a demo’s visitor', true],
+    ])(
+      'says so to %s, and not "saved", until a write lands',
+      async (_, visitor) => {
+        const who = { ...administrator.who, admin: false, visitor }
+        const host = mount(
+          <GateContext value={{ ...administrator, who }}>
+            <App work={WORK} onLeave={noop} />
+          </GateContext>,
+        )
+        await settle()
+        press('n')
+        expect(editor(host)).toContain('saved')
+        await write(host, 'too long')
+        expect(editor(host)).toContain(REFUSED)
+        expect(editor(host)).not.toContain('saved')
+
+        type(host.querySelector('textarea') as HTMLTextAreaElement, 'short')
+        expect(editor(host)).toContain(REFUSED)
+        expect(editor(host)).not.toContain('saved')
+
+        await advance(700)
+        expect(editor(host)).not.toContain(REFUSED)
+        expect(editor(host)).toContain('saved')
+      },
+    )
+
+    // The refused note is still among this session's edits, and unwritten.
+    it('goes on saying so where another note is opened', async () => {
+      ports.getNotes.mockResolvedValue({
+        doc: {
+          work: WORK,
+          notes: [
+            {
+              id: 'note-1',
+              edition: 'raw',
+              slot: 2,
+              body: 'a note already here',
+              created: '2026-01-01T00:00:00.000Z',
+              updated: '2026-01-01T00:00:00.000Z',
+            },
+          ],
+        },
+        etag: 'n1',
+      })
+      const host = await open()
+      press('r')
+      press('n')
+      await write(host, 'too long')
+      click(
+        host.querySelector(
+          '[aria-label="Notes on this page"] button',
+        ) as HTMLButtonElement,
+      )
+      expect(host.querySelector('textarea')?.value).toBe('a note already here')
+      expect(editor(host)).toContain(REFUSED)
+      expect(editor(host)).not.toContain('saved')
+    })
+
+    // The note stays on the page and goes with the next write, so until then
+    // it is no more saved with its editor closed than with it open.
+    it.each([
+      ['Escape', () => press('Escape')],
+      ['Close', (host: HTMLElement) => click(button(host, 'Close'))],
+    ])(
+      'goes on saying so once the editor is closed by %s, until a write lands',
+      async (_, close) => {
+        const host = await open()
+        press('n')
+        await write(host, 'too long')
+        close(host)
+        expect(dialog(host, 'Note')).toBeNull()
+        press('n')
+        expect(editor(host)).toContain(REFUSED)
+        expect(editor(host)).not.toContain('saved')
+
+        await write(host, 'short')
+        expect(writeAt(1)[2].notes.map(({ body }) => body)).toEqual([
+          'too long',
+          'short',
+        ])
+        expect(editor(host)).not.toContain(REFUSED)
+        expect(editor(host)).toContain('saved')
+      },
+    )
+
+    it('says nothing of it in the next work', async () => {
+      const host = await open()
+      press('n')
+      await write(host, 'too long')
+      press('Escape')
+      rerender(
+        <GateContext value={administrator}>
+          <App work="vol-02" onLeave={noop} />
+        </GateContext>,
+      )
+      await settle()
+      press('a')
+      expect(dialog(host, 'All notes')?.textContent).not.toContain(REFUSED)
+    })
+
+    it('says so in the next panel where closing the editor sent the write', async () => {
+      const host = await open()
+      press('n')
+      type(host.querySelector('textarea') as HTMLTextAreaElement, 'too long')
+      press('Escape')
+      await settle()
+      expect(ports.putNotes).toHaveBeenCalledTimes(1)
+      press('a')
+      expect(dialog(host, 'All notes')?.textContent).toContain(REFUSED)
+    })
+  })
+
+  it('calls a note laid over another device’s notes saved, and tells of them until the editor is closed', async () => {
+    const host = await open()
+    press('n')
+    ports.putNotes.mockRejectedValueOnce(
+      new Error('412 these notes have changed since you read them'),
+    )
+    type(host.querySelector('textarea') as HTMLTextAreaElement, 'mine')
+    await advance(700)
+    expect(dialog(host, 'Note')?.textContent).toContain('another device')
+    expect(dialog(host, 'Note')?.textContent).toContain('saved')
+    press('Escape')
+    press('n')
+    expect(dialog(host, 'Note')?.textContent).not.toContain('another device')
+  })
+
   it('r reveals the regions, and the list of notes on the page with them', async () => {
     ports.getNotes.mockResolvedValue({
       doc: {
@@ -4234,6 +4375,26 @@ describe('a `user` account — O58', () => {
       expect(helpRow(host, 'L')).toBe(words)
       expect(helpRow(host, 'c')).toBeUndefined()
       expect(help?.textContent).not.toContain('correct this pairing')
+    },
+  )
+
+  it.each([
+    [undefined, 'account: password, API keys, and what is signed in'],
+    [true, 'account: what is signed in, and signing out'],
+  ])(
+    'names A in help by what the account panel has, for visitor %s',
+    async (visitor, words) => {
+      ports.me.mockResolvedValue({
+        user_id: 2,
+        admin: false,
+        can_download: false,
+        can_stream: true,
+        can_stamp: false,
+        visitor,
+      })
+      const host = await openGated()
+      press('?')
+      expect(helpRow(host, 'A')).toBe(words)
     },
   )
 })
@@ -6590,8 +6751,11 @@ describe('notes not saved as the page was left — O1074', () => {
     )
     expect(kept()).toBe(1)
     press('n')
+    expect(dialog(again, 'Note')?.textContent).toContain('500 full')
+    expect(dialog(again, 'Note')?.textContent).not.toContain('saved')
     type(box(again), 'more')
     await advance(700)
+    expect(dialog(again, 'Note')?.textContent).toContain('saved')
     expect(writeAt(1)[2].notes).toHaveLength(2)
     expect(notice(again)).toBeNull()
     expect(kept()).toBe(0)
@@ -8345,6 +8509,117 @@ describe('two editions compared', () => {
       JSON.stringify({ mode: 'single' }),
     )
     expect(compared).toBe(width(await open()))
+  })
+
+  describe('as a demo’s visitor starts', () => {
+    /** The reader opened afresh, as a page load does, by such an account. */
+    async function openAs(visitor?: boolean, work = WORK) {
+      const who = { ...administrator.who, admin: false, visitor }
+      const host = mount(
+        <GateContext value={{ ...administrator, who }}>
+          <App work={work} onLeave={noop} />
+        </GateContext>,
+      )
+      await settle()
+      return host
+    }
+    const pressed = (host: HTMLElement) =>
+      ['One page', 'Compare editions'].filter(
+        (name) => button(host, name)?.getAttribute('aria-pressed') === 'true',
+      )
+    const oneEdition = () =>
+      ports.getSidecarWithEtag.mockResolvedValueOnce({
+        json: JSON.stringify({
+          work: { reading: 'rtl' },
+          editions: { raw: {} },
+          hub: 'raw',
+          alignments: [],
+        }),
+        etag: 's1',
+      })
+    const resetLayout = (host: HTMLElement) => {
+      press('s')
+      click(
+        section(host, 'Layout')?.querySelector('button') as HTMLButtonElement,
+      )
+    }
+
+    it.each([
+      ['a visitor', true, 'Compare editions', 2],
+      ['an account the server says is no visitor', false, 'One page', 0],
+      ['an account of a server that says nothing', undefined, 'One page', 0],
+    ])('opens a work of two for %s', async (_, visitor, name, drawn) => {
+      const host = await openAs(visitor)
+      expect(panes(host)).toHaveLength(drawn)
+      press('Tab')
+      expect(pressed(host)).toEqual([name])
+    })
+
+    it('stores no layout a visitor did not choose, so the next account starts in its own', async () => {
+      const visit = await openAs(true)
+      press('r')
+      await settle()
+      expect(prefsFor('annotations').reveal).toBe(true)
+      expect(prefsFor('layout')).toEqual({})
+      unmount(visit)
+      expect(panes(await openAs())).toEqual([])
+      expect(prefsFor('layout')).toEqual({ mode: 'single' })
+    })
+
+    it('draws a visitor one page of a work of one edition, and compares the next work', async () => {
+      oneEdition()
+      const host = await openAs(true)
+      expect(host.querySelector('.compared')).toBeNull()
+      press('Tab')
+      expect(pressed(host)).toEqual(['One page'])
+      expect(button(host, 'Compare editions')).toBeUndefined()
+      expect(prefsFor('layout')).toEqual({})
+      unmount(host)
+      expect(panes(await openAs(true, 'vol-02'))).toHaveLength(2)
+    })
+
+    it.each(['single', 'two', 'scroll', 'compare'])(
+      'opens for a visitor in the layout the browser holds, and leaves it held: %s',
+      async (mode) => {
+        localStorage.setItem('taiyaku.prefs.layout', JSON.stringify({ mode }))
+        const host = await openAs(true)
+        expect(panes(host)).toHaveLength(mode === 'compare' ? 2 : 0)
+        expect(prefsFor('layout')).toEqual({ mode })
+      },
+    )
+
+    it('keeps what a visitor chooses for every work after it, Compare editions chosen again too', async () => {
+      const first = await openAs(true)
+      press('Tab')
+      click(button(first, 'One page'))
+      await settle()
+      expect(prefsFor('layout')).toEqual({ mode: 'single' })
+      unmount(first)
+      const next = await openAs(true, 'vol-02')
+      expect(panes(next)).toEqual([])
+      press('Tab')
+      click(button(next, 'Compare editions'))
+      await settle()
+      expect(prefsFor('layout')).toEqual({ mode: 'compare' })
+    })
+
+    it('goes back to Compare editions at a visitor’s reset, storing none', async () => {
+      localStorage.setItem('taiyaku.prefs.layout', '{"mode":"single"}')
+      const host = await openAs(true)
+      resetLayout(host)
+      await settle()
+      expect(panes(host)).toHaveLength(2)
+      expect(prefsFor('layout')).toEqual({})
+    })
+
+    it('goes back to one page at any other account’s reset', async () => {
+      compare()
+      const host = await openAs(false)
+      resetLayout(host)
+      await settle()
+      expect(panes(host)).toEqual([])
+      expect(prefsFor('layout')).toEqual({ mode: 'single' })
+    })
   })
 })
 

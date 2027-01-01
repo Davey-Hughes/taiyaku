@@ -10,6 +10,13 @@
 import { createContext, useContext } from 'react'
 import type { Me } from './api'
 
+/**
+ * The query that asks a demo's page for the name and password form. No secret:
+ * the password guards the account, and this only keeps a form that is no use to
+ * a visitor off the page they see.
+ */
+export const FORM_QUERY = 'sign-in'
+
 /** What the gate knows, offered to everything it renders. */
 export interface Gated {
   /** Who the server resolved this browser to, and what it may do. */

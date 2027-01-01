@@ -45,7 +45,7 @@ import { AppRoutes, type InitialDocument } from './Routes'
 import type { Rule } from './rules'
 import { type ScanFeed, seedScanFeed } from './scanFeed'
 import type { SplitEdition } from './splitEditions'
-import type { User } from './users'
+import type { UserList } from './users'
 import type { WorkCuration } from './workCuration'
 
 interface DocumentCommon {
@@ -115,7 +115,7 @@ interface ConfigRulesDocument {
 
 interface ConfigUsersDocument {
   page: 'configUsers'
-  users: { users: User[] }
+  users: UserList
   libraries: Library[]
 }
 

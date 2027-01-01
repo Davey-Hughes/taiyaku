@@ -156,6 +156,20 @@ export function withWayBackLabel(
 }
 
 /**
+ * The reader's keys as a demo's visitor reads them: a visitor has no password
+ * and no API keys, so `A`'s row names what their account panel has. Found by
+ * what the row asks for, as `withoutCorrecting` finds its row, so it reads
+ * either table.
+ */
+export function withVisitorLabel(bindings: ReaderBinding[]): ReaderBinding[] {
+  return bindings.map((b) =>
+    b.resolve(b.keys[0] ?? '', [])?.kind === 'account'
+      ? { ...b, label: 'account: what is signed in, and signing out' }
+      : b,
+  )
+}
+
+/**
  * A keypress, as an intent, or nothing.
  *
  * The alt-tab model: `Space` flips between the current edition and the last

@@ -60,6 +60,71 @@ it('puts the sign-in screen in front of a signed-out visitor at /', async () => 
   expect(root.querySelector('[data-testid="reader"]')).toBeNull()
 })
 
+it('opens a demo cold at /?sign-in on the form, and signs in to the library at /', async () => {
+  vi.resetModules()
+  let signedIn = false
+  const answers: Record<string, unknown> = {
+    '/api/about': ABOUT,
+    '/api/library/status': {
+      libraries: [],
+      arrangement: [],
+      restricted: false,
+    },
+    '/api/library/series': { series: [], unfiled: [] },
+    '/api/library/home': { continuing: [], added: [], read: [] },
+  }
+  const requests = vi.fn(async (url: string, _init?: RequestInit) => {
+    if (url === '/api/demo') return Response.json({ open: true })
+    if (url === '/api/session') {
+      signedIn = true
+      return new Response(null, { status: 204 })
+    }
+    if (!signedIn) return new Response('', { status: 401 })
+    if (url === '/api/me')
+      return Response.json({
+        user_id: 7,
+        admin: false,
+        can_download: true,
+        can_stream: true,
+        can_stamp: false,
+      })
+    return url in answers
+      ? Response.json(answers[url])
+      : new Response(null, { status: 404 })
+  })
+  vi.stubGlobal('fetch', requests)
+  window.history.replaceState(null, '', '/?sign-in')
+  const root = document.createElement('div')
+  root.id = 'root'
+  document.body.append(root)
+  await act(async () => {
+    await import('../src/main')
+  })
+  await settleUntil(
+    'the form',
+    () => root.querySelector('form') !== null,
+    2_000,
+  )
+
+  const entries = window.history.length
+  await act(async () => {
+    root
+      .querySelector('form')
+      ?.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+  })
+  await settleUntil(
+    'the library',
+    () => root.querySelector('#content .empty') !== null,
+    2_000,
+  )
+  expect(location.pathname + location.search).toBe('/')
+  expect(window.history.length).toBe(entries)
+  // The address changes as the library opens, and it asks for nothing twice.
+  expect(
+    requests.mock.calls.filter(([url]) => url === '/api/library/series'),
+  ).toHaveLength(1)
+})
+
 it('mounts the ordinary Account error screen when its document preload fails', async () => {
   vi.resetModules()
   vi.doMock('../src/Account', () => {

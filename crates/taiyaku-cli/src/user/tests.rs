@@ -802,6 +802,7 @@ fn an_account(id: i64, name: &str, role: &str) -> account::Account {
         can_download: true,
         can_stream: true,
         can_stamp: false,
+        visitor: false,
     }
 }
 
@@ -874,4 +875,45 @@ fn the_admin_note_appears_only_for_an_administrator() {
         note.contains("always sees every library"),
         "and what an administrator sees meanwhile: {note}"
     );
+}
+
+#[test]
+fn the_visitors_note_appears_only_when_there_are_visitors() {
+    assert_eq!(visitors_note(0), None);
+    assert_eq!(visitors_note(3).as_deref(), Some("and 3 demo visitor(s)"));
+}
+
+/// The list leaves visitors out, so their names are not ones to edit from here
+/// either, and each command that would says why.
+#[test]
+fn a_visitor_cannot_be_edited_from_the_command_line() {
+    let (_dir, db, flags) = a_library("visitor-edit");
+    let shelf = scratch("visitor-edit-shelf");
+    a_dir_in(&db, &shelf, "Manga");
+    let name = {
+        let library = Library::open(&db).expect("opens");
+        let conn = library.conn();
+        account::open_visit(
+            &conn,
+            library.progress_order(),
+            "t",
+            None,
+            None,
+            account::VISITORS_AT_MOST,
+        )
+        .expect("lets a visitor in");
+        let visitor = account::session_owner(&conn, "t").expect("reads");
+        visitor.expect("signed in").name
+    };
+
+    for refused in [
+        password_with(&with(&flags, &[&name]), &|_| {
+            panic!("asked for a password it would not store")
+        }),
+        command(&with(&flags, &["grant-library", &name, "Manga"])),
+        key_create(&with(&flags, &[&name, "--name", "phone"])),
+    ] {
+        let why = refused.expect_err("refuses");
+        assert!(why.contains("demo visitor"), "{why}");
+    }
 }

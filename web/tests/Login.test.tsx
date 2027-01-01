@@ -1,6 +1,9 @@
 import { act, StrictMode, useLayoutEffect } from 'react'
+import { MemoryRouter } from 'react-router'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Login } from '../src/Login'
+import { deferred } from './support/async'
+import { press } from './support/input'
 import { mount, rerender } from './support/mount'
 
 const noop = () => {}
@@ -262,4 +265,241 @@ describe('Login', () => {
     mount(<Login onSignedIn={noop} />)
     expect(document.title).toBe('Sign in — taiyaku')
   })
+})
+
+describe('Login, on a server that lets visitors in', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  const signedIn = () => 'signed in'
+  const open = (onSignedIn: () => unknown = signedIn, address = '/') =>
+    mount(
+      <MemoryRouter initialEntries={[address]}>
+        <Login onSignedIn={onSignedIn} demo />
+      </MemoryRouter>,
+    )
+  /** The page's one button, whatever it says at the time. */
+  const start = (host: HTMLElement) => {
+    const [found, ...others] = host.querySelectorAll('button')
+    if (!found || others.length > 0) throw new Error('not one button')
+    return found
+  }
+  const isHeld = (host: HTMLElement) =>
+    start(host).getAttribute('aria-disabled') === 'true'
+  const alert = (host: HTMLElement) =>
+    host.querySelector('[role="alert"]')?.textContent
+
+  it('says what the demo is and focuses Start reading, its one button, with no field to fill', () => {
+    const host = open()
+    expect([...host.querySelectorAll('p')].map((p) => p.textContent)).toEqual([
+      'Try taiyaku with a small library of public-domain books, comics and manga.',
+    ])
+    expect(
+      [...host.querySelectorAll('button, a')].map((one) => one.textContent),
+    ).toEqual(['Start reading'])
+    expect(document.activeElement).toBe(start(host))
+    expect(host.querySelector('input')).toBeNull()
+    expect(host.querySelectorAll('h1 .wordmark')).toHaveLength(1)
+    expect(host.firstElementChild?.matches('main.login')).toBe(true)
+  })
+
+  it('asks for one visit, holds Start reading until the answer, and then reports success upward', async () => {
+    const answer = deferred<Response>()
+    const fetchMock = vi.fn(() => answer.promise)
+    vi.stubGlobal('fetch', fetchMock)
+    const onSignedIn = vi.fn(signedIn)
+    const host = open(onSignedIn)
+
+    expect(isHeld(host)).toBe(false)
+    await press(start(host))
+    expect(isHeld(host)).toBe(true)
+    expect(onSignedIn).not.toHaveBeenCalled()
+
+    await act(async () => {
+      answer.resolve(new Response(null, { status: 204 }))
+    })
+    expect(fetchMock.mock.calls).toEqual([['/api/demo', { method: 'POST' }]])
+    expect(onSignedIn).toHaveBeenCalledOnce()
+  })
+
+  it('says Starting… while the visit is made, and Start reading before and after', async () => {
+    const answer = deferred<Response>()
+    vi.stubGlobal('fetch', () => answer.promise)
+    const host = open()
+    const button = start(host)
+    expect(button.textContent).toBe('Start reading')
+    // As Safari leaves it when a button is clicked.
+    button.blur()
+    await press(button)
+    expect(start(host).textContent).toBe('Starting…')
+    expect(document.activeElement).toBe(button)
+
+    await act(async () => {
+      answer.resolve(new Response(null, { status: 503 }))
+    })
+    expect(start(host).textContent).toBe('Start reading')
+    expect(document.activeElement).toBe(button)
+  })
+
+  it('describes Start reading by the sentence that says what the demo is', () => {
+    const host = open()
+    const id = start(host).getAttribute('aria-describedby')
+    expect(id && document.getElementById(id)).toBe(host.querySelector('p'))
+  })
+
+  it.each([
+    ['/', 'Demo — taiyaku'],
+    ['/?sign-in', 'Sign in — taiyaku'],
+  ])('names its tab at %s "%s"', (address, title) => {
+    document.title = 'stale'
+    open(signedIn, address)
+    expect(document.title).toBe(title)
+  })
+
+  /** A browser presses a button at a key-down of Enter that nothing refuses. */
+  it.each([
+    ['Enter', true, true],
+    [' ', true, true],
+    ['Enter', false, false],
+    [' ', false, false],
+    ['Tab', true, false],
+  ])(
+    'at a key-down of "%s" with repeat %s, refuses it: %s',
+    (key, repeat, refused) => {
+      const event = new KeyboardEvent('keydown', {
+        key,
+        repeat,
+        bubbles: true,
+        cancelable: true,
+      })
+      start(open()).dispatchEvent(event)
+      expect(event.defaultPrevented).toBe(refused)
+    },
+  )
+
+  /**
+   * Both clicks land before React draws the button disabled, and each would
+   * make an account of its own.
+   */
+  it('asks for one visit when pressed twice in one frame', async () => {
+    const answer = deferred<Response>()
+    const fetchMock = vi.fn(() => answer.promise)
+    vi.stubGlobal('fetch', fetchMock)
+    const host = open()
+    const pressed = start(host)
+    await act(async () => {
+      pressed.click()
+      pressed.click()
+    })
+    expect(fetchMock).toHaveBeenCalledOnce()
+  })
+
+  it('holds Start reading until what the accepted visit started is over', async () => {
+    const answer = deferred<Response>()
+    vi.stubGlobal('fetch', () => answer.promise)
+    const account = deferred<void>()
+    const onSignedIn = vi.fn(() => account.promise)
+    const host = open(onSignedIn)
+    await press(start(host))
+    await act(async () => {
+      answer.resolve(new Response(null, { status: 204 }))
+    })
+    expect(onSignedIn).toHaveBeenCalledOnce()
+    expect(isHeld(host)).toBe(true)
+
+    await act(async () => {
+      account.resolve()
+    })
+    expect(isHeld(host)).toBe(false)
+  })
+
+  it.each([429, 503])(
+    'says the demo is busy on a %i, and lets Start reading be pressed again',
+    async (status) => {
+      const fetchMock = vi
+        .fn()
+        .mockResolvedValueOnce(new Response(null, { status }))
+        .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      vi.stubGlobal('fetch', fetchMock)
+      const onSignedIn = vi.fn(signedIn)
+      const host = open(onSignedIn)
+      await press(start(host))
+      expect(alert(host)).toBe('The demo is busy. Try again later.')
+      expect(isHeld(host)).toBe(false)
+      expect(onSignedIn).not.toHaveBeenCalled()
+
+      await press(start(host))
+      expect(alert(host)).toBeUndefined()
+      expect(onSignedIn).toHaveBeenCalledOnce()
+    },
+  )
+
+  it('says the demo has ended on a 404', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(new Response('not found', { status: 404 })),
+    )
+    const host = open()
+    await press(start(host))
+    expect(alert(host)).toBe('The demo has ended.')
+  })
+
+  it.each([
+    ['signed in', undefined],
+    [
+      'signed out',
+      'This browser did not keep the sign-in. Allow cookies for this site and try again.',
+    ],
+    [
+      undefined,
+      'The visit started, but the library could not be read. Reload the page.',
+    ],
+  ])(
+    'where the accepted visit’s account comes back %s, says %s',
+    async (came, said) => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue(new Response(null, { status: 204 })),
+      )
+      const host = open(async () => came)
+      await press(start(host))
+      expect(alert(host)).toBe(said)
+      expect(isHeld(host)).toBe(false)
+    },
+  )
+
+  it('says the server’s own sentence for any other refusal', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValue(
+          Response.json({ error: 'not from there' }, { status: 403 }),
+        ),
+    )
+    const host = open()
+    await press(start(host))
+    expect(alert(host)).toBe('not from there')
+  })
+
+  it.each(['/?sign-in', '/?sign-in=', '/?sign-in=1', '/?show=unread&sign-in'])(
+    'is the name and password form of any other server at %s, with Name focused',
+    (address) => {
+      const fetchMock = vi.fn()
+      vi.stubGlobal('fetch', fetchMock)
+      const host = open(noop, address)
+      expect(document.activeElement).toBe(fields(host).name)
+      expect(host.innerHTML).toBe(mount(<Login onSignedIn={noop} />).innerHTML)
+      // A visit starts at a press alone, here as on the visit's own page.
+      expect(fetchMock).not.toHaveBeenCalled()
+    },
+  )
+
+  it.each(['/?signin', '/?q=sign-in', '/#sign-in'])(
+    'offers a visit at %s, which does not ask for the form',
+    (address) => {
+      expect(open(noop, address).querySelector('form')).toBeNull()
+    },
+  )
 })

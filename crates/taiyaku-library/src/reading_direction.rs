@@ -77,6 +77,31 @@ pub fn entries(conn: &Connection, user_id: i64) -> rusqlite::Result<Vec<Entry>> 
     .collect()
 }
 
+/// Whether `writer` may write for `user_id` where that account keeps `most`
+/// writers: it is one of them, or there is room for it. Asked in the transaction
+/// of the write, so that two new writers cannot both take the last place.
+///
+/// **A new writer is refused rather than an old one forgotten**: a writer's row
+/// holds no time, so nothing here says which is the oldest, and a retry from one
+/// that was forgotten would be applied a second time.
+///
+/// # Errors
+///
+/// Returns a SQLite error if the writers cannot be counted.
+pub fn has_room_for(
+    tx: &Transaction<'_>,
+    user_id: i64,
+    writer: &str,
+    most: i64,
+) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT COUNT(*) < ?3 FROM reading_direction_writer
+          WHERE user_id = ?1 AND writer <> ?2",
+        params![user_id, writer, most],
+        |row| row.get(0),
+    )
+}
+
 /// Apply a validated write in the caller's transaction. A duplicate or losing
 /// seed is successful, but only the losing seed advances the writer.
 ///

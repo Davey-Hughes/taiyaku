@@ -3352,6 +3352,116 @@ pub(crate) async fn send_json(
         .unwrap()
 }
 
+/// `state`'s server started again with `--demo` on or off, over the same library.
+///
+/// # Panics
+///
+/// Panics if a router still holds `state`.
+pub(crate) fn started_again(
+    state: std::sync::Arc<ServeState>,
+    demo: bool,
+) -> std::sync::Arc<ServeState> {
+    let mut state = std::sync::Arc::into_inner(state).expect("nothing else holds the state");
+    state.auth.demo = demo;
+    std::sync::Arc::new(state)
+}
+
+/// Has the account of the session `cookie` save one of each thing an account
+/// keeps, as its reader's browser does: a position and a note in the work
+/// `read`, a read mark on the work `marked`, and a group of libraries.
+///
+/// # Panics
+///
+/// Panics if a write is refused.
+pub(crate) async fn reads_as(
+    router: &axum::Router,
+    state: &ServeState,
+    cookie: &str,
+    read: &str,
+    marked: &str,
+) {
+    use serde_json::json;
+    use tower::ServiceExt;
+
+    let (edition, marked, library): (String, i64, i64) = state
+        .library
+        .conn()
+        .query_row(
+            "SELECT (SELECT e.key FROM edition e JOIN work w ON w.id = e.work_id
+                      WHERE w.slug = ?1),
+                    (SELECT id FROM work WHERE slug = ?2),
+                    (SELECT MIN(id) FROM library)",
+            [read, marked],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("the fixture's two works and a library");
+    let notes = format!("/api/works/{read}/notes");
+    let request = |method: &str, uri: &str| {
+        axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "test")
+            .header("origin", "http://test")
+            .header("cookie", cookie)
+            .header("content-type", "application/json")
+    };
+    let tag = router
+        .clone()
+        .oneshot(
+            request("GET", &notes)
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .headers()["etag"]
+        .clone();
+    for (method, uri, body) in [
+        (
+            "PUT",
+            format!("/api/works/{read}/progress"),
+            json!({"edition": edition, "slot": 1}),
+        ),
+        (
+            "PUT",
+            notes,
+            json!({"work": read, "notes": [{
+                "id": "01J8", "edition": edition, "slot": 0, "body": "a visitor's note",
+                "created": "2026-08-05T10:00:00Z", "updated": "2026-08-05T10:00:00Z",
+            }]}),
+        ),
+        (
+            "POST",
+            "/api/library/marks".to_string(),
+            json!({"action": "read", "works": [marked], "series": []}),
+        ),
+        (
+            "PUT",
+            "/api/me/library-arrangement".to_string(),
+            json!({"base": 0, "items": [
+                {"kind": "group", "name": "A visitor's", "libraries": [library]},
+            ]}),
+        ),
+    ] {
+        let mut request = request(method, &uri);
+        if uri.ends_with("/notes") {
+            request = request.header("if-match", &tag);
+        }
+        let response = router
+            .clone()
+            .oneshot(
+                request
+                    .body(axum::body::Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let told = body_string(response).await;
+        assert!(status.is_success(), "{method} {uri}: {status} {told}");
+    }
+}
+
 /// A request carrying a **raw** body — what `config_api::import_rules` wants
 /// tested against, since a rule-export document is sent as the literal bytes
 /// [`taiyaku_library::rules::export_json`] produced rather than re-parsed

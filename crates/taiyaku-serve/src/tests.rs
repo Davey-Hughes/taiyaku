@@ -1571,6 +1571,62 @@ async fn serve_sweeps_expired_sessions_and_lapsed_login_attempts_while_it_runs()
     );
 }
 
+/// `serve` sweeps idle visitors at its start, without `--demo` too: the hourly
+/// sweep is an hour away, and a server restarted daily would seldom reach it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn serve_deletes_idle_visitors_at_its_start() {
+    let tmp = crate::test_support::Fixture::new("serve-sweeps-visitors");
+    let works = vec![crate::test_support::work(&tmp)];
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let addr = probe.local_addr().unwrap().to_string();
+    drop(probe);
+    let library = crate::test_support::library();
+    {
+        let conn = library.conn();
+        taiyaku_library::account::open_visit(
+            &conn,
+            library.progress_order(),
+            "t",
+            None,
+            None,
+            taiyaku_library::account::VISITORS_AT_MOST,
+        )
+        .expect("lets a visitor in");
+        conn.execute(
+            "UPDATE session SET last_seen = datetime('now', '-26 hours')",
+            [],
+        )
+        .expect("backdates the visit");
+    }
+
+    let serving = tokio::spawn({
+        let options = crate::ServeOptions {
+            addr: addr.clone(),
+            cache: Some(tmp.join("cache")),
+            ..crate::ServeOptions::default()
+        };
+        let library = std::sync::Arc::clone(&library);
+        async move { crate::serve(library, crate::Works::fixed(works), options).await }
+    });
+    let url = format!("http://{addr}/api/demo");
+    first_answer(&serving, |left| {
+        ureq::get(&url)
+            .config()
+            .timeout_global(Some(left))
+            .build()
+            .call()
+    })
+    .await
+    .expect("serve answers");
+    serving.abort();
+
+    assert_eq!(
+        taiyaku_library::account::visitors(&library.conn()),
+        Ok(0),
+        "the idle visitor outlived the start"
+    );
+}
+
 /// Every connection [`serve`]'s listener accepts has `TCP_NODELAY` set.
 #[tokio::test]
 async fn every_connection_the_listener_accepts_is_sent_without_delay() {
@@ -1606,4 +1662,25 @@ fn a_pdf_reads_through_this_test_binarys_helper() {
         let error = pages.unwrap_err();
         assert!(error.contains("pdf-hayro"), "{error}");
     }
+}
+
+/// A visitor uses a `--demo` server that has no password, so the warning that
+/// every route refuses would be untrue of it.
+#[test]
+fn the_warning_of_no_password_says_who_a_demo_lets_in() {
+    assert_eq!(
+        crate::no_password_warning(false),
+        "WARNING: this library has no account with a password, so every route will \
+         answer 401. Run `taiyaku library user promote <name>` against the same \
+         --db to set one — it promotes the account this library already has, so \
+         every note and reading position already recorded belongs to it."
+    );
+
+    let demo = crate::no_password_warning(true);
+    assert!(!demo.contains("401"), "{demo}");
+    assert!(demo.contains("visitors --demo lets in"), "{demo}");
+    assert!(
+        demo.contains("library user promote <name>"),
+        "the advice is the same: {demo}"
+    );
 }

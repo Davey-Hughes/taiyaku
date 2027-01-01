@@ -1714,6 +1714,7 @@ async fn a_download_is_prepared_while_the_shared_connection_is_held() {
         can_stream: true,
         can_stamp: false,
         access: taiyaku_library::account::Access::Every,
+        visitor: false,
     });
     let view = crate::view::of_edition(&state, &extensions, &slug, "raw")
         .await

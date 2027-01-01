@@ -82,7 +82,7 @@ import { PageHeader } from './settingsLayout'
 import { SideBySide } from './SideBySide'
 import { usePage } from './usePage'
 import { UserTable } from './UserTable'
-import type { User } from './users'
+import type { User, UserList } from './users'
 
 /**
  * The account the last removal took, and the page its line is drawn on: the
@@ -105,10 +105,7 @@ export function Users() {
     // from a form's refusal.
     failures: [failure, librariesFailure],
     loadingDrawn,
-  } = usePage<[{ users: User[] }, { libraries: Library[] }]>([
-    USER_LIST,
-    LIBRARIES,
-  ])
+  } = usePage<[UserList, { libraries: Library[] }]>([USER_LIST, LIBRARIES])
   /** The store's list of accounts, once the page may draw it. */
   const listed = ready ? usersRead?.users : undefined
   /**
@@ -270,6 +267,7 @@ export function Users() {
         list={
           <UserTable
             users={users}
+            visitors={ready ? usersRead?.visitors : undefined}
             loadingDrawn={loadingDrawn}
             actingAs={gate?.who.user_id}
             // The screen says each thing once: on the page open beside the

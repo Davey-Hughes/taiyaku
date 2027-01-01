@@ -4,6 +4,7 @@ import {
   READER_KEYS,
   type ReaderBinding,
   withoutCorrecting,
+  withVisitorLabel,
   withWayBackLabel,
 } from './keys'
 import type { Direction } from './modules/direction'
@@ -69,6 +70,8 @@ export interface HelpProps {
    * words for it. "Series page" when not given.
    */
   putsSeriesUnder?: boolean
+  /** The account is a demo's visitor: `A`'s row, in either table, says so. */
+  visitor?: boolean
   onClose: () => void
 }
 
@@ -110,11 +113,14 @@ export function Help({
   mayCorrect = false,
   bindings,
   putsSeriesUnder = true,
+  visitor = false,
   onClose,
 }: HelpProps) {
   const panelRef = useRef<HTMLDivElement>(null)
   usePanelFocus(panelRef, visible)
   if (!visible) return null
+  const own =
+    bindings ?? (mayCorrect ? READER_KEYS : withoutCorrecting(READER_KEYS))
   return (
     <div
       className="docked-panel"
@@ -133,8 +139,7 @@ export function Help({
         modules,
         reading,
         withWayBackLabel(
-          bindings ??
-            (mayCorrect ? READER_KEYS : withoutCorrecting(READER_KEYS)),
+          visitor ? withVisitorLabel(own) : own,
           putsSeriesUnder,
         ),
       ).map((group) => (

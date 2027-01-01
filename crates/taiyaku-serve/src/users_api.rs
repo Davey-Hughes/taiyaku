@@ -218,6 +218,15 @@ fn assembled_with_sessions(
     ))
 }
 
+/// The body of both users lists: `users` as rendered, and beside them how many
+/// demo visitors there are, whom [`account::list`] leaves out.
+fn users_body(
+    conn: &rusqlite::Connection,
+    users: &[serde_json::Value],
+) -> Result<serde_json::Value, String> {
+    Ok(serde_json::json!({ "users": users, "visitors": account::visitors(conn)? }))
+}
+
 /// Every account in [`list_users`]'s shape, carrying only live sessions whose
 /// ids are hashed with [`crate::session::document_session_id`] so a
 /// server-rendered document never hands stored token hashes to the renderer.
@@ -236,11 +245,11 @@ pub(crate) fn document_users_body(
             conn, &account, can_log_in, &sessions,
         )?);
     }
-    Ok(serde_json::json!({ "users": users }))
+    users_body(conn, &users)
 }
 
-/// `GET /api/library/users` — every account, with what C4 §4's screen shows
-/// beside each.
+/// `GET /api/library/users` — every account but a demo's visitors, with what
+/// C4 §4's screen shows beside each, and the number of visitors.
 pub(crate) async fn list_users(
     State(state): State<Arc<ServeState>>,
     Extension(principal): Extension<Principal>,
@@ -258,12 +267,12 @@ pub(crate) async fn list_users(
         for (account, can_log_in) in account::list(&conn)? {
             rendered.push(assembled(&conn, &account, can_log_in, token.as_deref())?);
         }
-        Ok::<_, String>(rendered)
+        users_body(&conn, &rendered)
     })
     .await;
 
     match built {
-        Ok(Ok(users)) => Json(serde_json::json!({ "users": users })).into_response(),
+        Ok(Ok(body)) => Json(body).into_response(),
         Ok(Err(why)) => UserAnswer::Failed(why).into_response(),
         Err(why) => user_panicked("listing accounts", &why),
     }

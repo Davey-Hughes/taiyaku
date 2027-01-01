@@ -418,6 +418,33 @@ describe('Users, the table', () => {
     ])
   })
 
+  it.each([
+    [3, '3 demo visitors'],
+    [1, '1 demo visitor'],
+  ])('says how many demo visitors there are, at %i', async (visitors, said) => {
+    vi.mocked(usersApi.listUsers).mockResolvedValue({
+      users: [user()],
+      visitors,
+    })
+    const host = await at()
+    const lines = [...host.querySelectorAll('.user-table p.why')]
+    expect(lines.map((line) => line.textContent)).toEqual([said])
+    expect(names(host)).toEqual(['davey'])
+  })
+
+  it.each([0, undefined])(
+    'says nothing of demo visitors at %s',
+    async (visitors) => {
+      vi.mocked(usersApi.listUsers).mockResolvedValue({
+        users: [user()],
+        visitors,
+      })
+      const host = await at()
+      expect(names(host)).toEqual(['davey'])
+      expect(host.textContent).not.toContain('visitor')
+    },
+  )
+
   it('draws the server sentence, not the path and status, for a list that was refused', async () => {
     vi.mocked(usersApi.listUsers).mockRejectedValue(
       new Error(

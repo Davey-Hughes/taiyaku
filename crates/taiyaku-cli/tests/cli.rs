@@ -1326,8 +1326,27 @@ fn library_user_list_shows_what_each_account_is_granted() {
     })
     .collect();
 
-    let listed = taiyaku_stdout(&["library", "user", "list", "--db", &db]);
+    let list = || taiyaku_stdout(&["library", "user", "list", "--db", &db]);
+    let listed = list();
+    {
+        let library = taiyaku_library::Library::open(Path::new(&db)).expect("opens");
+        taiyaku_library::account::open_visit(
+            &library.conn(),
+            library.progress_order(),
+            "t",
+            None,
+            None,
+            taiyaku_library::account::VISITORS_AT_MOST,
+        )
+        .expect("lets a demo visitor in");
+    }
+    let with_a_visitor = list();
 
+    assert_eq!(
+        with_a_visitor,
+        format!("{listed}and 1 demo visitor(s)\n"),
+        "a visitor is counted, and not listed"
+    );
     assert_eq!(
         said,
         [

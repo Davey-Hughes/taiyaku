@@ -4418,6 +4418,136 @@ describe('Account’s Libraries section', () => {
   })
 })
 
+describe('Account, for a demo’s visitor', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  const session = (id: string, agent: string, current: boolean) => ({
+    id,
+    created: 'then',
+    last_seen: 'today',
+    user_agent: agent,
+    ip: null,
+    current,
+  })
+
+  const headings = async (placement: 'page' | 'panel', visitor?: boolean) => {
+    const own = session('aa', 'Firefox', true)
+    vi.stubGlobal(
+      'fetch',
+      server({
+        '/api/keys': () => json([]),
+        '/api/sessions': () =>
+          json(visitor ? [own] : [own, session('bb', 'Safari', false)]),
+        '/api/about': () => json(ABOUT),
+      }),
+    )
+    const who: Me = {
+      user_id: 9,
+      admin: false,
+      can_download: false,
+      can_stream: true,
+      can_stamp: false,
+      visitor,
+    }
+    const host = mount(
+      <GateContext value={{ who, signOut: noop }}>
+        {placement === 'page' ? (
+          <Account placement="page" onSignedOut={noop} />
+        ) : (
+          <Account visible onClose={noop} onSignedOut={noop} />
+        )}
+      </GateContext>,
+    )
+    await land()
+    expect(buttonSaying(host, 'Sign out')).toBeDefined()
+    return [
+      ...host.querySelectorAll(
+        '.settings-section-title, .reader-panel-heading',
+      ),
+    ]
+      .map((heading) => heading.textContent)
+      .filter((title) => title !== 'Libraries')
+  }
+
+  it.each(['page', 'panel'] as const)(
+    'leaves out Password and API keys, and keeps Signed in and Sign out, on the %s',
+    async (placement) => {
+      expect(await headings(placement, true)).toEqual(['Signed in'])
+      expect(document.querySelector('input')).toBeNull()
+    },
+  )
+
+  it.each(['page', 'panel'] as const)(
+    'keeps both on the %s for an account the server says is no visitor',
+    async (placement) => {
+      expect(await headings(placement, false)).toEqual([
+        'Password',
+        'API keys',
+        'Signed in',
+      ])
+    },
+  )
+
+  /** The parts of the row that lists `agent`'s session: words, then button. */
+  const partsOf = (agent: string) => {
+    const row = [
+      ...document.querySelectorAll('.settings-row, .reader-section-head'),
+    ].find((one) => one.textContent?.includes(agent))
+    return [...(row?.children ?? [])]
+  }
+
+  const revokes = () =>
+    [...document.querySelectorAll('button')].filter(
+      (button) => button.textContent === 'Revoke',
+    )
+
+  it.each(['page', 'panel'] as const)(
+    'lists the visitor’s session on the %s with no Revoke and no empty box for one',
+    async (placement) => {
+      await headings(placement, true)
+      expect(revokes()).toEqual([])
+      const parts = partsOf('Firefox')
+      expect(parts).toHaveLength(1)
+      expect(parts[0]?.textContent).toContain('(this one)')
+      expect(parts[0]?.textContent).toContain('last seen today')
+    },
+  )
+
+  it.each(['page', 'panel'] as const)(
+    'keeps a Revoke on every session on the %s for an ordinary account, its own held',
+    async (placement) => {
+      await headings(placement, false)
+      expect(revokes().map((button) => button.disabled)).toEqual([true, false])
+      expect(partsOf('Firefox')).toHaveLength(2)
+      expect(partsOf('Safari')).toHaveLength(2)
+    },
+  )
+
+  const DELETES = 'Signing out deletes your place and notes.'
+
+  it.each(['page', 'panel'] as const)(
+    'says beside Sign out, on the %s, that it deletes what the visitor saved',
+    async (placement) => {
+      await headings(placement, true)
+      const said = [...document.querySelectorAll('p')].filter(
+        (one) => one.textContent === DELETES,
+      )
+      expect(said).toHaveLength(1)
+      expect(said[0]?.nextElementSibling?.textContent).toBe('Sign out')
+    },
+  )
+
+  it.each(['page', 'panel'] as const)(
+    'says nothing of the kind on the %s for an account that signing out keeps',
+    async (placement) => {
+      await headings(placement, false)
+      expect(document.body.textContent).not.toContain(DELETES)
+    },
+  )
+})
+
 /**
  * **The page placement holds no colour and no `opacity`, and that is the half
  * of this screen a stylesheet cannot be asked about.** An inline `opacity`

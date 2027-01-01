@@ -12,7 +12,8 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Request, State};
+use axum::body::{Body, Bytes};
+use axum::extract::{DefaultBodyLimit, FromRequest as _, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse as _, Response};
@@ -307,6 +308,10 @@ pub enum Role {
 /// a cover or any browse route, because a download-only account must still be
 /// able to see its shelf. Both default to 1 (`schema/004_auth.sql:18`).
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mirrors the independent flag columns of the `user` table"
+)]
 pub struct Principal {
     pub user_id: i64,
     pub role: Role,
@@ -355,6 +360,10 @@ pub struct Principal {
     /// which asserts the other two ARE inherited in the same breath, so this
     /// comment cannot drift from the code.
     pub can_stamp: bool,
+
+    /// Whether this is a demo's visitor (`account::Account::visitor`), whose
+    /// `role` is [`Role::User`].
+    pub visitor: bool,
 }
 
 impl Principal {
@@ -405,6 +414,7 @@ impl Principal {
             can_stream: admin || account.can_stream,
             // No `admin ||`, deliberately — see the field's doc comment.
             can_stamp: account.can_stamp,
+            visitor: account.visitor,
             access: if admin { Access::Every } else { access },
         }
     }
@@ -485,6 +495,7 @@ pub(crate) async fn guard(
     let resolved = match resolved {
         Ok(Resolved::Password(password)) => {
             let permit = state.auth.verifies.permit().await;
+            let state = Arc::clone(&state);
             tokio::task::spawn_blocking(move || verify_basic(&state, password, permit)).await
         }
         other => other,
@@ -504,12 +515,25 @@ pub(crate) async fn guard(
         _ => return refuse(&path),
     };
     let mut request = request;
+    let visitor = principal.visitor;
     request.extensions_mut().insert(principal);
     request.extensions_mut().insert(by);
     if let Some(verified) = verified {
         request.extensions_mut().insert(verified);
     }
-    let mut response = next.run(request).await;
+    let request = if visitor {
+        let read = within_a_visitors_limit(request).await;
+        if read.is_ok() && !still_signed_in(&state, cookie.clone()).await {
+            return refuse(&path);
+        }
+        read
+    } else {
+        Ok(request)
+    };
+    let mut response = match request {
+        Ok(request) => next.run(request).await,
+        Err(refusal) => refusal.into_response(),
+    };
 
     // **The cookie slides where the row slid, in `from_cookie`**: `Max-Age`
     // counts from when the browser receives it, so a cookie set once at login
@@ -522,6 +546,54 @@ pub(crate) async fn guard(
         response.headers_mut().append(header::SET_COOKIE, value);
     }
     response
+}
+
+/// The longest request body a demo's visitor may send. Anybody can be one, and
+/// what they save stays for a day, so the routes' own limits, which suit an
+/// account somebody was given, would let one visitor after another fill the disk.
+const VISITOR_BODY_MAX: usize = 64 * 1024;
+
+/// `request` with its body read, or the 413 for one over [`VISITOR_BODY_MAX`].
+///
+/// **Read here rather than limited by a layer**, which each route's own
+/// `DefaultBodyLimit` would replace, and which a handler that answers a body it
+/// cannot read in its own way would hide. Counted as it arrives, so a body that
+/// states no length is held to it too.
+async fn within_a_visitors_limit(request: Request) -> Result<Request, (StatusCode, String)> {
+    let (parts, body) = request.into_parts();
+    let mut sent = Request::new(body);
+    DefaultBodyLimit::max(VISITOR_BODY_MAX).apply(&mut sent);
+    match Bytes::from_request(sent, &()).await {
+        Ok(bytes) => Ok(Request::from_parts(parts, Body::from(bytes))),
+        Err(refused) if refused.status() == StatusCode::PAYLOAD_TOO_LARGE => Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "a demo visitor can save 64 KiB at a time, and this is more".to_string(),
+        )),
+        Err(refused) => Err((refused.status(), refused.body_text())),
+    }
+}
+
+/// Whether `cookie` still names a live session, asked once a visitor's body has
+/// arrived. Signing out deletes a visitor's account, so a handler that wrote for
+/// one gone meanwhile would answer 500 where the truth is 401. A sign-out later
+/// than this can still meet a handler, whose write the store's foreign keys then
+/// refuse.
+///
+/// Fails closed, as `session::from_cookie` does.
+async fn still_signed_in(state: &Arc<ServeState>, cookie: Option<String>) -> bool {
+    let Some(token) = cookie else {
+        return false;
+    };
+    let state = Arc::clone(state);
+    tokio::task::spawn_blocking(move || {
+        let conn = state.library.read();
+        matches!(
+            taiyaku_library::account::session_owner_checked(&conn, &token),
+            Ok(Some(_))
+        )
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// What resolving a request's credentials came to.

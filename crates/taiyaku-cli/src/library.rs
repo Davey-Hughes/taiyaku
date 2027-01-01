@@ -283,8 +283,9 @@ fn resolve_export_user(conn: &rusqlite::Connection, named: Option<&str>) -> Resu
         None => conn
             // `MIN` over an empty table answers one row holding NULL rather than
             // no rows, so it is typed `Option<i64>` and the NULL is what
-            // reaches the "no accounts" error below.
-            .query_row("SELECT MIN(id) FROM user", [], |row| {
+            // reaches the "no accounts" error below. A demo's visitor can have
+            // the lowest id once the accounts before it are removed.
+            .query_row("SELECT MIN(id) FROM user WHERE visitor = 0", [], |row| {
                 row.get::<_, Option<i64>>(0)
             })
             .map_err(|e| format!("looking up this library's accounts: {e}"))?

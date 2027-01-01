@@ -2459,3 +2459,92 @@ async fn renders_config_rules_users_backup_and_split_editions() {
     );
     mem_renderer.shutdown().await;
 }
+
+/// `session::tests::two_visitors_do_not_meet` over the pages this server
+/// renders: Home's and a series' first paint hold nothing of another visitor's.
+#[tokio::test]
+async fn two_visitors_do_not_meet_in_a_rendered_page() {
+    let (_, state, fixture, [read, _, other]) =
+        test_support::router_over_a_live_library_of_two_directories();
+    let state = test_support::started_again(state, true);
+    let visitor = || {
+        let token = credential::mint_token();
+        let opened = account::open_visit(
+            &state.library.conn(),
+            state.library.progress_order(),
+            &token,
+            None,
+            None,
+            account::VISITORS_AT_MOST,
+        );
+        assert_eq!(opened, Ok(account::Visit::Opened));
+        format!("{}={token}", crate::session::COOKIE_NAME)
+    };
+    let (first, second) = (visitor(), visitor());
+    let (router, renderer) = paired_app(&fixture, &state, SUCCESS).await;
+    let pages = [
+        "/".to_owned(),
+        format!("/series/{}", series_of(&state, &read)),
+    ];
+    let mut before = Vec::new();
+    for page in &pages {
+        renderer.wait_until_ready().await;
+        before.push(seed(request(&router, get(page, &second)).await).await);
+    }
+
+    test_support::reads_as(&router, &state, &first, &read, &other).await;
+
+    for (page, before) in pages.iter().zip(before) {
+        renderer.wait_until_ready().await;
+        let own = seed(request(&router, get(page, &first)).await).await;
+        assert_ne!(
+            own["account"]["user_id"], before["account"]["user_id"],
+            "two visitors are two accounts"
+        );
+        let shown = if page == "/" { "home" } else { "series" };
+        assert_ne!(
+            own[shown], before[shown],
+            "{page} shows its own visitor nothing, so it proves nothing"
+        );
+        renderer.wait_until_ready().await;
+        assert_eq!(
+            seed(request(&router, get(page, &second)).await).await,
+            before,
+            "{page}"
+        );
+    }
+    renderer.shutdown().await;
+}
+
+/// `session::tests::without_the_flag_a_visitors_session_is_no_session` for the
+/// pages this server renders, which resolve the session apart from the guard.
+#[tokio::test]
+async fn without_the_flag_no_page_is_rendered_for_a_visitor() {
+    let (_, state, fixture) = test_support::state_with_two_scanned_roots();
+    let state = test_support::started_again(state, false);
+    let token = credential::mint_token();
+    let opened = account::open_visit(
+        &state.library.conn(),
+        state.library.progress_order(),
+        &token,
+        None,
+        None,
+        account::VISITORS_AT_MOST,
+    );
+    assert_eq!(opened, Ok(account::Visit::Opened));
+    let visitor = format!("{}={token}", crate::session::COOKIE_NAME);
+    let admin = cookie(&state, 1, "admin");
+    let (router, renderer) = paired_app(&fixture, &state, SUCCESS).await;
+
+    renderer.wait_until_ready().await;
+    let shown = request(&router, get("/", &visitor)).await;
+    assert_eq!(
+        body_string(shown).await,
+        INDEX,
+        "the app, with nothing in it"
+    );
+    renderer.wait_until_ready().await;
+    let own = seed(request(&router, get("/", &admin)).await).await;
+    assert_eq!(own["account"]["user_id"], 1, "an ordinary account");
+    renderer.shutdown().await;
+}

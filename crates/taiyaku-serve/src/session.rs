@@ -40,6 +40,11 @@ pub struct AuthConfig {
     pub secure_cookies: bool,
     /// Whether the unauthenticated claim route exists at all (§5, Task 9).
     pub allow_web_setup: bool,
+    /// Whether anybody may read here through a temporary account
+    /// (`POST /api/demo`).
+    pub demo: bool,
+    /// How many visitors that lets in at a time.
+    pub demo_visitors: VisitorCap,
     /// The peers whose `X-Forwarded-For` is believed (§6).
     ///
     /// **A list of ranges rather than a boolean**, because a boolean
@@ -51,6 +56,17 @@ pub struct AuthConfig {
     /// The permits a password verify runs under (O57). See [`VerifyLimit`]
     /// for why they are here and not in a `static`.
     pub verifies: VerifyLimit,
+}
+
+/// How many visitors a demo holds at a time. A type of its own for its default,
+/// since a cap of 0 would be a demo that is always busy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VisitorCap(pub i64);
+
+impl Default for VisitorCap {
+    fn default() -> Self {
+        Self(taiyaku_library::account::VISITORS_AT_MOST)
+    }
 }
 
 /// How many password verifies one server runs at once, and so the most
@@ -563,7 +579,8 @@ pub(crate) enum FromCookie {
         principal: Principal,
         slid: bool,
     },
-    /// No such session, or an expired one.
+    /// No such session, an expired one, or a visitor's on a server without
+    /// `--demo`.
     Unknown,
     /// A real session, on a state-changing request from elsewhere. Kept apart
     /// from `Unknown` so the guard can answer 403 rather than signing the reader
@@ -606,6 +623,14 @@ pub(crate) fn from_cookie(
         };
         let snapshot: &rusqlite::Connection = snapshot.as_deref().unwrap_or(&conn);
         match taiyaku_library::account::session_owner_checked(snapshot, token) {
+            // Without `--demo` a visitor's session is no session, or one who
+            // came back each day would read here for as long as they liked.
+            // Before the origin is asked about and before the slide: a 403
+            // would say that the session is there, and a refusal that moved
+            // `last_seen` would keep the account from the sweep for good.
+            Ok(Some(check)) if check.account.visitor && !state.auth.demo => {
+                return FromCookie::Unknown;
+            }
             Ok(Some(check)) => {
                 if !origin_is_acceptable(method, origin, host) {
                     return FromCookie::CrossSite;
@@ -647,13 +672,12 @@ pub(crate) fn from_cookie(
     FromCookie::Resolved { principal, slid }
 }
 
-/// The origin check, for the two routes that sit **outside** the guard.
+/// The origin check, for the routes that sit **outside** the guard.
 ///
 /// [`origin_is_acceptable`] runs inside `auth::guard` for every other
-/// state-changing request. `login` and `logout` cannot go behind that guard —
-/// one is how a session begins and the other has to work from a session that
-/// has already expired — so the check they would otherwise inherit is applied
-/// here instead.
+/// state-changing request. These cannot go behind it — most are how a session
+/// begins, and `logout` has to work from a session that has already expired —
+/// so the check they would otherwise inherit is applied here instead.
 ///
 /// **Login CSRF is the reason, and it runs the opposite way from the usual
 /// worry.** The attack is not stealing a session: it is a page on another
@@ -667,6 +691,7 @@ pub(crate) fn from_cookie(
 /// real and neither is this server's doing, which is exactly the objection to
 /// resting on them: a permissive CORS layer, or an extractor that accepts a
 /// form encoding, would open this with nothing here changing to say so.
+/// **Neither covers [`visit`]**, which reads no body: a plain form could send it.
 ///
 /// **403 rather than 401**, deliberately. Every client reads a 401 from a login
 /// route as "wrong password", so a reverse proxy that rewrites `Origin` or drops
@@ -924,7 +949,8 @@ enum Attempt {
     Failed,
 }
 
-/// `DELETE /api/session` — end this session.
+/// `DELETE /api/session` — end this session, and with it the account of a
+/// demo's visitor, who has no other way in to it.
 ///
 /// Answers 204 whether or not a session was found: a logout that reports "you
 /// were not logged in" tells a caller something about a token it just presented,
@@ -942,6 +968,10 @@ pub(crate) async fn logout(
     if let Some(token) = token {
         let _ = tokio::task::spawn_blocking(move || {
             let conn = state.library.conn();
+            // A visit that cannot be ended is signed out all the same, and the
+            // sweep deletes a visitor with no session.
+            let _ =
+                taiyaku_library::account::end_visit(&conn, state.library.progress_order(), &token);
             taiyaku_library::account::close_session(&conn, &token)
         })
         .await;
@@ -1064,6 +1094,136 @@ pub(crate) async fn claim(
     }
 }
 
+/// `GET /api/demo` — whether anybody may read here through a temporary account,
+/// for the sign-in page to ask before anybody is signed in.
+///
+/// **Never stored**, or a page would go on offering a visit, or none, after the
+/// server was started again with the flag changed.
+pub(crate) async fn demo(State(state): State<Arc<ServeState>>) -> Response {
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        axum::Json(serde_json::json!({ "open": state.auth.demo })),
+    )
+        .into_response()
+}
+
+/// The most bytes of a visitor's `User-Agent` that are kept. The header is
+/// stored before anything is known of who sent it, so at any length it would let
+/// anybody fill the disk.
+const VISITOR_AGENT_MAX: usize = 512;
+
+/// What one press of "Start reading" came to.
+enum Visiting {
+    /// This browser has a live session already, and keeps it.
+    SignedIn,
+    /// Let in, with this session token.
+    LetIn(String),
+    /// This address has made its allowance of visitors.
+    TooMany,
+    /// There is no room for another.
+    Full,
+    Failed,
+}
+
+/// `POST /api/demo` — make a temporary account for whoever asks, and sign this
+/// browser in to it. A server without `--demo` answers it 404, as [`claim`]
+/// does without its flag.
+///
+/// **A browser with a live session keeps it**, whoever's it is: a new cookie in
+/// its place would leave what that account holds out of its reader's reach.
+///
+/// The body is not read, so a page elsewhere could send this as a plain form:
+/// [`refuse_cross_site`] is all that stops it.
+pub(crate) async fn visit(
+    State(state): State<Arc<ServeState>>,
+    extensions: axum::http::Extensions,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    if !state.auth.demo {
+        return shut();
+    }
+    if let Some(refusal) = refuse_cross_site(&state.auth, &extensions, &headers, &Method::POST) {
+        return refusal;
+    }
+    let address = crate::auth::client_of(&state.auth, &extensions, &headers);
+    let secure_cookies = state.auth.secure_cookies;
+    let VisitorCap(at_most) = state.auth.demo_visitors;
+    let user_agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .map(|agent| agent[..agent.floor_char_boundary(VISITOR_AGENT_MAX)].to_string());
+    let held = token_of(&headers);
+
+    let visiting = tokio::task::spawn_blocking(move || {
+        use taiyaku_library::{account, credential};
+
+        // Held from the first read to the last write, so that presses sent
+        // together cannot each find the last place in the address's allowance.
+        let conn = state.library.conn();
+        if let Some(token) = held {
+            match account::session_owner_checked(&conn, &token) {
+                Ok(Some(_)) => return Visiting::SignedIn,
+                Ok(None) => {}
+                // Whether there is a session to keep is not known.
+                Err(_) => return Visiting::Failed,
+            }
+        }
+        // Fails closed, for [`locked_out`]'s reason: a visit that cannot be
+        // counted would be one of any number.
+        let key = account::visit_key(&account::limiter_address(address));
+        if account::is_locked_out(&conn, &key).unwrap_or(true) {
+            return Visiting::TooMany;
+        }
+        let order = state.library.progress_order();
+        let token = credential::mint_token();
+        match account::open_visit(
+            &conn,
+            order,
+            &token,
+            user_agent.as_deref(),
+            Some(&address.to_string()),
+            at_most,
+        ) {
+            // Counted only now: a press that a full demo refuses would spend
+            // the allowance of everybody behind the address on nothing.
+            Ok(account::Visit::Opened) => {
+                if account::note_failure(&conn, &key).is_ok() {
+                    return Visiting::LetIn(token);
+                }
+                // Where this fails too, nobody holds the token, and the sweep
+                // deletes the account as one that saved nothing.
+                let _ = account::end_visit(&conn, order, &token);
+                Visiting::TooMany
+            }
+            Ok(account::Visit::Full) => Visiting::Full,
+            Err(_) => Visiting::Failed,
+        }
+    })
+    .await;
+
+    match visiting {
+        Ok(Visiting::SignedIn) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Visiting::LetIn(token)) => (
+            StatusCode::NO_CONTENT,
+            [(header::SET_COOKIE, set_cookie(&token, secure_cookies))],
+        )
+            .into_response(),
+        Ok(Visiting::TooMany) => busy(StatusCode::TOO_MANY_REQUESTS),
+        Ok(Visiting::Full) => busy(StatusCode::SERVICE_UNAVAILABLE),
+        Ok(Visiting::Failed) | Err(_) => failed("starting a visit"),
+    }
+}
+
+/// One sentence for both limits, since what a visitor can do about either is
+/// the same. The status says which it was.
+fn busy(status: StatusCode) -> Response {
+    (
+        status,
+        axum::Json(serde_json::json!({ "error": "The demo is busy. Try again later." })),
+    )
+        .into_response()
+}
+
 /// The principal a guarded handler was reached with.
 fn principal_of(extensions: &axum::http::Extensions) -> Option<&Principal> {
     extensions.get::<Principal>()
@@ -1107,6 +1267,23 @@ pub(crate) fn refuse_a_device_credential(extensions: &axum::http::Extensions) ->
             .into_response(),
     )
 }
+
+/// Refuse a demo's visitor on a route that makes another way in to the account:
+/// it has the session it was made with and no other, and is deleted once that is
+/// over.
+fn refuse_a_visitor(extensions: &axum::http::Extensions) -> Option<Response> {
+    principal_of(extensions)
+        .is_some_and(|principal| principal.visitor)
+        .then(|| {
+            (
+                StatusCode::FORBIDDEN,
+                [(header::CONTENT_TYPE, "application/json")],
+                r#"{"error":"a demo visitor's account has no password or API keys"}"#,
+            )
+                .into_response()
+        })
+}
+
 /// **The one gate every administrative route in this server opens with**: an
 /// administrator, *and* a browser session rather than a device credential.
 ///
@@ -1242,6 +1419,9 @@ pub(crate) async fn create_key(
         return shut();
     };
     if let Some(refusal) = refuse_a_device_credential(&extensions) {
+        return refusal;
+    }
+    if let Some(refusal) = refuse_a_visitor(&extensions) {
         return refusal;
     }
     if body.name.trim().is_empty() {
@@ -1393,23 +1573,37 @@ pub(crate) fn resolve_revocation_session_id(
     Ok(Some(session_id))
 }
 
+/// `DELETE /api/sessions/{id}` — end one of this account's sessions.
+///
+/// **A visitor's own is a sign-out**, as [`logout`] has it: they have the one
+/// session they were made with, so without it nobody could reach the account.
 pub(crate) async fn revoke_session(
     State(state): State<Arc<ServeState>>,
     extensions: axum::http::Extensions,
+    headers: axum::http::HeaderMap,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Response {
-    let Some(user_id) = principal_of(&extensions).map(|p| p.user_id) else {
+    let Some((user_id, visitor)) = principal_of(&extensions).map(|p| (p.user_id, p.visitor)) else {
         return shut();
     };
     if let Some(refusal) = refuse_a_device_credential(&extensions) {
         return refusal;
     }
+    let token = token_of(&headers);
     let revoked = tokio::task::spawn_blocking(move || {
+        use taiyaku_library::{account, credential};
+
         let conn = state.library.conn();
         let Some(id) = resolve_revocation_session_id(&conn, user_id, id)? else {
             return Ok(false);
         };
-        taiyaku_library::account::revoke_session(&conn, user_id, &id)
+        if visitor
+            && let Some(token) = token
+            && credential::token_sha256(&token) == id
+        {
+            return account::end_visit(&conn, state.library.progress_order(), &token);
+        }
+        account::revoke_session(&conn, user_id, &id)
     })
     .await;
     match revoked {
@@ -1476,6 +1670,9 @@ pub(crate) async fn change_password(
         return shut();
     };
     if let Some(refusal) = refuse_a_device_credential(&extensions) {
+        return refusal;
+    }
+    if let Some(refusal) = refuse_a_visitor(&extensions) {
         return refusal;
     }
     // **No `refuse_cross_site` here.** This is a guarded route, so the cookie
@@ -1612,6 +1809,7 @@ pub(crate) fn me_body(principal: &Principal) -> serde_json::Value {
         "can_download": principal.can_download,
         "can_stream": principal.can_stream,
         "can_stamp": principal.can_stamp,
+        "visitor": principal.visitor,
         "asset_versions": {
             "page": crate::cover::page_version_suffix(),
             "tile": crate::cover::tile_version_suffix(),
@@ -1621,13 +1819,15 @@ pub(crate) fn me_body(principal: &Principal) -> serde_json::Value {
     })
 }
 
-/// How often a running server sweeps its expired sessions and lapsed
-/// login-attempt windows, after `serve`'s sweep at its start. A window lasts
-/// fifteen minutes and a failed sign-in under a new name leaves a row, so a
-/// day between sweeps would keep a day of an address's failures.
+/// How often a running server sweeps its expired sessions, lapsed
+/// login-attempt windows and idle demo visitors, after `serve`'s sweep at its
+/// start. A window lasts fifteen minutes and a failed sign-in under a new name
+/// leaves a row, so a day between sweeps would keep a day of an address's
+/// failures.
 pub(crate) const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_hours(1);
 
-/// One sweep of the expired sessions and the lapsed login-attempt windows,
+/// One sweep of the expired sessions, the lapsed login-attempt windows and the
+/// idle demo visitors, those last whether or not the server lets in more,
 /// answering a line for stderr for each that deleted a row or failed. On a
 /// connection of its own, so a sweep that waits for the store's write lock
 /// holds up no request on the shared one. Never fatal, as `serve`'s is not.
@@ -1638,7 +1838,8 @@ pub(crate) fn sweep(library: &taiyaku_library::Library) -> Vec<String> {
         Ok(conn) => conn,
         Err(why) => {
             return vec![format!(
-                "could not sweep expired sessions and lapsed login attempts: {why}"
+                "could not sweep expired sessions, lapsed login attempts and idle demo \
+                 visitors: {why}"
             )];
         }
     };
@@ -1652,6 +1853,11 @@ pub(crate) fn sweep(library: &taiyaku_library::Library) -> Vec<String> {
         Ok(0) => {}
         Ok(swept) => lines.push(format!("swept {swept} lapsed login-attempt window(s)")),
         Err(why) => lines.push(format!("could not sweep lapsed login attempts: {why}")),
+    }
+    match account::sweep_visitors(&conn, library.progress_order()) {
+        Ok(0) => {}
+        Ok(swept) => lines.push(format!("deleted {swept} demo visitor(s)")),
+        Err(why) => lines.push(format!("could not sweep idle demo visitors: {why}")),
     }
     lines
 }
@@ -1675,7 +1881,8 @@ pub(crate) fn spawn_sweeper(
             let swept = tokio::task::spawn_blocking(move || sweep(&sweeping.library)).await;
             let lines = swept.unwrap_or_else(|panicked| {
                 vec![format!(
-                    "taiyaku: the sweep of sessions and login attempts panicked: {panicked}"
+                    "taiyaku: the sweep of sessions, login attempts and demo visitors \
+                     panicked: {panicked}"
                 )]
             });
             // Not `eprintln!`, which panics when nothing reads stderr.

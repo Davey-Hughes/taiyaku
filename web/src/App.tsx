@@ -307,6 +307,9 @@ import { within } from './within'
 import { useVolumeBoundary } from './useVolumeBoundary'
 import type { VolumeBoundaryDirection } from './volumeBoundary'
 import { VolumeBoundaryBanner } from './VolumeBoundaryBanner'
+import { saveVisitorPrefs, startingCompared } from './visitorLayout'
+
+const visitorRegistry = startingCompared(registry)
 
 /**
  * How long a burst of `navigate` calls (arrow-stepping, a filmstrip click, a
@@ -354,6 +357,13 @@ const MAX_CONFLICT_RESENDS = 2
  * noise in every profile of the editor.
  */
 const NOTES_PORTS: SignalledPorts = { put: putNotes, get: getNotes }
+
+/** What the last write of the notes came to, where there is something to say. */
+interface NotesNotice {
+  said: string
+  /** Nothing was written, so what is on screen is not what the server holds. */
+  refused: boolean
+}
 
 const CORRECTION_PORTS: CorrectionPorts = {
   patch: patchAlignment,
@@ -1388,10 +1398,15 @@ function App({
   const [notesHistory, setNotesHistory] = useState<History<Note[]>>(() =>
     emptyHistory<Note[]>([]),
   )
-  const [notesNotice, setNotesNotice] = useState<string>()
+  const [notesNotice, setNotesNotice] = useState<NotesNotice>()
+  // For a change of what the panel shows, a closed editor among them. A refusal
+  // stays until a write lands: what was refused is still on the page and kept in
+  // this browser (`PageNotes`), and not on the server.
+  const passNotesNotice = () =>
+    setNotesNotice((said) => (said?.refused ? said : undefined))
   // What laying back the notes this browser had kept has to say. Apart from
-  // `notesNotice`, which only the note panel shows, and which it drops as it
-  // opens: no panel is open as the notes are read.
+  // `notesNotice`, which only the note panel shows, and which drops all but a
+  // refusal as it opens: no panel is open as the notes are read.
   const [keptNotice, setKeptNotice] = useState<string>()
   // Which surface the note panel is showing, every note this editing session
   // has changed, and which of them the panel is showing — one `useState`,
@@ -1417,7 +1432,7 @@ function App({
    * The panel is shut from when the write goes until it answers, and not while
    * it waits its turn: behind a write that hangs, it would stay shut for as
    * long. Nor for what was `laidBack`, which nobody at the page did: its
-   * refusal is told on the page, since no panel is open to show it.
+   * refusal is told on the page too, since no panel is open to show it.
    */
   const writeNotes = useConstant(
     () =>
@@ -1441,8 +1456,8 @@ function App({
             // about the refusal that started it, which is the one they can do
             // something about.
             if (outcome.error !== undefined) console.error(outcome.error)
+            setNotesNotice({ said: outcome.notice, refused: true })
             if (laidBack) setKeptNotice(NOT_SAVED + outcome.notice)
-            else setNotesNotice(outcome.notice)
             return
           }
           draw()
@@ -1457,7 +1472,9 @@ function App({
           // deleted here, or the one in it was on another device.
           const onPage = told === DELETED_KEPT || shut
           if (onPage) setKeptNotice(told)
-          setNotesNotice(onPage ? undefined : told)
+          setNotesNotice(
+            told && !onPage ? { said: told, refused: false } : undefined,
+          )
         } finally {
           // In `finally` for the reason `confirmCorrection` gives: a throw from
           // the success path itself would otherwise leave every control disabled
@@ -1531,10 +1548,12 @@ function App({
   // it writes the whole map rather than the slice that moved. `registry` and
   // the two storage calls are handed in, which is what lets that hook be
   // tested without either.
+  const visitor = useGate()?.who.visitor === true
+  const settings = visitor ? visitorRegistry : registry
   const [prefsMap, setPrefsMap] = usePrefsMap(
-    registry.all(),
+    settings.all(),
     loadPrefs,
-    savePrefs,
+    visitor ? saveVisitorPrefs : savePrefs,
   )
   const prefsMapRef = useRef(prefsMap)
   prefsMapRef.current = prefsMap
@@ -2031,6 +2050,8 @@ function App({
           if (cancelled) return
           const laid = notes.read(read.notes, read.notesEtag, asked)
           pageNotes.current = notes
+          // Of the work before this one, in the same reader.
+          setNotesNotice(undefined)
           setNotesDoc({ work: notes.work, notes: laid.notes })
           setKeptNotice(
             laid.overruled ? OVERRULED : laid.waits ? NOT_LAID : undefined,
@@ -2414,7 +2435,7 @@ function App({
         setEditing((open) =>
           open.panel === 'review' ? open : toggleReview(open),
         )
-        setNotesNotice(undefined)
+        passNotesNotice()
         return
       }
       // Minted here rather than inside the updater below: an updater must stay
@@ -2425,7 +2446,7 @@ function App({
       setEditing((open) =>
         newNote(open, shown, hereRef.current, id, now, anchor),
       )
-      setNotesNotice(undefined)
+      passNotesNotice()
     }
     /**
      * `a`: the review list. Toggles, like `s` does — open it, or close it if
@@ -2441,7 +2462,7 @@ function App({
      */
     function reviewNotes() {
       setEditing(toggleReview)
-      setNotesNotice(undefined)
+      passNotesNotice()
     }
     /**
      * A module's own key.
@@ -4039,7 +4060,7 @@ function App({
   function closeEditor() {
     saveNotes.flush()
     setEditing(nothingOpen())
-    setNotesNotice(undefined)
+    passNotesNotice()
   }
 
   // `Settings.tsx`'s two callbacks, generic over every registered module
@@ -4073,7 +4094,7 @@ function App({
     // `resetPrefs` writes storage and must not run for an id no module claims.
     if (!registry.get(id)) return
     resetPrefs(id)
-    setPrefsMap((map) => sliceReset(map, registry, id))
+    setPrefsMap((map) => sliceReset(map, settings, id))
   }
 
   /**
@@ -4308,7 +4329,7 @@ function App({
     // that id, so there is nothing to show and nothing to clear the notice for.
     if (next === editing) return
     setEditing(next)
-    setNotesNotice(undefined)
+    passNotesNotice()
   }
 
   // The readout lines, from `modules/readouts.ts`'s `readoutLines` — the
@@ -4762,7 +4783,7 @@ function App({
         here.find((h) => h.note.id === gesture.noteId)?.note
       if (!held) return
       setEditing((open) => grabNote(open, held))
-      setNotesNotice(undefined)
+      passNotesNotice()
       dragRef.current = {
         x: event.clientX,
         y: event.clientY,
@@ -5567,7 +5588,8 @@ function App({
         viewing={shown.edition}
         busy={notesBusy}
         saving={notesWrite !== undefined}
-        notice={notesNotice}
+        notice={notesNotice?.said}
+        refused={notesNotice?.refused === true}
         onBody={(body) =>
           editCurrent((current) =>
             // `updated` moves with the body, `created` never does — the two
@@ -5606,7 +5628,7 @@ function App({
           // find next time. Undo is what abandons.
           saveNotes.flush()
           setEditing(nothingOpen())
-          setNotesNotice(undefined)
+          passNotesNotice()
         }}
         canUndo={canUndo(notesHistory)}
         canRedo={canRedo(notesHistory)}
@@ -5687,6 +5709,7 @@ function App({
         reading={effectiveReading}
         mayCorrect={mayCorrect}
         putsSeriesUnder={putsSeriesUnder}
+        visitor={visitor}
         onClose={() => setHelpVisible(false)}
       />
       {/*

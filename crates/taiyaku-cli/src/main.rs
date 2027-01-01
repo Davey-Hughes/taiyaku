@@ -224,7 +224,7 @@ fn print_usage() {
         "       taiyaku serve  <taiyaku.json>... [--addr HOST:PORT] [--db PATH] [--dictionaries DIR] \
          [--stump-url URL] [--stump-key KEY] [--log-requests FILE] [--refresh-stump] \
          [--cache DIR] [--cache-max SIZE] [--pdf-memory SIZE] [--trusted-proxy CIDR]... [--secure-cookies] \
-         [--insecure-cookies] [--allow-web-setup] [--web DIR] [--dirs DIR]..."
+         [--insecure-cookies] [--allow-web-setup] [--demo] [--demo-visitors N] [--web DIR] [--dirs DIR]..."
     );
     println!("       taiyaku library import <taiyaku.json> [--db PATH]");
     println!(
@@ -1343,6 +1343,8 @@ fn serve(args: &[String]) -> Result<(), String> {
             "--cache",
             "--cache-max",
             "--db",
+            "--demo",
+            "--demo-visitors",
             "--dictionaries",
             "--dirs",
             "--insecure-cookies",
@@ -1486,7 +1488,14 @@ fn serve_options(
         }
         (None, None) => None,
     };
-    let auth = serve_auth(args, environment("TAIYAKU_TRUSTED_PROXY").as_deref())?;
+    let demo_visitors = demo_visitors(
+        option_value(args, "--demo-visitors", "a whole number")?,
+        environment,
+    )?;
+    let auth = taiyaku_serve::session::AuthConfig {
+        demo_visitors,
+        ..serve_auth(args, environment("TAIYAKU_TRUSTED_PROXY").as_deref())?
+    };
     // Refused rather than ignored: ignoring `TAIYAKU_FOLDERS` would empty the
     // browser without saying why.
     if environment("TAIYAKU_FOLDERS").is_some() {
@@ -1589,6 +1598,37 @@ fn pdf_memory(
     }
 }
 
+/// How many visitors a demo holds at a time: `flag`, the value given to `serve
+/// --demo-visitors`, or else `TAIYAKU_DEMO_VISITORS`, which is not read beside
+/// the flag, or else `taiyaku_library::account::VISITORS_AT_MOST`. Refused as
+/// [`pdf_memory`] is, naming its source. `0` is refused too: a demo that lets
+/// nobody in is a server without `--demo`. A variable set and empty is unset, so
+/// that a deployment can pass one on whether or not it was given a number.
+/// Accepted without `--demo`, where it changes nothing.
+fn demo_visitors(
+    flag: Option<&str>,
+    environment: &dyn Fn(&str) -> Option<String>,
+) -> Result<taiyaku_serve::session::VisitorCap, String> {
+    let (source, value) = match flag {
+        Some(value) => ("--demo-visitors", value.to_owned()),
+        None => match environment("TAIYAKU_DEMO_VISITORS").filter(|value| !value.is_empty()) {
+            Some(value) => ("TAIYAKU_DEMO_VISITORS", value),
+            None => return Ok(taiyaku_serve::session::VisitorCap::default()),
+        },
+    };
+    // The digits are checked by hand for `cache_size`'s reason.
+    value
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| value.parse().ok())
+        .flatten()
+        .filter(|&most| most > 0)
+        .map(taiyaku_serve::session::VisitorCap)
+        .ok_or_else(|| {
+            format!("{source} `{value}` is not a number of visitors: give a whole number above 0")
+        })
+}
+
 /// The cache's cap when neither `--cache-max` nor `TAIYAKU_CACHE_MAX` sets
 /// one: 10 GiB (spec §6).
 const DEFAULT_CACHE_MAX: u64 = 10 * 1024 * 1024 * 1024;
@@ -1656,8 +1696,8 @@ fn serve_dirs(args: &[String], from_environment: Option<&str>) -> Result<Vec<Pat
     Ok(dirs)
 }
 
-/// `--trusted-proxy`, `--insecure-cookies` and `--allow-web-setup`, read into
-/// what `serve` needs (spec A2 §5 and §6).
+/// `--trusted-proxy`, `--insecure-cookies`, `--allow-web-setup` and `--demo`,
+/// read into what `serve` needs (spec A2 §5 and §6).
 ///
 /// **Configuring any trusted proxy implies `Secure` on the session cookie.** A
 /// proxy in front means TLS terminated there, and a cookie without `Secure`
@@ -1733,8 +1773,10 @@ fn serve_auth(
     let insecure = flag_present(args, "--insecure-cookies");
     let secure = flag_present(args, "--secure-cookies");
     Ok(taiyaku_serve::session::AuthConfig {
+        demo_visitors: taiyaku_serve::session::VisitorCap::default(),
         secure_cookies: (secure || !trusted_proxies.is_empty()) && !insecure,
         allow_web_setup: flag_present(args, "--allow-web-setup"),
+        demo: flag_present(args, "--demo"),
         trusted_proxies,
         verifies: taiyaku_serve::session::VerifyLimit::default(),
     })

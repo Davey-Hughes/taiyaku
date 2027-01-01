@@ -1789,6 +1789,7 @@ fn as_the_fixture_account() -> axum::http::Extensions {
         can_stream: true,
         can_stamp: false,
         access: Access::Every,
+        visitor: false,
     });
     extensions.insert(crate::auth::By::Cookie);
     extensions
@@ -2163,6 +2164,7 @@ fn as_a_reader_granted(roots: Vec<i64>) -> axum::http::Extensions {
         can_stream: true,
         can_stamp: false,
         access: Access::roots(roots),
+        visitor: false,
     });
     extensions
 }
@@ -7617,6 +7619,7 @@ fn can_stream_is_true_when_no_principal_is_present_and_follows_the_flag_when_one
         can_stream: true,
         can_stamp: false,
         access: Access::Every,
+        visitor: false,
     });
     assert!(can_stream(&may));
 
@@ -7628,6 +7631,7 @@ fn can_stream_is_true_when_no_principal_is_present_and_follows_the_flag_when_one
         can_stream: false,
         can_stamp: false,
         access: Access::Every,
+        visitor: false,
     });
     assert!(!can_stream(&may_not));
     assert!(

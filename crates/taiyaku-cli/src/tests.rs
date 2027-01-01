@@ -2835,7 +2835,7 @@ fn serve_refuses_an_unknown_flag() {
     assert_eq!(
         err,
         "serve has no flag `--bogus`; its flags are --addr, --allow-web-setup, --cache, \
-             --cache-max, --db, --dictionaries, --dirs, --insecure-cookies, --log-requests, \
+             --cache-max, --db, --demo, --demo-visitors, --dictionaries, --dirs, --insecure-cookies, --log-requests, \
              --pdf-memory, --refresh-stump, \
              --secure-cookies, --stump-key, --stump-url, --trusted-proxy, --web"
     );
@@ -3293,6 +3293,15 @@ fn no_flags_trusts_nobody() {
     assert!(!auth.allow_web_setup);
 }
 
+/// `--demo` lets anybody in, so nothing but the flag itself may turn it on.
+#[test]
+fn only_the_demo_flag_opens_a_demo() {
+    let demo = |args: &[&str]| super::serve_auth(&argv(args), None).expect("parses").demo;
+    assert!(demo(&["--demo"]));
+    assert!(!demo(&[]));
+    assert!(!demo(&["--allow-web-setup"]));
+}
+
 /// Repeatable, because one household can sit behind two proxies and a flag that
 /// silently kept only the last would be the kind of quiet wrong answer this
 /// command's flag handling exists to refuse.
@@ -3575,6 +3584,76 @@ fn serve_options_refuses_a_cache_cap_that_is_not_a_size() {
     assert_eq!(
         refusal(&["--cache-max"], &[]),
         "--cache-max needs a size, and nothing followed it"
+    );
+}
+
+/// The cap on a demo's visitors reaches `ServeOptions` from `--demo-visitors`,
+/// or else from `TAIYAKU_DEMO_VISITORS`, which is not read at all beside the
+/// flag, or else is 500; and neither turns the demo on.
+#[test]
+fn serve_options_carries_the_visitor_cap_from_the_flag_or_the_variable() {
+    let cap = |args: &[&str], pairs: &[(&str, &str)]| {
+        let auth = super::serve_options(&argv(args), &an_environment(pairs))
+            .expect("options")
+            .auth;
+        assert_eq!(auth.demo, args.contains(&"--demo"), "{args:?} {pairs:?}");
+        auth.demo_visitors.0
+    };
+    let set = |value| [("TAIYAKU_DEMO_VISITORS", value)];
+
+    assert_eq!(cap(&["--demo"], &[]), 500, "500 by default");
+    assert_eq!(cap(&["--demo"], &set("")), 500, "set and empty is unset");
+    assert_eq!(cap(&["--demo"], &set("40")), 40);
+    assert_eq!(cap(&[], &set("40")), 40);
+    assert_eq!(
+        cap(&["--demo-visitors", "7"], &set("40")),
+        7,
+        "the flag wins"
+    );
+    assert_eq!(
+        cap(&["--demo-visitors", "7"], &set("many")),
+        7,
+        "the variable beside the flag is not read"
+    );
+}
+
+/// A cap that is not a whole number above 0 is refused, from the flag or the
+/// variable, rather than served under the default.
+#[test]
+fn serve_options_refuses_a_visitor_cap_that_is_no_number_of_visitors() {
+    let refusal = |args: &[&str], pairs: &[(&str, &str)]| {
+        super::serve_options(&argv(args), &an_environment(pairs))
+            .err()
+            .unwrap_or_else(|| panic!("serve {args:?} with {pairs:?} should have refused"))
+    };
+
+    for value in [
+        "0",
+        "-5",
+        "+5",
+        "2.5",
+        "many",
+        " 5",
+        "5K",
+        "9223372036854775808",
+    ] {
+        let told = format!("`{value}` is not a number of visitors: give a whole number above 0");
+        assert_eq!(
+            refusal(&[], &[("TAIYAKU_DEMO_VISITORS", value)]),
+            format!("TAIYAKU_DEMO_VISITORS {told}")
+        );
+        assert_eq!(
+            refusal(
+                &["--demo-visitors", value],
+                &[("TAIYAKU_DEMO_VISITORS", "40")]
+            ),
+            format!("--demo-visitors {told}"),
+            "a good variable does not stand in for a bad flag"
+        );
+    }
+    assert_eq!(
+        refusal(&["--demo-visitors"], &[]),
+        "--demo-visitors needs a whole number, and nothing followed it"
     );
 }
 

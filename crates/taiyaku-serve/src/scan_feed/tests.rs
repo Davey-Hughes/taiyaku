@@ -26,6 +26,7 @@ fn principal(role: crate::auth::Role, access: Access) -> crate::auth::Principal 
         can_stream: true,
         can_stamp: false,
         access,
+        visitor: false,
     }
 }
 

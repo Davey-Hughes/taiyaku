@@ -82,6 +82,7 @@ fn an_administrator() -> crate::auth::Principal {
         can_stream: true,
         can_stamp: false,
         access: taiyaku_library::account::Access::Every,
+        visitor: false,
     }
 }
 

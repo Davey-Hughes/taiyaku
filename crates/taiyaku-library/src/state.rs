@@ -56,7 +56,7 @@
 
 use std::borrow::Cow;
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -532,6 +532,35 @@ impl ProgressOrder {
         let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
         let written = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         Ok(ProgressWrite { tx, written })
+    }
+
+    /// Forget the saves of the accounts `gone`, whose ids no account has again.
+    /// Without it, a demo's visitors would each leave their entries here for the
+    /// life of the process.
+    ///
+    /// **Only once their deletion is committed.** A save holds this lock from
+    /// before its commit until its arrival is recorded, so one committed before
+    /// the deletion is recorded before this runs. One that comes after it is
+    /// refused by the store's foreign keys, and records nothing.
+    pub(crate) fn forget(&self, gone: &[i64]) {
+        if gone.is_empty() {
+            return;
+        }
+        let gone: HashSet<i64> = gone.iter().copied().collect();
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(user, _), _| !gone.contains(user));
+    }
+
+    /// Whether a save of account `user` is remembered.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn remembers(&self, user: i64) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .any(|(saved_by, _)| *saved_by == user)
     }
 }
 

@@ -29,6 +29,7 @@ fn an_administrator() -> crate::auth::Principal {
         can_stream: true,
         can_stamp: false,
         access: Access::Every,
+        visitor: false,
     }
 }
 

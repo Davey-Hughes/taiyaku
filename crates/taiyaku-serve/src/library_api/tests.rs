@@ -3356,6 +3356,7 @@ fn a_reader_with(access: Access) -> crate::auth::Principal {
         can_stream: true,
         can_stamp: false,
         access,
+        visitor: false,
     }
 }
 
@@ -6573,6 +6574,7 @@ mod curation {
             can_stream: true,
             can_stamp: true,
             access: taiyaku_library::account::Access::Every,
+            visitor: false,
         };
         let mut conn = a.conn();
         conn.trace_v2(

@@ -13,6 +13,7 @@
 import { type ReactNode, useEffect, useRef } from 'react'
 import { Link } from 'react-router'
 import { accountPath, NEW_ACCOUNT } from './configAddress'
+import { count } from './count'
 import { JOINING_DOT } from './joiningDot'
 import { ROW_CELLS, useLineEnds } from './lineEnds'
 import { PageHeader, PageLoading, Section } from './settingsLayout'
@@ -25,6 +26,8 @@ export interface UserTableProps {
    * answer has laid its account over the list first.
    */
   users: User[] | undefined
+  /** How many demo visitors there are, whom no row is drawn for. */
+  visitors?: number
   /** The account this browser is signed in as, where it is known. */
   actingAs?: number
   /** The account whose page is open beside the table, whose row says so. */
@@ -48,6 +51,7 @@ export interface UserTableProps {
 
 export function UserTable({
   users,
+  visitors = 0,
   actingAs,
   opened,
   notices,
@@ -141,6 +145,11 @@ export function UserTable({
             </tbody>
           </table>
         </Section>
+      )}
+      {visitors > 0 && (
+        <p className="why">
+          {count(visitors, 'demo visitor', 'demo visitors')}
+        </p>
       )}
     </div>
   )

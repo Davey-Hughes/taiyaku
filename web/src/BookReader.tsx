@@ -286,6 +286,7 @@ import { wheelNotches } from './viewport'
 import { TopBar } from './TopBar'
 import { useBookNotes } from './useBookNotes'
 import { useVolumeBoundary } from './useVolumeBoundary'
+import { saveVisitorPrefs, startingCompared } from './visitorLayout'
 import { VolumeBoundaryBanner } from './VolumeBoundaryBanner'
 import type { AdjacentVolumeHint } from './nextVolume'
 import type { VolumeBoundaryDirection } from './volumeBoundary'
@@ -531,6 +532,7 @@ const registry = buildRegistry([
   bookPinsModule,
   lookupModule,
 ])
+const visitorRegistry = startingCompared(registry)
 
 /**
  * Whether `to` lays the text out otherwise than `from` does: any setting of
@@ -835,10 +837,11 @@ export function BookReader({
   }>()
   // Where the reader was before an in-book link took them on, for Back.
   const [back, setBack] = useState<Place>()
+  const visitor = gate?.who.visitor === true
   const [prefs, setPrefs] = usePrefsMap(
-    registry.all(),
+    (visitor ? visitorRegistry : registry).all(),
     loadBookPrefs,
-    savePrefs,
+    visitor ? saveVisitorPrefs : savePrefs,
   )
   // Whether a page image, or a figure opened full size, may be drawn larger
   // than its own size: the comic reader's upscale-to-fit, so a cover reads
@@ -2503,10 +2506,13 @@ export function BookReader({
           // None at a match, held and named by this place, which a panel keeps in
           // view rather than the page's first character. None taken with `into`
           // either: that page was named by the row, and a character taken here
-          // would name another once the panel closes.
+          // would name another once the panel closes. Nor at a figure set before
+          // the block: compared, its row is placed from the start, and the words
+          // share that page only until the figure loads and pushes them off, so
+          // kept by them the reader would be taken past it.
           read:
             place.read ??
-            (own || place.into !== undefined
+            (own || place.into !== undefined || (place.figure ?? 0) < 0
               ? undefined
               : readPlaced(host, { block: place.block, at })),
         }
@@ -4906,6 +4912,7 @@ export function BookReader({
         }).filter((m) => fullscreen.supported || m.id !== fullscreenModule.id)}
         bindings={helpKeys(vertical)}
         putsSeriesUnder={putsSeriesUnder}
+        visitor={visitor}
         onClose={() => setPanel(undefined)}
       />
       <BookSettings

@@ -103,6 +103,40 @@ changes too. Removing an account states five counts and the name first, takes no
 work, edition or member with it, and goes back to the table, which says the
 account was removed.
 
+## Demo visitors
+
+A server started with `--demo` ([A demo anyone can
+open](server.md#a-demo-anyone-can-open)) makes a temporary account for anyone
+who presses "Start reading". A visitor reads every library, with progress, read
+marks, notes and library groups of their own that no other visitor sees. They
+cannot download files, write ComicInfo.xml into archives, or have a password or
+an API key, and their Account page has no password or API keys section and no
+"Revoke" beside the browser they are signed in on. One save of theirs, such as
+the notes of one volume, can hold 64 KiB. The browser they started in is the
+only way in to the account.
+
+The server deletes the account, with everything in it, when the visitor signs
+out or a day after its last use. An account whose visitor saved nothing, not a
+place, a read mark, a note, a reading direction or a group or order of the
+libraries, goes an hour after its last use. The server checks at its start, once
+an hour, and when a visitor comes and there is no room, so the deletion can come
+an hour or so late. An ordinary account is never deleted this way.
+
+Of a visitor the server keeps the address they started from and the first 512
+bytes of their browser's `User-Agent` until it deletes the account, and, for the
+limit on visits, the address for up to an hour or so after they start; a
+[backup](backups.md) made meanwhile keeps both for as long as you keep it.
+
+On the web, a note that is not saved yet is kept in the browser, to be saved when
+the book is next opened there. A visitor's unsaved notes go with the account: as
+they sign out, or, where the server deleted the account or was started without
+`--demo`, when that browser next asks the server for anything.
+
+The Users screen leaves visitors out of its table and gives their number under
+it, and `taiyaku library user list` does the same. `taiyaku library export`
+does not name them among a work's other readers, and exports a visitor's notes
+and place only where `--user` names that visitor.
+
 ## Split editions
 
 The Split editions screen, at `/config/split-editions`, lists each edition

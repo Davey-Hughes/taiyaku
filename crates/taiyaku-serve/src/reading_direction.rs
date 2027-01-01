@@ -172,6 +172,11 @@ impl Write {
     }
 }
 
+/// How many writers a demo's visitor may change directions from. Each new one is
+/// a row, and anybody can be a visitor, so without a limit one could add rows for
+/// as long as they liked. A client goes on as the one writer it began as.
+const VISITOR_WRITERS_MAX: i64 = 32;
+
 fn apply(state: &ServeState, principal: &Principal, write: &Write) -> Result<StatusCode, String> {
     let conn = state.library.saving()?;
     let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)
@@ -179,6 +184,13 @@ fn apply(state: &ServeState, principal: &Principal, write: &Write) -> Result<Sta
     let Some(target) = write.target.resolve(&tx, &principal.access)? else {
         return Ok(StatusCode::NOT_FOUND);
     };
+    let writer = write.writer.to_ascii_lowercase();
+    if principal.visitor
+        && !store::has_room_for(&tx, principal.user_id, &writer, VISITOR_WRITERS_MAX)
+            .map_err(|e| e.to_string())?
+    {
+        return Ok(StatusCode::FORBIDDEN);
+    }
     store::apply(
         &tx,
         principal.user_id,
@@ -186,7 +198,7 @@ fn apply(state: &ServeState, principal: &Principal, write: &Write) -> Result<Sta
             target,
             direction: write.direction.map(Into::into),
             seed: write.seed,
-            writer: write.writer.to_ascii_lowercase(),
+            writer,
             sequence: write.sequence,
         },
     )
@@ -210,6 +222,11 @@ pub(crate) async fn put(State(state): State<Arc<ServeState>>, request: Request) 
         Ok(Ok(StatusCode::NOT_FOUND)) => {
             (StatusCode::NOT_FOUND, "reading direction target not found").into_response()
         }
+        Ok(Ok(StatusCode::FORBIDDEN)) => (
+            StatusCode::FORBIDDEN,
+            "a demo visitor can change reading directions from 32 writers at most",
+        )
+            .into_response(),
         Ok(Ok(status)) => status.into_response(),
         Ok(Err(why)) => routes::answered_and_logged(
             StatusCode::INTERNAL_SERVER_ERROR,

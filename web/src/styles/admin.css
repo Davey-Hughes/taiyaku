@@ -2867,6 +2867,11 @@
   font-size: var(--text-meta);
 }
 
+/* Said beside the button it is about, which is the taller of the two. */
+.account .settings-actions > .why {
+  align-self: center;
+}
+
 /* `.remove-user`'s own rules live with `.remove-root`'s above: one shared
    treatment for the product's removal blocks, stated once. */
 

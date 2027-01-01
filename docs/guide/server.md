@@ -300,8 +300,9 @@ the exact request before sending and retry it unchanged after uncertain
 delivery. The server ignores sequences it has already seen or passed for that
 writer; start with a new UUID if its counter is lost. PUT answers `204` for an
 accepted edit, ignored seed or duplicate, and `404` for a missing or
-inaccessible target. Fetch GET after the queue drains to learn the canonical
-values and revisions.
+inaccessible target. A [demo's visitor](#a-demo-anyone-can-open) can use 32
+writer UUIDs: a 33rd is answered `403`, and the 32 go on working. Fetch GET
+after the queue drains to learn the canonical values and revisions.
 
 These preferences leave the catalog's reading direction and reading progress
 untouched. See the [shared JSON examples](../contracts/reading-direction.json)
@@ -551,6 +552,65 @@ what a visitor sent. Without an unambiguous `X-Forwarded-Proto`, taiyaku serves
 the static app entry. `--secure-cookies` alone still supports secure sessions
 behind TLS termination and serves the static app entry: the cookie setting
 does not tell the server the public scheme.
+
+## A demo anyone can open
+
+`taiyaku serve --demo` lets anyone who can reach the server read every library
+on it, without an account from you. Turn it on only where everything the server
+holds may be read by anyone: the sign-in page calls it a small library of
+public-domain books, comics and manga, whatever the server holds. It is off by
+default and has no variable, so in the container add it to the service as a
+`command:`, after the image's own arguments:
+
+```yaml
+    command: ["serve", "--addr", "0.0.0.0:8484", "--web", "/app/web", "--demo"]
+```
+
+The sign-in page then has one button. **Start reading** makes a temporary
+account for that browser and signs it in. The accounts guide says [what a visitor
+can do](accounts.md#demo-visitors) and when the account is deleted. A visitor's
+reader starts in Compare editions, and keeps any layout they choose instead.
+Everything but the sign-in page still needs an account, a visitor's or an
+ordinary one.
+
+To sign in with your own name and password, open the demo's address followed by
+`/?sign-in`, and bookmark it. The address is no secret: anyone may open the form,
+and the password guards the account. In a browser with a visit open it shows the
+library instead, so sign out of the visit first.
+
+- **At most 10 visits start from one address in 15 minutes**, an IPv6 client's
+  /64 counting as one address, and at most 500 visitors exist at a time. Past
+  either limit the page says "The demo is busy. Try again later."
+- **`TAIYAKU_DEMO_VISITORS` sets another number than 500**, a whole number above
+  0, and `--demo-visitors` wins over it. A number below the visitors already there
+  deletes nobody: new ones are refused until enough have gone. An empty value
+  counts as none. Any other that is not a whole number above 0 stops the start,
+  with or without `--demo`, unless `--demo-visitors` is given; a valid one
+  changes nothing without `--demo`. In the container it goes under the service's
+  `environment:`:
+
+  ```yaml
+      environment:
+        TAIYAKU_DEMO_VISITORS: "200"
+  ```
+
+- **Behind a proxy, the address limit needs two things**: the proxy sends
+  `X-Forwarded-For`, and taiyaku is told the proxy's address. [Behind a reverse
+  proxy](#behind-a-reverse-proxy) has both steps. If either is missing,
+  every visitor counts as one address, and the eleventh in 15 minutes is refused.
+- **Behind Cloudflare, the proxy must also pass on the address Cloudflare gives**,
+  as the Cloudflare line under [Nginx Proxy Manager](#nginx-proxy-manager) does.
+  Without it, visitors share Cloudflare's addresses, and so their limits.
+
+To end the demo, start the server without `--demo`. Nobody new is let in, and
+each visitor already there is signed out: a browser that was reading goes back to
+the demo's sign-in page at its next request, and from there to the ordinary one
+once the server has answered that the demo is over. On a sign-in page left open
+since the demo, **Start reading** says "The demo has ended.", and a reload shows
+the ordinary page. Their accounts are [deleted when they would have
+been](accounts.md#demo-visitors), and until then `--demo` turned on again lets
+them back in to what they had, but for the notes their browser had not saved when
+it was signed out.
 
 ## Security headers
 

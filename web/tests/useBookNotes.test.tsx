@@ -936,6 +936,7 @@ function twoAccounts() {
         who = 'B'
         return new Response(null, { status: 204 })
       }
+      if (url === '/api/demo') return Response.json({ open: false })
       if (who === null) return new Response('', { status: 401 })
       if (url === '/api/me') {
         return Response.json({

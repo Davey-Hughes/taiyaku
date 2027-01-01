@@ -1845,6 +1845,8 @@ fn a_forwarded_host_is_honoured_only_from_a_trusted_peer() {
     let trusting = AuthConfig {
         secure_cookies: false,
         allow_web_setup: false,
+        demo: false,
+        demo_visitors: VisitorCap::default(),
         trusted_proxies: vec!["10.0.0.0/8".parse().expect("cidr")],
         verifies: VerifyLimit::default(),
     };
@@ -3080,6 +3082,7 @@ async fn a_password_change_reading_the_lockout_before_its_permit_does_not_stall_
         can_stream: true,
         can_stamp: false,
         access: account::Access::Every,
+        visitor: false,
     });
     extensions.insert(crate::auth::By::Cookie);
     let body = PasswordChange {
@@ -4748,6 +4751,7 @@ async fn a_key_asked_for_before_a_reset_is_not_created_after_it() {
                 can_stream: true,
                 can_stamp: false,
                 access: account::Access::Every,
+                visitor: false,
             });
             let mut headers = HeaderMap::new();
             if by_password {
@@ -5123,14 +5127,15 @@ fn a_sweep_takes_what_has_expired_and_says_so() {
 }
 
 /// A sweep the store refuses is a line for stderr and nothing more, and the
-/// other sweep is still made, whichever of the two is refused.
+/// other sweep is still made, whichever of the two is refused. A visitor is idle
+/// by its session, so the sweep of visitors is refused with the sessions'.
 #[test]
 fn a_refused_sweep_is_said_and_the_other_is_still_made() {
     for (dropped, other, said_of) in [
         (
             "login_attempt",
             "session",
-            [
+            vec![
                 "swept 1 expired session(s)",
                 "could not sweep lapsed login attempts: ",
             ],
@@ -5138,9 +5143,10 @@ fn a_refused_sweep_is_said_and_the_other_is_still_made() {
         (
             "session",
             "login_attempt",
-            [
+            vec![
                 "could not sweep expired sessions: ",
                 "swept 1 lapsed login-attempt window(s)",
+                "could not sweep idle demo visitors: ",
             ],
         ),
     ] {
@@ -5165,7 +5171,7 @@ fn a_refused_sweep_is_said_and_the_other_is_still_made() {
 
         let said = sweep(&state.library);
 
-        assert_eq!(said.len(), 2, "no {dropped}: {said:?}");
+        assert_eq!(said.len(), said_of.len(), "no {dropped}: {said:?}");
         for (line, start) in said.iter().zip(said_of) {
             assert!(line.starts_with(start), "no {dropped}: {said:?}");
         }
@@ -5493,4 +5499,1172 @@ async fn no_sign_in_spends_a_password_changes_allowance() {
         StatusCode::NO_CONTENT,
         "failed sign-ins locked an account out of changing its password"
     );
+}
+
+/// A server with `--demo` on or off, over the fixture work.
+fn demo_server(dir: &std::path::Path, on: bool) -> Arc<ServeState> {
+    let mut state = crate::test_support::state(dir);
+    state.auth.demo = on;
+    Arc::new(state)
+}
+
+/// "Start reading", as a page of this server's own sends it.
+fn visit_request(cookie: Option<&str>) -> Request<Body> {
+    let mut request = Request::post("/api/demo")
+        .header("host", "test")
+        .header("origin", "http://test")
+        .header("user-agent", "a visitor's browser");
+    if let Some(cookie) = cookie {
+        request = request.header("cookie", cookie);
+    }
+    request.body(Body::empty()).unwrap()
+}
+
+/// The session cookie `response` set, as the browser sends it back.
+fn cookie_set_by(response: &Response) -> Option<String> {
+    let set = response.headers().get("set-cookie")?.to_str().unwrap();
+    Some(set.split(';').next().unwrap().to_string())
+}
+
+/// A visitor let in to `state`'s server, as its session cookie.
+async fn let_in(state: &Arc<ServeState>) -> String {
+    let response = answer_to(state, visit_request(None)).await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    cookie_set_by(&response).expect("a visitor is signed in")
+}
+
+fn visitors_of(state: &ServeState) -> i64 {
+    account::visitors(&state.library.conn()).expect("counts the visitors")
+}
+
+/// `uri` as the account of `cookie` reads it, null where it answers nothing, as
+/// the progress of a work never opened does.
+async fn read_as(state: &Arc<ServeState>, cookie: &str, uri: &str) -> serde_json::Value {
+    let request = Request::get(uri)
+        .header("host", "test")
+        .header("cookie", cookie)
+        .body(Body::empty())
+        .unwrap();
+    let response = answer_to(state, request).await;
+    let status = response.status();
+    let body = body_of(response).await;
+    if status == StatusCode::NO_CONTENT {
+        return serde_json::Value::Null;
+    }
+    assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+    serde_json::from_str(&body).expect("a JSON body")
+}
+
+/// What `GET /api/demo` answers somebody who is not signed in.
+async fn is_open(state: &Arc<ServeState>) -> String {
+    let response = answer_to(
+        state,
+        Request::get("/api/demo").body(Body::empty()).unwrap(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["cache-control"],
+        "no-store",
+        "a kept answer would outlive the flag"
+    );
+    body_of(response).await
+}
+
+/// `--demo` is off by default, and without it a server that is somebody's own
+/// library must make no account for a stranger.
+#[tokio::test]
+async fn without_the_flag_nobody_is_let_in() {
+    let tmp = crate::test_support::Fixture::new("demo-off");
+    let state = demo_server(&tmp, false);
+
+    let response = answer_to(&state, visit_request(None)).await;
+
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(cookie_set_by(&response), None);
+    let accounts: i64 = state
+        .library
+        .conn()
+        .query_row("SELECT COUNT(*) FROM user", [], |row| row.get(0))
+        .expect("counts the accounts");
+    assert_eq!(accounts, 1, "the fixture account alone");
+    assert_eq!(is_open(&state).await, r#"{"open":false}"#);
+}
+
+#[tokio::test]
+async fn a_visitor_is_let_in_and_known_as_one() {
+    let tmp = crate::test_support::Fixture::new("demo-let-in");
+    let mut state = crate::test_support::state(&tmp);
+    state.auth.demo = true;
+    state.auth.secure_cookies = true;
+    let state = Arc::new(state);
+    assert_eq!(is_open(&state).await, r#"{"open":true}"#);
+
+    let response = answer_to(&state, from_peer("192.0.2.7", visit_request(None))).await;
+
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let cookie = cookie_set_by(&response).expect("a visitor is signed in");
+    assert_eq!(
+        response.headers()["set-cookie"],
+        set_cookie(&token_in(&cookie), true),
+        "the cookie a login sets"
+    );
+    let me = read_as(&state, &cookie, "/api/me").await;
+    assert_eq!(me["visitor"], true, "{me}");
+    assert_eq!(me["admin"], false, "{me}");
+    assert_eq!(me["can_download"], false, "{me}");
+    assert_eq!(me["can_stream"], true, "{me}");
+    let sessions = read_as(&state, &cookie, "/api/sessions").await;
+    assert_eq!(sessions[0]["user_agent"], "a visitor's browser");
+    assert_eq!(sessions[0]["ip"], "192.0.2.7");
+
+    let administrator = crate::test_support::fixture_session_cookie(&state.library);
+    let me = read_as(&state, &administrator, "/api/me").await;
+    assert_eq!(me["visitor"], false, "{me}");
+}
+
+/// A second press, or a press by a browser signed in to an account of its own,
+/// must not take the place of the session it has: what that account holds would
+/// be out of the reader's reach. Such a press makes no visitor, so it spends
+/// none of its address's allowance and is let through once that is spent.
+#[tokio::test]
+async fn a_browser_already_signed_in_keeps_its_account() {
+    let tmp = crate::test_support::Fixture::new("demo-signed-in");
+    let state = demo_server(&tmp, true);
+    let administrator = crate::test_support::fixture_session_cookie(&state.library);
+    let key = account::visit_key(NO_PEER);
+
+    let response = answer_to(&state, visit_request(Some(&administrator))).await;
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(cookie_set_by(&response), None);
+    assert_eq!((visitors_of(&state), count_under(&state, &key)), (0, 0));
+
+    let visitor = let_in(&state).await;
+    let again = answer_to(&state, visit_request(Some(&visitor))).await;
+    assert_eq!(again.status(), StatusCode::NO_CONTENT);
+    assert_eq!(cookie_set_by(&again), None);
+    assert_eq!((visitors_of(&state), count_under(&state, &key)), (1, 1));
+
+    wind(&state, &key, account::LOCKOUT_AFTER);
+    let spent = answer_to(&state, visit_request(Some(&visitor))).await;
+    assert_eq!(spent.status(), StatusCode::NO_CONTENT);
+}
+
+/// A cookie whose session is over is what a visitor swept while away sends.
+#[tokio::test]
+async fn a_dead_cookie_does_not_keep_a_visitor_out() {
+    let tmp = crate::test_support::Fixture::new("demo-dead-cookie");
+    let state = demo_server(&tmp, true);
+    let dead = format!("{COOKIE_NAME}={}", credential::mint_token());
+
+    let response = answer_to(&state, visit_request(Some(&dead))).await;
+
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let cookie = cookie_set_by(&response).expect("a new session");
+    assert_ne!(cookie, dead);
+    assert_eq!(visitors_of(&state), 1);
+}
+
+/// One address is one /64, as it is to the sign-in's limits: one host answers
+/// from any address in its own.
+#[tokio::test]
+async fn one_address_gets_ten_visits_a_window() {
+    let tmp = crate::test_support::Fixture::new("demo-limit");
+    let state = demo_server(&tmp, true);
+    for nth in 1..=10 {
+        let peer = format!("2001:db8::{nth}");
+        assert_eq!(
+            status_from(&state, &peer, visit_request(None)).await,
+            StatusCode::NO_CONTENT,
+            "visitor {nth}"
+        );
+    }
+
+    let eleventh = answer_to(&state, from_peer("2001:db8::b", visit_request(None))).await;
+
+    assert_eq!(eleventh.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(cookie_set_by(&eleventh), None);
+    assert_eq!(visitors_of(&state), 10);
+    assert_eq!(
+        status_from(&state, "2001:db8:0:1::1", visit_request(None)).await,
+        StatusCode::NO_CONTENT,
+        "another address"
+    );
+}
+
+/// The limit fails closed: a count that cannot be read or written is no limit,
+/// and this route makes accounts for anybody.
+#[tokio::test]
+async fn a_visit_the_limiter_cannot_count_is_refused() {
+    let key = account::visit_key(NO_PEER);
+    for which in ["read", "written"] {
+        let tmp = crate::test_support::Fixture::new("demo-uncounted");
+        let state = demo_server(&tmp, true);
+        if which == "read" {
+            garble_count(&state, &key);
+        } else {
+            refuse_to_record(&state, &key);
+        }
+
+        let told = answer_to(&state, visit_request(None)).await.status();
+
+        assert_eq!(
+            told,
+            StatusCode::TOO_MANY_REQUESTS,
+            "a count not to be {which}"
+        );
+        assert_eq!(visitors_of(&state), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_full_demo_says_so() {
+    let tmp = crate::test_support::Fixture::new("demo-full");
+    let state = demo_server(&tmp, true);
+    for nth in 0..account::VISITORS_AT_MOST {
+        account::open_visit(
+            &state.library.conn(),
+            state.library.progress_order(),
+            &nth.to_string(),
+            None,
+            None,
+            account::VISITORS_AT_MOST,
+        )
+        .expect("fills the server");
+    }
+    assert_eq!(visitors_of(&state), 500);
+
+    let response = answer_to(&state, visit_request(None)).await;
+
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(cookie_set_by(&response), None);
+    assert_eq!(visitors_of(&state), 500);
+}
+
+/// A press at a full demo makes no visitor, so whoever pressed it is let in once
+/// there is room, however often they and the others behind their address tried.
+#[tokio::test]
+async fn a_press_at_a_full_demo_spends_none_of_the_addresss_allowance() {
+    let tmp = crate::test_support::Fixture::new("demo-full-uncounted");
+    let mut state = Arc::into_inner(demo_server(&tmp, true)).expect("the only one");
+    state.auth.demo_visitors = VisitorCap(1);
+    let state = Arc::new(state);
+    let there = let_in(&state).await;
+    let key = account::visit_key(NO_PEER);
+
+    for press in 1..=account::LOCKOUT_AFTER {
+        assert_eq!(
+            answer_to(&state, visit_request(None)).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "press {press}"
+        );
+    }
+    assert_eq!(count_under(&state, &key), 1, "the visit that opened alone");
+
+    answer_to(&state, write_as(&there, Method::DELETE, "/api/session", "")).await;
+    let_in(&state).await;
+    assert_eq!(count_under(&state, &key), 2);
+}
+
+/// Presses sent together must not each find the last place in the allowance.
+#[tokio::test]
+async fn presses_sent_together_do_not_pass_the_addresss_allowance() {
+    let tmp = crate::test_support::Fixture::new("demo-together");
+    let state = demo_server(&tmp, true);
+    let key = account::visit_key(NO_PEER);
+    wind(&state, &key, account::LOCKOUT_AFTER - 1);
+
+    let sent = send_all(&state, (0..16).map(|_| visit_request(None)).collect());
+    let mut told = answers(sent).await.expect("every press is answered");
+
+    told.sort_unstable();
+    assert_eq!(told[0], StatusCode::NO_CONTENT);
+    assert!(
+        told[1..]
+            .iter()
+            .all(|status| *status == StatusCode::TOO_MANY_REQUESTS),
+        "{told:?}"
+    );
+    assert_eq!(visitors_of(&state), 1);
+    assert_eq!(count_under(&state, &key), account::LOCKOUT_AFTER);
+}
+
+/// The cap is the server's configuration. One lowered below the visitors there
+/// are deletes nobody, and refuses the next until enough of them have gone.
+#[tokio::test]
+async fn a_demo_holds_as_many_visitors_as_it_is_told() {
+    let tmp = crate::test_support::Fixture::new("demo-cap");
+    let mut state = Arc::into_inner(demo_server(&tmp, true)).expect("the only one");
+    state.auth.demo_visitors = VisitorCap(2);
+    let state = Arc::new(state);
+    let first = let_in(&state).await;
+    let second = let_in(&state).await;
+    let ask = |state: &Arc<ServeState>| {
+        let state = state.clone();
+        async move { answer_to(&state, visit_request(None)).await.status() }
+    };
+    assert_eq!(ask(&state).await, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(visitors_of(&state), 2);
+
+    let mut lowered = Arc::into_inner(state).expect("the only one");
+    lowered.auth.demo_visitors = VisitorCap(1);
+    let state = Arc::new(lowered);
+    for (leaving, there) in [(&first, 2), (&second, 1)] {
+        assert_eq!(ask(&state).await, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(visitors_of(&state), there, "a visitor was deleted for room");
+        answer_to(
+            &state,
+            write_as(leaving, Method::DELETE, "/api/session", ""),
+        )
+        .await;
+    }
+    assert_eq!(ask(&state).await, StatusCode::NO_CONTENT);
+}
+
+/// A visitor that cannot be recorded is this server's failure, and not a demo
+/// that is busy.
+#[tokio::test]
+async fn a_visit_that_cannot_be_recorded_is_the_servers_failure() {
+    let tmp = crate::test_support::Fixture::new("demo-unrecordable");
+    let state = demo_server(&tmp, true);
+    state
+        .library
+        .conn()
+        .execute("DROP TABLE session", [])
+        .expect("drops");
+
+    let response = answer_to(&state, visit_request(None)).await;
+
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(cookie_set_by(&response), None);
+    assert_eq!(visitors_of(&state), 0);
+}
+
+/// The route takes the origin check a login does: a page elsewhere would sign a
+/// browser in to an account its reader never asked for.
+#[tokio::test]
+async fn a_cross_site_page_cannot_start_a_visit() {
+    let tmp = crate::test_support::Fixture::new("demo-csrf");
+    let state = demo_server(&tmp, true);
+    let mut request = visit_request(None);
+    request
+        .headers_mut()
+        .insert("origin", "http://evil.test".parse().unwrap());
+
+    let response = answer_to(&state, request).await;
+
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(visitors_of(&state), 0);
+}
+
+/// Everything one visitor saves is that visitor's alone. Each answer is read
+/// for the second visitor before and after the first writes, and the first's
+/// own must have changed, or an address that shows none of it would pass.
+/// `document::tests::two_visitors_do_not_meet_in_a_rendered_page` is the same over
+/// the pages this server renders.
+#[tokio::test]
+async fn two_visitors_do_not_meet() {
+    let (router, state, _fixture, [read, _, other]) =
+        crate::test_support::router_over_a_live_library_of_two_directories();
+    drop(router);
+    let state = crate::test_support::started_again(state, true);
+    let first = let_in(&state).await;
+    let second = let_in(&state).await;
+    let shown = [
+        "/api/library/home".to_string(),
+        format!("/api/works/{read}/progress"),
+        format!("/api/works/{read}/notes"),
+        "/api/me/library-arrangement".to_string(),
+    ];
+    let mut before = Vec::new();
+    for uri in &shown {
+        before.push(read_as(&state, &second, uri).await);
+    }
+
+    crate::test_support::reads_as(&build_router(state.clone()), &state, &first, &read, &other)
+        .await;
+
+    for (uri, before) in shown.iter().zip(before) {
+        assert_ne!(
+            read_as(&state, &first, uri).await,
+            before,
+            "{uri} shows its own visitor nothing, so it proves nothing"
+        );
+        assert_eq!(read_as(&state, &second, uri).await, before, "{uri}");
+    }
+    // The mark as read by itself: the first's position on the other work
+    // changes its Home too.
+    let home = read_as(&state, &first, "/api/library/home").await;
+    let finished: Vec<_> = home["read"]
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|work| &work["slug"])
+        .collect();
+    assert_eq!(finished, [&other], "{home}");
+    for cookie in [&first, &second] {
+        let sessions = read_as(&state, cookie, "/api/sessions").await;
+        let current: Vec<_> = sessions
+            .as_array()
+            .expect("a list")
+            .iter()
+            .map(|session| &session["current"])
+            .collect();
+        assert_eq!(current, [true], "not its own session alone: {sessions}");
+    }
+}
+
+/// A request body whose bytes arrive once the test sends them, which says when
+/// the server first waits for them.
+struct HeldBody {
+    waited_for: Option<tokio::sync::oneshot::Sender<()>>,
+    bytes: Option<tokio::sync::oneshot::Receiver<axum::body::Bytes>>,
+}
+
+impl futures_core::Stream for HeldBody {
+    type Item = Result<axum::body::Bytes, std::io::Error>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        if let Some(waited_for) = self.waited_for.take() {
+            let _ = waited_for.send(());
+        }
+        let Some(bytes) = self.bytes.as_mut() else {
+            return std::task::Poll::Ready(None);
+        };
+        std::pin::Pin::new(bytes).poll(cx).map(|sent| {
+            self.bytes = None;
+            sent.ok().map(Ok)
+        })
+    }
+}
+
+/// `request` sent to `state`'s server with its body still to come: what sends
+/// that, and the answer after it. The server is waiting for the body by the time
+/// this returns.
+async fn left_open(
+    state: &Arc<ServeState>,
+    mut request: Request<Body>,
+) -> (
+    tokio::sync::oneshot::Sender<axum::body::Bytes>,
+    tokio::task::JoinHandle<Response>,
+) {
+    let (waited_for, waiting) = tokio::sync::oneshot::channel();
+    let (send, bytes) = tokio::sync::oneshot::channel();
+    *request.body_mut() = Body::from_stream(HeldBody {
+        waited_for: Some(waited_for),
+        bytes: Some(bytes),
+    });
+    let state = Arc::clone(state);
+    let answer = tokio::spawn(async move { answer_to(&state, request).await });
+    waiting.await.expect("the server waits for the body");
+    (send, answer)
+}
+
+/// A request is let in as an account before its body arrives, so a visitor can
+/// open one, sign out, and send the body once the next visitor is in. It must
+/// reach nobody: the account it was let in as is gone, and its id is not given
+/// again. It is answered as a visitor signed out is, before any handler meets a
+/// store that refuses it.
+#[tokio::test]
+async fn a_write_left_open_across_a_sign_out_reaches_no_other_visitor() {
+    use serde_json::json;
+
+    let (router, state, _fixture, [read, _, marked]) =
+        crate::test_support::router_over_a_live_library_of_two_directories();
+    drop(router);
+    let state = crate::test_support::started_again(state, true);
+    let (edition, marked, library): (String, i64, i64) = state
+        .library
+        .conn()
+        .query_row(
+            "SELECT (SELECT e.key FROM edition e JOIN work w ON w.id = e.work_id
+                      WHERE w.slug = ?1),
+                    (SELECT id FROM work WHERE slug = ?2),
+                    (SELECT MIN(id) FROM library)",
+            [&read, &marked],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .expect("the fixture's two works and a library");
+    let leaving = let_in(&state).await;
+    let notes = format!("/api/works/{read}/notes");
+    let tag = answer_to(&state, write_as(&leaving, Method::GET, &notes, ""))
+        .await
+        .headers()["etag"]
+        .clone();
+    let writes = [
+        (
+            Method::PUT,
+            format!("/api/works/{read}/progress"),
+            json!({"edition": edition, "slot": 1}),
+        ),
+        (
+            Method::PUT,
+            notes.clone(),
+            json!({"work": read, "notes": [{
+                "id": "01J8", "edition": edition, "slot": 0, "body": "a note sent late",
+                "created": "2026-08-05T10:00:00Z", "updated": "2026-08-05T10:00:00Z",
+            }]}),
+        ),
+        (
+            Method::POST,
+            "/api/library/marks".to_string(),
+            json!({"action": "read", "works": [marked], "series": []}),
+        ),
+        (
+            Method::PUT,
+            "/api/me/library-arrangement".to_string(),
+            json!({"base": 0, "items": [
+                {"kind": "group", "name": "Sent late", "libraries": [library]},
+            ]}),
+        ),
+        (
+            Method::PUT,
+            "/api/me/reading-direction".to_string(),
+            json!({"target": {"kind": "global"}, "direction": "ltr", "seed": false,
+                   "writer": "01234567-89ab-4cde-8f01-23456789abcd", "sequence": 1}),
+        ),
+    ];
+
+    let mut open = Vec::new();
+    for (method, uri, body) in &writes {
+        let mut request = write_as(&leaving, method.clone(), uri, "");
+        if *uri == notes {
+            request.headers_mut().insert("if-match", tag.clone());
+        }
+        let (send, answer) = left_open(&state, request).await;
+        open.push((uri, body, send, answer));
+    }
+    let signed_out = answer_to(
+        &state,
+        write_as(&leaving, Method::DELETE, "/api/session", ""),
+    );
+    assert_eq!(signed_out.await.status(), StatusCode::NO_CONTENT);
+    let next = let_in(&state).await;
+    let shown = [
+        "/api/library/home".to_string(),
+        format!("/api/works/{read}/progress"),
+        notes.clone(),
+        "/api/me/library-arrangement".to_string(),
+        "/api/me/reading-direction".to_string(),
+    ];
+    let mut before = Vec::new();
+    for uri in &shown {
+        before.push(read_as(&state, &next, uri).await);
+    }
+
+    let mut told = Vec::new();
+    for (uri, body, send, answer) in open {
+        send.send(body.to_string().into())
+            .expect("the server is still waiting");
+        let response = answer.await.expect("no panic");
+        told.push((uri.as_str(), response.status(), body_of(response).await));
+    }
+    for (uri, before) in shown.iter().zip(before) {
+        assert_eq!(read_as(&state, &next, uri).await, before, "{uri}: {told:?}");
+    }
+    for (uri, status, why) in &told {
+        assert_eq!(*status, StatusCode::UNAUTHORIZED, "{uri}: {why}");
+    }
+}
+
+/// An ordinary account outlives its session, so what it sent before it signed
+/// out is saved, where a visitor's has nobody left to belong to. The sessions
+/// are due a slide, so the visitor's refusal could carry a cookie that puts back
+/// the one signing out cleared.
+#[tokio::test]
+async fn a_write_left_open_across_a_sign_out_is_refused_to_a_visitor_alone() {
+    let tmp = crate::test_support::Fixture::new("demo-left-open");
+    let state = demo_server(&tmp, true);
+    let visitor = let_in(&state).await;
+    let (_, reader) = a_reader(&state);
+    let uri = "/api/works/t/notes";
+
+    for (cookie, told) in [
+        (&visitor, StatusCode::UNAUTHORIZED),
+        (&reader, StatusCode::OK),
+    ] {
+        let tag = answer_to(&state, write_as(cookie, Method::GET, uri, ""))
+            .await
+            .headers()["etag"]
+            .clone();
+        state
+            .library
+            .conn()
+            .execute(
+                "UPDATE session SET last_seen = datetime('now', '-20 minutes')",
+                [],
+            )
+            .expect("backdates the sessions");
+        let mut request = write_as(cookie, Method::PUT, uri, "");
+        request.headers_mut().insert("if-match", tag);
+        let (send, answer) = left_open(&state, request).await;
+        let signed_out = write_as(cookie, Method::DELETE, "/api/session", "");
+        assert_eq!(
+            answer_to(&state, signed_out).await.status(),
+            StatusCode::NO_CONTENT
+        );
+
+        send.send(r#"{"work":"t","notes":[]}"#.into())
+            .expect("the server is still waiting");
+        let response = answer.await.expect("no panic");
+        assert_eq!(response.status(), told);
+        if told == StatusCode::UNAUTHORIZED {
+            assert_eq!(cookie_set_by(&response), None);
+        }
+    }
+}
+
+/// `method uri` with `body`, as a page of this server's own sends it for
+/// `cookie`'s account.
+fn write_as(cookie: &str, method: Method, uri: &str, body: &'static str) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("cookie", cookie)
+        .header("host", "test")
+        .header("origin", "http://test")
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .unwrap()
+}
+
+/// An ordinary reader of `state`'s server whose password is `theirs`, as its id
+/// and session cookie.
+fn a_reader(state: &ServeState) -> (i64, String) {
+    let conn = state.library.conn();
+    let id = account::add(&conn, "reader", "theirs", "user").expect("adds a reader");
+    let token = credential::mint_token();
+    account::open_session(&conn, id, &token, None, None).expect("signs in");
+    (id, format!("{COOKIE_NAME}={token}"))
+}
+
+/// Either would be a way in to the account that outlives its session. The
+/// refusal comes before the current password is checked, so no wrong one is
+/// counted.
+#[tokio::test]
+async fn a_visitor_makes_no_key_and_changes_no_password() {
+    let tmp = crate::test_support::Fixture::new("demo-no-credentials");
+    let state = demo_server(&tmp, true);
+    let visitor = let_in(&state).await;
+    let (_, reader) = a_reader(&state);
+    let key = |cookie: &str| write_as(cookie, Method::POST, "/api/keys", r#"{"name":"phone"}"#);
+
+    for request in [key(&visitor), change_with(&visitor, "a guess")] {
+        let uri = request.uri().clone();
+        let response = answer_to(&state, request).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{uri}");
+        let why = body_of(response).await;
+        assert_eq!(
+            why, r#"{"error":"a demo visitor's account has no password or API keys"}"#,
+            "{uri}"
+        );
+    }
+    let id = read_as(&state, &visitor, "/api/me").await["user_id"]
+        .as_i64()
+        .expect("an id");
+    let guesses = account::password_change_key(NO_PEER, id);
+    assert_eq!(count_under(&state, &guesses), 0);
+
+    assert_eq!(
+        answer_to(&state, key(&reader)).await.status(),
+        StatusCode::OK
+    );
+    let changed = answer_to(&state, change_with(&reader, "theirs")).await;
+    assert_eq!(changed.status(), StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn a_visitor_downloads_nothing_and_reads_pages() {
+    let tmp = crate::test_support::Fixture::new("demo-reads");
+    let state = demo_server(&tmp, true);
+    let visitor = let_in(&state).await;
+
+    for (uri, told) in [
+        ("/api/works/t/raw/download", StatusCode::FORBIDDEN),
+        ("/api/works/t/raw/members/0/download", StatusCode::FORBIDDEN),
+        ("/api/works/t/raw/pages/0", StatusCode::OK),
+    ] {
+        let request = write_as(&visitor, Method::GET, uri, "");
+        assert_eq!(answer_to(&state, request).await.status(), told, "{uri}");
+    }
+}
+
+/// `cookie`'s request to put `body` at `uri` over the notes `tag` names, its
+/// length stated, or sent in chunks without one.
+fn put_as(cookie: &str, uri: &str, tag: &str, body: String, chunked: bool) -> Request<Body> {
+    let mut request = write_as(cookie, Method::PUT, uri, "");
+    request
+        .headers_mut()
+        .insert("if-match", tag.parse().unwrap());
+    if chunked {
+        let (send, bytes) = tokio::sync::oneshot::channel();
+        send.send(axum::body::Bytes::from(body))
+            .expect("the receiver is held");
+        *request.body_mut() = Body::from_stream(HeldBody {
+            waited_for: None,
+            bytes: Some(bytes),
+        });
+    } else {
+        request
+            .headers_mut()
+            .insert("content-length", body.len().into());
+        *request.body_mut() = Body::from(body);
+    }
+    request
+}
+
+/// Anybody can be a visitor, so what one can store is bounded by what one can
+/// send: 64 KiB at most, on a route with a limit of its own and one without,
+/// whether or not the request says how long it is. An ordinary account keeps
+/// the limits the routes have.
+#[tokio::test]
+async fn a_visitor_sends_64_kib_at_most() {
+    const MOST: usize = 64 * 1024;
+    let tmp = crate::test_support::Fixture::new("demo-body-limit");
+    let state = demo_server(&tmp, true);
+    let visitor = let_in(&state).await;
+    let (_, reader) = a_reader(&state);
+    let uri = "/api/works/t/notes";
+    // JSON may end in any number of spaces, so the length is the limit's to
+    // judge and nothing else's.
+    let notes = |length: usize| {
+        let empty = r#"{"work":"t","notes":[]}"#;
+        format!("{empty}{}", " ".repeat(length - empty.len()))
+    };
+    let tag = answer_to(&state, write_as(&visitor, Method::GET, uri, ""))
+        .await
+        .headers()["etag"]
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    for (cookie, length, told) in [
+        (&visitor, MOST, StatusCode::OK),
+        (&visitor, MOST + 1, StatusCode::PAYLOAD_TOO_LARGE),
+        (&reader, MOST + 1, StatusCode::OK),
+        (&reader, 2 * 1024 * 1024, StatusCode::OK),
+        (&reader, 2 * 1024 * 1024 + 1, StatusCode::PAYLOAD_TOO_LARGE),
+    ] {
+        for chunked in [false, true] {
+            let request = put_as(cookie, uri, &tag, notes(length), chunked);
+            let response = answer_to(&state, request).await;
+            assert_eq!(response.status(), told, "{length}, chunked: {chunked}");
+        }
+    }
+
+    let over = "x".repeat(MOST + 1);
+    for uri in [
+        "/api/works/t/progress",
+        "/api/me/library-arrangement",
+        "/api/me/reading-direction",
+        "/api/library/works/t/cover",
+    ] {
+        for chunked in [false, true] {
+            let request = put_as(&visitor, uri, "*", over.clone(), chunked);
+            let response = answer_to(&state, request).await;
+            assert_eq!(
+                response.status(),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "{uri}, chunked: {chunked}"
+            );
+        }
+        let request = put_as(&reader, uri, "*", over.clone(), false);
+        let response = answer_to(&state, request).await;
+        assert_ne!(
+            response.status(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "{uri}: an ordinary account met the visitor's limit"
+        );
+    }
+}
+
+/// A visitor who signs out can never sign in again, so nothing is kept for
+/// them, where an ordinary account loses its session alone.
+#[tokio::test]
+async fn signing_out_ends_the_visit() {
+    let tmp = crate::test_support::Fixture::new("demo-sign-out");
+    let state = demo_server(&tmp, true);
+    let visitor = let_in(&state).await;
+    let staying = let_in(&state).await;
+    let (id, reader) = a_reader(&state);
+
+    for cookie in [&visitor, &reader] {
+        let request = write_as(cookie, Method::DELETE, "/api/session", "");
+        let response = answer_to(&state, request).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            cookie_set_by(&response),
+            Some(format!("{COOKIE_NAME}=")),
+            "the cookie is cleared"
+        );
+        let after = answer_to(&state, write_as(cookie, Method::GET, "/api/me", "")).await;
+        assert_eq!(after.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    assert_eq!(visitors_of(&state), 1, "the visitor who signed out alone");
+    let stayed = answer_to(&state, write_as(&staying, Method::GET, "/api/me", "")).await;
+    assert_eq!(stayed.status(), StatusCode::OK);
+    let kept = account::by_id(&state.library.conn(), id).expect("reads");
+    assert!(kept.is_some(), "signing out deleted an ordinary account");
+}
+
+/// A visitor has the one session, so ending it from the list of sessions leaves
+/// no way in, as signing out does, by either of the names the server gives a
+/// session. Naming somebody else's ends nothing, and an ordinary account loses
+/// its session alone.
+#[tokio::test]
+async fn ending_their_own_session_ends_the_visit() {
+    let tmp = crate::test_support::Fixture::new("demo-own-session");
+    let state = demo_server(&tmp, true);
+    let leaving = [let_in(&state).await, let_in(&state).await];
+    let staying = let_in(&state).await;
+    let (id, reader) = a_reader(&state);
+    let stored = |cookie: &str| {
+        let token = cookie.split_once('=').expect("a cookie").1;
+        credential::token_sha256(token)
+    };
+    let end = |cookie: &str, session: &str| {
+        let uri = format!("/api/sessions/{session}");
+        write_as(cookie, Method::DELETE, &uri, "")
+    };
+
+    for theirs in [stored(&staying), document_session_id(&stored(&staying))] {
+        let response = answer_to(&state, end(&leaving[0], &theirs)).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{theirs}");
+    }
+    assert_eq!(visitors_of(&state), 3, "another's session ended a visit");
+
+    for (cookie, session, left) in [
+        (&leaving[0], stored(&leaving[0]), 2),
+        (&leaving[1], document_session_id(&stored(&leaving[1])), 1),
+        (&reader, stored(&reader), 1),
+    ] {
+        let response = answer_to(&state, end(cookie, &session)).await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT, "{session}");
+        let after = answer_to(&state, write_as(cookie, Method::GET, "/api/me", "")).await;
+        assert_eq!(after.status(), StatusCode::UNAUTHORIZED, "{session}");
+        assert_eq!(visitors_of(&state), left, "{session}");
+    }
+
+    let stayed = answer_to(&state, write_as(&staying, Method::GET, "/api/me", "")).await;
+    assert_eq!(stayed.status(), StatusCode::OK);
+    let kept = account::by_id(&state.library.conn(), id).expect("reads");
+    assert!(
+        kept.is_some(),
+        "ending a session deleted an ordinary account"
+    );
+}
+
+/// Anybody can start a visit, so what the server keeps of the request that does
+/// is bounded, where a sign-in, which needs a password, keeps its header whole.
+#[tokio::test]
+async fn a_visit_keeps_512_bytes_of_the_user_agent() {
+    let tmp = crate::test_support::Fixture::new("demo-user-agent");
+    let state = demo_server(&tmp, true);
+    a_reader(&state);
+    let kept = |cookie: &str| -> String {
+        let token = cookie.split_once('=').expect("a cookie").1;
+        state
+            .library
+            .conn()
+            .query_row(
+                "SELECT user_agent FROM session WHERE token_sha256 = ?1",
+                [credential::token_sha256(token)],
+                |row| row.get(0),
+            )
+            .expect("the session is there")
+    };
+
+    for (sent, stored) in [(511, 511), (512, 512), (513, 512), (60_000, 512)] {
+        let agent = "U".repeat(sent);
+        let mut request = visit_request(None);
+        request
+            .headers_mut()
+            .insert("user-agent", agent.parse().unwrap());
+        let response = answer_to(&state, request).await;
+        let cookie = cookie_set_by(&response).expect("a visitor is signed in");
+        assert_eq!(kept(&cookie), agent[..stored], "{sent} sent");
+    }
+
+    let agent = "U".repeat(60_000);
+    let signing_in = Request::post("/api/session")
+        .header("host", "test")
+        .header("origin", "http://test")
+        .header("content-type", "application/json")
+        .header("user-agent", &agent)
+        .body(Body::from(r#"{"name":"reader","password":"theirs"}"#))
+        .unwrap();
+    let response = answer_to(&state, signing_in).await;
+    let cookie = cookie_set_by(&response).expect("the reader is signed in");
+    assert_eq!(kept(&cookie), agent, "an ordinary account's");
+}
+
+/// A change of direction names the writer that made it, and each new writer is
+/// a row, the one thing a visitor can add without end. A writer already known
+/// goes on changing the direction, so a client that comes back finds it
+/// working. An ordinary account has as many as it likes.
+#[tokio::test]
+async fn a_visitor_changes_direction_from_32_writers_at_most() {
+    let tmp = crate::test_support::Fixture::new("demo-direction-writers");
+    let state = demo_server(&tmp, true);
+    let visitor = let_in(&state).await;
+    let other = let_in(&state).await;
+    let (_, reader) = a_reader(&state);
+    let uri = "/api/me/reading-direction";
+    let change = async |cookie: &str, writer: usize, sequence: i64, direction: &str| {
+        let mut request = write_as(cookie, Method::PUT, uri, "");
+        *request.body_mut() = Body::from(
+            serde_json::json!({
+                "target": {"kind": "global"}, "direction": direction, "seed": false,
+                "writer": format!("01234567-89AB-4cde-8f01-{writer:012}"),
+                "sequence": sequence,
+            })
+            .to_string(),
+        );
+        answer_to(&state, request).await.status()
+    };
+    let direction = async |cookie: &str| {
+        let read = read_as(&state, cookie, uri).await;
+        read["entries"][0]["direction"].clone()
+    };
+
+    for writer in 0..32 {
+        for cookie in [&visitor, &reader] {
+            let told = change(cookie, writer, 1, "ltr").await;
+            assert_eq!(told, StatusCode::NO_CONTENT, "{writer}");
+        }
+    }
+    assert_eq!(
+        change(&visitor, 32, 1, "rtl").await,
+        StatusCode::FORBIDDEN,
+        "a writer past the last"
+    );
+    assert_eq!(
+        direction(&visitor).await,
+        "ltr",
+        "the refused change landed"
+    );
+    let rows: i64 = state
+        .library
+        .conn()
+        .query_row(
+            "SELECT MAX(held) FROM (SELECT COUNT(*) AS held FROM reading_direction_writer w
+               JOIN user u ON u.id = w.user_id WHERE u.visitor = 1 GROUP BY u.id)",
+            [],
+            |row| row.get(0),
+        )
+        .expect("counts the writers");
+    assert_eq!(rows, 32);
+
+    for writer in [0, 31] {
+        let sequence = 2;
+        let told = change(&visitor, writer, sequence, "rtl").await;
+        assert_eq!(told, StatusCode::NO_CONTENT, "{writer}, come back");
+        assert_eq!(direction(&visitor).await, "rtl", "{writer}, come back");
+        let told = change(&visitor, writer, sequence + 1, "ltr").await;
+        assert_eq!(told, StatusCode::NO_CONTENT, "{writer}, once more");
+    }
+    assert_eq!(
+        change(&other, 32, 1, "rtl").await,
+        StatusCode::NO_CONTENT,
+        "one visitor's writers were counted against another"
+    );
+    assert_eq!(
+        change(&reader, 32, 1, "rtl").await,
+        StatusCode::NO_CONTENT,
+        "an ordinary account met the visitor's limit"
+    );
+}
+
+/// A visitor who came back each day would otherwise read for as long as they
+/// liked on a server that has stopped being a demo. The refusal leaves the
+/// account's last use where it was, or the sweep would never come to it, and
+/// deletes nothing, so that the flag turned on again lets the visitor back in.
+/// An ordinary account is let in, and its last use moved, whatever the flag.
+#[tokio::test]
+async fn without_the_flag_a_visitors_session_is_no_session() {
+    let tmp = crate::test_support::Fixture::new("demo-ended");
+    let state = demo_server(&tmp, true);
+    let visitor = let_in(&state).await;
+    let (_, reader) = a_reader(&state);
+    // Long enough ago that a request let in moves it.
+    state
+        .library
+        .conn()
+        .execute(
+            "UPDATE session SET last_seen = datetime('now', '-20 hours')",
+            [],
+        )
+        .expect("backdates both sessions");
+    let last_seen = |state: &ServeState, cookie: &str| -> String {
+        let token = cookie.split_once('=').expect("a cookie").1;
+        state
+            .library
+            .conn()
+            .query_row(
+                "SELECT last_seen FROM session WHERE token_sha256 = ?1",
+                [credential::token_sha256(token)],
+                |row| row.get(0),
+            )
+            .expect("the session is there")
+    };
+    let before = last_seen(&state, &visitor);
+
+    let state = crate::test_support::started_again(state, false);
+    let mut elsewhere = write_as(&visitor, Method::PUT, "/api/works/t/progress", "{}");
+    elsewhere
+        .headers_mut()
+        .insert("origin", "http://evil.test".parse().unwrap());
+    for request in [
+        write_as(&visitor, Method::GET, "/api/me", ""),
+        write_as(&visitor, Method::GET, "/api/works/t/raw/pages/0", ""),
+        write_as(&visitor, Method::GET, "/opds/v1.2/catalog", ""),
+        write_as(&visitor, Method::PUT, "/api/works/t/progress", "{}"),
+        elsewhere,
+    ] {
+        let asked = format!("{} {}", request.method(), request.uri());
+        let response = answer_to(&state, request).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{asked}");
+        assert_eq!(cookie_set_by(&response), None, "{asked}");
+    }
+    assert_eq!(last_seen(&state, &visitor), before);
+    assert_eq!(visitors_of(&state), 1);
+    let me = answer_to(&state, write_as(&reader, Method::GET, "/api/me", "")).await;
+    assert_eq!(me.status(), StatusCode::OK, "an ordinary account");
+    assert_ne!(last_seen(&state, &reader), before, "an ordinary account");
+
+    let state = crate::test_support::started_again(state, true);
+    let me = answer_to(&state, write_as(&visitor, Method::GET, "/api/me", "")).await;
+    assert_eq!(me.status(), StatusCode::OK, "the flag on again");
+    assert_ne!(last_seen(&state, &visitor), before);
+}
+
+/// `account::tests::a_deleted_visitors_saves_are_forgotten` for each way this
+/// server deletes a visitor.
+#[tokio::test]
+async fn the_server_forgets_the_saves_of_a_visitor_it_deletes() {
+    let (router, state, _fixture, [read, _, _]) =
+        crate::test_support::router_over_a_live_library_of_two_directories();
+    drop(router);
+    let mut state =
+        Arc::into_inner(crate::test_support::started_again(state, true)).expect("the only one");
+    state.auth.demo_visitors = VisitorCap(4);
+    let state = Arc::new(state);
+    let edition: String = state
+        .library
+        .conn()
+        .query_row(
+            "SELECT e.key FROM edition e JOIN work w ON w.id = e.work_id WHERE w.slug = ?1",
+            [&read],
+            |row| row.get(0),
+        )
+        .expect("the fixture's work");
+    let mut there = Vec::new();
+    for _ in 0..4 {
+        let cookie = let_in(&state).await;
+        let mut request = write_as(
+            &cookie,
+            Method::PUT,
+            &format!("/api/works/{read}/progress"),
+            "",
+        );
+        *request.body_mut() =
+            Body::from(serde_json::json!({"edition": edition, "slot": 1}).to_string());
+        let saved = answer_to(&state, request).await;
+        assert_eq!(saved.status(), StatusCode::NO_CONTENT);
+        let id = read_as(&state, &cookie, "/api/me").await["user_id"]
+            .as_i64()
+            .expect("an id");
+        assert!(state.library.progress_order().remembers(id));
+        there.push((cookie, id));
+    }
+    let idle = |cookie: &str| {
+        let token = cookie.split_once('=').expect("a cookie").1;
+        state
+            .library
+            .conn()
+            .execute(
+                "UPDATE session SET last_seen = datetime('now', '-26 hours')
+                  WHERE token_sha256 = ?1",
+                [credential::token_sha256(token)],
+            )
+            .expect("backdates the visit");
+    };
+    let [replaced, signed_out, ended, swept] = &there[..] else {
+        panic!("four visitors")
+    };
+
+    idle(&replaced.0);
+    let_in(&state).await;
+    let sign_out = write_as(&signed_out.0, Method::DELETE, "/api/session", "");
+    answer_to(&state, sign_out).await;
+    let token = ended.0.split_once('=').expect("a cookie").1;
+    let uri = format!("/api/sessions/{}", credential::token_sha256(token));
+    answer_to(&state, write_as(&ended.0, Method::DELETE, &uri, "")).await;
+    idle(&swept.0);
+    sweep(&state.library);
+
+    assert_eq!(visitors_of(&state), 1, "the one let in last");
+    for (how, (_, id)) in [
+        ("replaced", replaced),
+        ("signed out", signed_out),
+        ("session ended", ended),
+        ("swept", swept),
+    ] {
+        assert!(!state.library.progress_order().remembers(*id), "{how}");
+    }
+}
+
+/// Turning the flag off must not keep the visitors it let in, on a server that
+/// then runs for months.
+#[tokio::test(start_paused = true)]
+async fn the_hourly_sweep_deletes_idle_visitors_with_the_flag_off() {
+    let tmp = crate::test_support::Fixture::new("demo-sweep");
+    let state = demo_server(&tmp, false);
+    an_idle_visitor(&state);
+
+    let schedule = spawn_sweeper(Arc::clone(&state), SWEEP_EVERY);
+    tokio::time::sleep(SWEEP_EVERY).await;
+    for _ in 0..1000 {
+        if visitors_of(&state) == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    schedule.abort();
+
+    assert_eq!(visitors_of(&state), 0);
+}
+
+/// A visitor on `state`'s server whose last use was over a day ago.
+fn an_idle_visitor(state: &ServeState) {
+    let conn = state.library.conn();
+    account::open_visit(
+        &conn,
+        state.library.progress_order(),
+        "t",
+        None,
+        None,
+        account::VISITORS_AT_MOST,
+    )
+    .expect("lets a visitor in");
+    conn.execute(
+        "UPDATE session SET last_seen = datetime('now', '-26 hours')
+          WHERE token_sha256 = ?1",
+        [credential::token_sha256("t")],
+    )
+    .expect("backdates the visit");
+}
+
+#[test]
+fn a_sweep_says_how_many_visitors_it_deleted() {
+    let tmp = crate::test_support::Fixture::new("demo-sweep-says");
+    let state = demo_server(&tmp, true);
+    an_idle_visitor(&state);
+
+    assert_eq!(sweep(&state.library), ["deleted 1 demo visitor(s)"]);
+    assert!(sweep(&state.library).is_empty(), "nothing is left to say");
 }

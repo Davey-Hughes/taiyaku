@@ -240,8 +240,9 @@ async fn every_route_refuses_an_anonymous_request() {
 ///
 /// This asserts the exemption is exactly the paths that *cannot* be guarded,
 /// and says for each why — a login cannot already be authenticated, a logout
-/// has to work from an expired session, and a claim is what creates the first
-/// account. Anything else appearing here fails.
+/// has to work from an expired session, a claim is what creates the first
+/// account, and a demo is asked for by a browser with no account yet. Anything
+/// else appearing here fails.
 #[tokio::test]
 async fn open_routes_are_the_ones_that_cannot_be_guarded() {
     let open: Vec<&'static str> = crate::routes::open_routes()
@@ -250,7 +251,7 @@ async fn open_routes_are_the_ones_that_cannot_be_guarded() {
         .collect();
     assert_eq!(
         open,
-        vec!["/api/session", "/api/claim"],
+        vec!["/api/session", "/api/claim", "/api/demo"],
         "the guard's exemption list changed; every entry needs a reason a \
          guarded route could not serve it"
     );
@@ -319,6 +320,23 @@ async fn open_routes_are_the_ones_that_cannot_be_guarded() {
         .await
         .expect("answers");
     assert_eq!(claim.status(), StatusCode::NOT_FOUND);
+
+    // Demo: anonymous, and 204 with the flag on, since the visitor's account is
+    // what the request makes.
+    let tmp4 = crate::test_support::Fixture::new("auth-open-demo");
+    let mut state = crate::test_support::state(&tmp4);
+    state.auth.demo = true;
+    let visit = build_router(Arc::new(state))
+        .oneshot(
+            Request::post("/api/demo")
+                .header("host", "test")
+                .header("origin", "http://test")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("answers");
+    assert_eq!(visit.status(), StatusCode::NO_CONTENT);
 }
 
 /// §4: `/opds` sends `WWW-Authenticate` because that is what makes an OPDS
@@ -754,6 +772,8 @@ fn every_forwarded_line_is_read_not_just_the_first() {
     let config = crate::session::AuthConfig {
         secure_cookies: false,
         allow_web_setup: false,
+        demo: false,
+        demo_visitors: crate::session::VisitorCap::default(),
         trusted_proxies: vec!["10.0.0.0/8".parse().expect("cidr")],
         verifies: crate::session::VerifyLimit::default(),
     };
@@ -3922,6 +3942,7 @@ fn an_administrator_is_unrestricted_whatever_the_row_says() {
         can_download: false,
         can_stream: false,
         can_stamp: false,
+        visitor: false,
     };
     let principal = Principal::from_account(&granted, Access::roots(vec![1, 2]));
 
@@ -3953,6 +3974,7 @@ fn a_users_grant_and_capabilities_are_left_exactly_as_the_row_holds_them() {
         can_download: false,
         can_stream: true,
         can_stamp: false,
+        visitor: false,
     };
     let principal = Principal::from_account(&granted, Access::roots(vec![1, 2]));
 
@@ -4261,6 +4283,7 @@ fn an_administrator_does_not_inherit_can_stamp() {
         can_download: false,
         can_stream: false,
         can_stamp: false,
+        visitor: false,
     };
 
     let principal = Principal::from_account(&account, Access::Every);
@@ -4283,6 +4306,7 @@ fn a_granted_administrator_may_stamp() {
         can_download: true,
         can_stream: true,
         can_stamp: true,
+        visitor: false,
     };
 
     assert!(Principal::from_account(&account, Access::Every).can_stamp);
@@ -4298,6 +4322,7 @@ fn a_reader_may_stamp_only_when_the_column_says_so() {
         can_download: true,
         can_stream: true,
         can_stamp: false,
+        visitor: false,
     };
     assert!(!Principal::from_account(&account, Access::Every).can_stamp);
 

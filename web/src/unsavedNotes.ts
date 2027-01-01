@@ -189,8 +189,36 @@ const PREFIX = 'taiyaku.unsaved-notes.'
 export const unsavedKey = (account: number, opening: string, work: string) =>
   `${PREFIX}${account}.${opening}.${work}`
 
-/** Keep `unsaved` at `key`, or clear it where there is none. False where the browser refused. */
+/** The accounts nothing is kept for: demo visitors who have left (`visitorNotes.ts`). */
+const left = new Set<number>()
+
+/**
+ * Clear every opening's unsaved notes for `account`, and keep no more: a write
+ * still out as its reader closes would otherwise keep what it left unsaved.
+ */
+export function forgetUnsaved(account: number): void {
+  left.add(account)
+  const theirs = `${PREFIX}${account}.`
+  try {
+    for (const key of Object.keys(localStorage)) {
+      if (key.startsWith(theirs)) localStorage.removeItem(key)
+    }
+  } catch {
+    // A browser that refuses its storage has kept nothing to clear.
+  }
+}
+
+/** Keep for `account` again: a demo closed and opened again lets a visitor back in. */
+export function takeUnsaved(account: number): void {
+  left.delete(account)
+}
+
+/**
+ * Keep `unsaved` at `key`, or clear it where there is none. False where the
+ * browser refused, or the account has left.
+ */
 export function keepUnsaved(key: string, unsaved: Unsaved[]): boolean {
+  if (left.has(Number.parseInt(key.slice(PREFIX.length), 10))) return false
   try {
     if (unsaved.length === 0) localStorage.removeItem(key)
     else localStorage.setItem(key, JSON.stringify(unsaved))

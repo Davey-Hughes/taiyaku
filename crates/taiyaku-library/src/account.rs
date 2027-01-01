@@ -15,6 +15,7 @@ use std::fmt::Write as _;
 use rusqlite::{Connection, OptionalExtension as _, params};
 
 use crate::credential;
+use crate::state::ProgressOrder;
 
 /// One account, **minus its password hash**.
 ///
@@ -23,6 +24,10 @@ use crate::credential;
 /// principal held for the life of a request, a log line, a serialised summary.
 /// The one caller that needs it needs it for exactly one comparison.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mirrors the independent flag columns of the `user` table"
+)]
 pub struct Account {
     pub id: i64,
     pub name: String,
@@ -35,6 +40,9 @@ pub struct Account {
     /// the spec `2026-09-07-comicinfo-write-back-design.md`
     /// §1.1.
     pub can_stamp: bool,
+    /// A demo's visitor: made by [`open_visit`] with no password, and deleted
+    /// by [`sweep_visitors`] once idle. Its `role` is `user`.
+    pub visitor: bool,
 }
 
 fn account_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
@@ -45,6 +53,7 @@ fn account_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
         can_download: row.get::<_, i64>("can_download")? != 0,
         can_stream: row.get::<_, i64>("can_stream")? != 0,
         can_stamp: row.get::<_, i64>("can_stamp")? != 0,
+        visitor: row.get::<_, i64>("visitor")? != 0,
     })
 }
 
@@ -55,7 +64,7 @@ fn account_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Account> {
 /// Returns an error if the query fails.
 pub fn by_name(conn: &Connection, name: &str) -> Result<Option<(Account, String)>, String> {
     conn.query_row(
-        "SELECT id, name, role, can_download, can_stream, can_stamp, password_hash
+        "SELECT id, name, role, can_download, can_stream, can_stamp, visitor, password_hash
            FROM user
           WHERE name = ?1",
         params![name],
@@ -90,7 +99,7 @@ pub fn by_api_key(conn: &Connection, secret: &str) -> Result<Option<Account>, St
             // out from under a live credential.
             &format!(
                 "SELECT u.id, u.name, u.role, u.can_download, u.can_stream, u.can_stamp,
-                        (k.last_used IS NULL OR {touch_due}) AS touch_due
+                        u.visitor, (k.last_used IS NULL OR {touch_due}) AS touch_due
                    FROM api_key k
                    JOIN user u ON u.id = k.user_id
                   WHERE k.secret_sha256 = ?1
@@ -324,7 +333,8 @@ fn library_exists(conn: &Connection, library_id: i64) -> Result<bool, String> {
 ///
 /// # Errors
 ///
-/// Returns an error if no library has `library_id`, or if a write fails.
+/// Returns an error if no library has `library_id`, if the account is a demo's
+/// visitor, or if a write fails.
 pub fn grant_library(conn: &Connection, user_id: i64, library_id: i64) -> Result<bool, String> {
     if !library_exists(conn, library_id)? {
         return Err(format!("there is no library {library_id} to grant"));
@@ -333,6 +343,7 @@ pub fn grant_library(conn: &Connection, user_id: i64, library_id: i64) -> Result
         |e: rusqlite::Error| format!("granting library {library_id} to user {user_id}: {e}");
     // One scope, so the account is never left narrowed with the row unwritten.
     let scope = crate::Nested::open(conn, "grant_library").map_err(failed)?;
+    refuse_a_visitors_id(conn, user_id)?;
     let narrowed = conn
         .execute(
             "UPDATE user SET every_library = 0 WHERE id = ?1 AND every_library = 1",
@@ -574,7 +585,7 @@ pub fn session_owner_checked(
     conn.query_row(
         &format!(
             "SELECT u.id, u.name, u.role, u.can_download, u.can_stream, u.can_stamp,
-                    {needs_slide} AS needs_slide
+                    u.visitor, {needs_slide} AS needs_slide
                FROM session s
                JOIN user u ON u.id = s.user_id
               WHERE s.token_sha256 = ?1 AND s.expires > datetime('now')",
@@ -583,7 +594,7 @@ pub fn session_owner_checked(
         params![hashed],
         |row| {
             let account = account_from_row(row)?;
-            let needs_slide: bool = row.get(6)?;
+            let needs_slide: bool = row.get("needs_slide")?;
             Ok(SessionCheck {
                 account,
                 needs_slide,
@@ -734,6 +745,234 @@ pub fn sweep_expired_sessions(conn: &Connection) -> Result<usize, String> {
         .map_err(|e| format!("sweeping expired sessions: {e}"))
 }
 
+/// How long the account of a visitor who saved something is kept after its last
+/// use.
+pub const VISIT_IDLE_HOURS: i64 = 24;
+
+/// [`VISIT_IDLE_HOURS`] for a visitor who saved nothing, and so has nothing to
+/// come back to. Shorter, because one address can make ten visitors every
+/// quarter of an hour, and at a day each those would hold every place there is.
+pub const VISIT_UNUSED_HOURS: i64 = 1;
+
+/// The tables that hold what an account's reader saves, each by `user_id`: a
+/// visitor with a row in one of them is kept for [`VISIT_IDLE_HOURS`].
+const SAVED_BY_A_READER: [&str; 11] = [
+    "progress",
+    "progress_clear",
+    "note",
+    "reading_direction_global",
+    "reading_direction_library",
+    "reading_direction_series",
+    "reading_direction_work",
+    "reading_direction_writer",
+    "library_arrangement",
+    "library_group",
+    "library_place",
+];
+
+/// How many visitors there may be at a time where the server is told no other
+/// number, idle ones not yet swept included.
+pub const VISITORS_AT_MOST: i64 = 500;
+
+/// What [`open_visit`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Visit {
+    /// The account is there, and the token signs in to it.
+    Opened,
+    /// There are as many as there may be already, and nothing was written.
+    Full,
+}
+
+/// The id a new row of `user` takes, as an expression for its `INSERT`: one above
+/// every id a visitor has had, where SQLite would give one of those again, and
+/// otherwise `NULL`, which leaves the choice to SQLite.
+///
+/// **Every statement that makes an account takes its id from here.** A request
+/// is let in as an account before its body arrives, so one that a visitor left
+/// open writes by the visitor's id after the account is deleted, and whoever
+/// had that id next would hold what it wrote.
+const NEW_ID: &str = "(SELECT highest + 1 FROM visitor_mark
+      WHERE highest >= (SELECT MAX(id) FROM user))";
+
+/// Make an account for one visitor to a demo and open its session under
+/// `token`: a `user` who reads every library, downloads and stamps nothing, and
+/// has the locked password, so that session is the only way in to it. Where there
+/// are `at_most` visitors already, whatever number that is, none is made.
+///
+/// **One scope, over the count too**: it holds the write lock from its `BEGIN`,
+/// so two visitors at once cannot both be the last, and a session that cannot
+/// be written leaves no account that nobody can reach.
+///
+/// # Errors
+///
+/// Returns an error if a read or a write fails.
+pub fn open_visit(
+    conn: &Connection,
+    order: &ProgressOrder,
+    token: &str,
+    user_agent: Option<&str>,
+    ip: Option<&str>,
+    at_most: i64,
+) -> Result<Visit, String> {
+    let failed = |e: rusqlite::Error| format!("making a visitor: {e}");
+    let scope = crate::Nested::open(conn, "open_visit").map_err(failed)?;
+    // The sweep comes once an hour, so when there is no room, whoever is past
+    // their time makes some now.
+    let mut swept = Vec::new();
+    if visitors(conn)? >= at_most {
+        swept = delete_idle_visitors(conn)?;
+        if visitors(conn)? >= at_most {
+            return Ok(Visit::Full);
+        }
+    }
+    // From the token, so that the name is as unlikely to be taken as the token
+    // is; from its digest, so that it gives nothing of the token away.
+    let name = format!("visitor-{}", &credential::token_sha256(token)[..16]);
+    conn.execute(
+        &format!(
+            "INSERT INTO user
+                 (id, name, password_hash, role, can_download, can_stream, can_stamp, visitor)
+             VALUES ({NEW_ID}, ?1, ?2, 'user', 0, 1, 0, 1)"
+        ),
+        params![name, credential::LOCKED],
+    )
+    .map_err(failed)?;
+    let id = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO visitor_mark (id, highest) VALUES (1, ?1)
+             ON CONFLICT (id) DO UPDATE SET highest = excluded.highest",
+        params![id],
+    )
+    .map_err(failed)?;
+    if !insert_session(conn, id, None, token, user_agent, ip)? {
+        return Err(format!("making a visitor: no account with id {id}"));
+    }
+    scope.commit().map_err(failed)?;
+    // Not before: a scope that ends without its commit brings them back.
+    order.forget(&swept);
+    Ok(Visit::Opened)
+}
+
+/// Delete the account `token`'s session belongs to if it is a visitor's, with
+/// all it owned and what `order` holds of it, answering whether it was. An
+/// ordinary account and its session are left as they are: [`close_session`] is
+/// what signs one out.
+///
+/// # Errors
+///
+/// Returns an error if the delete fails.
+pub fn end_visit(conn: &Connection, order: &ProgressOrder, token: &str) -> Result<bool, String> {
+    let failed = |e: rusqlite::Error| format!("ending a visit: {e}");
+    let token = credential::token_sha256(token);
+    // Read first, for [`clear_failures`]'s reason: every sign-out asks this,
+    // and a delete takes the store's write lock even where it matches nothing.
+    let visiting: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM session s JOIN user u ON u.id = s.user_id
+                             WHERE s.token_sha256 = ?1 AND u.visitor = 1)",
+            params![token],
+            |row| row.get(0),
+        )
+        .map_err(failed)?;
+    if !visiting {
+        return Ok(false);
+    }
+    let deleted = delete_visitors(
+        conn,
+        "id = (SELECT user_id FROM session WHERE token_sha256 = ?1)",
+        params![token],
+    )
+    .map_err(failed)?;
+    order.forget(&deleted);
+    Ok(!deleted.is_empty())
+}
+
+/// Delete every visitor idle for [`VISIT_IDLE_HOURS`], or for
+/// [`VISIT_UNUSED_HOURS`] with nothing in [`SAVED_BY_A_READER`], with all it
+/// owned and what `order` holds of it, answering how many.
+///
+/// # Errors
+///
+/// Returns an error if the delete fails.
+pub fn sweep_visitors(conn: &Connection, order: &ProgressOrder) -> Result<usize, String> {
+    let deleted = delete_idle_visitors(conn)?;
+    order.forget(&deleted);
+    Ok(deleted.len())
+}
+
+/// The deletion of [`sweep_visitors`], answering the ids, for a caller whose own
+/// scope is still to commit.
+///
+/// **[`SESSION_SLIDE_AFTER_SECS`] is added to either limit**: `last_seen` can be
+/// that far behind a session's last use, and a visitor must not be deleted
+/// while reading.
+fn delete_idle_visitors(conn: &Connection) -> Result<Vec<i64>, String> {
+    let failed = |e: rusqlite::Error| format!("sweeping idle visitors: {e}");
+    let saved = SAVED_BY_A_READER
+        .map(|table| format!("EXISTS (SELECT 1 FROM {table} WHERE {table}.user_id = user.id)"))
+        .join(" OR ");
+    let idle = format!(
+        "NOT EXISTS (SELECT 1 FROM session
+                      WHERE session.user_id = user.id
+                        AND session.last_seen > datetime('now',
+                            CASE WHEN {saved} THEN ?1 ELSE ?2 END))"
+    );
+    let limits = [VISIT_IDLE_HOURS, VISIT_UNUSED_HOURS]
+        .map(|hours| format!("-{} seconds", hours * 60 * 60 + SESSION_SLIDE_AFTER_SECS));
+    // Read first, for [`clear_failures`]'s reason: every server asks this each
+    // hour, and most have never had a visitor.
+    let any: bool = conn
+        .query_row(
+            &format!("SELECT EXISTS (SELECT 1 FROM user WHERE visitor = 1 AND {idle})"),
+            rusqlite::params_from_iter(&limits),
+            |row| row.get(0),
+        )
+        .map_err(failed)?;
+    if !any {
+        return Ok(Vec::new());
+    }
+    delete_visitors(conn, &idle, rusqlite::params_from_iter(&limits)).map_err(failed)
+}
+
+/// Delete the visitors that `which` is true of, a condition on `user` with
+/// `bound` as its parameters, with all they owned, answering their ids.
+///
+/// **Their wrong passwords are forgotten too**: they are counted in a table no
+/// cascade reaches, under the account's id ([`account_key`]).
+fn delete_visitors(
+    conn: &Connection,
+    which: &str,
+    bound: impl rusqlite::Params,
+) -> rusqlite::Result<Vec<i64>> {
+    let scope = crate::Nested::open(conn, "delete_visitors")?;
+    let deleted = conn
+        .prepare(&format!(
+            "DELETE FROM user WHERE visitor = 1 AND role = 'user' AND {which} RETURNING id"
+        ))?
+        .query_map(bound, |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<i64>>>()?;
+    for id in &deleted {
+        conn.execute(
+            "DELETE FROM login_attempt WHERE key = ?1",
+            params![account_key(*id)],
+        )?;
+    }
+    scope.commit()?;
+    Ok(deleted)
+}
+
+/// How many visitors there are.
+///
+/// # Errors
+///
+/// Returns an error if the query fails.
+pub fn visitors(conn: &Connection) -> Result<i64, String> {
+    conn.query_row("SELECT COUNT(*) FROM user WHERE visitor = 1", [], |row| {
+        row.get(0)
+    })
+    .map_err(|e| format!("counting the visitors: {e}"))
+}
+
 /// How long one counting window lasts, and how many failures fit in it.
 ///
 /// §7: a fixed window rather than a sliding one, because the thing being
@@ -870,6 +1109,17 @@ pub fn account_key(id: i64) -> String {
 #[must_use]
 pub fn password_change_key(address: &str, id: i64) -> String {
     format!("password change {id} {address}")
+}
+
+/// The key the visitors made from one address half are counted under, by
+/// [`note_failure`] and [`is_locked_out`]: [`LOCKOUT_AFTER`] of them in a
+/// window, so that one address cannot fill the server.
+///
+/// **No sign-in's key equals it**, for [`password_change_key`]'s reasons and by
+/// a first word of its own, so making visitors locks nobody out of signing in.
+#[must_use]
+pub fn visit_key(address: &str) -> String {
+    format!("visit {address}")
 }
 
 /// Record one failed attempt and answer how many are now in the window.
@@ -1085,7 +1335,7 @@ fn take_unclaimed(
     let taken_up = conn
         .execute(
             "UPDATE user SET name = ?2, password_hash = ?3, role = ?4
-              WHERE id = ?1 AND password_hash = ?5",
+              WHERE id = ?1 AND password_hash = ?5 AND visitor = 0",
             params![id, name, phc, role, credential::LOCKED],
         )
         .map_err(|e| {
@@ -1190,9 +1440,12 @@ const NOTHING_TO_PROMOTE: &str = "every account in this library already has a pa
 
 /// The account a [`promote`] would reach, if any. Apart from [`unclaimed`] so
 /// that [`promote`] can tell "none" (refused) from a failed read.
+///
+/// A visitor holds the locked password too and is nobody's to claim: giving one
+/// a password would leave the account to whoever has its session.
 fn unclaimed_row(conn: &Connection) -> Result<Option<i64>, String> {
     conn.query_row(
-        "SELECT id FROM user WHERE password_hash = ?1 ORDER BY id LIMIT 1",
+        "SELECT id FROM user WHERE password_hash = ?1 AND visitor = 0 ORDER BY id LIMIT 1",
         params![credential::LOCKED],
         |row| row.get(0),
     )
@@ -1242,7 +1495,7 @@ fn new_account_hash(name: &str, password: &str) -> Result<String, String> {
 /// The insert behind [`add`] and [`add_as`], over [`new_account_hash`]'s hash.
 fn insert_account(conn: &Connection, name: &str, phc: &str, role: &str) -> Result<i64, String> {
     conn.execute(
-        "INSERT INTO user (name, password_hash, role) VALUES (?1, ?2, ?3)",
+        &format!("INSERT INTO user (id, name, password_hash, role) VALUES ({NEW_ID}, ?1, ?2, ?3)"),
         params![name, phc, role],
     )
     .map_err(|e| {
@@ -1266,7 +1519,9 @@ fn insert_account(conn: &Connection, name: &str, phc: &str, role: &str) -> Resul
 /// Returns an error if the query fails.
 pub fn by_id(conn: &Connection, id: i64) -> Result<Option<Account>, String> {
     conn.query_row(
-        "SELECT id, name, role, can_download, can_stream, can_stamp FROM user WHERE id = ?1",
+        "SELECT id, name, role, can_download, can_stream, can_stamp, visitor
+           FROM user
+          WHERE id = ?1",
         params![id],
         account_from_row,
     )
@@ -1371,8 +1626,37 @@ fn another_admin_can_log_in(conn: &Connection, excluding: i64) -> Result<bool, S
     .map_err(|e| format!("counting the other administrators: {e}"))
 }
 
+/// Refuse a change that would give a visitor's account more than it was made
+/// with, whoever asks: a visitor made an administrator is one that no list shows
+/// and no sweep deletes, and one given a password outlasts the session it was
+/// made for. [`revoke_library`] and [`set_every_library`] do not ask: a visitor
+/// has no grant to take and every library already.
+fn refuse_a_visitor(account: &Account) -> Result<(), WriteError> {
+    if account.visitor {
+        return Err(WriteError::Refused(format!(
+            "account {} is a demo visitor's, which cannot be changed: it is deleted once \
+             it is no longer used",
+            account.id
+        )));
+    }
+    Ok(())
+}
+
+/// Refuse, with the reason, to give a password, an API key or a library to the
+/// account `id` where it is a demo's visitor. An id that names no account is left
+/// for the write to answer.
+///
+/// # Errors
+///
+/// Returns an error if the account is a visitor's, or if the query fails.
+pub fn refuse_a_visitors_id(conn: &Connection, id: i64) -> Result<(), String> {
+    by_id(conn, id)?.map_or(Ok(()), |account| {
+        refuse_a_visitor(&account).map_err(|e| e.to_string())
+    })
+}
+
 /// Change an account, refusing the two changes spec C4 §4 says would lock the
-/// library's administrator out of it.
+/// library's administrator out of it, and any change to a demo's visitor.
 ///
 /// `acting_as` is the account making the change, or `None` for a caller with
 /// no session to be — which is what the CLI is. It exists for exactly one
@@ -1392,7 +1676,7 @@ fn another_admin_can_log_in(conn: &Connection, excluding: i64) -> Result<bool, S
 /// # Errors
 ///
 /// Returns an error if the patch names the account with a name
-/// [`refused_name`] refuses, if `id` names no account, if either
+/// [`refused_name`] refuses, if `id` names no account, if any
 /// refusal fires, or if SQLite refuses the write — which includes a `role`
 /// the schema's `CHECK` rejects.
 pub fn update(
@@ -1463,6 +1747,7 @@ fn write_update(
     let current = by_id(conn, id)
         .map_err(WriteError::Failed)?
         .ok_or_else(|| WriteError::Unusable(format!("no account with id {id}")))?;
+    refuse_a_visitor(&current)?;
 
     if let Some(role) = patch.role.as_deref()
         && role != current.role
@@ -1637,7 +1922,8 @@ fn write_update(
 ///
 /// # Errors
 ///
-/// Returns an error if the account does not exist, or if either write fails.
+/// Returns an error if the account does not exist or is a demo's visitor, or if
+/// either write fails.
 pub fn set_password(
     conn: &Connection,
     user_id: i64,
@@ -1684,6 +1970,7 @@ fn store_password(
     // was set to end, and the caller would be told the change had failed.
     let scope = crate::Nested::open(conn, "set_password")
         .map_err(|e| format!("setting the password for account {user_id}: {e}"))?;
+    refuse_a_visitors_id(conn, user_id)?;
     let changed = conn
         .execute(
             "UPDATE user SET password_hash = ?2
@@ -1714,7 +2001,8 @@ fn store_password(
 ///
 /// # Errors
 ///
-/// Returns an error if the account does not exist or the insert fails.
+/// Returns an error if the account does not exist or is a demo's visitor, or if
+/// the insert fails.
 /// **`api_key.expires` is honoured by [`by_api_key`] and written by nothing**,
 /// which is recorded rather than left to be discovered: there is no CLI flag and
 /// no route that sets one, so the expiry branch is unreachable outside a test.
@@ -1723,6 +2011,9 @@ fn store_password(
 /// maintained. Spec C4's configuration UI is where a flag for it belongs. Noted
 /// by the second whole-branch review.
 pub fn create_key(conn: &Connection, user_id: i64, name: &str) -> Result<String, String> {
+    // [`by_api_key`] refuses a key of an account with the locked password, so
+    // one made here would be handed over and never work.
+    refuse_a_visitors_id(conn, user_id)?;
     let secret = credential::mint_api_key();
     conn.execute(
         "INSERT INTO api_key (user_id, name, secret_sha256) VALUES (?1, ?2, ?3)",
@@ -1872,7 +2163,10 @@ pub fn revoke_key(conn: &Connection, user_id: i64, key_id: i64) -> Result<bool, 
     .map_err(|e| format!("revoking API key {key_id}: {e}"))
 }
 
-/// Every account, ascending by id, with whether it can log in.
+/// Every account but the visitors, ascending by id, with whether it can log in.
+///
+/// **No visitor is here**: there can be [`VISITORS_AT_MOST`] of them, none is
+/// for an administrator to manage, and [`visitors`] gives their number.
 ///
 /// The second half is the one worth printing: an account still holding
 /// [`credential::LOCKED`] has a row and no way in, and nothing else about it
@@ -1884,8 +2178,10 @@ pub fn revoke_key(conn: &Connection, user_id: i64, key_id: i64) -> Result<bool, 
 pub fn list(conn: &Connection) -> Result<Vec<(Account, bool)>, String> {
     let mut statement = conn
         .prepare(
-            "SELECT id, name, role, can_download, can_stream, can_stamp, password_hash
-               FROM user ORDER BY id",
+            "SELECT id, name, role, can_download, can_stream, can_stamp, visitor, password_hash
+               FROM user
+              WHERE visitor = 0
+              ORDER BY id",
         )
         .map_err(|e| format!("preparing the account list: {e}"))?;
     let rows = statement

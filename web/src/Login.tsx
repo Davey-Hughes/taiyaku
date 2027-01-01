@@ -1,12 +1,17 @@
 import {
+  useId,
   useLayoutEffect,
   useRef,
   useState,
   type CSSProperties,
   type FormEvent,
+  type KeyboardEvent,
 } from 'react'
-import { login } from './api'
-import { messageOf } from './message'
+import { useSearchParams } from 'react-router'
+import { login, startVisit } from './api'
+import { FORM_QUERY } from './gate'
+import { HeldButton } from './HeldButton'
+import { messageOf, refusalOf } from './message'
 import { useDocumentTitle } from './title'
 import { Wordmark } from './Wordmark'
 
@@ -29,7 +34,7 @@ import { Wordmark } from './Wordmark'
 // for the wordmark, `--danger` for a refusal. Its controls are drawn by
 // `styles/base.css`, whose rules reach this screen through the `login` class
 // on the overlay, so what stays inline here is layout — and the accent on the
-// one button that submits.
+// one button that submits, or on the demo's that starts a visit.
 //
 // A hardcoded dark palette would hand a light-preference reader a dark
 // screen, so `colourLiterals.test.ts` refuses any colour literal or system
@@ -88,12 +93,137 @@ const submitStyle: CSSProperties = {
   color: 'var(--on-accent)',
 }
 
-export interface LoginProps {
-  /** Called once the server has accepted, so `Gate` can ask `me()` again. */
-  onSignedIn: () => void
+const copyStyle: CSSProperties = {
+  margin: '16px 0 0',
 }
 
-export function Login({ onSignedIn }: LoginProps) {
+/** What the demo's page says where an accepted visit left no session. */
+const NOT_KEPT =
+  'This browser did not keep the sign-in. Allow cookies for this site and try again.'
+
+/** What it says where the visit was made and its account could not be read. */
+const NOT_READ =
+  'The visit started, but the library could not be read. Reload the page.'
+
+export interface LoginProps {
+  /**
+   * Called once the server has accepted, so `Gate` can ask `me()` again.
+   * Where it returns a promise, the demo's page stays held until that settles.
+   * One of `'signed in'` has opened what the gate guards, one of
+   * `'signed out'` is a browser that did not keep the cookie, and any other is
+   * an account that could not be read.
+   */
+  onSignedIn: () => unknown
+  /**
+   * The server lets a demo's visitors in, so the page offers a visit, and is
+   * the name and password form only at `/?sign-in`.
+   */
+  demo?: boolean
+}
+
+export function Login({ onSignedIn, demo = false }: LoginProps) {
+  return (
+    <main className="login" style={overlayStyle}>
+      {demo ? (
+        <DemoPage onSignedIn={onSignedIn} />
+      ) : (
+        <AccountForm onSignedIn={onSignedIn} />
+      )}
+    </main>
+  )
+}
+
+/** A visit, or the form for whoever runs the demo, as the address asks. */
+function DemoPage({ onSignedIn }: { onSignedIn: () => unknown }) {
+  const [params] = useSearchParams()
+  if (params.has(FORM_QUERY)) return <AccountForm onSignedIn={onSignedIn} />
+  return <Visit onSignedIn={onSignedIn} />
+}
+
+/**
+ * Turns down the key-down that Enter or Space goes on sending while it is held.
+ * The page opens with focus on "Start reading", so Enter held on "Sign out"
+ * would otherwise start another visit. No other key is touched: Tab held down
+ * moves on from the button.
+ */
+const refuseHeldKey = (event: KeyboardEvent) => {
+  if (event.repeat && (event.key === 'Enter' || event.key === ' '))
+    event.preventDefault()
+}
+
+/** What a demo server offers whoever opens it: an account made at a press. */
+function Visit({ onSignedIn }: { onSignedIn: () => unknown }) {
+  useDocumentTitle('Demo')
+  const copyId = useId()
+  const [failure, setFailure] = useState<string | null>(null)
+  // Held until the visitor's account is read or refused, not only until the
+  // visit is made: a press in between would make a second account.
+  const [busy, setBusy] = useState(false)
+  // Beside `busy`, which holds the button only from the next render: a second
+  // click before it would make a second account.
+  const pressed = useRef(false)
+  const startRef = useRef<HTMLButtonElement>(null)
+
+  useLayoutEffect(() => {
+    startRef.current?.focus()
+  }, [])
+
+  const start = () => {
+    if (pressed.current) return
+    pressed.current = true
+    // Safari gives a button no focus when it is clicked, and takes it off
+    // whatever had it, so what the button says next would not be read out.
+    startRef.current?.focus()
+    setBusy(true)
+    setFailure(null)
+    startVisit()
+      .then(onSignedIn)
+      .then((account) => {
+        // Said, or the page would come back as it was, and each press at it
+        // would make another account that nobody can reach.
+        if (account === 'signed out') setFailure(NOT_KEPT)
+        else if (account !== 'signed in') setFailure(NOT_READ)
+      })
+      .catch((why: unknown) => {
+        setFailure(refusalOf(why, 'The visit was not started'))
+      })
+      .finally(() => {
+        pressed.current = false
+        setBusy(false)
+      })
+  }
+
+  return (
+    <div style={panelStyle}>
+      <h1 style={headingStyle}>
+        <Wordmark />
+      </h1>
+      <p id={copyId} style={copyStyle}>
+        Try taiyaku with a small library of public-domain books, comics and
+        manga.
+      </p>
+      {failure === null ? null : (
+        <p style={errorStyle} role="alert">
+          {failure}
+        </p>
+      )}
+      <HeldButton
+        type="button"
+        ref={startRef}
+        style={submitStyle}
+        held={busy}
+        aria-describedby={copyId}
+        onKeyDown={refuseHeldKey}
+        onClick={start}
+      >
+        {busy ? 'Starting…' : 'Start reading'}
+      </HeldButton>
+    </div>
+  )
+}
+
+/** The name and password form, which every server's sign-in page has. */
+function AccountForm({ onSignedIn }: { onSignedIn: () => unknown }) {
   useDocumentTitle('Sign in')
   const [name, setName] = useState('')
   const [password, setPassword] = useState('')
@@ -133,14 +263,13 @@ export function Login({ onSignedIn }: LoginProps) {
   }
 
   return (
-    <main className="login" style={overlayStyle}>
-      <form ref={formRef} style={panelStyle} onSubmit={submit}>
-        <h1 style={headingStyle}>
-          <Wordmark />
-        </h1>
-        <label style={labelStyle}>
-          Name
-          {/*
+    <form ref={formRef} style={panelStyle} onSubmit={submit}>
+      <h1 style={headingStyle}>
+        <Wordmark />
+      </h1>
+      <label style={labelStyle}>
+        Name
+        {/*
             **`autoCapitalize` and `autoCorrect`, because an account name is
             compared byte for byte.** `user.name` is `TEXT NOT NULL UNIQUE`
             with no `COLLATE NOCASE`, so SQLite matches it under the default
@@ -152,39 +281,38 @@ export function Login({ onSignedIn }: LoginProps) {
             would type a name that could not match, on the one screen a reader
             cannot get past.
           */}
-          <input
-            style={fieldStyle}
-            value={name}
-            autoComplete="username"
-            autoCapitalize="none"
-            autoCorrect="off"
-            spellCheck={false}
-            onChange={(e) => {
-              setName(e.target.value)
-            }}
-          />
-        </label>
-        <label style={labelStyle}>
-          Password
-          <input
-            style={fieldStyle}
-            type="password"
-            value={password}
-            autoComplete="current-password"
-            onChange={(e) => {
-              setPassword(e.target.value)
-            }}
-          />
-        </label>
-        {failure === null ? null : (
-          <p style={errorStyle} role="alert">
-            {failure}
-          </p>
-        )}
-        <button type="submit" style={submitStyle} disabled={busy}>
-          {busy ? 'Signing in…' : 'Sign in'}
-        </button>
-      </form>
-    </main>
+        <input
+          style={fieldStyle}
+          value={name}
+          autoComplete="username"
+          autoCapitalize="none"
+          autoCorrect="off"
+          spellCheck={false}
+          onChange={(e) => {
+            setName(e.target.value)
+          }}
+        />
+      </label>
+      <label style={labelStyle}>
+        Password
+        <input
+          style={fieldStyle}
+          type="password"
+          value={password}
+          autoComplete="current-password"
+          onChange={(e) => {
+            setPassword(e.target.value)
+          }}
+        />
+      </label>
+      {failure === null ? null : (
+        <p style={errorStyle} role="alert">
+          {failure}
+        </p>
+      )}
+      <button type="submit" style={submitStyle} disabled={busy}>
+        {busy ? 'Signing in…' : 'Sign in'}
+      </button>
+    </form>
   )
 }

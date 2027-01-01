@@ -397,6 +397,31 @@ fn export_writes_the_documents_for_a_previously_imported_work() {
     );
 }
 
+/// The account that was there first may be gone, and a visitor to a demo then
+/// has the lowest id, but not a sidecar's notes and position. `--user` still
+/// takes whoever it names.
+#[test]
+fn the_default_reader_is_never_a_visitor() {
+    let library = Library::open_in_memory().expect("opens");
+    let conn = library.conn();
+    assert_eq!(resolve_export_user(&conn, None), Ok(THE_READER));
+    for (id, name, visitor) in [(5, "visitor-first", 1), (6, "reader", 0), (7, "later", 0)] {
+        conn.execute(
+            "INSERT INTO user (id, name, password_hash, role, visitor)
+             VALUES (?1, ?2, '!', 'user', ?3)",
+            rusqlite::params![id, name, visitor],
+        )
+        .expect("adds an account");
+    }
+    assert_eq!(resolve_export_user(&conn, None), Ok(THE_READER));
+
+    conn.execute("DELETE FROM user WHERE id = ?1", [THE_READER])
+        .expect("removes the first account");
+
+    assert_eq!(resolve_export_user(&conn, None), Ok(6));
+    assert_eq!(resolve_export_user(&conn, Some("visitor-first")), Ok(5));
+}
+
 /// **Import then export, end to end.** Import a work with no siblings;
 /// restore its `taiyaku.truth.json` from a backup (or copy it back from the
 /// laptop it was labelled on); import again — which is what

@@ -2098,6 +2098,158 @@ describe('BookReader', () => {
     ).toBe('compare')
   })
 
+  describe('as a demo’s visitor starts', () => {
+    const one = {
+      ...book,
+      editions: { en: book.editions.en },
+      alignments: [],
+    }
+    /** The reader opened afresh, as a page load does, by such an account. */
+    async function openedAs(visitor?: boolean, sent: unknown = book) {
+      vi.stubGlobal('fetch', server(undefined, sent).fetch)
+      Element.prototype.scrollIntoView = vi.fn()
+      const who = { ...administrator.who, admin: false, visitor }
+      const host = mount(
+        <GateContext value={{ ...administrator, who }}>
+          <BookReader work="w" onLeave={vi.fn()} />
+        </GateContext>,
+      )
+      await land()
+      return host
+    }
+    const stored = () =>
+      JSON.parse(localStorage.getItem('taiyaku.prefs.book-layout') ?? '{}')
+    const compared = (host: HTMLElement) =>
+      host.querySelector('[data-compared]') !== null
+    const menu = (host: HTMLElement) =>
+      host.querySelector('.reader-top-bar [aria-haspopup="menu"]')?.textContent
+    const reset = (host: HTMLElement) => {
+      press('s')
+      const button = [...host.querySelectorAll('button')].find(
+        (b) => b.textContent === 'Reset to defaults',
+      )
+      act(() => button?.click())
+    }
+    const inPages = (host: HTMLElement) =>
+      host.querySelector('.book-text')?.hasAttribute('data-paged')
+
+    beforeEach(() => {
+      // Nothing of this reader's is stored, as in a browser new to it.
+      localStorage.removeItem('taiyaku.prefs.book-layout')
+      paging([0, 0, 1, 1, 2, 2])
+    })
+
+    it.each([
+      ['a visitor', true, 'Editions: Compare editions'],
+      [
+        'an account the server says is no visitor',
+        false,
+        'Editions: One edition',
+      ],
+      [
+        'an account of a server that says nothing',
+        undefined,
+        'Editions: One edition',
+      ],
+    ])('opens a book of two for %s', async (_, visitor, words) => {
+      const host = await openedAs(visitor)
+      expect(compared(host)).toBe(visitor === true)
+      press('Tab')
+      expect(menu(host)).toBe(words)
+    })
+
+    it('stores no edition view a visitor did not choose, whatever else they set, so the next account starts in its own', async () => {
+      const first = await openedAs(true)
+      expect(stored()).not.toHaveProperty('mode')
+      press('Tab')
+      act(() => layoutButton(first, 'Page turning').click())
+      expect(stored().paged).toBe(false)
+      expect(stored()).not.toHaveProperty('mode')
+      unmount(first)
+      const next = await openedAs(true)
+      expect(compared(next)).toBe(true)
+      unmount(next)
+      expect(compared(await openedAs())).toBe(false)
+      expect(stored().mode).toBe('scroll')
+    })
+
+    it('opens a book of one for a visitor as for anyone, and compares the next book', async () => {
+      const host = await openedAs(true, one)
+      expect(compared(host)).toBe(false)
+      expect(inPages(host)).toBe(true)
+      expect(host.querySelectorAll('.book-row')).toHaveLength(0)
+      press('Tab')
+      expect(host.querySelector('.reader-top-bar')).not.toBeNull()
+      expect(menu(host)).toBeUndefined()
+      expect(stored()).not.toHaveProperty('mode')
+      unmount(host)
+      expect(compared(await openedAs(true))).toBe(true)
+    })
+
+    it.each(['scroll', 'interlinear', 'compare'])(
+      'opens for a visitor in the edition view the browser holds, and leaves it held: %s',
+      async (mode) => {
+        localStorage.setItem(
+          'taiyaku.prefs.book-layout',
+          JSON.stringify({ mode }),
+        )
+        const host = await openedAs(true)
+        expect(compared(host)).toBe(mode === 'compare')
+        expect(host.querySelector('.book-interlinear') !== null).toBe(
+          mode === 'interlinear',
+        )
+        expect(stored().mode).toBe(mode)
+      },
+    )
+
+    it.each([
+      ['a visitor', true],
+      ['an ordinary account', undefined],
+    ])(
+      'holds for %s to an edition view stored before books opened in pages, moving it to pages once (O853)',
+      async (_, visitor) => {
+        localStorage.setItem(
+          'taiyaku.prefs.book-layout',
+          JSON.stringify({ mode: 'scroll', paged: false }),
+        )
+        const first = await openedAs(visitor)
+        expect([compared(first), inPages(first)]).toEqual([false, true])
+        press('Tab')
+        act(() => layoutButton(first, 'Page turning').click())
+        unmount(first)
+        const next = await openedAs(visitor)
+        expect([compared(next), inPages(next)]).toEqual([false, false])
+        expect(stored()).toMatchObject({ mode: 'scroll', paged: false })
+      },
+    )
+
+    it('keeps what a visitor chooses for every book after it, Compare editions chosen again too', async () => {
+      const first = await openedAs(true)
+      press('Tab')
+      layoutTo(first, 'One edition')
+      expect(stored().mode).toBe('scroll')
+      unmount(first)
+      const next = await openedAs(true)
+      expect(compared(next)).toBe(false)
+      press('Tab')
+      layoutTo(next, 'Compare editions')
+      expect(stored().mode).toBe('compare')
+    })
+
+    it('leaves a visitor’s edition view as it is at a reset: the default, or the one they chose', async () => {
+      const host = await openedAs(true)
+      reset(host)
+      expect(compared(host)).toBe(true)
+      expect(stored()).not.toHaveProperty('mode')
+      press('Escape')
+      press('Tab')
+      layoutTo(host, 'One edition')
+      reset(host)
+      expect(compared(host)).toBe(false)
+      expect(stored().mode).toBe('scroll')
+    })
+  })
+
   it('switches editions from the menu, which offers Hide translation only while interlinear', async () => {
     const { host } = await opened()
     tap(host)
@@ -2118,6 +2270,30 @@ describe('BookReader', () => {
 
   // O431: by the "Back from reading" value the route read as the book
   // opened; a book mounted with none is given the series page's.
+  it.each([
+    [undefined, 'account: password, API keys, and what is signed in'],
+    [true, 'account: what is signed in, and signing out'],
+  ])(
+    'names A in help by what the account panel has, for visitor %s',
+    async (visitor, words) => {
+      const { fetch } = server()
+      vi.stubGlobal('fetch', fetch)
+      Element.prototype.scrollIntoView = vi.fn()
+      const who = { ...administrator.who, admin: false, visitor }
+      const host = mount(
+        <GateContext value={{ ...administrator, who }}>
+          <BookReader work="w" onLeave={vi.fn()} />
+        </GateContext>,
+      )
+      await land()
+      press('?')
+      const row = [
+        ...host.querySelectorAll('[aria-label="Keyboard help"] dl > div'),
+      ].find((one) => one.querySelector('kbd')?.textContent === 'A')
+      expect(row?.querySelector('dd')?.textContent).toBe(words)
+    },
+  )
+
   it.each([
     [{ putsSeriesUnder: true }, 'back to the series, else where you came from'],
     [{ putsSeriesUnder: false }, 'back where you came from, else the library'],

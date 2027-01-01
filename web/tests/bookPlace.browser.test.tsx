@@ -6243,3 +6243,82 @@ describe('a book opened afresh, scrolled, as the figures set before its first bl
     })
   }
 })
+
+describe('a book opened afresh, compared and paged, as the covers set before its first blocks load', () => {
+  // Side by side, and stacked, one edition over the other.
+  for (const view of [SET_IN, TALL]) {
+    it(`stays on the covers as they load, and saves no place, ${view.name}`, async () => {
+      const covered = {
+        ...book,
+        hub: 'en',
+        editions: Object.fromEntries(
+          Object.entries(book.editions).map(([key, edition]) => [
+            key,
+            {
+              ...edition,
+              figures: [
+                { before: 0, image: 1, alt: 'the cover', page: true },
+                ...edition.figures,
+              ],
+            },
+          ]),
+        ),
+        alignments: [{ ...book.alignments[0], to: 'ja' }],
+      }
+      // A cover has no size until it loads, and then can fill a page.
+      const drawn = document.createElement('style')
+      const sizedAs = (height: string) =>
+        `.book-text[data-paged] .book-figure[data-page-image] img { height: ${height} !important }`
+      drawn.textContent = sizedAs('0')
+      document.head.append(drawn)
+      onTestFinished(() => drawn.remove())
+      await page.viewport(view.width, view.height)
+      await settled()
+      saveBookLayout({ mode: 'compare', paged: true, twoPages: false })
+      localStorage.setItem('taiyaku.prefs.book-text', '{}')
+      const answers = served('en', 0, covered)
+      // No place saved, so the book opens afresh.
+      const fetched = vi.fn(async (url: string, init?: RequestInit) =>
+        url === '/api/works/w/progress' && init?.method !== 'PUT'
+          ? Response.json({ positions: [] })
+          : answers(url, init),
+      )
+      vi.stubGlobal('fetch', fetched)
+      const host = mount(
+        <div style={{ position: 'fixed', inset: 0 }}>
+          <BookReader work="w" onLeave={() => {}} />
+        </div>,
+      )
+      for (let i = 0; i < 100 && !host.querySelector('[data-block="0"]'); i++) {
+        await act(() => new Promise((done) => setTimeout(done, 10)))
+      }
+      const text = textOf(host)
+      await imagesDone(text)
+      const covers = [
+        ...text.querySelectorAll('[data-page-image] img'),
+      ] as HTMLElement[]
+      const words = openingOf(text, 0)
+      // THE STATE THIS TEST NAMES: the book placed with the first words on the
+      // covers' page, which loading the covers takes them off.
+      expect(covers.map((cover) => cover.offsetHeight)).toEqual([0, 0])
+      expect(pageOfRange(text, words), 'the first words, unloaded').toBe(0)
+      drawn.textContent = sizedAs('100cqb')
+      for (const cover of covers) {
+        await act(async () => cover.dispatchEvent(new Event('load')))
+        await settled()
+      }
+      expect(covers.every((cover) => cover.offsetHeight > 0)).toBe(true)
+      expect(
+        pageOfRange(text, words),
+        'the first words, loaded',
+      ).toBeGreaterThan(0)
+      expect.soft(pageShown(text), 'the page shown').toBe(0)
+      await act(() => new Promise((done) => setTimeout(done, 1200)))
+      const saved = fetched.mock.calls.filter(
+        ([url, init]) =>
+          url === '/api/works/w/progress' && init?.method === 'PUT',
+      )
+      expect(saved).toEqual([])
+    })
+  }
+})

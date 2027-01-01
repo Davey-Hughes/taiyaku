@@ -42,6 +42,7 @@ function baseProps(overrides: Partial<NotePanelProps> = {}): NotePanelProps {
     busy: false,
     saving: false,
     notice: undefined,
+    refused: false,
     onBody: () => {},
     onColour: () => {},
     onDelete: () => {},
@@ -273,6 +274,25 @@ describe('NotePanel, editing', () => {
     expect(swatch.disabled).toBe(false)
     expect(host.textContent).toContain('saved')
   })
+
+  it.each([
+    { saving: false, refused: true, says: '' },
+    { saving: true, refused: true, says: 'saving…' },
+    { saving: false, refused: false, says: 'saved' },
+  ])(
+    'says "$says" beside Close where saving is $saving and the last write refused is $refused',
+    ({ saving, refused, says }) => {
+      const notice = 'could not reach the server'
+      const host = mount(
+        <NotePanel {...baseProps({ saving, refused, notice })} />,
+      )
+      const close = [...host.querySelectorAll('button')].find(
+        (b) => b.textContent === 'Close',
+      )
+      expect(close?.previousElementSibling?.textContent).toBe(says)
+      expect(host.textContent).toContain(notice)
+    },
+  )
 
   it('shows a notice banner when there is one', () => {
     const host = mount(

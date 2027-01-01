@@ -149,7 +149,14 @@ async function expectBody<T>(sent: Promise<T | undefined>): Promise<T> {
   return body
 }
 
-export const listUsers = () => getJson<{ users: User[] }>('/api/library/users')
+/** `GET /api/library/users`'s answer. */
+export interface UserList {
+  users: User[]
+  /** How many demo visitors there are, whom `users` leaves out. */
+  visitors?: number
+}
+
+export const listUsers = () => getJson<UserList>('/api/library/users')
 
 /**
  * Create an account. C4 §4: no self-service registration — an administrator

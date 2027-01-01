@@ -748,12 +748,7 @@ pub async fn serve(
     if !state.auth.allow_web_setup
         && taiyaku_library::account::is_claimed(&state.library.conn()).is_ok_and(|yes| !yes)
     {
-        eprintln!(
-            "WARNING: this library has no account with a password, so every route will \
-             answer 401. Run `taiyaku library user promote <name>` against the same \
-             --db to set one — it promotes the account this library already has, so \
-             every note and reading position already recorded belongs to it."
-        );
+        eprintln!("{}", no_password_warning(state.auth.demo));
     }
     if state.auth.allow_web_setup {
         // The gate this notice describes is the claim route's own, so it reads
@@ -774,6 +769,12 @@ pub async fn serve(
             ),
         }
     }
+    if state.auth.demo {
+        eprintln!(
+            "WARNING: --demo is on. ANYONE who can reach this server can read every library \
+             on it, through a temporary account."
+        );
+    }
 
     match taiyaku_library::account::sweep_expired_sessions(&state.library.conn()) {
         Ok(0) => {}
@@ -790,6 +791,16 @@ pub async fn serve(
         Ok(0) => {}
         Ok(swept) => eprintln!("swept {swept} lapsed login-attempt window(s)"),
         Err(complaint) => eprintln!("could not sweep lapsed login attempts: {complaint}"),
+    }
+    // Whatever `--demo` says, so that a server started without it deletes the
+    // visitors it let in while it had it.
+    match taiyaku_library::account::sweep_visitors(
+        &state.library.conn(),
+        state.library.progress_order(),
+    ) {
+        Ok(0) => {}
+        Ok(swept) => eprintln!("deleted {swept} demo visitor(s)"),
+        Err(complaint) => eprintln!("could not sweep idle demo visitors: {complaint}"),
     }
     // O186, before the bind: only this server writes `deriving` and `waiting`,
     // and none of its own scans has begun, so each one now is a scan that a
@@ -847,7 +858,7 @@ pub async fn serve(
         fingerprint_pass::at_startup(&state);
     }
     cache_sweep::spawn(&state, cache_max);
-    // The two sweeps above the bind, again each hour: a server runs for
+    // The three sweeps above the bind, again each hour: a server runs for
     // months, and a failed sign-in under a new name leaves a row each time.
     #[cfg(not(test))]
     let sweep_every = session::SWEEP_EVERY;
@@ -1148,6 +1159,23 @@ fn skipping_notice(total: usize, index: usize) -> Option<String> {
              remaining {remaining} work(s); they will read from disk until the next start"
         )
     })
+}
+
+/// What a start says of a library that nobody can sign in to with a password.
+/// With `demo` on a visitor is let in all the same, so it does not say that
+/// every route will refuse.
+fn no_password_warning(demo: bool) -> String {
+    let so = if demo {
+        "only the visitors --demo lets in can use it, and nobody can administer it"
+    } else {
+        "every route will answer 401"
+    };
+    format!(
+        "WARNING: this library has no account with a password, so {so}. Run `taiyaku \
+         library user promote <name>` against the same --db to set one — it promotes \
+         the account this library already has, so every note and reading position \
+         already recorded belongs to it."
+    )
 }
 
 #[cfg(test)]

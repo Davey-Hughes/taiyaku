@@ -1584,6 +1584,7 @@ fn an_administrator() -> crate::auth::Principal {
         // to refuse.
         can_stamp: false,
         access: taiyaku_library::account::Access::Every,
+        visitor: false,
     }
 }
 

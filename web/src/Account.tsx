@@ -28,6 +28,7 @@ import { useCopy } from './copy'
 import { usePanelFocus } from './focus'
 import { HeldButton } from './HeldButton'
 import { focusLeaves } from './focusLeaves'
+import { useGate } from './gate'
 import { useDrawnWait } from './hooks'
 import type { LibraryStatus } from './library'
 import { LibraryArrangementSection } from './LibraryArrangement'
@@ -252,6 +253,11 @@ export function Account(props: AccountProps) {
   const look = LOOKS[props.placement ?? 'panel']
   // Before React can handle submit, Enter or a click would send a native GET.
   const hydrating = useDocumentPaint()
+  /**
+   * A demo's visitor has no password and can make no API key: the server
+   * refuses both, so neither section is drawn.
+   */
+  const visitor = useGate()?.who.visitor === true
   const panelRef = useRef<HTMLDivElement>(null)
   usePanelFocus(panelRef, props.placement !== 'page' && visible)
   /**
@@ -842,28 +848,31 @@ export function Account(props: AccountProps) {
 
   const lastSeen = (session: SessionRow) => `last seen ${session.last_seen}`
 
-  const revokeSessionButton = (session: SessionRow) => (
-    <button
-      type="button"
-      ref={revokeFocus.revokeRef('sessions', session.id)}
-      className={look.button}
-      disabled={session.current}
-      onClick={() => {
-        revokeFocus.pressed('sessions', session.id)
-        const stillOpen = openSincePress()
-        const failureGoes = failureGoesWithPress()
-        void revokeSession(session.id)
-          .then(() => refresh({ sessions: failureGoes }).sessions)
-          .catch((why: unknown) => {
-            if (stillOpen()) {
-              sayFailure(`That session was not ended: ${reasonOf(why)}`)
-            }
-          })
-      }}
-    >
-      Revoke
-    </button>
-  )
+  // None for a visitor: "Sign out" ends their one session and says what goes
+  // with it. `undefined`, not `false`, for which `Row` draws an empty box.
+  const revokeSessionButton = (session: SessionRow) =>
+    visitor ? undefined : (
+      <button
+        type="button"
+        ref={revokeFocus.revokeRef('sessions', session.id)}
+        className={look.button}
+        disabled={session.current}
+        onClick={() => {
+          revokeFocus.pressed('sessions', session.id)
+          const stillOpen = openSincePress()
+          const failureGoes = failureGoesWithPress()
+          void revokeSession(session.id)
+            .then(() => refresh({ sessions: failureGoes }).sessions)
+            .catch((why: unknown) => {
+              if (stillOpen()) {
+                sayFailure(`That session was not ended: ${reasonOf(why)}`)
+              }
+            })
+        }}
+      >
+        Revoke
+      </button>
+    )
 
   const signOutButton = (
     <button
@@ -886,6 +895,10 @@ export function Account(props: AccountProps) {
     </button>
   )
 
+  const signOutDeletes = visitor && (
+    <p className={look.meta}>Signing out deletes your place and notes.</p>
+  )
+
   if (props.placement === 'page') {
     // O163: the page's title is its h1, so its sections are h2s.
     return (
@@ -901,91 +914,95 @@ export function Account(props: AccountProps) {
           <PageLoading drawn={loadingDrawn || libraries.loadingDrawn} />
         ) : (
           <>
-            <Section level={2} title="Password">
-              <form
-                onSubmit={change}
-                onBlur={leavingPasswordForm}
-                className="settings-group"
-              >
-                {/* O175: each `aria-label` is its row label's words as
+            {!visitor && (
+              <>
+                <Section level={2} title="Password">
+                  <form
+                    onSubmit={change}
+                    onBlur={leavingPasswordForm}
+                    className="settings-group"
+                  >
+                    {/* O175: each `aria-label` is its row label's words as
                 written, so the name keeps their case whatever case a
                 stylesheet draws the label in. */}
-                <Row label="Current password">
-                  {(ids) => (
-                    <input
-                      id={ids.control}
-                      aria-label="Current password"
-                      {...currentBox}
-                    />
-                  )}
-                </Row>
-                <Row label="New password">
-                  {(ids) => (
-                    <input
-                      id={ids.control}
-                      aria-label="New password"
-                      {...nextBox}
-                    />
-                  )}
-                </Row>
-                <Row label="Confirm password">
-                  {(ids) => (
-                    <input
-                      id={ids.control}
-                      aria-label="Confirm password"
-                      {...confirmBox}
-                    />
-                  )}
-                </Row>
-                {differLine}
-                {passwordRefusalCallout}
-                {/* At the box's foot, after the last field, where a form's
+                    <Row label="Current password">
+                      {(ids) => (
+                        <input
+                          id={ids.control}
+                          aria-label="Current password"
+                          {...currentBox}
+                        />
+                      )}
+                    </Row>
+                    <Row label="New password">
+                      {(ids) => (
+                        <input
+                          id={ids.control}
+                          aria-label="New password"
+                          {...nextBox}
+                        />
+                      )}
+                    </Row>
+                    <Row label="Confirm password">
+                      {(ids) => (
+                        <input
+                          id={ids.control}
+                          aria-label="Confirm password"
+                          {...confirmBox}
+                        />
+                      )}
+                    </Row>
+                    {differLine}
+                    {passwordRefusalCallout}
+                    {/* At the box's foot, after the last field, where a form's
                 submit is looked for; the row the line lies over, kept as
                 tall as it needs (`DifferRoom`). */}
-                <div className="settings-actions keeps-differ-room">
-                  <DifferRoom />
-                  {changeButton}
-                </div>
-              </form>
-              {passwordRegion}
-            </Section>
+                    <div className="settings-actions keeps-differ-room">
+                      <DifferRoom />
+                      {changeButton}
+                    </div>
+                  </form>
+                  {passwordRegion}
+                </Section>
 
-            <Section level={2} title="API keys" description={KEYS_ARE_FOR}>
-              {address}
-              <form
-                onSubmit={create}
-                onBlur={leavingKeyForm}
-                className="settings-group key-form"
-              >
-                <Row label="New key">
-                  {(ids) => (
-                    <>
-                      <input
-                        id={ids.control}
-                        aria-label="New key"
-                        {...keyNameBox}
-                      />
-                      {createButton}
-                    </>
+                <Section level={2} title="API keys" description={KEYS_ARE_FOR}>
+                  {address}
+                  <form
+                    onSubmit={create}
+                    onBlur={leavingKeyForm}
+                    className="settings-group key-form"
+                  >
+                    <Row label="New key">
+                      {(ids) => (
+                        <>
+                          <input
+                            id={ids.control}
+                            aria-label="New key"
+                            {...keyNameBox}
+                          />
+                          {createButton}
+                        </>
+                      )}
+                    </Row>
+                    {keyRefusalCallout}
+                    {keyRegions}
+                  </form>
+                  {secretBox}
+                  {secretQr}
+                  {keys.length === 0 ? null : (
+                    <ul className="settings-group">
+                      {keys.map((key) => (
+                        <li key={key.id}>
+                          <Row label={key.name} help={keyUse(key)}>
+                            {revokeKeyButton(key)}
+                          </Row>
+                        </li>
+                      ))}
+                    </ul>
                   )}
-                </Row>
-                {keyRefusalCallout}
-                {keyRegions}
-              </form>
-              {secretBox}
-              {secretQr}
-              {keys.length === 0 ? null : (
-                <ul className="settings-group">
-                  {keys.map((key) => (
-                    <li key={key.id}>
-                      <Row label={key.name} help={keyUse(key)}>
-                        {revokeKeyButton(key)}
-                      </Row>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </Section>
+                </Section>
+              </>
+            )}
 
             <Section level={2} title="Signed in" titleId={signedInId}>
               {sessions.length === 0 ? null : (
@@ -1007,7 +1024,10 @@ export function Account(props: AccountProps) {
                   ))}
                 </ul>
               )}
-              <div className="settings-actions">{signOutButton}</div>
+              <div className="settings-actions">
+                {signOutDeletes}
+                {signOutButton}
+              </div>
             </Section>
           </>
         )}
@@ -1041,74 +1061,82 @@ export function Account(props: AccountProps) {
 
         {ready && (
           <>
-            <section className={look.section}>
-              <h3 className={look.heading}>Password</h3>
-              <form onSubmit={change} onBlur={leavingPasswordForm}>
-                {/* No class on the labels: a reader panel puts the word above
+            {!visitor && (
+              <>
+                <section className={look.section}>
+                  <h3 className={look.heading}>Password</h3>
+                  <form onSubmit={change} onBlur={leavingPasswordForm}>
+                    {/* No class on the labels: a reader panel puts the word above
                 the box as plain text, one short word each, where the page
                 says Current password, New password and Confirm password.
                 O175: each box carries its label's words as its `aria-label`
                 all the same, as the page's do. */}
-                <label>
-                  Current
-                  <input
-                    className={look.field}
-                    aria-label="Current"
-                    {...currentBox}
-                  />
-                </label>
-                <label>
-                  New
-                  <input className={look.field} aria-label="New" {...nextBox} />
-                </label>
-                <label>
-                  Confirm
-                  <input
-                    className={look.field}
-                    aria-label="Confirm"
-                    {...confirmBox}
-                  />
-                </label>
-                {differLine}
-                {passwordRefusalCallout}
-                {/* The row the line lies over, kept as tall as it needs
+                    <label>
+                      Current
+                      <input
+                        className={look.field}
+                        aria-label="Current"
+                        {...currentBox}
+                      />
+                    </label>
+                    <label>
+                      New
+                      <input
+                        className={look.field}
+                        aria-label="New"
+                        {...nextBox}
+                      />
+                    </label>
+                    <label>
+                      Confirm
+                      <input
+                        className={look.field}
+                        aria-label="Confirm"
+                        {...confirmBox}
+                      />
+                    </label>
+                    {differLine}
+                    {passwordRefusalCallout}
+                    {/* The row the line lies over, kept as tall as it needs
                 (`DifferRoom`). */}
-                <div className="keeps-differ-room">
-                  <DifferRoom />
-                  {changeButton}
-                </div>
-              </form>
-              {passwordRegion}
-            </section>
+                    <div className="keeps-differ-room">
+                      <DifferRoom />
+                      {changeButton}
+                    </div>
+                  </form>
+                  {passwordRegion}
+                </section>
 
-            <section className={look.section}>
-              <h3 className={look.heading}>API keys</h3>
-              <p className={look.meta}>{KEYS_ARE_FOR}</p>
-              {address}
-              <form
-                onSubmit={create}
-                onBlur={leavingKeyForm}
-                className={look.row}
-              >
-                <input className={look.field} {...keyNameBox} />
-                {createButton}
-                {keyRegions}
-              </form>
-              {/* After the form, which lays its parts out in a row, so that the
+                <section className={look.section}>
+                  <h3 className={look.heading}>API keys</h3>
+                  <p className={look.meta}>{KEYS_ARE_FOR}</p>
+                  {address}
+                  <form
+                    onSubmit={create}
+                    onBlur={leavingKeyForm}
+                    className={look.row}
+                  >
+                    <input className={look.field} {...keyNameBox} />
+                    {createButton}
+                    {keyRegions}
+                  </form>
+                  {/* After the form, which lays its parts out in a row, so that the
               callout lies under the whole row. */}
-              {keyRefusalCallout}
-              {secretBox}
-              {secretQr}
-              {keys.map((key) => (
-                <div key={key.id} className={look.row}>
-                  <span>
-                    {key.name}
-                    <span className={look.meta}> — {keyUse(key)}</span>
-                  </span>
-                  {revokeKeyButton(key)}
-                </div>
-              ))}
-            </section>
+                  {keyRefusalCallout}
+                  {secretBox}
+                  {secretQr}
+                  {keys.map((key) => (
+                    <div key={key.id} className={look.row}>
+                      <span>
+                        {key.name}
+                        <span className={look.meta}> — {keyUse(key)}</span>
+                      </span>
+                      {revokeKeyButton(key)}
+                    </div>
+                  ))}
+                </section>
+              </>
+            )}
 
             <section className={look.section}>
               <h3 className={look.heading} id={signedInId} tabIndex={-1}>
@@ -1124,6 +1152,7 @@ export function Account(props: AccountProps) {
                   {revokeSessionButton(session)}
                 </div>
               ))}
+              {signOutDeletes}
               {signOutButton}
             </section>
           </>

@@ -3,6 +3,7 @@ import { MemoryRouter, Route, Routes } from 'react-router'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { About } from '../src/About.tsx'
 import * as aboutApi from '../src/about'
+import { GateContext } from '../src/gate'
 import { Licence } from '../src/Licence'
 import { ABOUT, DIRTY_BUILD, UNKNOWN_BUILD } from './support/about'
 import { clipboardContext } from './support/clipboard'
@@ -150,6 +151,37 @@ describe('About', () => {
           : [`https://github.com/Davey-Hughes/taiyaku/commit/${build.commit}`]),
         'https://github.com/Davey-Hughes/taiyaku',
       ])
+    },
+  )
+
+  it.each([
+    [undefined, ['Commit', 'Source', 'OPDS catalog']],
+    [true, ['Commit', 'Source']],
+  ])(
+    'names the catalog’s address to an account that can sign a reading app in, for visitor %s: %j',
+    async (visitor, terms) => {
+      const who = {
+        user_id: 9,
+        admin: false,
+        can_download: false,
+        can_stream: true,
+        can_stamp: false,
+        visitor,
+      }
+      const host = mount(
+        <GateContext value={{ who, signOut: () => {} }}>
+          <MemoryRouter>
+            <About />
+          </MemoryRouter>
+        </GateContext>,
+      )
+      await flush()
+      expect(
+        [...host.querySelectorAll('.about-facts dt')].map(
+          (dt) => dt.textContent,
+        ),
+      ).toEqual(terms)
+      expect(host.textContent?.includes(ABOUT.catalog)).toBe(!visitor)
     },
   )
 

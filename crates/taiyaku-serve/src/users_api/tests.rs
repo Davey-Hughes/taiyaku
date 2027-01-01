@@ -2086,6 +2086,7 @@ async fn the_five_writes(
         can_stream: true,
         can_stamp: false,
         access: account::Access::Every,
+        visitor: false,
     };
     let mut extensions = axum::http::Extensions::new();
     let mut headers = axum::http::HeaderMap::new();
@@ -2213,4 +2214,79 @@ async fn an_administrators_writes_go_through_while_the_sign_in_stands() {
             "by_password {by_password}: (the write, its status, whether the store changed)"
         );
     }
+}
+
+/// Visitors are counted and never listed, in the answer and in the rendered
+/// document alike.
+#[tokio::test]
+async fn the_users_body_counts_visitors() {
+    use taiyaku_library::account;
+
+    let (router, state, _fixture) = test_support::router_over_a_single_scanned_work();
+    for count in [0, 1] {
+        if count == 1 {
+            let opened = account::open_visit(
+                &state.library.conn(),
+                state.library.progress_order(),
+                "t",
+                None,
+                None,
+                account::VISITORS_AT_MOST,
+            );
+            assert_eq!(opened, Ok(account::Visit::Opened));
+        }
+        let http = get_json(&router, "/api/library/users").await;
+        let document =
+            super::document_users_body(&state.library.conn(), None).expect("builds body");
+        for body in [http, document] {
+            assert_eq!(body["visitors"], count, "{body}");
+            let users = body["users"].as_array().expect("users");
+            let ids: Vec<_> = users.iter().map(|user| &user["id"]).collect();
+            assert_eq!(ids, [1], "{body}");
+        }
+    }
+}
+
+/// An administrator who has a visitor's id is refused with a conflict, as every
+/// other change the store will not make to an account that is there.
+#[tokio::test]
+async fn an_administrator_cannot_edit_a_visitor() {
+    use taiyaku_library::account;
+
+    let (router, state, _fixture) = test_support::router_over_a_single_scanned_work();
+    let visitor = {
+        let conn = state.library.conn();
+        account::open_visit(
+            &conn,
+            state.library.progress_order(),
+            "t",
+            None,
+            None,
+            account::VISITORS_AT_MOST,
+        )
+        .expect("lets a visitor in");
+        let owner = account::session_owner(&conn, "t").expect("reads");
+        owner.expect("signed in")
+    };
+
+    for patch in [
+        serde_json::json!({ "role": "admin" }),
+        serde_json::json!({ "can_download": true }),
+        serde_json::json!({ "password": "a password" }),
+        serde_json::json!({ "libraries": [] }),
+    ] {
+        let response = send_json(
+            &router,
+            Method::PATCH,
+            &format!("/api/library/users/{}", visitor.id),
+            &patch,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT, "{patch}");
+        let why = test_support::body_string(response).await;
+        assert!(why.contains("demo visitor"), "{patch}: {why}");
+    }
+
+    let after = account::session_owner(&state.library.conn(), "t").expect("reads");
+    assert_eq!(after, Some(visitor));
 }

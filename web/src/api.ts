@@ -61,7 +61,8 @@ export function whenSignedOut(handler: () => void): void {
  * `fetch`, with the one status this module answers structurally.
  *
  * Foreground calls go through this rather than calling `fetch` directly,
- * except `login` (its doc says why) and `logout`. `pageUrl` and `thumbUrl`
+ * except `login` (its doc says why), `logout`, and the two a signed-out page
+ * makes to a demo, `demoOpen` and `startVisit`. `pageUrl` and `thumbUrl`
  * do not fetch: they return URLs for an `<img src>`, so the browser fetches
  * them and a 401 there shows as a broken image rather than reaching any code
  * here — which is why `Gate.tsx` asks `me()` on load instead of waiting to be
@@ -177,6 +178,11 @@ export interface Me {
    */
   can_stamp: boolean
   /**
+   * A demo's visitor: a temporary account with no password and no API keys,
+   * deleted as it signs out or once it is no longer used. Absent is false.
+   */
+  visitor?: boolean
+  /**
    * The server's half of a page's and a tile's `?v=` (`assetVersion.ts`).
    * Absent, the reader builds no `v`, and every page and tile is
    * revalidated as an address without one is.
@@ -236,6 +242,38 @@ export async function login(name: string, password: string): Promise<void> {
       'The password was right, but the server could not record the session. Try again in a moment.',
     )
   if (!res.ok) throw new Error(`signing in: ${res.status} ${await res.text()}`)
+}
+
+/**
+ * Whether the server lets anybody in as a demo's visitor, or `undefined` where
+ * it did not say: the request failed, or was answered with an error or with
+ * something other than the route's own answer. A server without the route has
+ * said no.
+ */
+export async function demoOpen(): Promise<boolean | undefined> {
+  try {
+    const res = await fetch('/api/demo')
+    if (res.status === 404) return false
+    if (!res.ok) return undefined
+    return ((await res.json()) as { open?: unknown }).open === true
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Make a temporary account and sign this browser in to it.
+ *
+ * **The caller sends one at a time.** The server cannot tell two sent together
+ * from two people's, and makes an account for each.
+ */
+export async function startVisit(): Promise<void> {
+  const res = await fetch('/api/demo', { method: 'POST' })
+  if (res.status === 429 || res.status === 503)
+    throw new Error('The demo is busy. Try again later.')
+  // The page was drawn while the server was a demo, and it no longer is one.
+  if (res.status === 404) throw new Error('The demo has ended.')
+  if (!res.ok) throw new Error(`/api/demo: ${res.status} ${await res.text()}`)
 }
 
 /** One API key as the account screen lists it — never its secret. */

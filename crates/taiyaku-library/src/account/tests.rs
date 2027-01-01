@@ -728,6 +728,30 @@ fn the_password_change_key_is_no_other_counters() {
     assert_ne!(password_change_key(&limited("203.0.113.90"), 1), key);
 }
 
+/// New visitors are counted apart from every kind of failed sign-in, so
+/// neither spends the other's allowance.
+#[test]
+fn the_visit_key_is_no_other_counters() {
+    let address = limited("203.0.113.9");
+    let key = visit_key(&address);
+    let spelled = key.replace(&format!(" {address}"), "");
+    for other in [address.clone(), limited("2001:db8:1:2::1"), String::new()] {
+        for name in ["", "visit", key.as_str(), &spelled, "\n"] {
+            assert_ne!(attempt_key(&other, name), key, "a sign-in as {name:?}");
+        }
+        assert_ne!(address_key(&other), key);
+        for id in [1, 11, 2] {
+            assert_ne!(password_change_key(&other, id), key);
+        }
+    }
+    assert!(!key.contains('\n'), "{key:?} holds a pair's newline");
+    assert!(key.contains(' '), "{key:?} holds no space, as an address");
+    for id in [1, 11, 2] {
+        assert_ne!(account_key(id), key);
+    }
+    assert_ne!(visit_key(&limited("203.0.113.90")), key);
+}
+
 /// **§5's constraint, and the one this whole command exists to satisfy.**
 ///
 /// "Whichever path runs, it must promote that row — same `user.id` — and not
@@ -3021,6 +3045,30 @@ fn clearing_a_pair_with_no_failures_writes_nothing() {
     assert_eq!(cleared, Ok(()));
 }
 
+/// O272: a sweep that finds no visitor to delete takes no write lock, as every
+/// server runs one each hour. Here it is answered while another connection
+/// holds that lock, beside a visitor and an ordinary account who both stay.
+#[test]
+fn a_sweep_with_no_visitor_to_delete_writes_nothing() {
+    let dir = crate::tests::tempdir("account-sweep-nobody");
+    let path = dir.join("library.db");
+    let library = Library::open(&path).expect("creates the store");
+    let conn = library.conn();
+    a_visitor(&conn, "staying");
+    // So a write fails at once, not after the store's busy timeout.
+    conn.busy_timeout(std::time::Duration::ZERO)
+        .expect("sets the timeout");
+    let holder = rusqlite::Connection::open(&path).expect("another connection");
+    holder
+        .execute_batch("BEGIN IMMEDIATE")
+        .expect("takes the write lock");
+
+    let swept = sweep_visitors(&conn, library.progress_order());
+    holder.execute_batch("ROLLBACK").expect("releases the lock");
+
+    assert_eq!(swept, Ok(0));
+}
+
 /// O272: with the write lock free, looking up a live session still slides it:
 /// `last_seen` to now and `expires` a whole lifetime on.
 #[test]
@@ -3147,4 +3195,740 @@ fn session_owner_checked_sets_needs_slide_only_past_throttle_window() {
             .is_none(),
         "logout takes effect immediately"
     );
+}
+
+/// Set when `token`'s session was last used: `ago` is an SQLite modifier.
+fn last_seen(conn: &rusqlite::Connection, token: &str, ago: &str) {
+    let changed = conn
+        .execute(
+            "UPDATE session SET last_seen = datetime('now', ?2) WHERE token_sha256 = ?1",
+            [&credential::token_sha256(token), ago],
+        )
+        .expect("backdates the session");
+    assert_eq!(changed, 1, "no session to backdate");
+}
+
+/// A visitor whose session holds `token`, answered by its account's id.
+fn a_visitor(conn: &rusqlite::Connection, token: &str) -> i64 {
+    assert_eq!(
+        open_visit(
+            conn,
+            &ProgressOrder::default(),
+            token,
+            None,
+            None,
+            VISITORS_AT_MOST
+        ),
+        Ok(Visit::Opened)
+    );
+    owner(conn, token)
+}
+
+/// The account `token`'s session belongs to.
+fn owner(conn: &rusqlite::Connection, token: &str) -> i64 {
+    session_owner_checked(conn, token)
+        .expect("reads")
+        .expect("a live session")
+        .account
+        .id
+}
+
+fn exists(conn: &rusqlite::Connection, id: i64) -> bool {
+    by_id(conn, id).expect("reads").is_some()
+}
+
+/// Gives account `id` a position in a work, which is something saved.
+fn has_a_place(conn: &rusqlite::Connection, id: i64) {
+    let work = a_work(conn);
+    conn.execute(
+        "INSERT INTO progress (user_id, work_id, edition, slot) VALUES (?1, ?2, 'raw', 3)",
+        [id, work],
+    )
+    .expect("records a position");
+}
+
+/// Every table with a `user_id`, by name.
+fn owned_by_an_account(conn: &rusqlite::Connection) -> Vec<String> {
+    conn.prepare(
+        "SELECT m.name FROM sqlite_master m, pragma_table_info(m.name) c
+          WHERE m.type = 'table' AND c.name = 'user_id' ORDER BY m.name",
+    )
+    .expect("prepares")
+    .query_map([], |row| row.get(0))
+    .expect("lists the tables")
+    .collect::<rusqlite::Result<_>>()
+    .expect("reads the tables")
+}
+
+#[test]
+fn a_visit_is_a_locked_reader_with_a_session() {
+    let library = claimed_library();
+    let conn = library.conn();
+
+    let opened = open_visit(
+        &conn,
+        library.progress_order(),
+        "t",
+        Some("a browser"),
+        Some("203.0.113.9"),
+        VISITORS_AT_MOST,
+    );
+    assert_eq!(opened, Ok(Visit::Opened));
+
+    let account = session_owner(&conn, "t").expect("reads").expect("exists");
+    assert!(account.visitor);
+    assert_eq!(account.role, "user");
+    assert!(account.can_stream);
+    assert!(!account.can_download);
+    assert!(!account.can_stamp);
+    assert_eq!(access_for(&conn, account.id), Ok(Access::Every));
+    let (named, stored) = by_name(&conn, &account.name)
+        .expect("reads")
+        .expect("exists");
+    assert_eq!(named, account);
+    assert_eq!(stored, credential::LOCKED);
+    let sessions = sessions_of(&conn, account.id, Some("t")).expect("lists");
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].user_agent.as_deref(), Some("a browser"));
+    assert_eq!(sessions[0].ip.as_deref(), Some("203.0.113.9"));
+
+    let seeded = by_id(&conn, 1).expect("reads").expect("exists");
+    assert!(!seeded.visitor, "an ordinary account carries the mark");
+}
+
+/// An account whose session could not be written is one nobody can reach.
+#[test]
+fn a_visit_that_cannot_open_its_session_leaves_no_account() {
+    let library = claimed_library();
+    let conn = library.conn();
+    conn.execute_batch(
+        "CREATE TRIGGER no_session BEFORE INSERT ON session
+         BEGIN SELECT RAISE(ABORT, 'no session'); END",
+    )
+    .expect("stops every session");
+
+    open_visit(
+        &conn,
+        library.progress_order(),
+        "t",
+        None,
+        None,
+        VISITORS_AT_MOST,
+    )
+    .expect_err("the session is refused");
+
+    assert_eq!(visitors(&conn), Ok(0));
+}
+
+#[test]
+fn visits_stop_at_the_ceiling() {
+    let library = claimed_library();
+    let conn = library.conn();
+    for nth in 0..VISITORS_AT_MOST {
+        a_visitor(&conn, &nth.to_string());
+    }
+
+    assert_eq!(
+        open_visit(
+            &conn,
+            library.progress_order(),
+            "t",
+            None,
+            None,
+            VISITORS_AT_MOST
+        ),
+        Ok(Visit::Full)
+    );
+    assert_eq!(visitors(&conn), Ok(500));
+    assert!(session_owner(&conn, "t").expect("reads").is_none());
+
+    // Past their time and not yet swept, for want of an hour gone by.
+    last_seen(&conn, "7", "-2 hours");
+    let gone = owner(&conn, "7");
+    a_visitor(&conn, "next");
+    assert_eq!(visitors(&conn), Ok(500));
+    assert!(!exists(&conn, gone), "the room was somebody else's");
+    assert_eq!(
+        open_visit(
+            &conn,
+            library.progress_order(),
+            "t",
+            None,
+            None,
+            VISITORS_AT_MOST
+        ),
+        Ok(Visit::Full)
+    );
+}
+
+#[test]
+fn the_sweep_takes_only_idle_visitors() {
+    let library = claimed_library();
+    let conn = library.conn();
+    let idle = a_visitor(&conn, "idle");
+    last_seen(&conn, "idle", "-26 hours");
+    let recent = a_visitor(&conn, "recent");
+    has_a_place(&conn, recent);
+    last_seen(&conn, "recent", "-23 hours");
+    let reader = add(&conn, "reader", "pw", "user").expect("adds");
+    open_session(&conn, reader, "reader", None, None).expect("opens");
+    last_seen(&conn, "reader", "-26 hours");
+    let sessionless = add(&conn, "sessionless", "pw", "user").expect("adds");
+    open_session(&conn, 1, "admin", None, None).expect("opens");
+    last_seen(&conn, "admin", "-26 hours");
+
+    assert_eq!(sweep_visitors(&conn, library.progress_order()), Ok(1));
+
+    assert!(!exists(&conn, idle), "the idle visitor was kept");
+    for (id, who) in [
+        (recent, "a visitor seen within the day"),
+        (reader, "an idle ordinary account"),
+        (sessionless, "an ordinary account with no session"),
+        (1, "the administrator"),
+    ] {
+        assert!(exists(&conn, id), "the sweep took {who}");
+    }
+}
+
+/// A use inside the slide window is not written to `last_seen`, so a visitor
+/// reading at this moment can look idle for a quarter of an hour longer than the
+/// limit: a day for one who saved something, an hour for one who did not.
+#[test]
+fn a_visit_in_use_outlives_the_slide_window() {
+    let library = claimed_library();
+    let conn = library.conn();
+    let saved = a_visitor(&conn, "saved");
+    has_a_place(&conn, saved);
+    let unused = a_visitor(&conn, "unused");
+
+    last_seen(&conn, "saved", "-1454 minutes");
+    last_seen(&conn, "unused", "-74 minutes");
+    assert_eq!(sweep_visitors(&conn, library.progress_order()), Ok(0));
+
+    last_seen(&conn, "unused", "-76 minutes");
+    assert_eq!(sweep_visitors(&conn, library.progress_order()), Ok(1));
+    assert!(!exists(&conn, unused), "an unused visitor past the hour");
+
+    last_seen(&conn, "saved", "-1456 minutes");
+    assert_eq!(sweep_visitors(&conn, library.progress_order()), Ok(1));
+    assert!(!exists(&conn, saved), "a visitor past the day");
+}
+
+/// One row in any table of [`SAVED_BY_A_READER`] is something to come back to.
+#[test]
+fn whatever_a_visitor_saved_keeps_the_account_for_the_day() {
+    let library = claimed_library();
+    let conn = library.conn();
+    let work = a_work(&conn);
+    conn.execute_batch(
+        "INSERT INTO library (id, name) VALUES (70, 'Manga');
+         INSERT INTO series (id, sort_title) VALUES (71, 'Alpha');",
+    )
+    .expect("adds a library and a series");
+    let rows = [
+        (
+            "progress",
+            format!("(user_id, work_id, edition, slot) VALUES (?1, {work}, 'raw', 3)"),
+        ),
+        (
+            "progress_clear",
+            format!("(user_id, work_id, clear_id) VALUES (?1, {work}, 'c')"),
+        ),
+        (
+            "note",
+            format!(
+                "(user_id, id, work_id, edition, slot, body, created, updated)
+                 VALUES (?1, 'n', {work}, 'raw', 3, 'hi', '2026-01-01', '2026-01-01')"
+            ),
+        ),
+        (
+            "reading_direction_global",
+            "(user_id, direction, revision) VALUES (?1, 'ltr', 1)".into(),
+        ),
+        (
+            "reading_direction_library",
+            "(user_id, target_id, direction, revision) VALUES (?1, 70, 'ltr', 1)".into(),
+        ),
+        (
+            "reading_direction_series",
+            "(user_id, target_id, direction, revision) VALUES (?1, 71, 'ltr', 1)".into(),
+        ),
+        (
+            "reading_direction_work",
+            format!("(user_id, target_id, direction, revision) VALUES (?1, {work}, 'ltr', 1)"),
+        ),
+        (
+            "reading_direction_writer",
+            "(user_id, writer, sequence) VALUES (?1, 'w', 1)".into(),
+        ),
+        (
+            "library_arrangement",
+            "(user_id, revision, last_group_id) VALUES (?1, 1, 0)".into(),
+        ),
+        (
+            "library_group",
+            "(user_id, id, name, position) VALUES (?1, 1, 'g', 0)".into(),
+        ),
+        (
+            "library_place",
+            "(user_id, library_id, position) VALUES (?1, 70, 0)".into(),
+        ),
+    ];
+    assert_eq!(rows.each_ref().map(|(table, _)| *table), SAVED_BY_A_READER);
+
+    for (table, row) in rows {
+        let id = a_visitor(&conn, table);
+        conn.execute(&format!("INSERT INTO {table} {row}"), [id])
+            .unwrap_or_else(|e| panic!("{table}: {e}"));
+        last_seen(&conn, table, "-23 hours");
+        assert_eq!(
+            sweep_visitors(&conn, library.progress_order()),
+            Ok(0),
+            "{table}"
+        );
+        conn.execute(&format!("DELETE FROM {table}"), [])
+            .expect("deletes the row");
+        assert_eq!(
+            sweep_visitors(&conn, library.progress_order()),
+            Ok(1),
+            "{table}, once its row is gone"
+        );
+    }
+}
+
+/// A new table that holds something of an account's by `user_id` is either what
+/// its reader saves, and belongs in [`SAVED_BY_A_READER`], or is not, and
+/// belongs here.
+#[test]
+fn every_table_of_an_accounts_is_known_as_saved_or_not() {
+    let library = library();
+    let conn = library.conn();
+    let mut known = SAVED_BY_A_READER.to_vec();
+    known.extend(["api_key", "session", "user_library"]);
+    known.sort_unstable();
+
+    assert_eq!(owned_by_an_account(&conn), known);
+}
+
+/// Saves `slot` as the latest place of account `id` in `work`, the way a server
+/// does, so that `library`'s order remembers it.
+fn saves_a_place(
+    library: &Library,
+    conn: &rusqlite::Connection,
+    id: i64,
+    work: i64,
+) -> Result<crate::state::Landed, String> {
+    crate::state::put_progress_in_order(
+        conn,
+        library.progress_order(),
+        crate::state::Arrival::next(),
+        work,
+        id,
+        &crate::Progress {
+            edition: "raw".to_string(),
+            slot: 3,
+        },
+        crate::state::Numbering::Store,
+    )
+}
+
+/// The order of a reader's saves is kept in memory for the life of the process,
+/// and a visitor's id is never used again, so each deleted visitor would leave
+/// entries that nothing ever reads. An account that is kept keeps its own.
+#[test]
+fn a_deleted_visitors_saves_are_forgotten() {
+    let library = claimed_library();
+    let conn = library.conn();
+    let work = a_work(&conn);
+    let reader = add(&conn, "reader", "pw", "user").expect("adds");
+    open_session(&conn, reader, "reader", None, None).expect("opens");
+    let [leaving, idle, replaced, staying] =
+        ["leaving", "idle", "replaced", "staying"].map(|token| a_visitor(&conn, token));
+    let known = |ids: &[i64]| -> Vec<bool> {
+        ids.iter()
+            .map(|id| library.progress_order().remembers(*id))
+            .collect()
+    };
+    let everybody = [reader, leaving, idle, replaced, staying];
+    for id in everybody {
+        saves_a_place(&library, &conn, id, work).expect("saves");
+    }
+    assert_eq!(known(&everybody), [true; 5]);
+
+    assert_eq!(
+        end_visit(&conn, library.progress_order(), "leaving"),
+        Ok(true)
+    );
+    assert_eq!(known(&everybody), [true, false, true, true, true]);
+    assert_eq!(
+        end_visit(&conn, library.progress_order(), "reader"),
+        Ok(false)
+    );
+
+    last_seen(&conn, "idle", "-26 hours");
+    assert_eq!(sweep_visitors(&conn, library.progress_order()), Ok(1));
+    assert_eq!(known(&everybody), [true, false, false, true, true]);
+
+    // Two are there, and a cap of one: what the full demo's sweep deletes comes
+    // back with the refusal, and so must what is remembered of it.
+    last_seen(&conn, "replaced", "-26 hours");
+    let ask = |token: &str, at_most: i64| {
+        open_visit(&conn, library.progress_order(), token, None, None, at_most)
+    };
+    assert_eq!(ask("next", 1), Ok(Visit::Full));
+    assert!(exists(&conn, replaced));
+    assert_eq!(known(&everybody), [true, false, false, true, true]);
+    assert_eq!(ask("next", 2), Ok(Visit::Opened));
+    assert!(!exists(&conn, replaced));
+    assert_eq!(known(&everybody), [true, false, false, false, true]);
+}
+
+/// A save let in before its visitor was deleted can reach the store after. The
+/// store refuses it, and it is not remembered either.
+#[test]
+fn a_save_after_its_visitor_is_deleted_leaves_nothing() {
+    let library = claimed_library();
+    let conn = library.conn();
+    let work = a_work(&conn);
+    let gone = a_visitor(&conn, "gone");
+    saves_a_place(&library, &conn, gone, work).expect("saves");
+    assert_eq!(end_visit(&conn, library.progress_order(), "gone"), Ok(true));
+
+    let why = saves_a_place(&library, &conn, gone, work).expect_err("refuses");
+
+    assert!(why.contains("FOREIGN KEY"), "{why}");
+    assert!(!library.progress_order().remembers(gone));
+    let rows: i64 = conn
+        .query_row("SELECT COUNT(*) FROM progress", [], |row| row.get(0))
+        .expect("counts");
+    assert_eq!(rows, 0);
+}
+
+#[test]
+fn a_visitor_with_no_session_is_swept() {
+    let library = claimed_library();
+    let conn = library.conn();
+    let id = a_visitor(&conn, "t");
+    close_session(&conn, "t").expect("closes");
+
+    assert_eq!(sweep_visitors(&conn, library.progress_order()), Ok(1));
+    assert!(!exists(&conn, id));
+}
+
+/// A visitor's account goes with everything in it: no table keeps a row of theirs.
+#[test]
+fn a_deleted_visitor_leaves_no_row() {
+    let library = claimed_library();
+    let conn = library.conn();
+    let work = a_work(&conn);
+    // Asked of the schema, since the rows below are in three of the tables only.
+    let references: Vec<(String, String, String)> = conn
+        .prepare(
+            "SELECT m.name, k.\"from\", k.on_delete
+               FROM sqlite_master m, pragma_foreign_key_list(m.name) k
+              WHERE m.type = 'table' AND k.\"table\" = 'user'",
+        )
+        .expect("prepares")
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .expect("lists the references")
+        .collect::<rusqlite::Result<_>>()
+        .expect("reads the references");
+    for (table, column, on_delete) in &references {
+        assert!(
+            matches!(on_delete.as_str(), "CASCADE" | "SET NULL"),
+            "`{table}.{column}` holds a deleted account: {on_delete}"
+        );
+    }
+    for table in owned_by_an_account(&conn) {
+        assert!(
+            references.iter().any(|(from, column, on_delete)| {
+                *from == table && column == "user_id" && on_delete == "CASCADE"
+            }),
+            "`{table}` keeps a deleted account's rows"
+        );
+    }
+    let id = a_visitor(&conn, "first");
+    conn.execute(
+        "INSERT INTO progress (user_id, work_id, edition, slot) VALUES (?1, ?2, 'raw', 3)",
+        rusqlite::params![id, work],
+    )
+    .expect("records a position");
+    conn.execute(
+        "INSERT INTO note (id, user_id, work_id, edition, slot, body, created, updated)
+         VALUES ('n1', ?1, ?2, 'raw', 3, 'hi', '2026-01-01', '2026-01-01')",
+        rusqlite::params![id, work],
+    )
+    .expect("records a note");
+    last_seen(&conn, "first", "-26 hours");
+
+    let owned = owned_by_an_account(&conn);
+    let held = |table: &str| -> i64 {
+        conn.query_row(
+            &format!("SELECT COUNT(*) FROM \"{table}\" WHERE user_id = ?1"),
+            [id],
+            |row| row.get(0),
+        )
+        .expect("counts")
+    };
+    for table in ["progress", "note", "session"] {
+        assert!(owned.iter().any(|name| name == table), "{owned:?}");
+        assert_eq!(held(table), 1, "`{table}` held nothing to delete");
+    }
+
+    assert_eq!(sweep_visitors(&conn, library.progress_order()), Ok(1));
+    for table in &owned {
+        assert_eq!(held(table), 0, "`{table}` kept a row");
+    }
+}
+
+/// A request a visitor left open writes by the visitor's id, so nobody else may
+/// have that id: neither the next visitor nor an ordinary account.
+#[test]
+fn an_id_a_visitor_had_is_never_given_again() {
+    let library = claimed_library();
+    let conn = library.conn();
+    open_session(&conn, 1, "admin", None, None).expect("opens");
+    let admin = Caller {
+        id: 1,
+        shown: Shown::Session("admin".to_string()),
+    };
+    let swept = a_visitor(&conn, "swept");
+    last_seen(&conn, "swept", "-26 hours");
+    assert_eq!(sweep_visitors(&conn, library.progress_order()), Ok(1));
+    let left = a_visitor(&conn, "left");
+    assert_eq!(end_visit(&conn, library.progress_order(), "left"), Ok(true));
+    let added = add(&conn, "added", "pw", "user").expect("adds");
+    let last = a_visitor(&conn, "last");
+    assert_eq!(end_visit(&conn, library.progress_order(), "last"), Ok(true));
+    let asked = add_as(&conn, &admin, "asked", "pw", "user").expect("adds");
+    let staying = a_visitor(&conn, "staying");
+
+    let given = [1, swept, left, added, last, asked, staying];
+    assert!(given.is_sorted_by(|a, b| a < b), "{given:?}");
+}
+
+/// A server that never let a visitor in numbers its accounts as SQLite does,
+/// the highest id given again once its account is removed.
+#[test]
+fn a_store_without_visitors_numbers_accounts_as_sqlite_does() {
+    let library = claimed_library();
+    let conn = library.conn();
+    let plain = claimed_library();
+    let plain = plain.conn();
+    let by_sqlite = |name: &str| {
+        plain
+            .execute(
+                "INSERT INTO user (name, password_hash, role) VALUES (?1, 'x', 'user')",
+                [name],
+            )
+            .expect("inserts");
+        plain.last_insert_rowid()
+    };
+
+    for (name, removed) in [
+        ("a", false),
+        ("b", true),
+        ("c", true),
+        ("d", false),
+        ("e", false),
+    ] {
+        let id = add(&conn, name, "pw", "user").expect("adds");
+        assert_eq!(id, by_sqlite(name), "{name}");
+        if removed {
+            remove(&conn, id).expect("removes");
+            plain
+                .execute("DELETE FROM user WHERE id = ?1", [id])
+                .expect("deletes");
+        }
+    }
+}
+
+#[test]
+fn ending_a_visit_deletes_only_a_visitor() {
+    let library = claimed_library();
+    let conn = library.conn();
+    let leaving = a_visitor(&conn, "leaving");
+    let staying = a_visitor(&conn, "staying");
+    let reader = add(&conn, "reader", "pw", "user").expect("adds");
+    open_session(&conn, reader, "reader", None, None).expect("opens");
+
+    assert_eq!(
+        end_visit(&conn, library.progress_order(), "leaving"),
+        Ok(true)
+    );
+    assert!(!exists(&conn, leaving));
+    assert_eq!(owner(&conn, "staying"), staying);
+
+    assert_eq!(
+        end_visit(&conn, library.progress_order(), "reader"),
+        Ok(false)
+    );
+    assert_eq!(owner(&conn, "reader"), reader);
+
+    assert_eq!(
+        end_visit(&conn, library.progress_order(), "nobody's"),
+        Ok(false)
+    );
+}
+
+/// A visitor holds the locked password, which is also what marks an account
+/// nobody has claimed, and claiming one would make a stranger administrator.
+#[test]
+fn a_visitor_is_never_promoted() {
+    let library = library();
+    let conn = library.conn();
+    promote(&conn, "davey", "a password", "admin").expect("promotes");
+    let id = a_visitor(&conn, "t");
+
+    let why = unclaimed(&conn).expect_err("a visitor is not unclaimed");
+    assert!(why.contains("already has a password"), "{why}");
+    // The write refuses for itself, whatever the read before it answered.
+    let refused =
+        take_unclaimed(&conn, id, "someone-else", "a hash", "admin").expect_err("refuses");
+    assert!(matches!(&refused, WriteError::Refused(_)), "{refused:?}");
+
+    let visitor = by_id(&conn, id).expect("reads").expect("exists");
+    assert_eq!(visitor.role, "user");
+    assert!(visitor.visitor);
+}
+
+#[test]
+fn the_account_list_leaves_visitors_out() {
+    let library = claimed_library();
+    let conn = library.conn();
+    let reader = add(&conn, "reader", "pw", "user").expect("adds");
+    a_visitor(&conn, "t");
+
+    let listed = list(&conn).expect("lists");
+    let ids: Vec<i64> = listed.iter().map(|(account, _)| account.id).collect();
+    assert_eq!(ids, [1, reader]);
+    assert_eq!(visitors(&conn), Ok(1));
+}
+
+/// Every wrong password counted against account `id`, whatever its window.
+fn counted(conn: &rusqlite::Connection, id: i64) -> i64 {
+    conn.query_row(
+        "SELECT COUNT(*) FROM login_attempt WHERE key = ?1",
+        [account_key(id)],
+        |row| row.get(0),
+    )
+    .expect("counts")
+}
+
+/// The count is in a table that the account's deletion does not reach.
+#[test]
+fn ending_a_visit_forgets_its_wrong_passwords() {
+    let library = claimed_library();
+    let conn = library.conn();
+    let staying = a_visitor(&conn, "staying");
+    let leaving = a_visitor(&conn, "leaving");
+    for id in [1, staying, leaving] {
+        note_account_failure(&conn, id).expect("counts");
+    }
+
+    assert_eq!(
+        end_visit(&conn, library.progress_order(), "leaving"),
+        Ok(true)
+    );
+
+    assert_eq!(counted(&conn, leaving), 0);
+    assert_eq!(counted(&conn, staying), 1, "another visitor's count went");
+    assert_eq!(counted(&conn, 1), 1, "the administrator's count went");
+}
+
+/// [`ending_a_visit_forgets_its_wrong_passwords`], for each visitor the sweep
+/// takes.
+#[test]
+fn the_sweep_forgets_the_wrong_passwords_of_each_visitor_it_takes() {
+    let library = claimed_library();
+    let conn = library.conn();
+    let recent = a_visitor(&conn, "recent");
+    let idle = [a_visitor(&conn, "one"), a_visitor(&conn, "two")];
+    for token in ["one", "two"] {
+        last_seen(&conn, token, "-26 hours");
+    }
+    for id in [1, recent, idle[0], idle[1]] {
+        note_account_failure(&conn, id).expect("counts");
+    }
+
+    assert_eq!(sweep_visitors(&conn, library.progress_order()), Ok(2));
+
+    assert_eq!(idle.map(|id| counted(&conn, id)), [0, 0]);
+    assert_eq!(counted(&conn, recent), 1, "a visitor kept lost its count");
+    assert_eq!(counted(&conn, 1), 1, "the administrator's count went");
+}
+
+/// A visitor made an administrator would be one that no list shows and no sweep
+/// deletes, and one given a password would outlast its session. No field is an
+/// exception, and neither is a caller.
+#[test]
+fn a_visitors_account_cannot_be_edited() {
+    let library = claimed_library();
+    let conn = library.conn();
+    conn.execute("INSERT INTO library (id, name) VALUES (70, 'Manga')", [])
+        .expect("adds a library");
+    let id = a_visitor(&conn, "t");
+    let stored = || {
+        let account = by_id(&conn, id).expect("reads").expect("exists");
+        let (_, hash) = by_name(&conn, &account.name)
+            .expect("reads")
+            .expect("exists");
+        let sessions = sessions_of(&conn, id, None).expect("lists").len();
+        (account, hash, access_for(&conn, id), sessions)
+    };
+    let before = stored();
+
+    let patches = [
+        Patch {
+            name: Some("somebody".to_string()),
+            ..Patch::default()
+        },
+        Patch {
+            role: Some("admin".to_string()),
+            ..Patch::default()
+        },
+        Patch {
+            can_download: Some(true),
+            ..Patch::default()
+        },
+        Patch {
+            can_stream: Some(false),
+            ..Patch::default()
+        },
+        Patch {
+            can_stamp: Some(true),
+            ..Patch::default()
+        },
+        Patch {
+            grant: Some(Grant::Every),
+            ..Patch::default()
+        },
+        Patch {
+            grant: Some(Grant::Libraries(vec![70])),
+            ..Patch::default()
+        },
+        Patch {
+            password: Some("a password".to_string()),
+            ..Patch::default()
+        },
+    ];
+    for patch in patches {
+        for acting_as in [None, Some(1)] {
+            let refused = update(&conn, id, &patch, acting_as).expect_err("refuses");
+            assert!(
+                matches!(&refused, WriteError::Refused(why) if why.contains("demo visitor")),
+                "{patch:?}: {refused:?}"
+            );
+            assert_eq!(stored(), before, "{patch:?} was written");
+        }
+    }
+
+    for refused in [
+        set_password(&conn, id, "a password", None).map(|_| ()),
+        grant_library(&conn, id, 70).map(|_| ()),
+    ] {
+        let why = refused.expect_err("refuses");
+        assert!(why.contains("demo visitor"), "{why}");
+        assert_eq!(stored(), before, "{why}, but it was written");
+    }
 }

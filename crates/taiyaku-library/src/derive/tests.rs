@@ -16874,7 +16874,9 @@ fn a_reading_migration_27_held_is_dropped_by_the_derive_that_writes_its_work() {
     write_archive(&tree.path().join(PART2), 4);
     with_the_old_seeds(&conn);
     conn.execute_batch(&format!(
-        "ALTER TABLE series DROP COLUMN issue_name;
+        "DROP TABLE visitor_mark;
+         ALTER TABLE user DROP COLUMN visitor;
+         ALTER TABLE series DROP COLUMN issue_name;
          ALTER TABLE work DROP COLUMN issue_put_away;
          ALTER TABLE work DROP COLUMN issue_tag;
          ALTER TABLE work DROP COLUMN issue_order;

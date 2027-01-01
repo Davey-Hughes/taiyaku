@@ -977,6 +977,7 @@ async fn no_custom_cover_route_stalls_the_runtime() {
             can_stream: true,
             can_stamp: false,
             access: taiyaku_library::account::Access::Every,
+            visitor: false,
         })
     };
     let library = Arc::clone(&state.library);

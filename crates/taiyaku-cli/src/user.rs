@@ -260,7 +260,11 @@ fn password_with(args: &[String], ask: AskForPassword<'_>) -> Result<(), String>
     let library = open(args)?;
     let user_id = {
         let conn = library.conn();
-        account::id_of(&conn, name)?.ok_or_else(|| format!("no account named `{name}`"))?
+        let id =
+            account::id_of(&conn, name)?.ok_or_else(|| format!("no account named `{name}`"))?;
+        // Before the prompt, for `promote_with`'s reason.
+        account::refuse_a_visitors_id(&conn, id)?;
+        id
     };
     let password = ask("new password")?;
     let conn = library.conn();
@@ -302,7 +306,16 @@ fn list(args: &[String]) -> Result<(), String> {
             account_line(&account, can_log_in, every_library, &granted)
         );
     }
+    if let Some(note) = visitors_note(account::visitors(&conn)?) {
+        println!("{note}");
+    }
     Ok(())
+}
+
+/// What `user list` says of the accounts it leaves out, or nothing when there
+/// are none.
+fn visitors_note(count: i64) -> Option<String> {
+    (count > 0).then(|| format!("and {count} demo visitor(s)"))
 }
 
 /// Whether the account `user_id` is set to see every library, as stored: an

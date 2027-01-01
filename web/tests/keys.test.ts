@@ -7,7 +7,9 @@ import {
   READER_KEYS,
   type ReaderBinding,
   withoutCorrecting,
+  withVisitorLabel,
 } from '../src/keys'
+import { BOOK_KEYS } from '../src/book'
 import type { ReaderModule } from '../src/module'
 
 const editions = ['raw', 'en-mono', 'en-colour']
@@ -199,6 +201,20 @@ describe('READER_KEYS', () => {
       resolve: () => ({ kind: 'correct' }),
     }
     expect(withoutCorrecting([steps, corrects])).toEqual([steps])
+  })
+
+  it.each([
+    ['the page reader', READER_KEYS],
+    ['the book reader', BOOK_KEYS],
+  ])('withVisitorLabel rewords the account row of %s alone', (_, bindings) => {
+    const words = (some: ReaderBinding[]) =>
+      some.map((b) => [b.keys.join(), b.label])
+    expect(words(withVisitorLabel(bindings))).toEqual(
+      words(bindings).map(([keys, label]) => [
+        keys,
+        keys === 'A' ? 'account: what is signed in, and signing out' : label,
+      ]),
+    )
   })
 
   // The property the ordering carries: a module cannot take a reader key,

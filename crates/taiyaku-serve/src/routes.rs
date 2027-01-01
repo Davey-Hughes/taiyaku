@@ -4248,6 +4248,13 @@ pub(crate) fn open_routes() -> Vec<(&'static str, axum::routing::MethodRouter<Ar
         // a caller — both answer 404 — and one of them cannot get the condition
         // wrong at startup and leave the route standing.
         ("/api/claim", axum::routing::post(crate::session::claim)),
+        // Outside the guard, as a visitor has no account until this makes one.
+        // Shut from inside as `/api/claim` is, and the `GET` answers either
+        // way, so the sign-in page can ask any server.
+        (
+            "/api/demo",
+            axum::routing::get(crate::session::demo).post(crate::session::visit),
+        ),
     ]
 }
 

@@ -396,6 +396,9 @@ pub fn work(
 /// `progress` are separately per-user, and someone who has read half a volume
 /// without annotating it is as invisible in an export as someone who annotated
 /// it without reading — a position left behind is state left behind.
+///
+/// **No visitor to a demo is one**: there can be hundreds, and nobody exports for
+/// a stranger whose account is deleted once it is idle.
 fn readers_left_behind(
     conn: &Connection,
     work_id: i64,
@@ -406,6 +409,7 @@ fn readers_left_behind(
             "SELECT u.name
                FROM user u
               WHERE u.id <> ?2
+                AND u.visitor = 0
                 AND (EXISTS (SELECT 1 FROM note     n
                               WHERE n.work_id = ?1 AND n.user_id = u.id)
                   OR EXISTS (SELECT 1 FROM progress p

@@ -1343,6 +1343,42 @@ fn a_reader_with_only_a_position_is_named_as_well() {
     assert_eq!(exported.other_users, vec!["bob".to_string()]);
 }
 
+/// A demo's visitors are nobody to export for: there can be hundreds, each
+/// deleted once idle. An ordinary reader beside them is named as ever.
+#[test]
+fn an_export_does_not_name_a_demos_visitors() {
+    let library = crate::Library::open_in_memory().expect("library");
+    let conn = library.conn();
+    let dir = tempdir();
+    let work_id = crate::import::sidecar(&conn, &doc("T", "aa"), &dir.path().join("taiyaku.json"))
+        .expect("import");
+    add_bob(&conn);
+    note_for(&conn, work_id, 2, "01HBOBBB", "bobs-note");
+    for (id, name) in [(3, "visitor-noted"), (4, "visitor-placed")] {
+        conn.execute(
+            "INSERT INTO user (id, name, password_hash, role, visitor)
+             VALUES (?1, ?2, '!', 'user', 1)",
+            rusqlite::params![id, name],
+        )
+        .expect("adds a visitor");
+    }
+    note_for(&conn, work_id, 3, "01HVISIT", "a visitor's note");
+    crate::state::put_progress(
+        &conn,
+        work_id,
+        4,
+        &crate::Progress {
+            edition: "raw".to_string(),
+            slot: 7,
+        },
+    )
+    .expect("put_progress");
+
+    let out = tempdir();
+    let exported = work(&conn, work_id, 1, Some(out.path())).expect("exports");
+    assert_eq!(exported.other_users, vec!["bob".to_string()]);
+}
+
 /// An in-place export as reader 1 — the *default*, needing no flag at all —
 /// leaves reader 2's documents alone: their notes are not overwritten with an
 /// empty document and their reading position is not deleted.

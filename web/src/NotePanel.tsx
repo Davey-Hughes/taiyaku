@@ -65,6 +65,8 @@ export interface NotePanelProps {
   /** Whether a change is not saved yet: its write is on the wire, or waits its turn. */
   saving: boolean
   notice: string | undefined
+  /** `notice` is why the last write was refused, so what is here is not saved. */
+  refused: boolean
   onBody: (body: string) => void
   onColour: (colour: string) => void
   onDelete: (id: string) => void
@@ -109,6 +111,7 @@ export function NotePanel({
   busy,
   saving,
   notice,
+  refused,
   onBody,
   onColour,
   onDelete,
@@ -160,6 +163,9 @@ export function NotePanel({
   let title = `${entries.length} note${entries.length === 1 ? '' : 's'}`
   if (loading) title = 'Loading notes…'
   else if (failure !== undefined) title = 'Notes not read'
+
+  let written = refused ? '' : 'saved'
+  if (saving) written = 'saving…'
 
   function download() {
     saveFile(exportName(work), notesJson(doc), 'application/json')
@@ -234,7 +240,7 @@ export function NotePanel({
               Delete
             </button>
             <span className="reader-meta" style={{ marginLeft: 'auto' }}>
-              {saving ? 'saving…' : 'saved'}
+              {written}
             </span>
             <button
               type="button"
