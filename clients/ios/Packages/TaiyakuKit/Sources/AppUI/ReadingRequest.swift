@@ -7,7 +7,7 @@ import Storage
 enum ReadingRequest {
     case volume(Volume, editionKey: String?, page: Int?)
     case download(DownloadRecord, catalogVolume: Volume?)
-    case publication(OPDSPublication, source: Source, series: OPDSSeriesContext?)
+    case publication(OPDSPublication, source: Source, list: OPDSSeriesList?)
 }
 
 /// The screen that offers the trial and the unlock. Without a book it comes from Settings.

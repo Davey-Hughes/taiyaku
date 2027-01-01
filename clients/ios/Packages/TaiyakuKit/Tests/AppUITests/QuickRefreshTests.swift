@@ -334,7 +334,9 @@ struct QuickRefreshTests {
                 .detectAndFetchFeed(url: library.server.url(path), authHeader: environment.authHeader(for: source))
             let publication = try #require(feed.publications.first { $0.title == book })
             try await environment.openOPDSPublication(
-                publication, source: source, in: name.map { OPDSSeriesContext(id: $0, title: $0, coverURL: nil) }
+                publication, source: source, from: name.map {
+                    OPDSSeriesList(series: OPDSSeriesContext(id: $0, title: $0, coverURL: nil), books: [], nextPage: nil)
+                }
             )
             let opened = try #require(environment.activeReaderSession?.volume)
             try #require(opened.id == library.volumeID(book))

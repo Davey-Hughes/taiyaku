@@ -90,7 +90,9 @@ extension MovingLibrary {
         case .publication:
             try await environment.openOPDSPublication(
                 try await publication("New"), source: source,
-                in: OPDSSeriesContext(id: nil, title: "Paper Boats", coverURL: nil)
+                from: OPDSSeriesList(
+                    series: OPDSSeriesContext(id: nil, title: "Paper Boats", coverURL: nil), books: [], nextPage: nil
+                )
             )
         }
     }

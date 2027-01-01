@@ -43,11 +43,12 @@ struct OPDSOpenSavesTests {
         let context = try #require(OPDSSeriesContext(link: link))
         let publications = try await library.feed(at: "/series/s-1").publications
         #expect(publications.map(\.series) == [nil, nil])
+        let list = OPDSSeriesList(series: context, books: publications, nextPage: nil)
         for publication in publications {
             if isDownload {
-                try library.environment.enqueueOPDSPublicationDownload(publication, source: library.source, in: context)
+                try library.environment.enqueueOPDSPublicationDownload(publication, source: library.source, from: list)
             } else {
-                try await library.environment.openOPDSPublication(publication, source: library.source, in: context)
+                try await library.environment.openOPDSPublication(publication, source: library.source, from: list)
             }
         }
 
@@ -71,7 +72,9 @@ struct OPDSOpenSavesTests {
         library.serveBookWithManifest(on: page, seriesInFeed: feed, seriesInManifest: "Paper Boats")
         try await library.environment.openOPDSPublication(
             try #require(try await library.feed(at: page == nil ? "/opds" : "/list").publications.first),
-            source: library.source, in: page.map { OPDSSeriesContext(id: nil, title: $0, coverURL: nil) }
+            source: library.source, from: page.map {
+                OPDSSeriesList(series: OPDSSeriesContext(id: nil, title: $0, coverURL: nil), books: [], nextPage: nil)
+            }
         )
         let opened = try #require(library.environment.activeReaderSession).volume
         // The manifest gives another number as well.
@@ -91,11 +94,13 @@ struct OPDSOpenSavesTests {
         library.serveSeriesPage(numbers: [10, 2])
         let context = OPDSSeriesContext(id: "s-1", title: "Moon Tide", coverURL: nil)
         // A comic and an EPUB.
-        for (publication, number) in zip(try await library.feed(at: "/series/s-1").publications, [10.0, 2]) {
+        let publications = try await library.feed(at: "/series/s-1").publications
+        let list = OPDSSeriesList(series: context, books: publications, nextPage: nil)
+        for (publication, number) in zip(publications, [10.0, 2]) {
             if isDownload {
-                try library.environment.enqueueOPDSPublicationDownload(publication, source: library.source, in: context)
+                try library.environment.enqueueOPDSPublicationDownload(publication, source: library.source, from: list)
             } else {
-                try await library.environment.openOPDSPublication(publication, source: library.source, in: context)
+                try await library.environment.openOPDSPublication(publication, source: library.source, from: list)
                 #expect(library.environment.activeReaderSession?.volume.volumeNumber == number)
             }
         }
@@ -136,7 +141,8 @@ struct OPDSOpenSavesTests {
         let context = OPDSSeriesContext(id: "s-9", title: "Paper Boats", coverURL: nil)
         for (book, name) in zip(changed, ["Moon Tide/Volume 1", "Single"]) {
             try await library.environment.openOPDSPublication(
-                try await library.publication(of: book, from: server), source: library.source, in: context
+                try await library.publication(of: book, from: server), source: library.source,
+                from: OPDSSeriesList(series: context, books: [], nextPage: nil)
             )
             #expect(library.environment.activeReaderSession?.volume.id == volumes[name]?.id)
             #expect(library.environment.activeReaderSession?.volume.seriesID == volumes[name]?.seriesID)
@@ -205,7 +211,9 @@ struct OPDSOpenSavesTests {
         let series = library.environment.series
         try library.environment.enqueueOPDSPublicationDownload(
             try await library.publication(of: book, from: library.server), source: library.source,
-            in: OPDSSeriesContext(id: "s-9", title: "Paper Boats", coverURL: nil)
+            from: OPDSSeriesList(
+                series: OPDSSeriesContext(id: "s-9", title: "Paper Boats", coverURL: nil), books: [], nextPage: nil
+            )
         )
         #expect(Array(try library.volumes().keys) == ["Single"])
         #expect(library.environment.series.map(\.id) == series.map(\.id))

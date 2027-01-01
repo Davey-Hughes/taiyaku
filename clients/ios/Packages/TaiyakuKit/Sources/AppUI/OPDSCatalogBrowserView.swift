@@ -954,7 +954,7 @@ struct OPDSFeedList<FirstRows: View>: View {
 
     private func startOpeningPublication(_ publication: OPDSPublication) {
         opener.open(publication.id) {
-            try await environment.openOPDSPublication(publication, source: source, in: page.seriesOfBooks)
+            try await environment.openOPDSPublication(publication, source: source, from: page.seriesList)
         } onFailure: { error in
             page.show(status: error.localizedDescription)
         }
@@ -962,7 +962,7 @@ struct OPDSFeedList<FirstRows: View>: View {
 
     private func downloadPublication(_ publication: OPDSPublication) {
         do {
-            try environment.enqueueOPDSPublicationDownload(publication, source: source, in: page.seriesOfBooks)
+            try environment.enqueueOPDSPublicationDownload(publication, source: source, from: page.seriesList)
             page.show(status: "Queued “\(publication.title)” for offline download.")
         } catch {
             page.show(status: error.localizedDescription)

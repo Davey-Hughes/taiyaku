@@ -42,7 +42,7 @@ public struct CatalogStore: Sendable {
     }
 
     let database: DatabaseManager
-    private let files: AppFileDirectories
+    let files: AppFileDirectories
 
     /// Without `files`, file URLs are read and written exactly as given.
     public init(database: DatabaseManager, files: AppFileDirectories = AppFileDirectories()) {
@@ -550,7 +550,7 @@ public struct CatalogStore: Sendable {
         }
     }
 
-    private func upsertCatalog(
+    func upsertCatalog(
         sourceID: String,
         series: [Series],
         volumes: [Volume],
@@ -3940,7 +3940,7 @@ public struct CatalogStore: Sendable {
         }
     }
 
-    private func upsertEditions(
+    func upsertEditions(
         _ collectedEditions: [(volumeID: String, edition: Edition)],
         encoder: JSONEncoder,
         db: Database
@@ -4221,7 +4221,7 @@ public struct CatalogStore: Sendable {
         )
     }
 
-    private static func recalculateSeriesCounts(
+    static func recalculateSeriesCounts(
         seriesID: String,
         keepsVolumeCount: Bool = false,
         db: Database

@@ -3,6 +3,14 @@ import Foundation
 import Observation
 import OPDSClient
 
+/// The list of one series, as far as it is loaded.
+struct OPDSSeriesList: Sendable {
+    let series: OPDSSeriesContext
+    /// Can have books that name another series.
+    let books: [OPDSPublication]
+    let nextPage: URL?
+}
+
 /// One list of a server as it is browsed: what is shown of it, and when the server is asked.
 ///
 /// It belongs to the address that the source had when the page was made. Once the source has another or is deleted, the
@@ -134,6 +142,13 @@ final class OPDSFeedPage {
     var seriesOfBooks: OPDSSeriesContext? {
         guard let loadedURL, Self.isSame(loadedURL, url) else { return nil }
         return series
+    }
+
+    /// The list of that series, which a book is opened from.
+    var seriesList: OPDSSeriesList? {
+        seriesOfBooks.map {
+            OPDSSeriesList(series: $0, books: publications + groups.flatMap(\.publications), nextPage: nextPageURL)
+        }
     }
 
     /// Whether the page is about one series, also before its books are loaded.

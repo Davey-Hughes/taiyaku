@@ -1639,12 +1639,12 @@ public final class AppEnvironment {
         case .download(let record, let catalogVolume):
             openDownloadedRecord(record, catalogVolume: catalogVolume)
             return nil
-        case .publication(let publication, let source, let series):
+        case .publication(let publication, let source, let list):
             return Task {
                 // A link or another book can come before the task begins.
                 guard generation == readerOpenGeneration else { return }
                 do {
-                    try await openOPDSPublication(publication, source: source, in: series)
+                    try await openOPDSPublication(publication, source: source, from: list)
                 } catch {
                     // The opening itself raises the number once. Any more is a link, another book or another lock
                     // screen, and whoever went on to that no longer waits for this book.
@@ -9694,6 +9694,7 @@ public final class AppEnvironment {
         for publication: OPDSPublication,
         in series: OPDSSeriesContext?,
         source: Source,
+        isLive: Bool,
         volumeID: String,
         standaloneSeriesID: String
     ) -> String {
@@ -9701,13 +9702,13 @@ public final class AppEnvironment {
         let seriesPrefix = "\(source.id):series:"
         if let catalogVolume,
            catalogVolume.sourceID == source.id,
-           catalogVolume.seriesID.hasPrefix(seriesPrefix)
+           catalogVolume.seriesID.hasPrefix(seriesPrefix) || isLive && series == nil
         {
             return catalogVolume.seriesID
         }
 
         // The page that a book is found on must not alone move one that is saved by itself: the entry would stay behind,
-        // empty.
+        // empty. `saveSeriesList` moves one of a live source, entry and all.
         let context = catalogVolume == nil ? series : nil
         let seriesID = OPDSAdapter.seriesID(
             sourceID: source.id,
@@ -9720,17 +9721,18 @@ public final class AppEnvironment {
 
     /// Streams or opens an `OPDSPublication` from the catalog browser or a search of Library, fetching
     /// its WebPub/Divina manifest first for comics or creating an EPUB reader session backed by
-    /// the publication's acquisition URL. Also saves the book when the library lacks it.
+    /// the publication's acquisition URL. Also saves the book when the library lacks it, and with it the books of its
+    /// series in `list`, so that the reader can go on to the next one.
     ///
-    /// `series` is the one whose list the book was found in, if any. While reading is locked, this returns at once, before
-    /// it asks the server or saves anything.
+    /// `list` is that of the series in which the book was found, if it was found in one. While reading is locked, this
+    /// returns at once, before it asks the server or saves anything.
     func openOPDSPublication(
         _ publication: OPDSPublication,
         source: Source,
-        in series: OPDSSeriesContext? = nil
+        from list: OPDSSeriesList? = nil
     ) async throws {
         guard !Task.isCancelled else { return }
-        guard !holdBack(.publication(publication, source: source, series: series)) else { return }
+        guard !holdBack(.publication(publication, source: source, list: list)) else { return }
         readerOpenGeneration &+= 1
         let openGeneration = readerOpenGeneration
 
@@ -9747,7 +9749,7 @@ public final class AppEnvironment {
             }
 
             let (volumeID, seriesID) = try saveOpenedOPDSPublication(
-                publication, in: series, source: source, fileURL: acquisitionURL
+                publication, from: list, source: source, fileURL: acquisitionURL
             )
             let edition = Edition(
                 id: "\(OPDSAdapter.volumeID(of: publication, sourceID: source.id)):default",
@@ -9826,7 +9828,7 @@ public final class AppEnvironment {
         // The manifest can have another ID than the feed, by which a refresh stores the book.
         let (volumeID, seriesID) = try saveOpenedOPDSPublication(
             publication,
-            in: series,
+            from: list,
             source: source,
             fileURL: publication.primaryAcquisitionLink?.href ?? resolvedPublication.primaryAcquisitionLink?.href
         )
@@ -9893,14 +9895,15 @@ public final class AppEnvironment {
         }
     }
 
-    /// Saves a book that a person opens from a feed, unless the library has it already: a feed can tell less of a book
-    /// than the library knows. A failure to save is shown and does not keep the book from opening.
+    /// Saves a book that a person opens from a feed, with the others of `list`. In a copy, a book that the library has
+    /// already stays as it is: a feed can tell less of a book than the library knows. A failure to save is shown and does
+    /// not keep the book from opening.
     ///
     /// Returns the IDs to open the book under. Those of a saved book are the ones it has in the library, whatever
     /// series the feed names, because reading it recounts the series that it is opened in.
     private func saveOpenedOPDSPublication(
         _ publication: OPDSPublication,
-        in series: OPDSSeriesContext?,
+        from list: OPDSSeriesList?,
         source: Source,
         fileURL: URL?
     ) throws -> (volumeID: String, seriesID: String) {
@@ -9908,18 +9911,29 @@ public final class AppEnvironment {
         let (volumeID, standaloneSeriesID) = try catalogStore.ids(
             listedAs: listing, title: publication.title, sourceID: source.id
         )
+        let isLive = browsesLive(source)
         let seriesID = resolvedOPDSSeriesID(
-            for: publication, in: series, source: source, volumeID: volumeID, standaloneSeriesID: standaloneSeriesID
+            for: publication, in: list?.series, source: source, isLive: isLive, volumeID: volumeID,
+            standaloneSeriesID: standaloneSeriesID
         )
         if !hasMoved(source) {
             do {
-                let entry = opdsCatalogEntry(
-                    for: publication, in: series, source: source, volumeID: volumeID, seriesID: seriesID, fileURL: fileURL
-                )
-                if try catalogStore.addVolume(entry.volume, in: entry.series) {
+                let changedIDs: Set<String> = if list != nil || isLive {
+                    try saveSeriesList(
+                        publication, from: list, source: source, isLive: isLive, volumeID: volumeID, seriesID: seriesID,
+                        fileURL: fileURL
+                    )
+                } else {
+                    try saveAlone(publication, source: source, volumeID: volumeID, seriesID: seriesID, fileURL: fileURL)
+                        ? [volumeID] : []
+                }
+                if !changedIDs.isEmpty {
                     // A new book takes no series away. The results of a search that it was found in stand, and only its
-                    // cloud goes.
-                    reloadFromStore(preservingLibraryMembership: true)
+                    // cloud goes. A book that moves into the series of `list` does take the entry away that it had.
+                    let movesABook = list != nil && series.contains { entry in
+                        entry.standaloneVolumeID.map(changedIDs.contains) ?? false
+                    }
+                    reloadFromStore(preservingLibraryMembership: !movesABook)
                 }
             } catch {
                 tell(error.localizedDescription)
@@ -9934,14 +9948,83 @@ public final class AppEnvironment {
         return (saved.id, saved.seriesID)
     }
 
-    /// Enqueues a raw `OPDSPublication` for offline download and persists it in `CatalogStore`
-    /// so it appears cleanly in both Downloads and Library.
+    /// Whether the source is browsed live now. `source` can be from before a switch.
+    private func browsesLive(_ source: Source) -> Bool {
+        self.source(id: source.id)?.browsesLive ?? source.browsesLive
+    }
+
+    /// Returns whether the library lacked the book.
+    private func saveAlone(
+        _ publication: OPDSPublication, source: Source, volumeID: String, seriesID: String, fileURL: URL?
+    ) throws -> Bool {
+        let entry = opdsCatalogEntry(
+            for: publication, in: nil, source: source, volumeID: volumeID, seriesID: seriesID, fileURL: fileURL
+        )
+        return try catalogStore.addVolume(entry.volume, in: entry.series)
+    }
+
+    /// Saves a book that a person opens or downloads, and the books of `list` that are in the same series, in one write.
+    /// Without a list it is the book alone. Returns the IDs of the books that are new or changed.
     ///
-    /// `series` is the one whose list the book was found in, if any.
+    /// `volumeID` and `seriesID` are the IDs that the book has in the library, or gets there.
+    private func saveSeriesList(
+        _ publication: OPDSPublication, from list: OPDSSeriesList?, source: Source, isLive: Bool, volumeID: String,
+        seriesID: String, fileURL: URL?
+    ) throws -> Set<String> {
+        func seriesIDInList(of book: OPDSPublication) -> String {
+            OPDSAdapter.seriesID(
+                sourceID: source.id, publication: book, contextID: list?.series.id, contextTitle: list?.series.title
+            )
+        }
+        let listedSeriesID = seriesIDInList(of: publication)
+        let seriesPrefix = "\(source.id):series:"
+        // A book that is saved by itself has `seriesID` from its own entry, where the others do not belong. They go into
+        // the series of the list, and in a live source the book follows. Without a list nothing moves.
+        let sharedSeriesID = list == nil
+            ? seriesID : [seriesID, listedSeriesID].first { $0.hasPrefix(seriesPrefix) } ?? seriesID
+        var series = opdsCatalogEntry(
+            for: publication, in: list?.series, source: source, volumeID: volumeID, seriesID: sharedSeriesID,
+            fileURL: fileURL
+        ).series
+        if isLive, let coverURL = list?.series.coverURL { series.coverURL = coverURL }
+
+        func volume(of book: OPDSPublication, fileURL: URL?) -> Volume {
+            opdsVolume(
+                for: book, source: source, volumeID: OPDSAdapter.volumeID(of: book, sourceID: source.id),
+                seriesID: series.id, fileURL: fileURL
+            )
+        }
+        // The book itself comes first, because its direction goes before those of the others.
+        var volumes = [volume(of: publication, fileURL: fileURL)]
+        var ids: Set<String> = [publication.id]
+        for book in list?.books ?? [] where seriesIDInList(of: book) == listedSeriesID && ids.insert(book.id).inserted {
+            guard OPDSPublicationActions.canOpenForReading(book) || OPDSPublicationActions.canDownload(book) else { continue }
+            volumes.append(volume(of: book, fileURL: book.primaryAcquisitionLink?.href))
+        }
+        let changedIDs = try catalogStore.saveSeriesList(volumes, in: series, ofLiveSource: isLive)
+        if isLive, !changedIDs.isEmpty {
+            // No refresh does either for a live source. A download whose context stays as it was still opens in the
+            // direction of its series.
+            try? refreshSavedDownloadDirectionContexts(for: source)
+            Task { [weak self] in
+                do {
+                    try await self?.moveDownloads(of: changedIDs, in: source)
+                } catch {
+                    self?.tell(error.localizedDescription)
+                }
+            }
+        }
+        return changedIDs
+    }
+
+    /// Enqueues a raw `OPDSPublication` for offline download and persists it in `CatalogStore`
+    /// so it appears cleanly in both Downloads and Library. Saves the other books of its series in `list` too.
+    ///
+    /// `list` is that of the series in which the book was found, if it was found in one.
     func enqueueOPDSPublicationDownload(
         _ publication: OPDSPublication,
         source: Source,
-        in series: OPDSSeriesContext? = nil
+        from list: OPDSSeriesList? = nil
     ) throws {
         let mediaKind = publication.mediaKind
         guard (mediaKind == .comic || mediaKind == .epub),
@@ -9955,25 +10038,39 @@ public final class AppEnvironment {
             title: publication.title,
             sourceID: source.id
         )
+        let isLive = browsesLive(source)
         let seriesID = resolvedOPDSSeriesID(
-            for: publication, in: series, source: source, volumeID: volumeID, standaloneSeriesID: standaloneSeriesID
+            for: publication, in: list?.series, source: source, isLive: isLive, volumeID: volumeID,
+            standaloneSeriesID: standaloneSeriesID
         )
-        let entry = opdsCatalogEntry(
-            for: publication,
-            in: series,
-            source: source,
-            volumeID: volumeID,
-            seriesID: seriesID,
-            fileURL: primaryAcquisition.href
-        )
-        try catalogStore.upsertCatalog(
-            sourceID: source.id,
-            series: [entry.series],
-            volumes: [entry.volume],
-            pruneMissing: false,
-            volumeAuthorUpdate: .preserveIfMissing
-        )
-        try enqueueDownload(volume: entry.volume, editions: entry.volume.editions)
+        let volume: Volume
+        if list != nil || isLive {
+            _ = try saveSeriesList(
+                publication, from: list, source: source, isLive: isLive, volumeID: volumeID, seriesID: seriesID,
+                fileURL: primaryAcquisition.href
+            )
+            volume = opdsVolume(
+                for: publication, source: source, volumeID: volumeID, seriesID: seriesID, fileURL: primaryAcquisition.href
+            )
+        } else {
+            let entry = opdsCatalogEntry(
+                for: publication,
+                in: nil,
+                source: source,
+                volumeID: volumeID,
+                seriesID: seriesID,
+                fileURL: primaryAcquisition.href
+            )
+            try catalogStore.upsertCatalog(
+                sourceID: source.id,
+                series: [entry.series],
+                volumes: [entry.volume],
+                pruneMissing: false,
+                volumeAuthorUpdate: .preserveIfMissing
+            )
+            volume = entry.volume
+        }
+        try enqueueDownload(volume: volume, editions: volume.editions)
         reloadFromStore()
     }
 
@@ -9986,7 +10083,6 @@ public final class AppEnvironment {
         seriesID: String,
         fileURL: URL?
     ) -> (series: Series, volume: Volume) {
-        let mediaKind = publication.mediaKind
         let isGroupedSeries = seriesID.hasPrefix("\(source.id):series:")
         let namesOfSeries = [publication.series?.name, series?.title]
         let seriesTitle = namesOfSeries.lazy
@@ -10020,6 +10116,16 @@ public final class AppEnvironment {
             standaloneVolumeID: isStandaloneBook ? volumeID : nil,
             author: seriesAuthor
         )
+        let volume = opdsVolume(
+            for: publication, source: source, volumeID: volumeID, seriesID: seriesID, fileURL: fileURL
+        )
+        return (resolvedSeries, volume)
+    }
+
+    private func opdsVolume(
+        for publication: OPDSPublication, source: Source, volumeID: String, seriesID: String, fileURL: URL?
+    ) -> Volume {
+        let mediaKind = publication.mediaKind
         let editionLabel: String
         if let media = publication.primaryAcquisitionLink?.normalizedMediaType {
             switch media {
@@ -10050,7 +10156,7 @@ public final class AppEnvironment {
             remoteURL: fileURL,
             streamMetadata: publication.streamMetadata
         )
-        let volume = Volume(
+        return Volume(
             id: volumeID,
             sourceID: source.id,
             seriesID: seriesID,
@@ -10059,9 +10165,8 @@ public final class AppEnvironment {
             coverURL: publication.coverURL,
             mediaKind: mediaKind,
             editions: [edition],
-            author: primaryAuthor
+            author: publication.primaryAuthor
         )
-        return (resolvedSeries, volume)
     }
 
     private struct EPUBCacheMetadata: Codable, Sendable, Equatable {
