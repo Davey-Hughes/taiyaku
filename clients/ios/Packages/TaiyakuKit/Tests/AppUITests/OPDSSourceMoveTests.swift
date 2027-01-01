@@ -1851,10 +1851,10 @@ final class MovingLibrary {
         return [.port, .scheme].contains(move) ? server : newServer
     }
 
-    func edit(baseURL: URL?) async throws {
+    func edit(baseURL: URL?, browsesLive: Bool? = nil) async throws {
         source = try await environment.saveSource(
             existingID: source.id, kind: .opds, name: source.name, baseURL: baseURL,
-            sourceCredentials: nil, replaceCredentials: false
+            sourceCredentials: nil, replaceCredentials: false, browsesLive: browsesLive
         )
     }
 
@@ -2100,6 +2100,8 @@ final class StubTransport: DownloadTransport, @unchecked Sendable {
             heldResumeData = []
         }
     }
+
+    var isHoldingResumeData: Bool { !heldResumeData.isEmpty }
 
     init(running: [String] = []) {
         self.running = running

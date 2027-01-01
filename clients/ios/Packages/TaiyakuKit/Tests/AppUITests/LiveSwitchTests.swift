@@ -1,0 +1,413 @@
+import CoreModels
+import Foundation
+import GRDB
+import OPDSClient
+import Storage
+import Testing
+@testable import AppUI
+
+/// An OPDS source that is there already and is switched between a copy and live browsing, and the start of the app with
+/// a live one.
+@MainActor
+@Suite(.timeLimit(.minutes(1)))
+struct LiveSwitchTests {
+    enum Page: CaseIterable {
+        case library, source, all
+    }
+
+    // MARK: - To live
+
+    @Test("Live, a source keeps the series in use and asks its server for nothing")
+    func toLive() async throws {
+        let library = try await OPDSLibrary()
+        library.serveSeries(["a", "b", "c"])
+        try await library.refresh()
+        try library.read("a-1", page: 4)
+        let requests = library.server.requests.count
+        #expect(library.environment.seriesLeaving(whenLive: library.source) == 2)
+        #expect(library.environment.savedSeriesCount(ofSourceID: library.source.id) == 3)
+
+        let source = try await library.edit(browsesLive: true)
+
+        #expect(source.browsesLive)
+        #expect(library.environment.source(id: source.id) == source)
+        #expect(library.environment.savedSeriesCount(ofSourceID: source.id) == 1)
+        #expect(library.seriesTitles == ["a"])
+        #expect(try library.page(of: "a-1") == 4)
+        #expect(library.environment.continueReading.map(\.id) == [library.volumeID("a-1")])
+        #expect(library.server.requests.count == requests)
+        #expect(!library.environment.isRefreshing)
+        #expect(!library.environment.isRefreshing(source))
+    }
+
+    @Test("No series would leave a source that is live already")
+    func leavingALiveSource() async throws {
+        let library = try await OPDSLibrary()
+        let source = try await library.edit(browsesLive: true)
+        try library.addUnusedSeries("b")
+        #expect(library.environment.seriesLeaving(whenLive: source) == 0)
+    }
+
+    @Test("A read that is under way at the switch stores nothing", arguments: [false, true])
+    func readUnderWay(isFirst: Bool) async throws {
+        let library = try await OPDSLibrary()
+        if !isFirst {
+            library.serveSeries(["a"])
+            try await library.refresh()
+            try library.read("a-1", page: 4)
+        }
+        library.serveSeries(["a", "b"])
+        let gate = library.server.hold("/series/b")
+        let refresh = RefreshUnderWay { try await library.refresh() }
+        await gate.reached()
+
+        try await library.edit(browsesLive: true)
+        gate.open()
+        _ = try await refresh.end()
+
+        #expect(library.seriesTitles == (isFirst ? [] : ["a"]))
+        #expect(library.environment.opdsRefreshRecords.isEmpty)
+        #expect(library.environment.unfinishedFirstReads.isEmpty)
+        #expect(!library.environment.isRefreshing(library.source))
+    }
+
+    @Test("What is known of refreshes goes at the switch")
+    func knowledgeOfRefreshes() async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        library.server["/opds"] = .status(500)
+        await #expect(throws: (any Error).self) { try await library.refresh() }
+        try library.addUnusedSeries("a")
+        try library.addLibrary("manga", with: ["a"])
+        try library.addLibrary("comics", with: ["a"])
+        try #require(environment.opdsRefreshRecords[library.source.id] != nil)
+        try #require(environment.refreshNotices(for: .all).count == 1)
+        try #require(environment.unfinishedFirstReads == [library.source.id])
+        try #require(environment.sidebarLayout.opdsSections.first?.libraries.count == 2)
+
+        try await library.edit(browsesLive: true)
+
+        #expect(environment.opdsRefreshRecords.isEmpty)
+        #expect(environment.refreshNotices(for: .all).isEmpty)
+        #expect(environment.unfinishedFirstReads.isEmpty)
+        #expect(environment.sidebarLayout.opdsSections.isEmpty)
+        #expect(environment.opdsLibraries(for: library.source.id).isEmpty)
+    }
+
+    @Test("The page of a library becomes that of the source, and only there what was typed is gone", arguments: Page.allCases)
+    func chosenPage(page: Page) async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        library.serveSeries(["a"])
+        try await library.refresh()
+        try library.addLibrary("manga", with: ["a"])
+        let source = LibraryScope.source(sourceID: library.source.id)
+        environment.selectedLibraryScope = switch page {
+        case .library: .opdsLibrary(
+            sourceID: library.source.id,
+            libraryID: CoreModels.OPDSLibrary.makeID(sourceID: library.source.id, remoteKey: "manga")
+        )
+        case .source: source
+        case .all: .all
+        }
+        environment.librarySearchText = "moon"
+
+        try await library.edit(browsesLive: true)
+
+        #expect(environment.selectedLibraryScope == (page == .all ? .all : source))
+        #expect(environment.librarySearchText == (page == .all ? "moon" : ""))
+    }
+
+    @Test("A kept series reads in the direction that its library had, and after a switch back too", arguments: [false, true])
+    func directionOfALibrary(moves: Bool) async throws {
+        let library = try await OPDSLibrary()
+        let environment = library.environment
+        let names = ["a", "both", "own"]
+        library.serveSeries(names)
+        try await library.refresh()
+        for name in names { try library.read("\(name)-1", page: 1) }
+        try library.addLibrary("manga", with: names)
+        try library.addLibrary("comics", with: ["both"])
+        func set(_ direction: ReadingDirection, for target: DirectionTarget) throws {
+            try environment.directionCoordinator.set(direction, for: target, source: library.source)
+        }
+        try set(.ltr, for: .localLibrary("manga"))
+        try set(.rtl, for: .localLibrary("comics"))
+        let own = try #require(library.series("own"))
+        try set(.rtl, for: #require(DirectionTarget(opdsSeriesID: own.id, sourceID: library.source.id)))
+        try environment.downloadStore.enqueue(
+            sourceID: library.source.id, volumeID: library.volumeID("a-1"), editionKey: "default",
+            directionContext: try library.direction(of: "a-1").context
+        )
+        func choices() throws -> [DirectionChoice] {
+            try names.map { try library.direction(of: "\($0)-1").choice }
+        }
+        let inherited = ReadingDirection.rtl
+        #expect(try choices() == [
+            DirectionChoice(override: nil, inherited: .ltr), DirectionChoice(override: nil, inherited: inherited),
+            DirectionChoice(override: .rtl, inherited: .ltr),
+        ])
+
+        let server = moves ? CatalogServer() : library.server
+        server.listOPDSSeries(names)
+        try await library.edit(address: server.url("/opds"), browsesLive: true)
+
+        // Libraries that disagree gave the series no direction, so it goes on following the default.
+        let expected = [
+            DirectionChoice(override: .ltr, inherited: inherited), DirectionChoice(override: nil, inherited: inherited),
+            DirectionChoice(override: .rtl, inherited: inherited),
+        ]
+        #expect(try choices() == expected)
+        let download = try #require(try environment.downloadStore.fetchAll().first)
+        #expect(download.directionContext == (try library.direction(of: "a-1").context))
+        #expect(download.directionContext?.libraries == [.localSource])
+
+        try await library.switchBack(address: server.url("/opds"))
+        #expect(library.seriesTitles == names)
+        #expect(try choices() == expected)
+    }
+
+    @Test("A download that begins after the question keeps its series")
+    func downloadAfterTheQuestion() async throws {
+        let library = try await OPDSLibrary()
+        library.serveSeries(["a", "b", "c"])
+        try await library.refresh()
+        try library.read("a-1", page: 4)
+        #expect(library.environment.seriesLeaving(whenLive: library.source) == 2)
+        try library.environment.downloadStore.enqueue(
+            sourceID: library.source.id, volumeID: library.volumeID("b-1"), editionKey: "default"
+        )
+
+        try await library.edit(browsesLive: true)
+
+        #expect(library.seriesTitles == ["a", "b"])
+    }
+
+    @Test("A book that is opened while the edit waits for downloads to stop keeps its series")
+    func openedWhileTheEditWaits() async throws {
+        let library = try await MovingLibrary()
+        let environment = library.environment
+        library.server.serve([Book(1, "First"), Book(2, "Second"), Book(3, "Third")])
+        try await library.refresh()
+        _ = try library.startDownload("First")
+        library.transport.holdsResumeData = true
+        #expect(environment.seriesLeaving(whenLive: library.source) == 2)
+        let address = library.newServer.url("/opds")
+        let edit = RefreshUnderWay { try await library.edit(baseURL: address, browsesLive: true) }
+        try await eventually("The edit does not wait") { library.transport.isHoldingResumeData }
+
+        environment.openReader(volume: try library.volume("Second"))
+        #expect(environment.seriesLeaving(whenLive: library.source) == 1)
+        library.transport.holdsResumeData = false
+        try await edit.end().get()
+
+        #expect(environment.series.map(\.title).sorted() == ["First", "Second"])
+        #expect(environment.source(id: library.source.id)?.baseURL == address)
+    }
+
+    // MARK: - Back to a copy
+
+    @Test("Back to a copy, the source is read in full, and the saved books are there once, with their places")
+    func backToACopy() async throws {
+        let library = try await OPDSLibrary()
+        library.serveSeries(["a", "b", "c"])
+        try await library.refresh()
+        try library.read("a-1", page: 4)
+        try await library.edit(browsesLive: true)
+        #expect(library.seriesTitles == ["a"])
+        let requests = library.server.requests.count
+
+        try await library.switchBack()
+
+        #expect(library.environment.source(id: library.source.id)?.browsesLive == false)
+        #expect(library.server.requests.count > requests)
+        #expect(library.seriesTitles == ["a", "b", "c"])
+        #expect(try library.volumeIDs(inSeries: "a") == ["a-1"])
+        #expect(try library.page(of: "a-1") == 4)
+        #expect(library.environment.refreshNotices(for: .all).isEmpty)
+    }
+
+    /// Where the source goes while it is live. The first host has its books under no path, the second under one, and only
+    /// an address that was noted tells that.
+    @Test(
+        "The saved books are found too after the source went to two other hosts while it was live",
+        arguments: [false, true], [false, true]
+    )
+    func twoOtherHosts(booksHaveIdentifiers: Bool, switchesWithTheAddress: Bool) async throws {
+        let library = try await MovingLibrary()
+        let (second, third) = (library.newServer, CatalogServer())
+        let books = (1...5).map {
+            Book($0, "Book \($0)", identifier: booksHaveIdentifiers ? "book-\($0)" : nil)
+        }
+        library.server.serve(books)
+        try await library.refresh()
+        try library.read("Book 1", page: 5)
+        func open(_ number: Int, on server: CatalogServer, page: Int) async throws {
+            try await library.open(books[number - 1], from: server)
+            library.environment.activeReaderSession = nil
+            library.environment.reloadFromStore()
+            try library.read("Book \(number)", page: page)
+        }
+
+        if !switchesWithTheAddress { try await library.edit(baseURL: library.source.baseURL, browsesLive: true) }
+        second.serve(books, below: "/b")
+        try await library.edit(baseURL: second.url("/b/opds"), browsesLive: true)
+        #expect(library.environment.series.map(\.title) == ["Book 1"])
+        try await open(2, on: second, page: 6)
+        third.serve(books)
+        if !switchesWithTheAddress {
+            try await library.edit(baseURL: third.url("/opds"))
+            try await open(3, on: third, page: 7)
+        }
+        try await library.edit(baseURL: third.url("/opds"), browsesLive: false)
+        #expect(library.environment.unfinishedFirstReads == [library.source.id])
+
+        for _ in 1...2 {
+            try await library.refresh()
+            #expect(try library.contents() == [
+                "Book 1": Content(page: 5), "Book 2": Content(page: 6),
+                "Book 3": Content(page: switchesWithTheAddress ? nil : 7), "Book 4": Content(), "Book 5": Content(),
+            ])
+        }
+        #expect(library.environment.unfinishedFirstReads.isEmpty)
+    }
+
+    @Test("A direction stays when the last server has only a book that was saved at the second")
+    func directionAfterTwoOtherHosts() async throws {
+        let library = try await MovingLibrary()
+        let (second, third) = (library.newServer, CatalogServer())
+        let books = (1...2).map { Book($0, "Volume \($0)", series: "Alpha") }
+        library.server.serve([books[0]])
+        try await library.refresh()
+        try library.read("Alpha/Volume 1", page: 5)
+        try library.choose(.ltr, for: library.volume("Alpha/Volume 1"))
+        try await library.edit(baseURL: library.source.baseURL, browsesLive: true)
+        second.serve(books)
+        try await library.edit(baseURL: second.url("/opds"))
+        try await library.open(books[1], from: second)
+        library.environment.activeReaderSession = nil
+        library.environment.reloadFromStore()
+        try library.read("Alpha/Volume 2", page: 6)
+
+        third.serve([books[1]])
+        try await library.edit(baseURL: third.url("/opds"), browsesLive: false)
+        try await library.refresh()
+
+        #expect(try library.contents() == ["Alpha/Volume 1": Content(page: 5), "Alpha/Volume 2": Content(page: 6)])
+        #expect(library.choice(for: try library.volume("Alpha/Volume 2")) == .ltr)
+    }
+
+    // MARK: - Without a switch
+
+    @Test("An edit of the name alone switches nothing", arguments: [false, true], [false, true])
+    func nameAlone(isLive: Bool, isGiven: Bool) async throws {
+        let library = try await OPDSLibrary()
+        library.serveSeries(["a"])
+        try await library.refresh()
+        if isLive { try await library.edit(browsesLive: true) }
+        // A live source lets such a series go at the start of the app, not at every edit.
+        try library.addUnusedSeries("b")
+        let requests = library.server.requests.count
+
+        let source = try await library.environment.saveSource(
+            existingID: library.source.id, kind: .opds, name: "Shelf", baseURL: library.source.baseURL,
+            sourceCredentials: nil, replaceCredentials: false, browsesLive: isGiven ? isLive : nil
+        )
+
+        #expect(source.name == "Shelf")
+        #expect(source.browsesLive == isLive)
+        #expect(library.seriesTitles == (isLive ? ["b"] : ["a", "b"]))
+        #expect(library.environment.unfinishedFirstReads.isEmpty)
+        #expect(library.server.requests.count == requests)
+    }
+
+    // MARK: - The start of the app
+
+    @Test("The start of the app lets unused series of a live source go, and those of no other")
+    func start() async throws {
+        let library = try await OPDSLibrary()
+        library.serveSeries(["a", "b"])
+        try await library.refresh()
+        try library.read("a-1", page: 4)
+        try await library.edit(browsesLive: true)
+        try library.addUnusedSeries("c")
+        let copy = Source(id: "copy", kind: .opds, name: "Copy", baseURL: CatalogServer().url("/opds"))
+        try library.environment.catalogStore.upsertSources([copy])
+        try library.addUnusedSeries("d", in: copy.id)
+        #expect(library.seriesTitles == ["a", "c", "d"])
+
+        let environment = AppEnvironment(
+            database: library.environment.database, userDefaults: library.defaults, urlSession: CatalogServer.session()
+        )
+
+        #expect(environment.series.map(\.title).sorted() == ["a", "d"])
+    }
+}
+
+private extension OPDSLibrary {
+    /// Saves the source as the sheet does.
+    @discardableResult
+    func edit(address: URL? = nil, browsesLive: Bool) async throws -> Source {
+        try await environment.saveAndRefresh {
+            try await environment.saveSource(
+                existingID: source.id, kind: .opds, name: source.name, baseURL: address ?? source.baseURL,
+                sourceCredentials: nil, replaceCredentials: false, browsesLive: browsesLive
+            )
+        }
+    }
+
+    /// Makes the source a copy again, and returns when it has been read.
+    func switchBack(address: URL? = nil) async throws {
+        try await edit(address: address, browsesLive: false)
+        #expect(environment.unfinishedFirstReads == [source.id])
+        #expect(environment.isRefreshing(source))
+        try await eventually("The source is not read") {
+            environment.unfinishedFirstReads.isEmpty && !environment.isRefreshing(source)
+        }
+    }
+
+    func read(_ name: String, page: Int) throws {
+        try environment.progressStore.saveProgress(ReadingProgress(
+            volumeID: volumeID(name), editionKey: "default", pageIndex: page, totalPages: 10, isCompleted: false
+        ))
+        environment.reloadFromStore()
+    }
+
+    func page(of name: String) throws -> Int? {
+        try environment.catalogStore.fetchVolume(id: volumeID(name))?.progress?.pageIndex
+    }
+
+    func direction(of name: String) throws -> (context: DirectionContext, choice: DirectionChoice) {
+        environment.resolveDirection(for: try #require(try environment.catalogStore.fetchVolume(id: volumeID(name))))
+    }
+
+    /// Adds a series with one volume, as one is left of a book that was opened and closed at its first page.
+    func addUnusedSeries(_ name: String, in sourceID: String? = nil) throws {
+        let sourceID = sourceID ?? source.id
+        let series = Series(id: "\(sourceID):series:\(name)", sourceID: sourceID, title: name)
+        try environment.catalogStore.upsertCatalog(
+            sourceID: sourceID, series: [series],
+            volumes: [Volume(id: "\(sourceID):vol:\(name)-1", sourceID: sourceID, seriesID: series.id, title: name)],
+            pruneMissing: false
+        )
+        environment.reloadFromStore()
+    }
+
+    func addLibrary(_ key: String, with titles: [String]) throws {
+        let id = CoreModels.OPDSLibrary.makeID(sourceID: source.id, remoteKey: key)
+        let seriesIDs = try titles.map { try #require(series($0)).id }
+        try environment.database.dbQueue.write { db in
+            try db.execute(
+                sql: "INSERT INTO opds_libraries (id, sourceID, remoteKey, name) VALUES (?, ?, ?, ?)",
+                arguments: [id, source.id, key, key]
+            )
+            for seriesID in seriesIDs {
+                try db.execute(
+                    sql: "INSERT INTO opds_library_series (libraryID, seriesID, sourceID) VALUES (?, ?, ?)",
+                    arguments: [id, seriesID, source.id]
+                )
+            }
+        }
+        environment.reloadFromStore()
+    }
+}

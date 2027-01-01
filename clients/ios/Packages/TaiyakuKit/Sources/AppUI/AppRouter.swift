@@ -2143,6 +2143,10 @@ public final class AppEnvironment {
             return await self.pinTaiyakuBookForDownload(record: record, mediaKind: mediaKind)
         }
 
+        // Nothing is open in the reader yet. What fails here is tried again at the next start.
+        for source in (try? catStore.fetchSources()) ?? [] where source.browsesLive {
+            _ = try? catStore.removeUnusedSeries(sourceID: source.id, openVolumeIDs: [])
+        }
         reloadFromStore()
         // Reading resolves both forms, so nothing has to wait for this.
         storedPathRewrite = Task.detached(priority: .utility) {
@@ -2986,6 +2990,9 @@ public final class AppEnvironment {
     /// When the edit changes the server, the user name or the password, the source's running downloads are
     /// stopped first: see `DownloadManager.changeSource`. Meanwhile another edit of the source waits, since
     /// the one that is saved last decides. An edit of a source that is gone throws and changes nothing.
+    ///
+    /// `browsesLive` switches an OPDS source between a copy and live browsing. Nil keeps what an existing one has. At the
+    /// switch to live Library lets the series go that are not in use when the edit is stored.
     @discardableResult
     public func saveSource(
         existingID: String? = nil,
@@ -3026,6 +3033,12 @@ public final class AppEnvironment {
             }
         }
         return try await edit.value
+    }
+
+    /// How many series would leave Library if the source were browsed live now. 0 for one that is live.
+    func seriesLeaving(whenLive source: Source) -> Int {
+        guard !source.browsesLive else { return 0 }
+        return (try? catalogStore.unusedSeriesCount(sourceID: source.id, openVolumeIDs: volumeIDsInReader)) ?? 0
     }
 
     /// Saves a source, then starts its refresh as one that a person asked for, but for one that is browsed live. The
@@ -3120,9 +3133,14 @@ public final class AppEnvironment {
             authRef: authRef,
             browsesLive: kind == .opds && (browsesLive ?? previous?.browsesLive ?? false)
         )
+        let wasLive = previous?.browsesLive == true
+        let turnsLive = previous != nil && !wasLive && source.browsesLive
         // Only now, because when the password cannot be saved the source stays as it was, and its refresh goes on.
         // Nothing can come between: this does not wait.
-        endWorkOnSource(id: sourceID, recordAfterwards: kind == .opds ? opdsRefreshRecords[sourceID]?.afterEdit : nil)
+        endWorkOnSource(
+            id: sourceID,
+            recordAfterwards: kind == .opds && !source.browsesLive ? opdsRefreshRecords[sourceID]?.afterEdit : nil
+        )
         let opdsServerChanged = previous?.kind == .opds && kind == .opds
             && previous?.baseURL.flatMap(WebOrigin.init) != baseURL.flatMap(WebOrigin.init)
         let previousURL = previous?.baseURL.map(DirectionScope.normalizeServerURL)
@@ -3151,14 +3169,16 @@ public final class AppEnvironment {
                     // A refresh notes its address before it stores a book, so one that this edit cut off can leave an
                     // address without books. It leads to none, and would keep the next first read from having batches.
                     formerAddresses[sourceID] = nil
-                } else if formerAddresses[sourceID] == nil {
+                } else if wasLive || formerAddresses[sourceID] == nil {
                     // A refresh notes the address at which it finds books. Books without a noted address are from a
                     // version of the app that notes none, which most likely found them at the one that is replaced now.
+                    // No refresh reads a live source, so nothing else notes where its books were opened.
                     noteAddress(formerAddress, ofSourceID: sourceID)
                 }
             }
+            // While a source is live nothing confirms a move, and books can have been opened on each server it went to.
             let serversToMark: Set<WebOrigin>? = if opdsServerChanged,
-                pendingServerMove(ofSourceID: sourceID)?.isConfirmed != false
+                wasLive || pendingServerMove(ofSourceID: sourceID)?.isConfirmed != false
             {
                 try catalogStore.volumeServers(sourceID: sourceID)
             } else {
@@ -3174,12 +3194,19 @@ public final class AppEnvironment {
                     try catalogStore.clearLibraryGroups(sourceID: sourceID)
                 }
             }
-            if previous?.kind == .opds {
-                // The signals went with the record. A refresh for the address from before was cancelled above, so it
-                // stores no entry after this.
-                try catalogStore.deleteOPDSEntries(sourceID: sourceID)
+            if let previous, turnsLive {
+                // The entries go in the same write, so that a crash leaves the whole copy or a live source.
+                try catalogStore.storeAsLive(
+                    source, openVolumeIDs: volumeIDsInReader, directions: directionsFromLibraries(of: previous)
+                )
+            } else {
+                if previous?.kind == .opds {
+                    // The signals went with the record. A refresh for the address from before was cancelled above, so it
+                    // stores no entry after this.
+                    try catalogStore.deleteOPDSEntries(sourceID: sourceID)
+                }
+                try catalogStore.upsertSources([source])
             }
-            try catalogStore.upsertSources([source])
             if kind != .opds {
                 clearServerMove(ofSourceID: sourceID)
             } else if let serversToMark {
@@ -3201,8 +3228,12 @@ public final class AppEnvironment {
             }
             throw error
         }
-        if previous == nil, source.isReadByRefresh {
+        if source.isReadByRefresh, previous == nil || wasLive {
             unfinishedFirstReads.insert(sourceID)
+        } else if turnsLive {
+            unfinishedFirstReads.remove(sourceID)
+            // No refresh does it later. A download whose context stays as it was still opens in the series' direction.
+            try? refreshSavedDownloadDirectionContexts(for: source)
         }
         AuthenticatedSessionPool.shared.invalidate(authHeader: previousAuthHeader)
         if let previous {
@@ -3251,7 +3282,23 @@ public final class AppEnvironment {
             }
         }
         reloadFromStore()
+        // What was typed while the source had Library's own search would stand in a field that its page does not have.
+        if turnsLive { endSearchIfChosenPageHasNone() }
         return source
+    }
+
+    /// The directions that the series of an OPDS source have from its libraries, by series ID. Libraries that disagree
+    /// give none, as in `DirectionContext.resolve`.
+    private func directionsFromLibraries(of source: Source) throws -> [String: ReadingDirection] {
+        var found: [String: Set<ReadingDirection>] = [:]
+        for library in try catalogStore.fetchOPDSLibraries(sourceID: source.id) {
+            let context = DirectionContext(target: .localLibrary(library.remoteKey))
+            guard let direction = directionCoordinator.choice(for: context, source: source).override else { continue }
+            for series in try catalogStore.fetchSeries(opdsLibraryID: library.id) {
+                found[series.id, default: []].insert(direction)
+            }
+        }
+        return found.compactMapValues { $0.count == 1 ? $0.first : nil }
     }
 
     public func deleteSource(_ source: Source) throws {
@@ -3467,7 +3514,8 @@ public final class AppEnvironment {
 
     /// The addresses at which refreshes found the books of OPDS sources, by source ID, those of the present ones
     /// included. After a server has moved, they tell which path it was under. An address that a person mistyped
-    /// is not among them, because it would tell a wrong one.
+    /// is not among them, because it would tell a wrong one. No refresh reads a live source, so of that one each address
+    /// that it left is among them.
     private var formerAddresses: [String: [String]] {
         get { userDefaults.dictionary(forKey: Self.formerAddressesDefaultsKey) as? [String: [String]] ?? [:] }
         set { userDefaults.set(newValue, forKey: Self.formerAddressesDefaultsKey) }
