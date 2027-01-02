@@ -304,13 +304,7 @@ struct LiveSwitchTests {
     func directionsAfterAMove() async throws {
         let library = try await MovingLibrary()
         let books = [Book(1, "First"), Book(2, "Second")]
-        for server in [library.server, library.newServer] {
-            server["/opds"] = .feed(CatalogServer.feed(
-                volumes: books.map { $0.entry(below: "") }, links: [("Libraries", "/libraries")]
-            ))
-            server["/libraries"] = .feed(CatalogServer.navigation([], links: [("Manga", "/libraries/manga")]))
-            server["/libraries/manga"] = .feed(CatalogServer.feed(volumes: books.map { $0.entry(below: "") }))
-        }
+        for server in [library.server, library.newServer] { server.listLibrary("manga", of: books) }
         try await library.refresh()
         try library.environment.directionCoordinator.set(.ltr, for: .localLibrary("manga"), source: library.source)
         func choice(_ name: String) throws -> DirectionChoice {
@@ -334,6 +328,33 @@ struct LiveSwitchTests {
         #expect(try library.contents() == ["First": Content(), "Second": Content(page: 6)])
         #expect(try choice("First") == ofTheLibrary)
         #expect(try choice("Second") == ofTheLibrary)
+    }
+
+    /// Nothing tells such a server from another one, so this is the rule for any source that moves.
+    @Test("The directions of libraries go if the source moved while it was live and the server lacks the book that was kept")
+    func directionsAfterAMoveWithoutTheOldBook() async throws {
+        let library = try await MovingLibrary()
+        let books = [Book(1, "First"), Book(2, "Second")]
+        library.server.listLibrary("manga", of: books)
+        library.newServer.listLibrary("manga", of: [books[1]])
+        try await library.refresh()
+        try library.read("First", page: 5)
+        try library.environment.directionCoordinator.set(.ltr, for: .localLibrary("manga"), source: library.source)
+        func directions() throws -> [DirectionTarget: ReadingDirection] {
+            try library.environment.directionStore.choices(in: .local(sourceID: library.source.id))
+        }
+
+        try await library.edit(baseURL: library.newServer.url("/opds"), browsesLive: true)
+        #expect(try library.contents() == ["First": Content(page: 5)])
+        #expect(try directions()[.localLibrary("manga")] == .ltr)
+        try await library.edit(baseURL: library.source.baseURL, browsesLive: false)
+        try await library.refresh()
+
+        #expect(try library.contents() == ["First": Content(page: 5), "Second": Content()])
+        #expect(library.environment.opdsLibraries(for: library.source.id).map(\.remoteKey) == ["manga"])
+        #expect(try directions()[.localLibrary("manga")] == nil)
+        // The book that was kept had the direction as its own since the switch.
+        #expect(try directions().count == 1)
     }
 
     @Test("Edits of a live source and the start of the app leave the directions of its libraries, and its removal takes them")
@@ -715,6 +736,14 @@ struct LiveSwitchSheetTests {
 }
 
 private extension CatalogServer {
+    /// Answers with a catalog of one library, which has these books.
+    func listLibrary(_ name: String, of books: [Book]) {
+        let entries = books.map { $0.entry(below: "") }
+        self["/opds"] = .feed(Self.feed(volumes: entries, links: [("Libraries", "/libraries")]))
+        self["/libraries"] = .feed(Self.navigation([], links: [(name, "/libraries/\(name)")]))
+        self["/libraries/\(name)"] = .feed(Self.feed(volumes: entries))
+    }
+
     /// Answers with a catalog of these libraries, whose series have one volume each.
     func listLibraries(_ libraries: [(name: String, series: [String])]) {
         self["/opds"] = .feed(Self.navigation([], links: [("Libraries", "/libraries")]))

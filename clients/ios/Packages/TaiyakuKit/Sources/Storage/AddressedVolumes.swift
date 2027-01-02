@@ -161,8 +161,9 @@ struct MovedVolumes: Sendable {
     var seriesToDropDirections: Set<String> = []
     /// Whether the crawl recognised at least one volume that the library already held before an unconfirmed server move.
     var recognisedExistingBook = false
-    /// Whether a complete crawl after such a move recognised none of the books from before it. Without a book from before,
-    /// as a source can be that was browsed live, nothing tells whether the server is another.
+    /// Whether a complete crawl after such a move recognised none of the books from before it.
+    /// A source that was browsed live can have no book from before the move. Then nothing tells whether the server is
+    /// another, and this stays false.
     var isOnAnotherServer = false
     /// The new IDs of the stored series that are named by an address, by those they have.
     private(set) var seriesIDs: [String: String] = [:]

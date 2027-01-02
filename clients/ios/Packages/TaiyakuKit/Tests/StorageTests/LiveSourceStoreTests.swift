@@ -235,6 +235,58 @@ struct LiveSourceStoreTests {
         #expect(try choices(in: Self.otherID) == [.localLibrary("gone"): .rtl])
     }
 
+    @Test func aSourceThatWasNeverLiveLosesTheDirectionOfAGoneLibraryOnceNoDownloadNotesIt() throws {
+        try addSeries("a")
+        try addLibrary("found", with: Self.seriesID("a"))
+        try addLibrary("gone", with: Self.seriesID("a"))
+        try choose(.rtl, .localLibrary("found"))
+        try choose(.rtl, .localLibrary("gone"))
+        try downloads.enqueue(
+            sourceID: Self.sourceID, volumeID: "elsewhere", editionKey: "default",
+            directionContext: DirectionContext(target: nil, libraries: [.localLibrary("gone")])
+        )
+        func finishCrawl() throws {
+            try catalog.finishCompleteCrawl(
+                sourceID: Self.sourceID, goneVolumeIDs: [], openVolumeIDs: [],
+                crawledLibraryIDs: [OPDSLibrary.makeID(sourceID: Self.sourceID, remoteKey: "found")],
+                crawledSeriesIDs: [Self.seriesID("a")]
+            )
+        }
+
+        try finishCrawl()
+        #expect(try catalog.fetchOPDSLibraries(sourceID: Self.sourceID).map(\.remoteKey) == ["found"])
+        #expect(try choices() == [.localLibrary("found"): .rtl, .localLibrary("gone"): .rtl])
+
+        try execute("DELETE FROM downloads WHERE volumeID = 'elsewhere'")
+        try finishCrawl()
+        #expect(try choices() == [.localLibrary("found"): .rtl])
+    }
+
+    /// The book that is stored is from before the move or was opened at the new address since. The crawl does not find it.
+    @Test(arguments: [false, true])
+    func aSourceThatWasNeverLiveLosesTheDirectionsAfterAMoveOnlyWithABookFromBefore(isFromBefore: Bool) async throws {
+        let (old, new) = (URL(string: "https://old.example/opds")!, URL(string: "https://new.example/opds")!)
+        func book(_ key: String, at address: URL) -> (series: Series, volume: Volume) {
+            let series = Series(id: Self.seriesID(key), sourceID: Self.sourceID, title: key)
+            let id = "\(Self.sourceID):vol:\(address.absoluteString)/book/\(key)"
+            return (series, Volume(id: id, sourceID: Self.sourceID, seriesID: series.id, title: key))
+        }
+        let stored = book("stored", at: isFromBefore ? old : new)
+        let found = book("found", at: new)
+        try catalog.upsertCatalog(
+            sourceID: Self.sourceID, series: [stored.series], volumes: [stored.volume], pruneMissing: false
+        )
+        try catalog.upsertSources([Source(id: Self.sourceID, kind: .opds, name: "a", baseURL: new)])
+        try choose(.rtl, .localLibrary("manga"))
+
+        try await catalog.addCrawled(
+            series: [found.series], volumes: [found.volume], sourceID: Self.sourceID, isComplete: true,
+            formerAddresses: [old], serversBeforeMove: [#require(WebOrigin(old))]
+        )
+
+        #expect(try choices() == (isFromBefore ? [:] : [.localLibrary("manga"): .rtl]))
+    }
+
     /// The second is the last step of the write, so that no step before it can be in a write of its own.
     @Test(arguments: ["DELETE ON series", "INSERT ON direction_clean_choices"])
     func aFailureInTheWriteLeavesTheWholeCopy(step: String) async throws {

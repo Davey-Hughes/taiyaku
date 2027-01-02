@@ -796,18 +796,22 @@ extension Database {
         )
     }
 
-    /// The keys of the libraries that have a direction and are not in the database.
-    func keysOfMissingOPDSLibrariesWithDirection(sourceID: String) throws -> Set<String> {
+    /// The keys of the libraries that have a direction, whether these are in the database or not.
+    private func keysOfOPDSLibrariesWithDirection(sourceID: String) throws -> Set<String> {
         let targetKeys = try String.fetchAll(
             self,
             sql: "SELECT targetKey FROM direction_clean_choices WHERE scopeKey = ?",
             arguments: [DirectionStore.encodeScopeKey(.local(sourceID: sourceID))]
         )
-        let keys = targetKeys.compactMap { targetKey -> String? in
+        return Set(targetKeys.compactMap { targetKey in
             guard case .localLibrary(let key) = try? DirectionStore.decodeTargetKey(targetKey) else { return nil }
             return key
-        }
-        return try Set(keys).subtracting(String.fetchAll(
+        })
+    }
+
+    /// Those of them that are not in the database.
+    func keysOfMissingOPDSLibrariesWithDirection(sourceID: String) throws -> Set<String> {
+        try keysOfOPDSLibrariesWithDirection(sourceID: sourceID).subtracting(String.fetchAll(
             self, sql: "SELECT remoteKey FROM opds_libraries WHERE sourceID = ?", arguments: [sourceID]
         ))
     }
@@ -816,22 +820,10 @@ extension Database {
         sourceID: String,
         protectedTargets: Set<DirectionTarget> = []
     ) throws {
-        let scopeKey = try DirectionStore.encodeScopeKey(.local(sourceID: sourceID))
-        let targetKeys = try String.fetchAll(
-            self,
-            sql: "SELECT targetKey FROM direction_clean_choices WHERE scopeKey = ?",
-            arguments: [scopeKey]
-        )
-        for targetKey in targetKeys {
-            guard let target = try? DirectionStore.decodeTargetKey(targetKey),
-                  case .localLibrary = target,
-                  !protectedTargets.contains(target)
-            else {
-                continue
-            }
-            try cachedStatement(sql: "DELETE FROM direction_clean_choices WHERE scopeKey = ? AND targetKey = ?").execute(
-                arguments: [scopeKey, targetKey]
-            )
+        for key in try keysOfOPDSLibrariesWithDirection(sourceID: sourceID)
+            where !protectedTargets.contains(.localLibrary(key))
+        {
+            try deleteDirection(ofOPDSLibrary: key, sourceID: sourceID)
         }
     }
 
