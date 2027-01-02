@@ -1010,7 +1010,11 @@ function AccountBody({
                   yours on <Link to="/account">your account screen</Link>.
                 </>
               ) : (
-                `Ends every session ${shown.name} has open. API keys are untouched: they are separate credentials, revoked on their own.`
+                `Ends every session ${shown.name} has open${
+                  shown.reset_revokes_keys === true
+                    ? ' and revokes its API keys: on a demo, people may share the account.'
+                    : '. API keys are untouched: they are separate credentials, revoked on their own.'
+                }`
               )
             }
           >
@@ -1088,7 +1092,11 @@ function AccountBody({
               Empty, it takes no room and no line (`settings.css`). */}
           <p className="done" aria-live="polite">
             {wasReset &&
-              `Password set. ${shown.name} is signed out everywhere.`}
+              `Password set. ${shown.name} is signed out everywhere${
+                shown.reset_revokes_keys === true
+                  ? ', and its API keys are revoked.'
+                  : '.'
+              }`}
           </p>
         </form>
       </Section>

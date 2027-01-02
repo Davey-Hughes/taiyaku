@@ -2289,15 +2289,16 @@ describe('BookReader', () => {
   // O431: by the "Back from reading" value the route read as the book
   // opened; a book mounted with none is given the series page's.
   it.each([
-    [undefined, 'account: password, API keys, and what is signed in'],
-    [true, 'account: what is signed in, and signing out'],
+    [{}, 'account: password, API keys, and what is signed in'],
+    [{ visitor: true }, 'account: what is signed in, and signing out'],
+    [{ shared_login: true }, 'account: API keys, and what is signed in'],
   ])(
-    'names A in help by what the account panel has, for visitor %s',
-    async (visitor, words) => {
+    'names A in help by what the account panel has, for %o',
+    async (kind, words) => {
       const { fetch } = server()
       vi.stubGlobal('fetch', fetch)
       Element.prototype.scrollIntoView = vi.fn()
-      const who = { ...administrator.who, admin: false, visitor }
+      const who = { ...administrator.who, admin: false, ...kind }
       const host = mount(
         <GateContext value={{ ...administrator, who }}>
           <BookReader work="w" onLeave={vi.fn()} />

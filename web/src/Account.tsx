@@ -133,6 +133,10 @@ const LOOKS: Record<'panel' | 'page', Look> = {
 const KEYS_ARE_FOR =
   'For OPDS readers like Panels or Chunky: give the key as the password, with your account name as the username.'
 
+/** Said to a shared login, whose list of keys is always empty. */
+const KEYS_NOT_LISTED =
+  'A key made here is not listed, and only an administrator can revoke it.'
+
 /** What Password's polite region says when a change works. */
 const PASSWORD_CHANGED =
   'Password changed. Every other signed-in browser has been signed out; API keys still work.'
@@ -253,11 +257,18 @@ export function Account(props: AccountProps) {
   const look = LOOKS[props.placement ?? 'panel']
   // Before React can handle submit, Enter or a click would send a native GET.
   const hydrating = useDocumentPaint()
+  const who = useGate()?.who
   /**
    * A demo's visitor has no password and can make no API key: the server
    * refuses both, so neither section is drawn.
    */
-  const visitor = useGate()?.who.visitor === true
+  const visitor = who?.visitor === true
+  /**
+   * The server refuses a shared login a password change, and lists it no key
+   * and no session but its own, which "Sign out" ends: so no password form is
+   * drawn, and no Revoke.
+   */
+  const shared = who?.shared_login === true
   const panelRef = useRef<HTMLDivElement>(null)
   usePanelFocus(panelRef, props.placement !== 'page' && visible)
   /**
@@ -851,7 +862,7 @@ export function Account(props: AccountProps) {
   // None for a visitor: "Sign out" ends their one session and says what goes
   // with it. `undefined`, not `false`, for which `Row` draws an empty box.
   const revokeSessionButton = (session: SessionRow) =>
-    visitor ? undefined : (
+    visitor || shared ? undefined : (
       <button
         type="button"
         ref={revokeFocus.revokeRef('sessions', session.id)}
@@ -895,6 +906,8 @@ export function Account(props: AccountProps) {
     </button>
   )
 
+  const keysNotListed = shared && <p className={look.meta}>{KEYS_NOT_LISTED}</p>
+
   const signOutDeletes = visitor && (
     <p className={look.meta}>Signing out deletes your place and notes.</p>
   )
@@ -916,54 +929,56 @@ export function Account(props: AccountProps) {
           <>
             {!visitor && (
               <>
-                <Section level={2} title="Password">
-                  <form
-                    onSubmit={change}
-                    onBlur={leavingPasswordForm}
-                    className="settings-group"
-                  >
-                    {/* O175: each `aria-label` is its row label's words as
+                {!shared && (
+                  <Section level={2} title="Password">
+                    <form
+                      onSubmit={change}
+                      onBlur={leavingPasswordForm}
+                      className="settings-group"
+                    >
+                      {/* O175: each `aria-label` is its row label's words as
                 written, so the name keeps their case whatever case a
                 stylesheet draws the label in. */}
-                    <Row label="Current password">
-                      {(ids) => (
-                        <input
-                          id={ids.control}
-                          aria-label="Current password"
-                          {...currentBox}
-                        />
-                      )}
-                    </Row>
-                    <Row label="New password">
-                      {(ids) => (
-                        <input
-                          id={ids.control}
-                          aria-label="New password"
-                          {...nextBox}
-                        />
-                      )}
-                    </Row>
-                    <Row label="Confirm password">
-                      {(ids) => (
-                        <input
-                          id={ids.control}
-                          aria-label="Confirm password"
-                          {...confirmBox}
-                        />
-                      )}
-                    </Row>
-                    {differLine}
-                    {passwordRefusalCallout}
-                    {/* At the box's foot, after the last field, where a form's
+                      <Row label="Current password">
+                        {(ids) => (
+                          <input
+                            id={ids.control}
+                            aria-label="Current password"
+                            {...currentBox}
+                          />
+                        )}
+                      </Row>
+                      <Row label="New password">
+                        {(ids) => (
+                          <input
+                            id={ids.control}
+                            aria-label="New password"
+                            {...nextBox}
+                          />
+                        )}
+                      </Row>
+                      <Row label="Confirm password">
+                        {(ids) => (
+                          <input
+                            id={ids.control}
+                            aria-label="Confirm password"
+                            {...confirmBox}
+                          />
+                        )}
+                      </Row>
+                      {differLine}
+                      {passwordRefusalCallout}
+                      {/* At the box's foot, after the last field, where a form's
                 submit is looked for; the row the line lies over, kept as
                 tall as it needs (`DifferRoom`). */}
-                    <div className="settings-actions keeps-differ-room">
-                      <DifferRoom />
-                      {changeButton}
-                    </div>
-                  </form>
-                  {passwordRegion}
-                </Section>
+                      <div className="settings-actions keeps-differ-room">
+                        <DifferRoom />
+                        {changeButton}
+                      </div>
+                    </form>
+                    {passwordRegion}
+                  </Section>
+                )}
 
                 <Section level={2} title="API keys" description={KEYS_ARE_FOR}>
                   {address}
@@ -989,6 +1004,9 @@ export function Account(props: AccountProps) {
                   </form>
                   {secretBox}
                   {secretQr}
+                  {/* In a div, whose line above it runs across the box: the
+                      paragraph is no wider than its words may run. */}
+                  {keysNotListed && <div>{keysNotListed}</div>}
                   {keys.length === 0 ? null : (
                     <ul className="settings-group">
                       {keys.map((key) => (
@@ -1063,49 +1081,51 @@ export function Account(props: AccountProps) {
           <>
             {!visitor && (
               <>
-                <section className={look.section}>
-                  <h3 className={look.heading}>Password</h3>
-                  <form onSubmit={change} onBlur={leavingPasswordForm}>
-                    {/* No class on the labels: a reader panel puts the word above
+                {!shared && (
+                  <section className={look.section}>
+                    <h3 className={look.heading}>Password</h3>
+                    <form onSubmit={change} onBlur={leavingPasswordForm}>
+                      {/* No class on the labels: a reader panel puts the word above
                 the box as plain text, one short word each, where the page
                 says Current password, New password and Confirm password.
                 O175: each box carries its label's words as its `aria-label`
                 all the same, as the page's do. */}
-                    <label>
-                      Current
-                      <input
-                        className={look.field}
-                        aria-label="Current"
-                        {...currentBox}
-                      />
-                    </label>
-                    <label>
-                      New
-                      <input
-                        className={look.field}
-                        aria-label="New"
-                        {...nextBox}
-                      />
-                    </label>
-                    <label>
-                      Confirm
-                      <input
-                        className={look.field}
-                        aria-label="Confirm"
-                        {...confirmBox}
-                      />
-                    </label>
-                    {differLine}
-                    {passwordRefusalCallout}
-                    {/* The row the line lies over, kept as tall as it needs
+                      <label>
+                        Current
+                        <input
+                          className={look.field}
+                          aria-label="Current"
+                          {...currentBox}
+                        />
+                      </label>
+                      <label>
+                        New
+                        <input
+                          className={look.field}
+                          aria-label="New"
+                          {...nextBox}
+                        />
+                      </label>
+                      <label>
+                        Confirm
+                        <input
+                          className={look.field}
+                          aria-label="Confirm"
+                          {...confirmBox}
+                        />
+                      </label>
+                      {differLine}
+                      {passwordRefusalCallout}
+                      {/* The row the line lies over, kept as tall as it needs
                 (`DifferRoom`). */}
-                    <div className="keeps-differ-room">
-                      <DifferRoom />
-                      {changeButton}
-                    </div>
-                  </form>
-                  {passwordRegion}
-                </section>
+                      <div className="keeps-differ-room">
+                        <DifferRoom />
+                        {changeButton}
+                      </div>
+                    </form>
+                    {passwordRegion}
+                  </section>
+                )}
 
                 <section className={look.section}>
                   <h3 className={look.heading}>API keys</h3>
@@ -1125,6 +1145,7 @@ export function Account(props: AccountProps) {
                   {keyRefusalCallout}
                   {secretBox}
                   {secretQr}
+                  {keysNotListed}
                   {keys.map((key) => (
                     <div key={key.id} className={look.row}>
                       <span>

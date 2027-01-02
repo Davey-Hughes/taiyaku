@@ -1284,6 +1284,43 @@ fn refuse_a_visitor(extensions: &axum::http::Extensions) -> Option<Response> {
         })
 }
 
+/// Whether several people may be signed in to an account at once, strangers to
+/// each other: on a demo, any but an administrator's.
+///
+/// **What one of them could do to the others is an administrator's there**:
+/// changing the password, revoking a key and ending another's session. The
+/// routes refuse by this, and `/api/me` and the Users screen answer by it, so
+/// that the pages and the routes agree.
+pub(crate) fn may_be_shared(auth: &AuthConfig, administrator: bool) -> bool {
+    auth.demo && !administrator
+}
+
+/// [`may_be_shared`] for `principal`. A visitor's account is one browser's own.
+fn has_shared_login(auth: &AuthConfig, principal: &Principal) -> bool {
+    !principal.visitor && may_be_shared(auth, principal.role == crate::auth::Role::Admin)
+}
+
+/// Refuse `what` to an account that [`has_shared_login`].
+fn refuse_a_shared_login(
+    auth: &AuthConfig,
+    extensions: &axum::http::Extensions,
+    what: &str,
+) -> Option<Response> {
+    principal_of(extensions)
+        .is_some_and(|principal| has_shared_login(auth, principal))
+        .then(|| {
+            let why = format!(
+                "this server is a demo, where people may share an account, \
+                 so only an administrator can {what}"
+            );
+            (
+                StatusCode::FORBIDDEN,
+                axum::Json(serde_json::json!({ "error": why })),
+            )
+                .into_response()
+        })
+}
+
 /// **The one gate every administrative route in this server opens with**: an
 /// administrator, *and* a browser session rather than a device credential.
 ///
@@ -1366,7 +1403,7 @@ pub(crate) async fn list_keys(
     State(state): State<Arc<ServeState>>,
     extensions: axum::http::Extensions,
 ) -> Response {
-    let Some(user_id) = principal_of(&extensions).map(|p| p.user_id) else {
+    let Some(principal) = principal_of(&extensions).cloned() else {
         return shut();
     };
     if let Some(refusal) = refuse_a_device_credential(&extensions) {
@@ -1374,7 +1411,7 @@ pub(crate) async fn list_keys(
     }
     let listed = tokio::task::spawn_blocking(move || {
         let conn = state.library.conn();
-        keys_body(&conn, user_id)
+        keys_body(&conn, &state.auth, &principal)
     })
     .await;
     match listed {
@@ -1383,11 +1420,17 @@ pub(crate) async fn list_keys(
     }
 }
 
+/// The keys `principal` is shown: its account's, or none with a shared login,
+/// since a key's name and times tell of whoever made and uses it.
 pub(crate) fn keys_body(
     conn: &rusqlite::Connection,
-    user_id: i64,
+    auth: &AuthConfig,
+    principal: &Principal,
 ) -> Result<Vec<serde_json::Value>, String> {
-    Ok(taiyaku_library::account::keys_of(conn, user_id)?
+    if has_shared_login(auth, principal) {
+        return Ok(Vec::new());
+    }
+    Ok(taiyaku_library::account::keys_of(conn, principal.user_id)?
         .into_iter()
         .map(|key| {
             serde_json::json!({
@@ -1461,6 +1504,9 @@ pub(crate) async fn revoke_key(
     if let Some(refusal) = refuse_a_device_credential(&extensions) {
         return refusal;
     }
+    if let Some(refusal) = refuse_a_shared_login(&state.auth, &extensions, "revoke an API key") {
+        return refusal;
+    }
     // Scoped in SQL rather than by listing every key and scanning for a boolean:
     // the ownership check belongs in the function, where the next caller
     // inherits it, rather than at the one call site that happens to have it.
@@ -1481,7 +1527,7 @@ pub(crate) async fn list_sessions(
     extensions: axum::http::Extensions,
     headers: axum::http::HeaderMap,
 ) -> Response {
-    let Some(user_id) = principal_of(&extensions).map(|p| p.user_id) else {
+    let Some(principal) = principal_of(&extensions).cloned() else {
         return shut();
     };
     if let Some(refusal) = refuse_a_device_credential(&extensions) {
@@ -1490,7 +1536,8 @@ pub(crate) async fn list_sessions(
     let token = token_of(&headers);
     let listed = tokio::task::spawn_blocking(move || {
         let conn = state.library.conn();
-        taiyaku_library::account::sessions_of(&conn, user_id, token.as_deref())
+        taiyaku_library::account::sessions_of(&conn, principal.user_id, token.as_deref())
+            .map(|sessions| shown_sessions(&state.auth, &principal, sessions))
             .map(|sessions| sessions_body(sessions, |id| id))
     })
     .await;
@@ -1502,11 +1549,28 @@ pub(crate) async fn list_sessions(
 
 pub(crate) fn document_sessions_body(
     conn: &rusqlite::Connection,
-    user_id: i64,
+    auth: &AuthConfig,
+    principal: &Principal,
     token: &str,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let sessions = taiyaku_library::account::live_sessions_of(conn, user_id, Some(token))?;
+    let sessions =
+        taiyaku_library::account::live_sessions_of(conn, principal.user_id, Some(token))?;
+    let sessions = shown_sessions(auth, principal, sessions);
     Ok(sessions_body(sessions, |id| document_session_id(&id)))
+}
+
+/// Those of its account's `sessions` that `principal` is shown: with a shared
+/// login the asking one alone, since the others are strangers' addresses and
+/// browsers.
+fn shown_sessions(
+    auth: &AuthConfig,
+    principal: &Principal,
+    mut sessions: Vec<taiyaku_library::account::SessionSummary>,
+) -> Vec<taiyaku_library::account::SessionSummary> {
+    if has_shared_login(auth, principal) {
+        sessions.retain(|session| session.current);
+    }
+    sessions
 }
 
 fn sessions_body(
@@ -1590,6 +1654,16 @@ pub(crate) async fn revoke_session(
         return refusal;
     }
     let token = token_of(&headers);
+    let own = token.as_deref().is_some_and(|token| {
+        let stored = taiyaku_library::credential::token_sha256(token);
+        id == stored || id == document_session_id(&stored)
+    });
+    if !own
+        && let Some(refusal) =
+            refuse_a_shared_login(&state.auth, &extensions, "sign out another browser")
+    {
+        return refusal;
+    }
     let revoked = tokio::task::spawn_blocking(move || {
         use taiyaku_library::{account, credential};
 
@@ -1673,6 +1747,9 @@ pub(crate) async fn change_password(
         return refusal;
     }
     if let Some(refusal) = refuse_a_visitor(&extensions) {
+        return refusal;
+    }
+    if let Some(refusal) = refuse_a_shared_login(&state.auth, &extensions, "change a password") {
         return refusal;
     }
     // **No `refuse_cross_site` here.** This is a guarded route, so the cookie
@@ -1791,7 +1868,7 @@ fn shut() -> Response {
 /// `asset_versions` holds the server's parts of a page's and a tile's `?v=`
 /// (`cover::page_version_suffix`, `cover::tile_version_suffix`,
 /// `cover::render_tags`), completed on the client so sidecars stay clean.
-pub(crate) async fn whoami(request: Request) -> Response {
+pub(crate) async fn whoami(State(state): State<Arc<ServeState>>, request: Request) -> Response {
     let Some(principal) = request.extensions().get::<Principal>() else {
         // Unreachable behind the guard, which inserts one or refuses. Answered
         // rather than unwrapped so a future routing mistake is a 401 and not a
@@ -1799,10 +1876,10 @@ pub(crate) async fn whoami(request: Request) -> Response {
         // in.
         return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
     };
-    axum::Json(me_body(principal)).into_response()
+    axum::Json(me_body(&state.auth, principal)).into_response()
 }
 
-pub(crate) fn me_body(principal: &Principal) -> serde_json::Value {
+pub(crate) fn me_body(auth: &AuthConfig, principal: &Principal) -> serde_json::Value {
     serde_json::json!({
         "user_id": principal.user_id,
         "admin": principal.role == crate::auth::Role::Admin,
@@ -1810,6 +1887,7 @@ pub(crate) fn me_body(principal: &Principal) -> serde_json::Value {
         "can_stream": principal.can_stream,
         "can_stamp": principal.can_stamp,
         "visitor": principal.visitor,
+        "shared_login": has_shared_login(auth, principal),
         "asset_versions": {
             "page": crate::cover::page_version_suffix(),
             "tile": crate::cover::tile_version_suffix(),

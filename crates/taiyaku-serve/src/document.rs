@@ -699,8 +699,8 @@ fn snapshot(
             proposals: curation::list_body(&conn, Some("open"), None, 1.0).ok()?,
         },
         DocumentRoute::Account => PageStart::Account {
-            keys: session::keys_body(&conn, principal.user_id).ok()?,
-            sessions: session::document_sessions_body(&conn, principal.user_id, token).ok()?,
+            keys: session::keys_body(&conn, &state.auth, principal).ok()?,
+            sessions: session::document_sessions_body(&conn, &state.auth, principal, token).ok()?,
             arrangement: library_arrangement::body(
                 &arrangement::current(&conn, &principal.access, principal.user_id).ok()?,
             ),
@@ -718,7 +718,7 @@ fn snapshot(
             accepted_proposals: curation::list_body(&conn, Some("accepted"), None, 0.0).ok()?,
         },
         DocumentRoute::ConfigUsers => PageStart::ConfigUsers {
-            users: users_api::document_users_body(&conn, Some(token)).ok()?,
+            users: users_api::document_users_body(&conn, &state.auth, Some(token)).ok()?,
             libraries: libraries_api::libraries_json(&conn, waiting.as_ref()?).ok()?,
         },
         DocumentRoute::ConfigBackup => PageStart::ConfigBackup { backups: backups? },
@@ -735,7 +735,7 @@ fn snapshot(
     Some(DocumentStart {
         version: 1,
         url,
-        account: session::me_body(principal),
+        account: session::me_body(&state.auth, principal),
         status,
         about: about::current_about(),
         presentation,

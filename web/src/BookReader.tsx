@@ -4971,7 +4971,7 @@ export function BookReader({
         }).filter((m) => fullscreen.supported || m.id !== fullscreenModule.id)}
         bindings={helpKeys(vertical)}
         putsSeriesUnder={putsSeriesUnder}
-        visitor={visitor}
+        who={gate?.who}
         onClose={() => setPanel(undefined)}
       />
       <BookSettings

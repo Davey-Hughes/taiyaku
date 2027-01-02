@@ -4781,18 +4781,19 @@ describe('a `user` account — O58', () => {
   )
 
   it.each([
-    [undefined, 'account: password, API keys, and what is signed in'],
-    [true, 'account: what is signed in, and signing out'],
+    [{}, 'account: password, API keys, and what is signed in'],
+    [{ visitor: true }, 'account: what is signed in, and signing out'],
+    [{ shared_login: true }, 'account: API keys, and what is signed in'],
   ])(
-    'names A in help by what the account panel has, for visitor %s',
-    async (visitor, words) => {
+    'names A in help by what the account panel has, for %o',
+    async (kind, words) => {
       ports.me.mockResolvedValue({
         user_id: 2,
         admin: false,
         can_download: false,
         can_stream: true,
         can_stamp: false,
-        visitor,
+        ...kind,
       })
       const host = await openGated()
       press('?')

@@ -25,7 +25,7 @@ use axum::{
 };
 use taiyaku_library::account::{self, Account, KeySummary, SessionSummary};
 
-use crate::{ServeState, auth::Principal};
+use crate::{ServeState, auth::Principal, session::AuthConfig};
 
 /// Why a users route could not answer.
 ///
@@ -185,18 +185,20 @@ fn user_json(
 /// preimage problem.
 fn assembled(
     conn: &rusqlite::Connection,
+    auth: &AuthConfig,
     account: &Account,
     can_log_in: bool,
     current_token: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     let sessions = account::sessions_of(conn, account.id, current_token)?;
-    assembled_with_sessions(conn, account, can_log_in, &sessions)
+    assembled_with_sessions(conn, auth, account, can_log_in, &sessions)
 }
 
 /// Share key, grant and failure reads across callers that supply different
 /// session views (`sessions_of` for HTTP, hashed `live_sessions_of` for SSR).
 fn assembled_with_sessions(
     conn: &rusqlite::Connection,
+    auth: &AuthConfig,
     account: &Account,
     can_log_in: bool,
     sessions: &[SessionSummary],
@@ -207,7 +209,7 @@ fn assembled_with_sessions(
         == account::Access::Every;
     let libraries = account::granted_libraries(conn, account.id)?;
     let wrong_passwords = account::account_failures(conn, account.id)?;
-    Ok(user_json(
+    let mut user = user_json(
         account,
         can_log_in,
         wrong_passwords,
@@ -215,7 +217,16 @@ fn assembled_with_sessions(
         sessions,
         &keys,
         &libraries,
-    ))
+    );
+    user["reset_revokes_keys"] = reset_revokes_keys(auth, account).into();
+    Ok(user)
+}
+
+/// Whether resetting `account`'s password revokes its API keys too: where
+/// strangers may share it, any of them may hold one, and would keep their way in
+/// past the reset.
+fn reset_revokes_keys(auth: &AuthConfig, account: &Account) -> bool {
+    crate::session::may_be_shared(auth, account.role == "admin")
 }
 
 /// The body of both users lists: `users` as rendered, and beside them how many
@@ -233,6 +244,7 @@ fn users_body(
 /// `current` is matched against the raw stored hash before replacing `id`.
 pub(crate) fn document_users_body(
     conn: &rusqlite::Connection,
+    auth: &AuthConfig,
     current_token: Option<&str>,
 ) -> Result<serde_json::Value, String> {
     let mut users = Vec::new();
@@ -242,7 +254,7 @@ pub(crate) fn document_users_body(
             session.id = crate::session::document_session_id(&session.id);
         }
         users.push(assembled_with_sessions(
-            conn, &account, can_log_in, &sessions,
+            conn, auth, &account, can_log_in, &sessions,
         )?);
     }
     users_body(conn, &users)
@@ -265,7 +277,13 @@ pub(crate) async fn list_users(
         let conn = state.library.conn();
         let mut rendered = Vec::new();
         for (account, can_log_in) in account::list(&conn)? {
-            rendered.push(assembled(&conn, &account, can_log_in, token.as_deref())?);
+            rendered.push(assembled(
+                &conn,
+                &state.auth,
+                &account,
+                can_log_in,
+                token.as_deref(),
+            )?);
         }
         users_body(&conn, &rendered)
     })
@@ -335,7 +353,7 @@ pub(crate) async fn create_user(
         // ago has no sessions at all, so there is nothing here for a token to
         // match — and the caller's session belongs to a different account by
         // construction.
-        assembled(&conn, &account, true, None).map_err(UserAnswer::Failed)
+        assembled(&conn, &state.auth, &account, true, None).map_err(UserAnswer::Failed)
     })
     .await;
 
@@ -459,7 +477,7 @@ fn user_patch_from_json(body: &serde_json::Value) -> Result<account::Patch, Stri
 /// *target's* that made this one. PR 2's design §1.1 records what that beat.
 /// API keys are deliberately untouched — independent credentials with their
 /// own revocation, and bundling them would silently break every reader in the
-/// house.
+/// house. But not where strangers may share the account ([`reset_revokes_keys`]).
 ///
 /// **Which is why an administrator cannot reset their *own* password here.**
 /// That justification is exactly false when the target is the caller: the
@@ -486,7 +504,7 @@ pub(crate) async fn patch_user(
     // back, and a row disagreeing with the list about which session is current
     // would be a screen contradicting itself one render later.
     let token = crate::session::token_of(&headers);
-    let patch = match user_patch_from_json(&body) {
+    let mut patch = match user_patch_from_json(&body) {
         Ok(read) => read,
         Err(why) => return UserAnswer::Unusable(why).into_response(),
     };
@@ -501,12 +519,10 @@ pub(crate) async fn patch_user(
 
     let updated = tokio::task::spawn_blocking(move || {
         let conn = state.library.conn();
-        if account::by_id(&conn, id)
-            .map_err(UserAnswer::Failed)?
-            .is_none()
-        {
+        let Some(target) = account::by_id(&conn, id).map_err(UserAnswer::Failed)? else {
             return Err(UserAnswer::Missing(id));
-        }
+        };
+        patch.revoke_keys = reset_revokes_keys(&state.auth, &target);
         // **The store says which refusal this is; this route only maps it to a
         // status.** They are `account::WriteError`'s cases, and `answered`
         // maps them.
@@ -517,7 +533,7 @@ pub(crate) async fn patch_user(
         // beside a failed request.
         let account = account::update_as(&conn, &caller, id, &patch).map_err(answered)?;
         let can = can_log_in(&conn, id).map_err(UserAnswer::Failed)?;
-        assembled(&conn, &account, can, token.as_deref()).map_err(UserAnswer::Failed)
+        assembled(&conn, &state.auth, &account, can, token.as_deref()).map_err(UserAnswer::Failed)
     })
     .await;
 

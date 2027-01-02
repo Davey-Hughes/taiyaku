@@ -1193,6 +1193,20 @@ describe('the account calls', () => {
       /current password did not match/,
     )
 
+    // A demo refuses the change whatever the current password is, and a page
+    // open since before the demo still has the form.
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValue(
+          Response.json({ error: 'this server is a demo' }, { status: 403 }),
+        ),
+    )
+    await expect(changePassword('right', 'next')).rejects.toThrow(
+      '/api/password: 403 {"error":"this server is a demo"}',
+    )
+
     vi.stubGlobal(
       'fetch',
       vi.fn().mockResolvedValue(new Response(null, { status: 500 })),

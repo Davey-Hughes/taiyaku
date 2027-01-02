@@ -91,17 +91,17 @@ library out of its own administration are refused by the server, and the page
 says why beside each control a rule holds: the last administrator who can log
 in can be neither removed nor demoted, and nobody may demote themselves.
 Resetting somebody's password ends every session they have and leaves their
-API keys alone; resetting your own is refused here and belongs to your account
-screen at `/account`, which the refusal links to. A password change, whoever
-makes it, also refuses a sign-in or another change that was still checking the
-old password, as a wrong password is refused, and an API key still being
-created by a session it ends or with the old password. It refuses in the same
-way a change on this screen that such a session or the old password had asked
-for and that is not yet made: making or removing an account, changing one, or
-revoking a session or a key. An administrator demoted meanwhile is refused those
-changes too. Removing an account states five counts and the name first, takes no
-work, edition or member with it, and goes back to the table, which says the
-account was removed.
+API keys alone ([but not on a demo](#ordinary-accounts-on-a-demo)); resetting
+your own is refused here and belongs to your account screen at `/account`,
+which the refusal links to. A password change, whoever makes it, also refuses a
+sign-in or another change that was still checking the old password, as a wrong
+password is refused, and an API key still being created by a session it ends or
+with the old password. It refuses in the same way a change on this screen that
+such a session or the old password had asked for and that is not yet made:
+making or removing an account, changing one, or revoking a session or a key. An
+administrator demoted meanwhile is refused those changes too. Removing an
+account states five counts and the name first, takes no work, edition or member
+with it, and goes back to the table, which says the account was removed.
 
 ## Demo visitors
 
@@ -141,6 +141,33 @@ The Users screen leaves visitors out of its table and gives their number under
 it, and `taiyaku library user list` does the same. `taiyaku library export`
 does not name them among a work's other readers, and exports a visitor's notes
 and place only where `--user` names that visitor.
+
+## Ordinary accounts on a demo
+
+On a server started with `--demo`, an ordinary account may be a login that
+several people share, so what one of them could do to the others is left to an
+administrator. Such an account cannot:
+
+- change its password;
+- see its API keys or revoke one;
+- see or sign out any other browser it is signed in on.
+
+The server refuses the changes and leaves the rest out of its lists, whatever
+the request comes from, and the Account page leaves them out. The account can
+still read, sign out the browser in front of it, and make an API key, which the
+iOS app does as it signs in. The Account page says under the form that a key
+made there is not listed and that only an administrator can revoke it. Whoever
+has the login also shares its places, read marks, notes, reading directions and
+library groups, and can change them for everyone. It downloads files where an
+administrator lets it.
+
+An administrator of a demo does all of it: changes their own password on the
+Account page, and on the Users screen resets another account's, revokes its keys
+and ends its sessions. Resetting an ordinary account's password there also
+revokes all its API keys, and the screen says so beside the box. `taiyaku library
+user password` does not know whether the server is a demo and leaves the keys, as
+it always does: list them with `taiyaku library key list <name>` and revoke each
+with `taiyaku library key revoke <name> <id>`.
 
 ## Split editions
 

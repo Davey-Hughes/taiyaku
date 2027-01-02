@@ -155,17 +155,31 @@ export function withWayBackLabel(
   )
 }
 
+/** The fields of `api.ts`'s `Me` that decide which parts the account panel draws. */
+export interface AccountKind {
+  visitor?: boolean
+  shared_login?: boolean
+}
+
 /**
- * The reader's keys as a demo's visitor reads them: a visitor has no password
- * and no API keys, so `A`'s row names what their account panel has. Found by
- * what the row asks for, as `withoutCorrecting` finds its row, so it reads
- * either table.
+ * The reader's keys with `A`'s row naming what `who`'s account panel has: a
+ * demo's visitor has no password and no API keys there, and a demo's shared
+ * login no password. Found by what the row asks for, as `withoutCorrecting`
+ * finds its row, so it reads either table.
  */
-export function withVisitorLabel(bindings: ReaderBinding[]): ReaderBinding[] {
+export function withAccountLabel(
+  bindings: ReaderBinding[],
+  who: AccountKind | undefined,
+): ReaderBinding[] {
+  const label =
+    who?.visitor === true
+      ? 'account: what is signed in, and signing out'
+      : who?.shared_login === true
+        ? 'account: API keys, and what is signed in'
+        : undefined
+  if (label === undefined) return bindings
   return bindings.map((b) =>
-    b.resolve(b.keys[0] ?? '', [])?.kind === 'account'
-      ? { ...b, label: 'account: what is signed in, and signing out' }
-      : b,
+    b.resolve(b.keys[0] ?? '', [])?.kind === 'account' ? { ...b, label } : b,
   )
 }
 

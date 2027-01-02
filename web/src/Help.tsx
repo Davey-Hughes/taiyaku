@@ -1,10 +1,11 @@
 import { useRef, type CSSProperties } from 'react'
 import { usePanelFocus } from './focus'
 import {
+  type AccountKind,
   READER_KEYS,
   type ReaderBinding,
+  withAccountLabel,
   withoutCorrecting,
-  withVisitorLabel,
   withWayBackLabel,
 } from './keys'
 import type { Direction } from './modules/direction'
@@ -70,8 +71,8 @@ export interface HelpProps {
    * words for it. "Series page" when not given.
    */
   putsSeriesUnder?: boolean
-  /** The account is a demo's visitor: `A`'s row, in either table, says so. */
-  visitor?: boolean
+  /** Who is signed in: `A`'s row, in either table, names what they have. */
+  who?: AccountKind
   onClose: () => void
 }
 
@@ -113,7 +114,7 @@ export function Help({
   mayCorrect = false,
   bindings,
   putsSeriesUnder = true,
-  visitor = false,
+  who,
   onClose,
 }: HelpProps) {
   const panelRef = useRef<HTMLDivElement>(null)
@@ -138,10 +139,7 @@ export function Help({
       {helpGroups(
         modules,
         reading,
-        withWayBackLabel(
-          visitor ? withVisitorLabel(own) : own,
-          putsSeriesUnder,
-        ),
+        withWayBackLabel(withAccountLabel(own, who), putsSeriesUnder),
       ).map((group) => (
         <section key={group.heading}>
           <h3 className="reader-panel-heading">{group.heading}</h3>

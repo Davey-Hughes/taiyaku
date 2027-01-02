@@ -801,7 +801,8 @@ async fn document_users_body_hashes_live_session_ids_and_marks_current() {
             [&raw_hashes[2]],
         )
         .expect("expires session");
-        let body = super::document_users_body(&conn, Some(&admin_current)).expect("builds body");
+        let body = super::document_users_body(&conn, &state.auth, Some(&admin_current))
+            .expect("builds body");
         (baseline, body)
     };
 
@@ -897,7 +898,7 @@ async fn an_admin_revokes_one_session_by_document_id() {
         )
         .expect("expires session");
 
-        let body = super::document_users_body(&conn, None).expect("builds body");
+        let body = super::document_users_body(&conn, &state.auth, None).expect("builds body");
         let reader_row = body["users"]
             .as_array()
             .expect("users")
@@ -2236,8 +2237,8 @@ async fn the_users_body_counts_visitors() {
             assert_eq!(opened, Ok(account::Visit::Opened));
         }
         let http = get_json(&router, "/api/library/users").await;
-        let document =
-            super::document_users_body(&state.library.conn(), None).expect("builds body");
+        let document = super::document_users_body(&state.library.conn(), &state.auth, None)
+            .expect("builds body");
         for body in [http, document] {
             assert_eq!(body["visitors"], count, "{body}");
             let users = body["users"].as_array().expect("users");

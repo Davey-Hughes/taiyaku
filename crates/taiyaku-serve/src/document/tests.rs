@@ -2547,6 +2547,40 @@ async fn two_visitors_do_not_meet_in_a_rendered_page() {
     renderer.shutdown().await;
 }
 
+/// `session::tests::a_demos_shared_login_sees_and_ends_its_own_session_alone` over
+/// the Account page this server renders, and the same of its keys.
+#[tokio::test]
+async fn a_shared_logins_account_page_holds_nothing_of_who_else_uses_it() {
+    let (_, state, fixture) = test_support::state_with_two_scanned_roots();
+    let state = test_support::started_again(state, true);
+    let token = {
+        let conn = state.library.conn();
+        let id = account::add(&conn, "shared", "test password", "user").unwrap();
+        account::create_key(&conn, id, "Another phone").unwrap();
+        let token = credential::mint_token();
+        for (token, browser) in [
+            (token.as_str(), "This browser"),
+            (&credential::mint_token(), "Another browser"),
+        ] {
+            account::open_session(&conn, id, token, Some(browser), None).unwrap();
+        }
+        token
+    };
+    let shared = format!("{}={token}", crate::session::COOKIE_NAME);
+    let (router, renderer) = paired_app(&fixture, &state, SUCCESS).await;
+
+    renderer.wait_until_ready().await;
+    let response = request(&router, get("/account", &shared)).await;
+    let start = rendered_seed(response, ACCOUNT_CSS).await;
+
+    assert_eq!(start["account"]["shared_login"], true);
+    assert_eq!(start["keys"], json!([]));
+    let sessions = start["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1, "{sessions:?}");
+    assert_eq!(sessions[0]["user_agent"], "This browser");
+    renderer.shutdown().await;
+}
+
 /// `session::tests::without_the_flag_a_visitors_session_is_no_session` for the
 /// pages this server renders, which resolve the session apart from the guard.
 #[tokio::test]

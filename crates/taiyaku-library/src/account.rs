@@ -1659,6 +1659,9 @@ pub struct Patch {
     /// What the account sees, replacing what it saw; `None` leaves it alone.
     pub grant: Option<Grant>,
     pub password: Option<String>,
+    /// Whether `password` revokes the account's API keys too. Without a
+    /// `password` it does nothing.
+    pub revoke_keys: bool,
 }
 
 /// Why one of this module's writers would not do what it was asked.
@@ -1981,8 +1984,8 @@ fn write_update(
     // **Every session of the account's ends**, which is A2 §4's rule for an
     // administrator resetting somebody else's password: there is no session
     // of the *target's* that made the change, so there is none to keep.
-    // API keys are deliberately untouched — independent credentials with
-    // their own revocation.
+    // API keys are untouched unless the patch asks — independent credentials
+    // with their own revocation.
     if let Some(phc) = phc {
         conn.execute(
             "UPDATE user SET password_hash = ?2 WHERE id = ?1",
@@ -1991,6 +1994,12 @@ fn write_update(
         .map_err(|e| WriteError::Failed(format!("setting the password for account {id}: {e}")))?;
         conn.execute("DELETE FROM session WHERE user_id = ?1", params![id])
             .map_err(|e| WriteError::Failed(format!("ending sessions for account {id}: {e}")))?;
+        if patch.revoke_keys {
+            conn.execute("DELETE FROM api_key WHERE user_id = ?1", params![id])
+                .map_err(|e| {
+                    WriteError::Failed(format!("revoking the API keys of account {id}: {e}"))
+                })?;
+        }
     }
 
     scope

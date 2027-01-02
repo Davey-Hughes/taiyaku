@@ -61,6 +61,11 @@ export interface User {
   sessions: SessionRow[]
   keys: ApiKey[]
   /**
+   * A password reset revokes this account's API keys too: on a demo, where
+   * strangers may share the login. Absent is false.
+   */
+  reset_revokes_keys?: boolean
+  /**
    * Whether this account sees every library, including any added later.
    * **The only field that says so**: `libraries` is never read for it, so
    * an account limited to no library is not mistaken for an unlimited one.

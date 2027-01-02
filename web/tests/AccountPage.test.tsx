@@ -427,6 +427,30 @@ describe('the fields', () => {
     )
   })
 
+  it('says before and after a reset that it revokes the keys of a login a demo’s visitors may share', async () => {
+    const me = user()
+    const other = user({
+      id: 2,
+      name: 'sam',
+      role: 'user',
+      reset_revokes_keys: true,
+    })
+    vi.mocked(usersApi.patchUser).mockResolvedValue(other)
+    const { host } = await show(other, [me, other], { actingAs: 1 })
+    expect(helpOf(row(host, 'New password'))?.textContent).toBe(
+      'Ends every session sam has open and revokes its API keys: on a demo, people may share the account.',
+    )
+    await typeInto(
+      control<HTMLInputElement>(host, 'input[name="password"]'),
+      'hunter2',
+    )
+    await typeInto(confirmBox(host), 'hunter2')
+    await click(control(host, 'button[name="reset"]'))
+    expect(control(host, '.done').textContent).toBe(
+      'Password set. sam is signed out everywhere, and its API keys are revoked.',
+    )
+  })
+
   it('leaves focus where it is when a set that empties the box came from elsewhere than Set password', async () => {
     const me = user()
     const other = user({ id: 2, name: 'sam', role: 'user' })

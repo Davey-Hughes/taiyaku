@@ -2918,6 +2918,51 @@ fn a_patched_password_ends_every_session_and_keeps_every_key() {
     ));
 }
 
+/// A patch that revokes the keys does it with the password or not at all: one
+/// whose keys cannot be revoked leaves the old password and every session.
+#[test]
+fn a_patched_password_revokes_the_keys_it_is_asked_to_or_changes_nothing() {
+    let library = claimed_library();
+    let conn = library.conn();
+    let id = add(&conn, "reader", "pw", "user").expect("adds an account");
+    open_session(&conn, id, "tok", None, None).expect("opens a session");
+    create_key(&conn, id, "tablet").expect("mints a key");
+    create_key(&conn, 1, "another account's").expect("mints a key");
+    let held = || {
+        (
+            by_name(&conn, "reader").expect("reads").expect("exists").1,
+            sessions_of(&conn, id, None).expect("lists").len(),
+            keys_of(&conn, id).expect("lists").len(),
+        )
+    };
+    let before = held();
+    let patch = Patch {
+        password: Some("rotated".to_string()),
+        revoke_keys: true,
+        ..Patch::default()
+    };
+    conn.execute_batch(
+        "CREATE TRIGGER a_key_fault BEFORE DELETE ON api_key
+         BEGIN SELECT RAISE(ABORT, 'a planted store fault'); END;",
+    )
+    .expect("plants the fault");
+
+    let why = update(&conn, id, &patch, None).expect_err("the delete is refused");
+    assert!(
+        matches!(&why, WriteError::Failed(why) if why.contains("a planted store fault")),
+        "{why:?}"
+    );
+    assert_eq!(held(), before);
+
+    conn.execute_batch("DROP TRIGGER a_key_fault")
+        .expect("lifts the fault");
+    update(&conn, id, &patch, None).expect("updates");
+    let (hash, sessions, keys) = held();
+    assert_ne!(hash, before.0);
+    assert_eq!((sessions, keys), (0, 0));
+    assert_eq!(keys_of(&conn, 1).expect("lists").len(), 1);
+}
+
 /// **An administrator may patch their own row while sending their role back
 /// unchanged**, which is what a form that PATCHes every field does on every
 /// save. Without `role != current.role` guarding it, the self-demotion refusal

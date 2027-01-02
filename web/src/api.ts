@@ -184,6 +184,12 @@ export interface Me {
    */
   visitor?: boolean
   /**
+   * An ordinary account of a demo, whose login several people may share: the
+   * server refuses it a password change, and a Revoke of a key or of another
+   * session, and lists neither to it. Absent is false.
+   */
+  shared_login?: boolean
+  /**
    * The server's half of a page's and a tile's `?v=` (`assetVersion.ts`).
    * Absent, the reader builds no `v`, and every page and tile is
    * revalidated as an address without one is.
@@ -331,7 +337,10 @@ export async function changePassword(
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ current, next }),
   })
-  if (res.status === 403)
+  // A wrong current password is refused in plain text. A refusal in JSON is of
+  // something else, and says what.
+  const json = res.headers.get('content-type')?.startsWith('application/json')
+  if (res.status === 403 && !json)
     throw new Error('That current password did not match.')
   if (!res.ok)
     throw new Error(`/api/password: ${res.status} ${await res.text()}`)

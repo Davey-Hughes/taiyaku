@@ -6,10 +6,10 @@
  *
  * **Anyone else has only Account behind it**, and a menu of one entry is a
  * click for nothing, so for them "More" is that link itself. Account takes no
- * role (O94): every account has a password to change. The other two are
- * admin-only, and `admin` chooses only what is drawn: what an account may
- * *see* is the server's to enforce, and a non-admin who types `/config` or
- * `/proposals` is shown the server's own refusal there.
+ * role (O94): every account has one. The other two are admin-only, and
+ * `admin` chooses only what is drawn: what an account may *see* is the
+ * server's to enforce, and a non-admin who types `/config` or `/proposals` is
+ * shown the server's own refusal there.
  *
  * **The count rides on the button as well as on the entry inside**, because
  * C3 §3's point is that somebody learns the inbox is non-empty without going

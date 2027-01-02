@@ -7,7 +7,7 @@ import {
   READER_KEYS,
   type ReaderBinding,
   withoutCorrecting,
-  withVisitorLabel,
+  withAccountLabel,
 } from '../src/keys'
 import { BOOK_KEYS } from '../src/book'
 import type { ReaderModule } from '../src/module'
@@ -206,15 +206,21 @@ describe('READER_KEYS', () => {
   it.each([
     ['the page reader', READER_KEYS],
     ['the book reader', BOOK_KEYS],
-  ])('withVisitorLabel rewords the account row of %s alone', (_, bindings) => {
+  ])('withAccountLabel rewords the account row of %s alone', (_, bindings) => {
     const words = (some: ReaderBinding[]) =>
       some.map((b) => [b.keys.join(), b.label])
-    expect(words(withVisitorLabel(bindings))).toEqual(
-      words(bindings).map(([keys, label]) => [
-        keys,
-        keys === 'A' ? 'account: what is signed in, and signing out' : label,
-      ]),
-    )
+    for (const [who, said] of [
+      [{ visitor: true }, 'account: what is signed in, and signing out'],
+      [{ shared_login: true }, 'account: API keys, and what is signed in'],
+    ] as const) {
+      expect(words(withAccountLabel(bindings, who))).toEqual(
+        words(bindings).map(([keys, label]) => [
+          keys,
+          keys === 'A' ? said : label,
+        ]),
+      )
+    }
+    expect(withAccountLabel(bindings, { shared_login: false })).toBe(bindings)
   })
 
   // The property the ordering carries: a module cannot take a reader key,

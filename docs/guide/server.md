@@ -617,7 +617,8 @@ ordinary one.
 To sign in with your own name and password, open the demo's address followed by
 `/?sign-in`, and bookmark it. The address is no secret: anyone may open the form,
 and the password guards the account. In a browser with a visit open it shows the
-library instead, so sign out of the visit first.
+library instead, so sign out of the visit first. On a demo, an ordinary account
+[cannot change its password or sign others out](accounts.md#ordinary-accounts-on-a-demo).
 
 - **At most 10 visits start from one address in 15 minutes**, an IPv6 client's
   /64 counting as one address, and at most 500 visitors exist at a time, a tenth

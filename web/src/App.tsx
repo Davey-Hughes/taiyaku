@@ -1572,7 +1572,8 @@ function App({
   // it writes the whole map rather than the slice that moved. `registry` and
   // the two storage calls are handed in, which is what lets that hook be
   // tested without either.
-  const visitor = useGate()?.who.visitor === true
+  const who = useGate()?.who
+  const visitor = who?.visitor === true
   const settings = visitor ? visitorRegistry : registry
   const [prefsMap, setPrefsMap] = usePrefsMap(
     settings.all(),
@@ -5766,7 +5767,7 @@ function App({
         reading={reading}
         mayCorrect={mayCorrect}
         putsSeriesUnder={putsSeriesUnder}
-        visitor={visitor}
+        who={who}
         onClose={() => setHelpVisible(false)}
       />
       {/*

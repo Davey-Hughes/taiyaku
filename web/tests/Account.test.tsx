@@ -4432,14 +4432,27 @@ describe('Account, for a demo’s visitor', () => {
     current,
   })
 
-  const headings = async (placement: 'page' | 'panel', visitor?: boolean) => {
+  const headings = async (
+    placement: 'page' | 'panel',
+    visitor?: boolean,
+    shared_login?: boolean,
+  ) => {
     const own = session('aa', 'Firefox', true)
     vi.stubGlobal(
       'fetch',
       server({
-        '/api/keys': () => json([]),
+        '/api/keys': () =>
+          json(
+            shared_login === false
+              ? [{ id: 1, name: 'phone', created: 'then', last_used: null }]
+              : [],
+          ),
         '/api/sessions': () =>
-          json(visitor ? [own] : [own, session('bb', 'Safari', false)]),
+          json(
+            visitor || shared_login
+              ? [own]
+              : [own, session('bb', 'Safari', false)],
+          ),
         '/api/about': () => json(ABOUT),
       }),
     )
@@ -4450,6 +4463,7 @@ describe('Account, for a demo’s visitor', () => {
       can_stream: true,
       can_stamp: false,
       visitor,
+      shared_login,
     }
     const host = mount(
       <GateContext value={{ who, signOut: noop }}>
@@ -4486,6 +4500,63 @@ describe('Account, for a demo’s visitor', () => {
         'Password',
         'API keys',
         'Signed in',
+      ])
+    },
+  )
+
+  it.each(['page', 'panel'] as const)(
+    'leaves out Password and every Revoke on the %s for a shared login',
+    async (placement) => {
+      expect(await headings(placement, false, true)).toEqual([
+        'API keys',
+        'Signed in',
+      ])
+      expect(document.querySelector('input[type="password"]')).toBeNull()
+      expect(partsOf('Firefox')).toHaveLength(1)
+      expect(revokes()).toEqual([])
+    },
+  )
+
+  const NOT_LISTED =
+    'A key made here is not listed, and only an administrator can revoke it.'
+
+  it.each(['page', 'panel'] as const)(
+    'says under API keys on the %s, to a shared login, what becomes of a key made there',
+    async (placement) => {
+      await headings(placement, false, true)
+      const said = [...document.querySelectorAll('p')].filter(
+        (one) => one.textContent === NOT_LISTED,
+      )
+      expect(said).toHaveLength(1)
+      expect(said[0]?.closest('section')?.textContent).toContain('API keys')
+    },
+  )
+
+  it.each([
+    ['page', false],
+    ['panel', false],
+    ['page', undefined],
+    ['panel', undefined],
+  ] as const)(
+    'says nothing of the kind on the %s where shared_login is %s',
+    async (placement, shared_login) => {
+      await headings(placement, false, shared_login)
+      expect(document.body.textContent).not.toContain(NOT_LISTED)
+    },
+  )
+
+  it.each(['page', 'panel'] as const)(
+    'keeps Password and every Revoke on the %s for a demo’s administrator',
+    async (placement) => {
+      expect(await headings(placement, false, false)).toEqual([
+        'Password',
+        'API keys',
+        'Signed in',
+      ])
+      expect(revokes().map((button) => button.disabled)).toEqual([
+        false,
+        true,
+        false,
       ])
     },
   )

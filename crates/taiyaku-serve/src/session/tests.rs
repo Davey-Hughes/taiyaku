@@ -5614,6 +5614,7 @@ async fn a_visitor_is_let_in_and_known_as_one() {
     assert_eq!(me["admin"], false, "{me}");
     assert_eq!(me["can_download"], false, "{me}");
     assert_eq!(me["can_stream"], true, "{me}");
+    assert_eq!(me["shared_login"], false, "{me}");
     let sessions = read_as(&state, &cookie, "/api/sessions").await;
     assert_eq!(sessions[0]["user_agent"], "a visitor's browser");
     assert_eq!(sessions[0]["ip"], "192.0.2.7");
@@ -6214,8 +6215,328 @@ async fn a_visitor_makes_no_key_and_changes_no_password() {
         answer_to(&state, key(&reader)).await.status(),
         StatusCode::OK
     );
+}
+
+/// Whether `/api/me` tells the account of `cookie` that people may share it,
+/// which is what the Account page leaves out the password form and every Revoke
+/// by.
+async fn is_told_its_login_is_shared(state: &Arc<ServeState>, cookie: &str) -> bool {
+    read_as(state, cookie, "/api/me").await["shared_login"]
+        .as_bool()
+        .expect("said either way")
+}
+
+/// `request` let in by [`a_reader`]'s password and no cookie.
+fn by_their_password(mut request: Request<Body>) -> Request<Body> {
+    request.headers_mut().remove("cookie");
+    request.headers_mut().insert(
+        "authorization",
+        basic_as("reader", "theirs").headers()["authorization"].clone(),
+    );
+    request
+}
+
+/// Asserts that `request` is refused as what only an administrator of a demo
+/// does, which the refusal calls `what`.
+async fn assert_refused_as_shared(state: &Arc<ServeState>, request: Request<Body>, what: &str) {
+    let asked = format!("{} {}", request.method(), request.uri());
+    let response = answer_to(state, request).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN, "{asked}");
+    assert_eq!(
+        response.headers()["content-type"],
+        "application/json",
+        "{asked}"
+    );
+    assert_eq!(
+        body_of(response).await,
+        format!(
+            r#"{{"error":"this server is a demo, where people may share an account, so only an administrator can {what}"}}"#
+        ),
+        "{asked}"
+    );
+}
+
+/// Strangers can share an ordinary account of a demo, and one who changed its
+/// password would shut the others out. The refusal comes before the current
+/// password is checked, so the right one is refused too and no wrong one is
+/// counted.
+#[tokio::test]
+async fn an_ordinary_account_of_a_demo_keeps_its_password() {
+    let tmp = crate::test_support::Fixture::new("demo-keeps-password");
+    let state = demo_server(&tmp, true);
+    let (id, reader) = a_reader(&state);
+    let by_password = by_their_password(change_with(&reader, "theirs"));
+
+    for request in [
+        change_with(&reader, "theirs"),
+        change_with(&reader, "a guess"),
+        by_password,
+    ] {
+        assert_refused_as_shared(&state, request, "change a password").await;
+    }
+
+    let guesses = account::password_change_key(NO_PEER, id);
+    assert_eq!(count_under(&state, &guesses), 0);
+    assert!(is_told_its_login_is_shared(&state, &reader).await);
+    let signed_in = answer_to(&state, login_as("reader", "theirs")).await;
+    assert_eq!(signed_in.status(), StatusCode::NO_CONTENT);
+}
+
+/// Somebody has to be able to set a shared account's password again, and the
+/// administrator's own is shared with nobody.
+#[tokio::test]
+async fn an_administrator_of_a_demo_changes_passwords() {
+    let tmp = crate::test_support::Fixture::new("demo-admin-password");
+    let state = demo_server(&tmp, true);
+    let (id, _) = a_reader(&state);
+    let administrator = crate::test_support::fixture_session_cookie(&state.library);
+    assert!(!is_told_its_login_is_shared(&state, &administrator).await);
+
+    let reset = write_as(
+        &administrator,
+        Method::PATCH,
+        &format!("/api/library/users/{id}"),
+        r#"{"password":"reset"}"#,
+    );
+    assert_eq!(answer_to(&state, reset).await.status(), StatusCode::OK);
+    let own = change_with(&administrator, crate::test_support::FIXTURE_PASSWORD);
+    assert_eq!(
+        answer_to(&state, own).await.status(),
+        StatusCode::NO_CONTENT
+    );
+
+    for (name, password) in [
+        ("reader", "reset"),
+        (crate::test_support::FIXTURE_NAME, "a new one"),
+    ] {
+        let signed_in = answer_to(&state, login_as(name, password)).await;
+        assert_eq!(signed_in.status(), StatusCode::NO_CONTENT, "{name}");
+    }
+}
+
+/// Without `--demo` the server is somebody's own library, where whoever holds an
+/// account changes its password.
+#[tokio::test]
+async fn without_the_flag_an_ordinary_account_changes_its_password() {
+    let tmp = crate::test_support::Fixture::new("demo-off-password");
+    let state = demo_server(&tmp, false);
+    let (_, reader) = a_reader(&state);
+    assert!(!is_told_its_login_is_shared(&state, &reader).await);
+
     let changed = answer_to(&state, change_with(&reader, "theirs")).await;
+
     assert_eq!(changed.status(), StatusCode::NO_CONTENT);
+    let signed_in = answer_to(&state, login_as("reader", "a new one")).await;
+    assert_eq!(signed_in.status(), StatusCode::NO_CONTENT);
+}
+
+/// Two sessions of account `id`, each opened from an address and a browser of
+/// its own, as their cookies and stored ids.
+fn two_sessions(state: &ServeState, id: i64) -> [(String, String); 2] {
+    [("192.0.2.1", "mine"), ("192.0.2.2", "theirs")].map(|(address, browser)| {
+        let token = credential::mint_token();
+        account::open_session(
+            &state.library.conn(),
+            id,
+            &token,
+            Some(browser),
+            Some(address),
+        )
+        .expect("signs in");
+        (
+            format!("{COOKIE_NAME}={token}"),
+            credential::token_sha256(&token),
+        )
+    })
+}
+
+/// `DELETE uri` as the account of `cookie`.
+fn delete_as(cookie: &str, uri: &str) -> Request<Body> {
+    write_as(cookie, Method::DELETE, uri, "")
+}
+
+/// One of an account's sharers could sign the others' apps out by revoking a
+/// key, and the list would say what they read on and when. Making one stays
+/// open, since the iOS app signs in with it.
+#[tokio::test]
+async fn a_demos_shared_login_makes_keys_and_neither_sees_nor_revokes_them() {
+    let tmp = crate::test_support::Fixture::new("demo-shared-keys");
+    let state = demo_server(&tmp, true);
+    let (id, reader) = a_reader(&state);
+    let made = answer_to(
+        &state,
+        write_as(&reader, Method::POST, "/api/keys", r#"{"name":"phone"}"#),
+    )
+    .await;
+    assert_eq!(made.status(), StatusCode::OK);
+    let key = || account::keys_of(&state.library.conn(), id).expect("lists");
+    let [held] = &key()[..] else {
+        panic!("one key was made");
+    };
+    let uri = format!("/api/keys/{}", held.id);
+
+    assert_eq!(
+        read_as(&state, &reader, "/api/keys").await,
+        serde_json::json!([])
+    );
+    for request in [
+        delete_as(&reader, &uri),
+        by_their_password(delete_as(&reader, &uri)),
+        delete_as(&reader, "/api/keys/999"),
+    ] {
+        assert_refused_as_shared(&state, request, "revoke an API key").await;
+    }
+    assert_eq!(key().len(), 1, "the key is kept");
+
+    let administrator = crate::test_support::fixture_session_cookie(&state.library);
+    let revoked = answer_to(
+        &state,
+        delete_as(
+            &administrator,
+            &format!("/api/library/users/{id}/keys/{}", held.id),
+        ),
+    )
+    .await;
+    assert_eq!(revoked.status(), StatusCode::NO_CONTENT);
+    assert!(key().is_empty());
+}
+
+/// The others' sessions are strangers', with their addresses and browsers. An id
+/// of no session is refused as another's is, so that the answer does not say
+/// which exist.
+#[tokio::test]
+async fn a_demos_shared_login_sees_and_ends_its_own_session_alone() {
+    let tmp = crate::test_support::Fixture::new("demo-shared-sessions");
+    let state = demo_server(&tmp, true);
+    let (id, reader) = a_reader(&state);
+    let [(mine, own), (theirs, other)] = two_sessions(&state, id);
+    let listed = |body: serde_json::Value| {
+        body.as_array()
+            .expect("a list")
+            .iter()
+            .map(|row| (row["ip"].clone(), row["current"].clone()))
+            .collect::<Vec<_>>()
+    };
+    let session = |id: &str| format!("/api/sessions/{id}");
+
+    assert_eq!(
+        listed(read_as(&state, &mine, "/api/sessions").await),
+        [("192.0.2.1".into(), true.into())]
+    );
+    let by_password = by_their_password(write_as(&reader, Method::GET, "/api/sessions", ""));
+    let response = answer_to(&state, by_password).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_of(response).await, "[]", "a password has no session");
+
+    for request in [
+        delete_as(&mine, &session(&other)),
+        delete_as(&mine, &session(&document_session_id(&other))),
+        delete_as(&mine, &session("no-such-session")),
+        by_their_password(delete_as(&mine, &session(&other))),
+    ] {
+        assert_refused_as_shared(&state, request, "sign out another browser").await;
+    }
+    assert_eq!(
+        listed(read_as(&state, &theirs, "/api/sessions").await),
+        [("192.0.2.2".into(), true.into())],
+        "the other session still stands"
+    );
+
+    for (cookie, uri) in [
+        (&mine, session(&own)),
+        (&theirs, session(&document_session_id(&other))),
+        (&reader, "/api/session".to_string()),
+    ] {
+        let ended = answer_to(&state, delete_as(cookie, &uri)).await;
+        assert_eq!(ended.status(), StatusCode::NO_CONTENT, "{uri}");
+        let after = answer_to(&state, write_as(cookie, Method::GET, "/api/me", "")).await;
+        assert_eq!(after.status(), StatusCode::UNAUTHORIZED, "{uri}");
+    }
+}
+
+/// An administrator of a demo, and an ordinary account of a server that is none,
+/// keep the whole of their lists and every Revoke.
+#[tokio::test]
+async fn a_login_that_is_not_shared_sees_and_ends_all_its_own() {
+    for (what, demo, administrator) in [
+        ("a demo's administrator", true, true),
+        ("an ordinary account without the flag", false, false),
+    ] {
+        let tmp = crate::test_support::Fixture::new("demo-not-shared");
+        let state = demo_server(&tmp, demo);
+        let (reader, _) = a_reader(&state);
+        let id = if administrator { 1 } else { reader };
+        let [(mine, _), (_, other)] = two_sessions(&state, id);
+        account::create_key(&state.library.conn(), id, "phone").expect("makes a key");
+
+        let sessions = read_as(&state, &mine, "/api/sessions").await;
+        assert!(
+            sessions
+                .as_array()
+                .expect("a list")
+                .iter()
+                .any(|row| row["ip"] == "192.0.2.2"),
+            "{what}: {sessions}"
+        );
+        let keys = read_as(&state, &mine, "/api/keys").await;
+        let key = keys
+            .as_array()
+            .expect("a list")
+            .iter()
+            .find(|row| row["name"] == "phone")
+            .unwrap_or_else(|| panic!("{what}: {keys}"));
+        for uri in [
+            format!("/api/sessions/{other}"),
+            format!("/api/keys/{}", key["id"]),
+        ] {
+            let ended = answer_to(&state, delete_as(&mine, &uri)).await;
+            assert_eq!(ended.status(), StatusCode::NO_CONTENT, "{what}: {uri}");
+        }
+    }
+}
+
+/// Any of a shared account's people may hold a key, which would let them in past
+/// a reset. The list says beforehand whose keys a reset revokes, for the Users
+/// screen to say it. Another administrator's login is not shared, and a change
+/// that sets no password ends nothing.
+#[tokio::test]
+async fn a_reset_revokes_the_keys_of_a_demos_shared_login_alone() {
+    for (demo, role, revoked) in [
+        (true, "user", true),
+        (true, "admin", false),
+        (false, "user", false),
+    ] {
+        let what = format!("--demo {demo}, {role}");
+        let tmp = crate::test_support::Fixture::new("demo-reset-keys");
+        let state = demo_server(&tmp, demo);
+        let id = {
+            let conn = state.library.conn();
+            let id = account::add(&conn, "kim", "theirs", role).expect("adds an account");
+            account::create_key(&conn, id, "phone").expect("makes a key");
+            id
+        };
+        let administrator = crate::test_support::fixture_session_cookie(&state.library);
+        let users = read_as(&state, &administrator, "/api/library/users").await;
+        let said: Vec<_> = users["users"]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .map(|user| user["reset_revokes_keys"].as_bool())
+            .collect();
+        assert_eq!(said, [Some(false), Some(revoked)], "{what}");
+
+        for (patch, keys) in [
+            (r#"{"can_download":false}"#, 1),
+            (r#"{"password":"reset"}"#, usize::from(!revoked)),
+        ] {
+            let uri = format!("/api/library/users/{id}");
+            let request = write_as(&administrator, Method::PATCH, &uri, patch);
+            let response = answer_to(&state, request).await;
+            assert_eq!(response.status(), StatusCode::OK, "{what}: {patch}");
+            let held = account::keys_of(&state.library.conn(), id).expect("lists");
+            assert_eq!(held.len(), keys, "{what}: {patch}");
+        }
+    }
 }
 
 #[tokio::test]
