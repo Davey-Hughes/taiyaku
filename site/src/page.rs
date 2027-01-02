@@ -25,7 +25,7 @@ pub fn render_licence() -> String {
     render_document(|| view! { <LicencePage /> })
 }
 
-/// The privacy policy of the app and the site, a whole document.
+/// The privacy policy of the app, the site and the public demo, a whole document.
 #[must_use]
 pub fn render_privacy() -> String {
     render_document(|| view! { <PrivacyPage /> })

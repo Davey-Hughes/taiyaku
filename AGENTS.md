@@ -85,8 +85,10 @@ comes next. This file adds the conventions and traps they leave out.
   README for building that part.
 - `site/` is the home page of taiyaku.app, a Cargo workspace of its own. Its
   `AGENTS.md` holds what applies only there.
-- `site/src/privacy.rs` is the iOS app's privacy policy. A change to what the
-  app keeps, sends or asks permission for changes the policy in the same PR.
+- `site/src/privacy.rs` is the privacy policy of the iOS app, the site and the
+  public demo. A change to what the app keeps, sends or asks permission for, or
+  to what the demo keeps, logs, backs up or stores in the browser, changes the
+  policy in the same PR.
 - `docs/guide/`: one guide per user task; a new guide gets a row in the
   README's Documentation table. `docs/sidecar.md`: the sidecar format.
 - `docs/status.md`: status and open items. `docs/ci.md`: why CI and the gate

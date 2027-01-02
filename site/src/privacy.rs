@@ -2,18 +2,20 @@ use crate::layout::{Contact, Document, Wordmark};
 use leptos::prelude::*;
 
 /// The day this text went live. Change it with the text.
-const UPDATED: &str = "1 January 2027";
+const UPDATED: &str = "2 January 2027";
 
 /// Who publishes the app, as the App Store shows it.
 const PUBLISHER: &str = "Davey Hughes";
 
-/// Each statement about the app has to be true of its code, in `clients/ios/`.
+/// Each statement about the app has to be true of its code, in `clients/ios/`. One about the demo
+/// has to be true of `crates/taiyaku-serve/`, `crates/taiyaku-library/`, `web/` and the server it
+/// runs on, with the proxy in front of it and the server's backups.
 #[component]
 pub(crate) fn PrivacyPage() -> impl IntoView {
     view! {
         <Document
             title="Privacy policy: taiyaku"
-            description="What the taiyaku app for iOS and this site keep, send and receive."
+            description="What the taiyaku app for iOS, this site and the public demo keep, send and receive."
             path="/privacy"
             class="text"
         >
@@ -26,13 +28,16 @@ pub(crate) fn PrivacyPage() -> impl IntoView {
                 <section>
                     <h1>"Privacy policy"</h1>
                     <p>"Last updated: " {UPDATED}</p>
-                    <p>"This policy has a part for each of these, both published by " {PUBLISHER} ":"</p>
+                    <p>"This policy covers the following, all published by " {PUBLISHER} ":"</p>
                     <ul>
                         <li>
                             <a href="#ios">"Taiyaku for iOS"</a>
                         </li>
                         <li>
                             <a href="#website">"The website taiyaku.app"</a>
+                        </li>
+                        <li>
+                            <a href="#demo">"The demo at demo.taiyaku.app"</a>
                         </li>
                     </ul>
                 </section>
@@ -45,27 +50,71 @@ pub(crate) fn PrivacyPage() -> impl IntoView {
                         <a href="https://www.cloudflare.com/privacypolicy/">
                             "its own privacy policy"
                         </a>
-                        ". Our server keeps a log of requests: the time, the page, your browser’s description of itself, and the page you came from. The network address in it is Cloudflare’s, not yours. The log is deleted after about five weeks. A separate log of errors can be kept longer."
+                        ". Our server keeps a log of requests: the time, the page, your browser’s description of itself and the page you came from. The network address in it is Cloudflare’s, not yours. The log is deleted after about five weeks, except for the copies in our backups. Error logs can be kept longer."
                     </p>
                     <p>
                         "We also count page views. For each one we keep the time, the page, a shortened form of your network address, your browser’s description of itself and the page you came from, with no set end date."
                     </p>
                 </section>
+                <Demo />
                 <section>
                     <h2>"If you write to us"</h2>
                     <p>
-                        "We get your email address and what you write, and use them only to answer you. Cloudflare receives the mail and forwards it to a Gmail mailbox, so Cloudflare and Google handle it too. We keep it until you ask us to delete it. You can ask for a copy of what we hold about you. In the EU or UK you can also complain to your data protection authority."
+                        "We get your email address and what you write, and use them only to answer you. Cloudflare forwards the mail to a Gmail mailbox, so Cloudflare and Google handle it too. We keep it until you ask us to delete it. You can ask for a copy of anything we hold about you, including from the demo, or ask us to delete it. In the EU or UK you can also complain to your data protection authority."
                     </p>
                 </section>
                 <section>
                     <h2>"Changes and contact"</h2>
                     <p>
-                        "If this policy changes, the new text will be on this page with a new date. Questions: "
+                        "If this policy changes, the new text will be on this page with a new date. If you have questions, write to "
                         <Contact /> "."
                     </p>
                 </section>
             </main>
         </Document>
+    }
+}
+
+/// What the public demo keeps about a visitor, whom `--demo` gives a temporary account.
+#[component]
+fn Demo() -> impl IntoView {
+    view! {
+        <section id="demo">
+            <h2>"The demo at demo.taiyaku.app"</h2>
+            <p>
+                "You can try the demo without giving a name, email address or password. Pressing Start reading makes a temporary account that only your browser can open."
+            </p>
+            <h3>"What we keep with the account"</h3>
+            <ul>
+                <li>
+                    "What you save: your place in each book and when you last read it, what you mark as read, your notes, your reading direction choices and your library groups."
+                </li>
+                <li>"Your network address when you started."</li>
+                <li>"Your browser’s description of itself."</li>
+                <li>"When you started, and about when you last used the demo."</li>
+            </ul>
+            <p>
+                "The address helps us protect the demo from spam, and we can keep it for a short time after the account is deleted."
+            </p>
+            <p>"Other visitors cannot see any of this, but we can."</p>
+            <h3>"When the account is deleted"</h3>
+            <p>
+                "Signing out deletes the account and everything in it. Otherwise it is deleted about a day after you last use it, or sooner. Copies in our backups last longer."
+            </p>
+            <h3>"What is logged"</h3>
+            <p>
+                "Visits go through Cloudflare, which sees your network address and everything you read and save in the demo, and handles them under "
+                <a href="https://www.cloudflare.com/privacypolicy/">"its own privacy policy"</a>
+                "."
+            </p>
+            <p>
+                "Our server also keeps a log of requests, even if you never press Start reading, with details such as the time, your network address, your browser’s description of itself and what you opened or searched for. Signing out does not delete the log. Most of it is deleted after several weeks, but copies in our backups last longer."
+            </p>
+            <h3>"What the demo stores in your browser"</h3>
+            <p>
+                "The demo sets two cookies: one signs you in, and the other remembers your browser’s language and how you want the library to look. Your browser can also keep your settings, unsaved notes, and details and pages of books you opened. Signing out deletes the sign-in cookie and the unsaved notes, and the rest can stay until you clear it."
+            </p>
+        </section>
     }
 }
 
@@ -77,27 +126,27 @@ fn IosApp() -> impl IntoView {
         <section id="ios">
             <h2>"Taiyaku for iOS"</h2>
             <p>
-                "In short: the app sends us nothing about you or what you read. It has no ads, no analytics and no tracking. It talks to the servers you add and, if it has the trial and the unlock, to Apple about those."
+                "Unless you sign in to our demo with it, the app sends us nothing about you or what you read. It has no ads, analytics or tracking. It talks to the servers you add and, if it has the trial and the unlock, to Apple about those."
             </p>
             <p>
-                "If you have chosen in the iOS settings to share data with app developers, Apple may send us crash reports and usage figures. "
+                "If you chose in the iOS settings to share data with app developers, Apple may send us crash reports and usage figures. "
                 <a href="https://www.apple.com/legal/privacy/">"Apple’s privacy policy"</a>
                 " covers those."
             </p>
             <p>
-                "If you test the app through TestFlight, Apple sends us crash reports and usage figures in any case, and any feedback you send there. If we invited you by email, we also see there the name and email address we invited you with."
+                "If you test the app through TestFlight, Apple sends us crash reports and usage figures whatever that setting says, and any feedback you send through TestFlight. If we invited you by email, TestFlight also shows us the name and email address we used."
             </p>
             <p>
-                "Only the version from the App Store, and its test version from TestFlight, have the free trial and the unlock, which opens books after the trial. A copy built from the source code has neither, keeps nothing about them and does not ask Apple about them."
+                "Only the App Store version and its test version on TestFlight have the free trial and the unlock, which opens books after the trial. A copy built from the source code has neither."
             </p>
             <h3>"What it keeps on your device"</h3>
             <ul>
-                <li>"The servers you add: their names and addresses."</li>
+                <li>"The names and addresses of the servers you add."</li>
                 <li>
-                    "Your sign-in details for those servers, in the iOS Keychain. They stay on this device and do not sync through iCloud Keychain. When you sign in to a Taiyaku server with a user name and password, the app asks the server for a key and keeps the key, not the password. For an OPDS server it keeps the user name and password. If a key or password is part of the address itself, as some OPDS servers give you, it is kept with the address, outside the Keychain."
+                    "Your sign-in details for those servers, in the iOS Keychain. They stay on this device and do not sync through iCloud Keychain. For a Taiyaku server the app keeps a key that the server gives it, not your password. For an OPDS server it keeps the user name and password. If a key or password is part of the address itself, as with some OPDS servers, it is kept with the address, outside the Keychain."
                 </li>
                 <li>
-                    "The list of titles in your libraries, your reading positions, the date you last read a volume, on this device or, with a Taiyaku server, elsewhere, and your settings."
+                    "The titles in your libraries, your reading positions, your settings and the date you last read a volume. With a Taiyaku server, that includes reading you did elsewhere."
                 </li>
                 <li>
                     "Books and comics you download or import."
@@ -108,29 +157,29 @@ fn IosApp() -> impl IntoView {
                 </li>
             </ul>
             <p>
-                "A backup of your device can include all of this except downloaded books and the cache. The Keychain details in it work only on this device. A key or password inside an address works anywhere."
+                "A backup of your device can include all of this except downloaded books and the cache. The Keychain details in it work only on this device, but a key or password inside an address works anywhere."
             </p>
-            <h3>"Whom it talks to"</h3>
+            <h3>"What it connects to"</h3>
             <p>
-                "The app connects to the servers you add: when you use it, when you open it (to refresh the library and send reading positions that are waiting), and in the background to finish a download or a refresh."
-            </p>
-            <p>
-                "A server’s catalog can point to lists, covers or files on another server. The app fetches those too, without your sign-in details. That other server sees your device’s network address and what was asked for."
+                "The app connects to the servers you add while you use it, when you open it (to refresh the library and send waiting reading positions), and in the background (to finish a download or a refresh)."
             </p>
             <p>
-                "A book loads nothing from the internet by itself. If you tap a web link in a book, the page opens in a browser, and that website’s own policy applies."
+                "A server’s catalog can point to lists, covers or files on another server. The app fetches those too, without your sign-in details, and the other server sees your device’s network address and what was asked for."
+            </p>
+            <p>
+                "A book loads nothing from the internet by itself. If you tap a web link in one, it opens in a browser, and that website’s own policy applies."
             </p>
             <p>
                 "If a server’s address starts with http rather than https, what the app sends to it is not encrypted."
             </p>
             <h3>"The trial and the unlock"</h3>
             <p>
-                "If the app has the trial and the unlock, it asks Apple whether your Apple Account has started the trial or bought the unlock, and what the unlock costs. When you start the trial, buy the unlock, restore it or redeem a code, Apple handles that, and any payment, under "
+                "If the app has the trial and the unlock, it asks Apple whether your Apple Account has started the trial or bought the unlock, and what the unlock costs. When you start the trial, buy or restore the unlock, or redeem a code, Apple handles that and any payment under "
                 <a href="https://www.apple.com/legal/privacy/">"its privacy policy"</a>
-                ". The app never sees how you pay. It tells Apple nothing about your servers or what you read, and it tells neither us nor your servers about the trial or the unlock."
+                ". The app never sees how you pay. It tells Apple nothing about your servers or what you read, and does not tell us or your servers about the trial or the unlock."
             </p>
             <p>
-                "Apple shows us sales figures for the trial and the unlock, such as how many there were on a day, in which country, on what kind of device, and how many were refunded or came from a code. They do not say who you are. If we gave you a code ourselves, we may be able to work out from them that you used it."
+                "Apple shows us sales figures for the trial and the unlock, such as how many there were on a day and in which country. They do not say who you are, but if we gave you a code ourselves, we may be able to tell from them that you used it."
             </p>
             <h3>"What a server you add receives"</h3>
             <ul>
@@ -158,17 +207,17 @@ fn IosApp() -> impl IntoView {
                 "The app does not send reading positions to OPDS servers, and it never uploads files you import."
             </p>
             <p>
-                "Whoever runs a server decides what it keeps and for how long. Ask them if you want something there deleted."
+                "Whoever runs a server decides what it keeps and for how long, so ask them if you want something there deleted."
             </p>
             <h3>"Camera, photos and local network"</h3>
             <ul>
                 <li>
                     <strong>"Camera: "</strong>
-                    "used only when you choose to scan a QR code to add a server. The app reads the code and takes no photos or video."
+                    "used only when you choose to scan a QR code to add a server. The app takes no photos or video."
                 </li>
                 <li>
                     <strong>"Photos: "</strong>
-                    "used only when you choose Save to Photos for a picture in a book. The app can add pictures and cannot see the ones you have."
+                    "used only when you choose Save to Photos for a picture in a book. The app can add pictures but cannot see the ones you have."
                 </li>
                 <li>
                     <strong>"Local network: "</strong>
@@ -176,7 +225,7 @@ fn IosApp() -> impl IntoView {
                 </li>
             </ul>
             <p>
-                "You can turn each of these off at any time in the iOS Settings app, under Privacy & Security."
+                "You can turn each of these off in the iOS Settings app, under Privacy & Security."
             </p>
             <h3>"Deleting your data"</h3>
             <ul>
@@ -186,12 +235,12 @@ fn IosApp() -> impl IntoView {
                 </li>
                 <li>
                     <strong>"A server: "</strong>
-                    "delete the source, and the app removes its sign-in details, downloads, reading positions and dates, and cached covers and books from your device. Nothing on the server is deleted. A key the app got from a Taiyaku server stays valid until you remove it on that server."
+                    "delete the source, and the app removes its sign-in details, downloads, reading positions and dates, and cached covers and books from your device. Nothing on the server is deleted, and a key from a Taiyaku server stays valid until you remove it there."
                 </li>
-                <li><strong>"The cache: "</strong> "Settings > Clear Cache."</li>
+                <li><strong>"The cache: "</strong> "choose Settings > Clear Cache in the app."</li>
                 <li>
                     <strong>"Everything: "</strong>
-                    "delete the app. iOS can keep Keychain items after an app is deleted, so delete your servers in the app first if you want the sign-in details gone. Apple keeps its own record of the trial and the unlock, so the app finds them again if you install it again."
+                    "delete the app. iOS can keep Keychain items after that, so if you want the sign-in details gone, delete your servers in the app first. Apple keeps its own record of the trial and the unlock, so the app finds them again if you reinstall it."
                 </li>
             </ul>
         </section>

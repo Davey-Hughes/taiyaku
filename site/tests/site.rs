@@ -477,8 +477,13 @@ async fn the_privacy_policy_has_a_part_for_each_thing_it_covers() {
         .split_once(r#"<section id="ios">"#)
         .expect("the app's part");
     let (_, after) = rest.split_once("</section>").expect("its end");
-    assert!(after.contains(r#"<section id="website">"#), "{after}");
-    for part in ["ios", "website"] {
+    for part in ["website", "demo"] {
+        assert!(
+            after.contains(&format!("<section id=\"{part}\">")),
+            "{after}"
+        );
+    }
+    for part in ["ios", "website", "demo"] {
         assert!(before.contains(&format!("href=\"#{part}\"")), "{before}");
     }
     // The description and the list of parts name the app.
@@ -487,6 +492,21 @@ async fn the_privacy_policy_has_a_part_for_each_thing_it_covers() {
         .replace("Taiyaku for iOS", "");
     for word in ["iOS", "the app", "The app", "Keychain", "iCloud", "camera"] {
         assert!(!outside.contains(word), "{word}: {outside}");
+    }
+}
+
+/// A link to a part that is not there leaves the reader where they are and says nothing.
+#[tokio::test]
+async fn every_link_within_the_privacy_policy_has_its_part() {
+    let (_, _, body) = get("/privacy").await;
+    let parts: BTreeSet<_> = body
+        .split("href=\"#")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .collect();
+    assert!(parts.contains("demo"), "{parts:?}");
+    for part in parts {
+        assert!(body.contains(&format!("id=\"{part}\"")), "{part}");
     }
 }
 

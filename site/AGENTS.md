@@ -44,7 +44,7 @@ UPDATE=1 cargo test --test licences
 - `src/main.rs`: reads the environment, listens, and stops on SIGTERM or Ctrl-C
 - `src/page.rs`: the home page's text and markup, and the 404 page
 - `src/licence.rs`: the licence page
-- `src/privacy.rs`: the privacy policy of the iOS app and the site
+- `src/privacy.rs`: the privacy policy of the iOS app, the site and the public demo
 - `src/support.rs`: the support page
 - `src/layout.rs`: the document and the wordmark, which every page uses, and the support address
 - `src/server.rs`: routes, headers and compression
@@ -61,7 +61,7 @@ UPDATE=1 cargo test --test licences
 - Check every claim about taiyaku against its [README](../README.md) and [guides](../docs/guide), and one about the iPhone and iPad app against the [app's README](../clients/ios/README.md), before you write it. Delete a claim they do not support.
 - taiyaku reads files people already have and supplies none; write the page that way. The home page mentions no price or trial. The privacy policy and the support page name the trial and the unlock, because people look for them there, but no price.
 - The home page is an ad: a few short lines, quick to read, that fit on one desktop or tablet screen. On a phone the words, the switch and the whole picture fit on the first screen. Detail goes on a page of its own.
-- The iOS app links to `/privacy` and `/support`, and its page on the App Store will, so both addresses stay. The policy has to be true of the app, the site and what runs in front of it. After a change to any of them that a statement speaks of, change the policy and its date. The date, `UPDATED` in `src/privacy.rs`, is the day of the merge, which publishes the site: check it again right before merging. An app for another system gets a part of its own there, beside the iOS app's.
+- The iOS app links to `/privacy` and `/support`, and its page on the App Store will, so both addresses stay. The policy has to be true of the app, the site, the public demo and what runs in front of them. A change to what the demo keeps, logs, backs up or stores in the browser changes the policy in the same pull request. After a change to any of them that a statement speaks of, change the policy and its date. The date, `UPDATED` in `src/privacy.rs`, is the day of the merge, which publishes the site: check it again right before merging. An app for another system gets a part of its own there, beside the iOS app's.
 - Write an email address only with `Contact` in `src/layout.rs`, which keeps Cloudflare from replacing it with a script even without `no-transform`.
 - The site is light only, whatever the device is set to. Its colours are the variables at the top of `assets/site.css`, with the names and the light values they have in the app. Write no colour anywhere else.
 
