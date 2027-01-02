@@ -757,6 +757,72 @@ describe('the reader’s place, compared or interlinear', () => {
     })
   }
 
+  it('keeps a page turned before two pages are laid out, with the slide', async () => {
+    /** Where the text stands once F and then a page turn are pressed, `between` awaited after F. */
+    const turned = async (between: () => Promise<unknown>) => {
+      const host = await opened(
+        SET_IN,
+        'en',
+        9,
+        { paged: true, pageTransition: 'slide' },
+        {},
+        longer,
+      )
+      const text = textOf(host)
+      const at = []
+      for (const key of ['F', 'ArrowRight']) {
+        // From an element, as a real key comes: laying the text out changes the
+        // window's listeners, and one sent to the window misses the new ones.
+        await act(async () => {
+          document.body.dispatchEvent(
+            new KeyboardEvent('keydown', {
+              key,
+              bubbles: true,
+              cancelable: true,
+            }),
+          )
+        })
+        if (key === 'F') await between()
+        at.push(text.scrollLeft)
+      }
+      await act(() => new Promise((done) => setTimeout(done, 1000)))
+      expect(text.dataset.spread).toBeDefined()
+      return { from: at[0], to: text.scrollLeft }
+    }
+    const slow = await turned(settled)
+    expect(slow.to).toBeGreaterThan(slow.from)
+    const quick = await turned(async () => {})
+    expect(quick.to).toBe(slow.to)
+  })
+
+  it('keeps the page through a Reset pressed twice before the text is laid out', async () => {
+    const host = await opened(
+      SET_IN,
+      'en',
+      9,
+      { paged: true },
+      { textSize: 26 },
+      longer,
+    )
+    const text = textOf(host)
+    await readOn(text, FLOWS[1])
+    const before = topOf(text)
+    expect(before.at, 'into a paragraph').toBeGreaterThan(0)
+    await pressed('s')
+    const reset = [...host.querySelectorAll('.book-settings button')].find(
+      (b) => b.textContent === 'Reset to defaults',
+    ) as HTMLElement
+    await act(async () => {
+      reset.click()
+      await Promise.resolve()
+      reset.click()
+    })
+    await settled()
+    await pressed('Escape')
+    expect(getComputedStyle(text).fontSize).toBe('18px')
+    expectOnPage(text, charBox(text, before))
+  })
+
   it('keeps the page through a Reset of settings already at their defaults', async () => {
     const host = await opened(SET_IN, 'en', 10, { paged: true }, {})
     const text = textOf(host)

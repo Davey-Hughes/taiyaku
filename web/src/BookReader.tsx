@@ -553,6 +553,28 @@ function laysOutAfresh(
   return Object.keys(after).some((key) => before[key] !== after[key])
 }
 
+/** A change to the prefs map, as its setter takes one. */
+type PrefsChange = (map: Record<string, object>) => Record<string, object>
+
+/** What starts an input. Not `click`: it is heard once its radio button or switch has changed, and text laid out then would put that back unseen. */
+const INPUTS = ['pointerdown', 'keydown', 'wheel']
+
+/**
+ * Runs `run` once the browser has drawn what is in the document now: a
+ * timer set within a frame is heard after that frame is drawn. Returns its
+ * cancelling.
+ */
+function afterDrawn(run: () => void): () => void {
+  let timer: number | undefined
+  const frame = requestAnimationFrame(() => {
+    timer = window.setTimeout(run)
+  })
+  return () => {
+    cancelAnimationFrame(frame)
+    window.clearTimeout(timer)
+  }
+}
+
 /**
  * The prefs with the look-up mode turned on or off. Anything stored but
  * `true` reads as off, so a press turns it on.
@@ -2624,6 +2646,50 @@ export function BookReader({
     [setPrefs],
   )
 
+  // Laying a whole book out can hold the page for a second or more, in which
+  // the browser draws nothing. So a change that does is first only asked for:
+  // the controls show it, the text fades, and once that is drawn the text is
+  // laid out.
+  const [asked, setAsked] = useState<PrefsChange>()
+  const askedPrefs = asked ? asked(prefs) : prefs
+  const askedLayout = sliceFor(askedPrefs, bookLayoutModule)
+  // A slider drawn on, or a click no pointer made, asks with none of `INPUTS`
+  // before it, and is added to what is asked for already.
+  const askLayout = useCallback(
+    (to: PrefsChange) =>
+      setAsked((before?: PrefsChange) =>
+        before ? (map: Record<string, object>) => to(before(map)) : to,
+      ),
+    [],
+  )
+  useEffect(() => {
+    if (!asked) return
+    const layOut = () => {
+      const at = kept(text.current, anchor.current)
+      // Drawn at once, as `putBack` is: a page turned before React's next
+      // render would be undone, the text put back to the anchor taken here.
+      flushSync(() => {
+        // The place goes with the change in one commit. Without it the reader
+        // would be left wherever the old scroll offset now falls until the
+        // layout effect that keeps the place, and drawn once more before the
+        // frame.
+        setPlace((p) => p && { edition: p.edition, ...at, relaid: true })
+        setPrefs(asked)
+        setAsked(undefined)
+      })
+    }
+    // Any other input finds the text laid out: a page turned, a size stepped
+    // or a setting reset before it would be undone by it, or undo it.
+    for (const input of INPUTS) window.addEventListener(input, layOut, true)
+    const cancel = afterDrawn(layOut)
+    return () => {
+      cancel()
+      for (const input of INPUTS) {
+        window.removeEventListener(input, layOut, true)
+      }
+    }
+  }, [asked, setPrefs])
+
   // Paged, the wheel sets the text larger or smaller as it zooms a page in the
   // page reader, a step a notch, the notches of a smooth wheel added up. The
   // text is drawn only once the book has loaded, so that is when it listens.
@@ -3473,18 +3539,7 @@ export function BookReader({
       if (own?.intent === LOOKUP_TOGGLE) setPrefs(lookupToggled)
       // Only while two pages can apply, where its switch is live.
       if (own?.intent === TWO_PAGES_INTENT && spreadable) {
-        // Where the switch lays the text out again, the place goes with it in
-        // one commit, as a setting's does: left to the layout effect that
-        // keeps it otherwise, the reader is drawn once more before the frame.
-        setPlace(
-          (p) =>
-            p && {
-              edition: p.edition,
-              ...whole(anchor.current),
-              relaid: true,
-            },
-        )
-        setPrefs(twoPagesToggled)
+        askLayout(twoPagesToggled)
       }
       if (own?.intent === FULLSCREEN_TOGGLE_INTENT && fullscreen.supported) {
         event.preventDefault()
@@ -3538,6 +3593,7 @@ export function BookReader({
     readFromTop,
     fullscreen.supported,
     fullscreen.toggle,
+    askLayout,
   ])
 
   // The route hears once that the text is drawn (`onDrawn`): `book` and
@@ -3679,20 +3735,14 @@ export function BookReader({
     }
   }
   const editing = notes.notes.find((note) => note.id === openNote)
-  // A setting that redraws the text, its size or its layout, would leave the
-  // reader wherever the old scroll offset now falls, so it keeps the anchor.
   // Settings that leave the layout untouched (theme colour, page transition,
   // read-aloud rate) must not re-place or re-scroll the page.
   const change = (id: string, key: string, raw: unknown) => {
-    const next = fieldChanged(prefs, registry, id, key, raw)
-    if (laysOutAfresh(prefs, next)) {
-      setPlace({
-        edition: place.edition,
-        ...kept(text.current, anchor.current),
-        relaid: true,
-      })
-    }
-    setPrefs((map) => fieldChanged(map, registry, id, key, raw))
+    const to: PrefsChange = (map) => fieldChanged(map, registry, id, key, raw)
+    // A change made while another waits joins it: a Reset still waiting would
+    // undo it.
+    if (asked || laysOutAfresh(prefs, to(prefs))) askLayout(to)
+    else setPrefs(to)
   }
   const go = (block: number) => {
     clearConflictBanner()
@@ -4364,26 +4414,32 @@ export function BookReader({
           layouts={other === undefined ? undefined : BOOK_LAYOUTS}
           layoutWords={BOOK_LAYOUT_WORDS}
           layoutMenu
-          mode={mode}
+          mode={askedLayout.mode}
           onMode={(to) => change(bookLayoutModule.id, 'mode', to)}
           hideTranslation={
             interlinear
               ? {
-                  on: hideTranslation === true,
+                  on: askedLayout.hideTranslation === true,
                   onToggle: () =>
                     change(
                       bookLayoutModule.id,
                       'hideTranslation',
-                      hideTranslation !== true,
+                      askedLayout.hideTranslation !== true,
                     ),
                 }
               : undefined
           }
-          paged={pagedPref}
-          onPaged={() => change(bookLayoutModule.id, 'paged', !pagedPref)}
-          twoPages={twoPages === true}
+          paged={askedLayout.paged}
+          onPaged={() =>
+            change(bookLayoutModule.id, 'paged', !askedLayout.paged)
+          }
+          twoPages={askedLayout.twoPages === true}
           onTwoPages={() =>
-            change(bookLayoutModule.id, 'twoPages', twoPages !== true)
+            change(
+              bookLayoutModule.id,
+              'twoPages',
+              askedLayout.twoPages !== true,
+            )
           }
           twoPagesIdle={twoPagesIdle}
           twoPagesKey={TWO_PAGES_KEY}
@@ -4415,7 +4471,10 @@ export function BookReader({
           />
         </div>
       )}
-      <div className="book-area">
+      <div
+        className="book-area"
+        data-laying-out={asked !== undefined || undefined}
+      >
         {/* biome-ignore lint/a11y/noStaticElementInteractions: the keys are its in-book links', each a focusable `role="link"`, caught here once rather than on every link drawn. */}
         <div
           className="book-text"
@@ -4917,8 +4976,8 @@ export function BookReader({
       />
       <BookSettings
         visible={panel === 'settings'}
-        text={sliceFor(prefs, bookTextModule)}
-        layout={sliceFor(prefs, bookLayoutModule)}
+        text={sliceFor(askedPrefs, bookTextModule)}
+        layout={askedLayout}
         japanese={showsJapanese(shownEditions)}
         twoPagesIdle={twoPagesIdle}
         verticalIdle={verticalIdle(comparing, interlinear)}
@@ -4926,14 +4985,9 @@ export function BookReader({
         onReset={() => {
           // As `change` does, for every setting the reset puts back at once,
           // where one of them lays the text out.
-          if (laysOutAfresh(prefs, shownReset(prefs))) {
-            setPlace({
-              edition: place.edition,
-              ...kept(text.current, anchor.current),
-              relaid: true,
-            })
-          }
-          setPrefs(shownReset)
+          if (asked || laysOutAfresh(prefs, shownReset(prefs))) {
+            askLayout(shownReset)
+          } else setPrefs(shownReset)
         }}
         onClose={() => setPanel(undefined)}
         onAccount={() => setPanel('account')}

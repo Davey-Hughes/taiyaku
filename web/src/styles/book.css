@@ -55,6 +55,14 @@
   flex: 1;
   flex-direction: column;
   min-height: 0;
+  transition: opacity 150ms;
+}
+
+/* The text is about to be laid out again, which can hold the page for a
+ * second or more. Eased, so a layout that takes a moment hardly shows it; the
+ * browser goes on easing opacity while the page is held. */
+.book-area[data-laying-out] {
+  opacity: 0.5;
 }
 
 /* The side margins the reader's settings choose, scrolled and paged; the

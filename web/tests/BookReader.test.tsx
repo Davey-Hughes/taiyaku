@@ -1602,13 +1602,25 @@ function editionsOpened(host: HTMLElement) {
  * The editions menu's item of these words chosen. It throws on a miss, as
  * `layoutButton` does.
  */
-function layoutTo(host: HTMLElement, name: string) {
+async function layoutTo(host: HTMLElement, name: string) {
   editionsOpened(host)
   const item = [
     ...host.querySelectorAll<HTMLElement>('[role="menu"] [role^="menuitem"]'),
   ].find((i) => i.textContent === name)
   if (!item) throw new Error(`no editions menu item named "${name}"`)
   act(() => item.click())
+  await laidOut()
+}
+
+/**
+ * Let a change asked of the text's layout be drawn on its control, and then
+ * the text be laid out for it: a frame, and a timer set within it. Awaited
+ * too where the change should do nothing, which is not seen before.
+ */
+async function laidOut() {
+  await act(
+    () => new Promise((done) => requestAnimationFrame(() => setTimeout(done))),
+  )
 }
 
 /** The settings dialog, while it is open. */
@@ -2053,9 +2065,11 @@ describe('BookReader', () => {
     ) as HTMLInputElement
     expect(box.type).toBe('range')
     await typeInto(box, '24')
+    await laidOut()
     const style = () => host.querySelector<HTMLElement>('.book-text')?.style
     expect(style()?.getPropertyValue('--book-text-size')).toBe('24px')
     act(() => button('Reset to defaults')?.click())
+    await laidOut()
     expect(style()?.getPropertyValue('--book-text-size')).toBe('18px')
     act(() => button('Account…')?.click())
     expect(host.querySelector('[data-testid="account"]')).not.toBeNull()
@@ -2091,6 +2105,7 @@ describe('BookReader', () => {
     const button = (text: string) =>
       [...host.querySelectorAll('button')].find((b) => b.textContent === text)
     act(() => button('Reset to defaults')?.click())
+    await laidOut()
     expect(host.querySelector('[data-compared]')).not.toBeNull()
     expect(
       JSON.parse(localStorage.getItem('taiyaku.prefs.book-layout') ?? '{}')
@@ -2123,12 +2138,13 @@ describe('BookReader', () => {
       host.querySelector('[data-compared]') !== null
     const menu = (host: HTMLElement) =>
       host.querySelector('.reader-top-bar [aria-haspopup="menu"]')?.textContent
-    const reset = (host: HTMLElement) => {
+    const reset = async (host: HTMLElement) => {
       press('s')
       const button = [...host.querySelectorAll('button')].find(
         (b) => b.textContent === 'Reset to defaults',
       )
       act(() => button?.click())
+      await laidOut()
     }
     const inPages = (host: HTMLElement) =>
       host.querySelector('.book-text')?.hasAttribute('data-paged')
@@ -2163,6 +2179,7 @@ describe('BookReader', () => {
       expect(stored()).not.toHaveProperty('mode')
       press('Tab')
       act(() => layoutButton(first, 'Page turning').click())
+      await laidOut()
       expect(stored().paged).toBe(false)
       expect(stored()).not.toHaveProperty('mode')
       unmount(first)
@@ -2216,6 +2233,7 @@ describe('BookReader', () => {
         expect([compared(first), inPages(first)]).toEqual([false, true])
         press('Tab')
         act(() => layoutButton(first, 'Page turning').click())
+        await laidOut()
         unmount(first)
         const next = await openedAs(visitor)
         expect([compared(next), inPages(next)]).toEqual([false, false])
@@ -2226,25 +2244,25 @@ describe('BookReader', () => {
     it('keeps what a visitor chooses for every book after it, Compare editions chosen again too', async () => {
       const first = await openedAs(true)
       press('Tab')
-      layoutTo(first, 'One edition')
+      await layoutTo(first, 'One edition')
       expect(stored().mode).toBe('scroll')
       unmount(first)
       const next = await openedAs(true)
       expect(compared(next)).toBe(false)
       press('Tab')
-      layoutTo(next, 'Compare editions')
+      await layoutTo(next, 'Compare editions')
       expect(stored().mode).toBe('compare')
     })
 
     it('leaves a visitor’s edition view as it is at a reset: the default, or the one they chose', async () => {
       const host = await openedAs(true)
-      reset(host)
+      await reset(host)
       expect(compared(host)).toBe(true)
       expect(stored()).not.toHaveProperty('mode')
       press('Escape')
       press('Tab')
-      layoutTo(host, 'One edition')
-      reset(host)
+      await layoutTo(host, 'One edition')
+      await reset(host)
       expect(compared(host)).toBe(false)
       expect(stored().mode).toBe('scroll')
     })
@@ -2259,9 +2277,9 @@ describe('BookReader', () => {
         (i) => i.textContent,
       )
     expect(names()).not.toContain('Hide translation')
-    layoutTo(host, 'Interlinear')
+    await layoutTo(host, 'Interlinear')
     expect(host.querySelector('.book-interlinear')).not.toBeNull()
-    layoutTo(host, 'Hide translation')
+    await layoutTo(host, 'Hide translation')
     expect(
       JSON.parse(localStorage.getItem('taiyaku.prefs.book-layout') ?? '{}')
         .hideTranslation,
@@ -3256,13 +3274,13 @@ describe('BookReader', () => {
     press('p')
     expect(host.querySelector('.book-peek')).not.toBeNull()
     press('Tab')
-    layoutTo(host, 'Compare editions')
+    await layoutTo(host, 'Compare editions')
     press('s')
     expect(settingsOf(host)).not.toBeNull()
     press('p')
     press('Escape')
     expect(settingsOf(host)).toBeNull()
-    layoutTo(host, 'One edition')
+    await layoutTo(host, 'One edition')
     expect(host.querySelector('.book-peek')).toBeNull()
   })
 
@@ -3312,13 +3330,13 @@ describe('BookReader', () => {
     const { host } = await opened()
     tap(host)
     scrolledPast(2)
-    layoutTo(host, 'Compare editions')
+    await layoutTo(host, 'Compare editions')
     expect(host.querySelectorAll('.book-row')).toHaveLength(4)
     expect(scrolledTo().at(-1)).toBe('2')
     expect(localStorage.getItem('taiyaku.prefs.book-layout')).toContain(
       'compare',
     )
-    layoutTo(host, 'One edition')
+    await layoutTo(host, 'One edition')
     expect(host.querySelectorAll('.book-row')).toHaveLength(0)
     expect(edition(host)).toBe('CHAPTER ONE')
     expect(scrolledTo().at(-1)).toBe('2')
@@ -3379,6 +3397,7 @@ describe('BookReader', () => {
       ) as HTMLInputElement,
       '24',
     )
+    await laidOut()
     expect(scrolledTo().at(-1)).toBe('3')
   })
 
@@ -3621,6 +3640,7 @@ describe('BookReader', () => {
     expect(switched().getAttribute('aria-pressed')).toBe('false')
     expect(readout(host)).toMatch(/^\d+% · /)
     act(() => switched().click())
+    await laidOut()
     expect(readout(host)).toMatch(/^page 2 of 3 · /)
     expect(host.querySelector<HTMLElement>('.book-text')?.dataset.paged).toBe(
       'true',
@@ -3639,6 +3659,7 @@ describe('BookReader', () => {
       }),
     )
     act(() => switched().click())
+    await laidOut()
     expect(
       host.querySelector<HTMLElement>('.book-text')?.dataset.paged,
     ).toBeUndefined()
@@ -3666,6 +3687,7 @@ describe('BookReader', () => {
       ])
       expect(spreadIn(host)).toBeUndefined()
       act(() => layoutButton(host, 'Two pages').click())
+      await laidOut()
       expect(savedLayout()).toEqual({
         mode: 'scroll',
         paged: true,
@@ -3681,6 +3703,7 @@ describe('BookReader', () => {
         ['Two pages', 'true'],
       ])
       act(() => layoutButton(host, 'Two pages').click())
+      await laidOut()
       expect(savedLayout()).toEqual({
         mode: 'scroll',
         paged: true,
@@ -3758,17 +3781,21 @@ describe('BookReader', () => {
       const { host } = await opened({ edition: 'en', slot: 3 })
       vi.mocked(Element.prototype.scrollTo).mockClear()
       press('F')
+      await laidOut()
       expect(savedLayout().twoPages).toBe(true)
       expect(spreadIn(host)).toBe('true')
       // The key sets no place of its own, so the layout's switch puts the
       // reader back on the page its anchor is on.
       expect(Element.prototype.scrollTo).toHaveBeenCalledWith({ left: 600 })
       press('F')
+      await laidOut()
       expect(savedLayout().twoPages).toBe(false)
       expect(spreadIn(host)).toBeUndefined()
       press('Tab')
       act(() => layoutButton(host, 'Page turning').click())
+      await laidOut()
       press('F')
+      await laidOut()
       expect(savedLayout()).toEqual({
         mode: 'scroll',
         paged: false,
@@ -3788,8 +3815,10 @@ describe('BookReader', () => {
       const two = layoutButton(host, 'Two pages')
       expect(two.getAttribute('aria-disabled')).toBe('true')
       act(() => two.click())
+      await laidOut()
       expect(savedLayout().twoPages).toBe(false)
       press('F')
+      await laidOut()
       expect(savedLayout().twoPages).toBe(false)
     })
 
@@ -4144,15 +4173,202 @@ describe('BookReader', () => {
     wheelOn(text(), -100)
     wheelOn(text(), -100)
     expect(size()).toBe('20px')
-    const switched = [
-      ...host.querySelectorAll('[aria-label="Layout"] button'),
-    ].find((b) => b.textContent === 'Page turning') as HTMLElement
-    act(() => switched.click())
+    act(() => layoutButton(host, 'Page turning').click())
+    // Any key has the text laid out before the frame the notch waits for.
+    press('Shift')
     expect(text().dataset.paged).toBeUndefined()
     frame()
     expect(size()).toBe('20px')
     // Scrolled, the wheel scrolls the text: the paged wheel's listener has gone.
     expect(wheelOn(text(), -100).defaultPrevented).toBe(false)
+  })
+
+  describe('a layout asked for', () => {
+    const text = (host: HTMLElement) =>
+      host.querySelector('.book-text') as HTMLElement
+    const pressedOn = (host: HTMLElement, name: string) =>
+      layoutButton(host, name).getAttribute('aria-pressed')
+    const fading = (host: HTMLElement) =>
+      host.querySelector('.book-area')?.hasAttribute('data-laying-out')
+    const timers = () => act(() => new Promise((done) => setTimeout(done, 20)))
+
+    it('is shown on its button, and drawn, before the text is laid out for it', async () => {
+      const frame = frames()
+      paging([0, 0, 1, 1, 2, 2], 3)
+      const { host } = await opened({ edition: 'en', slot: 3 })
+      press('Tab')
+      act(() => layoutButton(host, 'Page turning').click())
+      expect(pressedOn(host, 'Page turning')).toBe('true')
+      expect(fading(host)).toBe(true)
+      // No wait lays the text out while the frame that shows the press is due.
+      await timers()
+      expect(text(host).dataset.paged).toBeUndefined()
+      frame()
+      expect(text(host).dataset.paged).toBeUndefined()
+      await timers()
+      expect(text(host).dataset.paged).toBe('true')
+      expect(pressedOn(host, 'Page turning')).toBe('true')
+      expect(fading(host)).toBe(false)
+    })
+
+    it('is laid out before the next press is heard, so each counts', async () => {
+      paging([0, 0, 1, 1, 2, 2], 3)
+      const { host } = await opened({ edition: 'en', slot: 3 })
+      press('Tab')
+      act(() => layoutButton(host, 'Page turning').click())
+      press('F')
+      expect(text(host).dataset.paged).toBe('true')
+      expect(pressedOn(host, 'Two pages')).toBe('true')
+      await laidOut()
+      expect(text(host).dataset.spread).toBe('true')
+    })
+
+    it('is taken back by the same press again', async () => {
+      paged()
+      paging([0, 0, 1, 1, 2, 2])
+      const { host } = await opened({ edition: 'en', slot: 3 })
+      press('Tab')
+      act(() => layoutButton(host, 'Page turning').click())
+      act(() => layoutButton(host, 'Page turning').click())
+      await laidOut()
+      expect(text(host).dataset.paged).toBe('true')
+      expect(pressedOn(host, 'Page turning')).toBe('true')
+      expect(fading(host)).toBe(false)
+    })
+
+    it('is laid out before a size step after a Reset, which steps from the size reset to', async () => {
+      localStorage.setItem(
+        'taiyaku.prefs.book-text',
+        JSON.stringify({ textSize: 26 }),
+      )
+      const { host } = await opened()
+      const size = () => text(host).style.getPropertyValue('--book-text-size')
+      press('s')
+      const reset = [...host.querySelectorAll('button')].find(
+        (b) => b.textContent === 'Reset to defaults',
+      )
+      act(() => reset?.click())
+      expect(size()).toBe('26px')
+      press('=')
+      expect(size()).toBe('20px')
+      await laidOut()
+      expect(size()).toBe('20px')
+    })
+
+    it('is laid out with the last place a slider was drawn to, back where it began too', async () => {
+      const { host } = await opened()
+      const size = () => text(host).style.getPropertyValue('--book-text-size')
+      press('s')
+      const label = [...host.querySelectorAll('label')].find(
+        (l) => l.textContent === 'Size',
+      )
+      const slider = host.querySelector(
+        `#${CSS.escape(label?.htmlFor ?? '')}`,
+      ) as HTMLInputElement
+      await typeInto(slider, '24')
+      await typeInto(slider, '18')
+      await laidOut()
+      expect(size()).toBe('18px')
+      expect(slider.value).toBe('18')
+    })
+
+    it('is shown in the editions menu before the text is laid out for it', async () => {
+      const { host } = await opened()
+      press('Tab')
+      const item = (name: string) => {
+        editionsOpened(host)
+        return [
+          ...host.querySelectorAll<HTMLElement>(
+            '[role="menu"] [role^="menuitem"]',
+          ),
+        ].find((i) => i.textContent === name) as HTMLElement
+      }
+      const button = () =>
+        host.querySelector('.reader-top-bar [aria-haspopup="menu"]')
+      const interlinear = item('Interlinear')
+      act(() => interlinear.click())
+      expect(button()?.textContent).toBe('Editions: Interlinear')
+      expect(host.querySelector('.book-interlinear')).toBeNull()
+      await laidOut()
+      expect(host.querySelector('.book-interlinear')).not.toBeNull()
+      const hide = item('Hide translation')
+      act(() => hide.click())
+      expect(fading(host)).toBe(true)
+      expect(item('Hide translation').getAttribute('aria-checked')).toBe('true')
+      expect(fading(host)).toBe(true)
+    })
+
+    it('is laid out with what clicks alone choose before then', async () => {
+      const { host } = await opened()
+      press('s')
+      const control = (name: string) =>
+        [...(settingsOf(host)?.querySelectorAll('input') ?? [])].find((input) =>
+          [...(input.labels ?? [])].some((l) => l.textContent?.trim() === name),
+        ) as HTMLInputElement
+      const stored = () =>
+        JSON.parse(localStorage.getItem('taiyaku.prefs.book-text') ?? '{}')
+      const justified = control('Justify text').checked
+      act(() => control('Justify text').click())
+      act(() =>
+        settingsOf(host)
+          ?.querySelector<HTMLInputElement>('input[value="sepia"]')
+          ?.click(),
+      )
+      await laidOut()
+      expect(control('Justify text').checked).toBe(!justified)
+      expect(text(host).hasAttribute('data-justify')).toBe(!justified)
+      expect(text(host).dataset.page).toBe('sepia')
+      expect(stored()).toMatchObject({ justify: !justified, page: 'sepia' })
+    })
+
+    it('is put back by a Reset clicked before then', async () => {
+      const { host } = await opened()
+      press('s')
+      const reset = [...host.querySelectorAll('button')].find(
+        (b) => b.textContent === 'Reset to defaults',
+      )
+      act(() => reset?.click())
+      await laidOut()
+      const justify = [...host.querySelectorAll('label')]
+        .find((l) => l.textContent?.trim() === 'Justify text')
+        ?.querySelector('input') as HTMLInputElement
+      const justified = justify.checked
+      act(() => justify.click())
+      act(() => reset?.click())
+      await laidOut()
+      expect(justify.checked).toBe(justified)
+      expect(text(host).hasAttribute('data-justify')).toBe(justified)
+    })
+
+    it.each(['pointerdown', 'wheel'])('is laid out on a %s', async (input) => {
+      paging([0, 0, 1, 1, 2, 2], 3)
+      const { host } = await opened({ edition: 'en', slot: 3 })
+      press('Tab')
+      act(() => layoutButton(host, 'Page turning').click())
+      expect(text(host).dataset.paged).toBeUndefined()
+      act(() => {
+        text(host).dispatchEvent(new Event(input, { bubbles: true }))
+      })
+      expect(text(host).dataset.paged).toBe('true')
+    })
+
+    it('is shown in the settings panel before the text is laid out for it', async () => {
+      const { host } = await opened()
+      press('s')
+      const pages = [
+        ...(settingsOf(host)?.querySelectorAll('input') ?? []),
+      ].find((input) =>
+        [...(input.labels ?? [])].some(
+          (l) => l.textContent?.trim() === 'Pages',
+        ),
+      ) as HTMLInputElement
+      act(() => pages.click())
+      expect(pages.checked).toBe(true)
+      expect(text(host).dataset.paged).toBeUndefined()
+      await laidOut()
+      expect(pages.checked).toBe(true)
+      expect(text(host).dataset.paged).toBe('true')
+    })
   })
 
   it('leaves a compared, paged reader on its page when + is pressed at the largest size', async () => {
@@ -8007,10 +8223,10 @@ describe('BookReader', () => {
     press('c')
     expect(host.querySelector('.book-pinning')).toBeNull()
     press('Tab')
-    layoutTo(host, 'Compare editions')
+    await layoutTo(host, 'Compare editions')
     press('c')
     expect(host.querySelector('.book-pinning')).not.toBeNull()
-    layoutTo(host, 'One edition')
+    await layoutTo(host, 'One edition')
     expect(host.querySelector('.book-pinning')).toBeNull()
   })
 
@@ -8214,7 +8430,7 @@ describe('BookReader', () => {
     // Compared, no block's light is drawn: it is seen once compare is left
     // before it fades.
     press('Tab')
-    layoutTo(host, 'One edition')
+    await layoutTo(host, 'One edition')
     expect(lit(host)).toEqual(['3', '4', '5'])
   })
 
@@ -8260,7 +8476,7 @@ describe('BookReader', () => {
     const { host } = await opened(undefined, three)
     press(' ')
     press('Tab')
-    layoutTo(host, 'Compare editions')
+    await layoutTo(host, 'Compare editions')
     // French is read, swapped to from English, and Korean is the edition
     // after it.
     expect(
@@ -8275,15 +8491,15 @@ describe('BookReader', () => {
   it('lets go of a lit pair of sentences when compare is left', async () => {
     const { host } = await opened(undefined, sentenced)
     press('Tab')
-    layoutTo(host, 'Compare editions')
+    await layoutTo(host, 'Compare editions')
     const second = host.querySelector(
       '[data-pick="left:1"] [data-sentence="2"]',
     )
     touch(host, { on: second, at: 80_000 })
     touch(host, { on: second, at: 80_150 })
     expect(host.querySelectorAll('[data-sentence][data-lit]')).toHaveLength(2)
-    layoutTo(host, 'One edition')
-    layoutTo(host, 'Compare editions')
+    await layoutTo(host, 'One edition')
+    await layoutTo(host, 'Compare editions')
     expect(host.querySelectorAll('[data-sentence][data-lit]')).toHaveLength(0)
   })
 
@@ -8537,9 +8753,10 @@ describe('pages by default (O853)', () => {
   const inPages = (host: HTMLElement) =>
     host.querySelector('.book-text')?.hasAttribute('data-paged')
   /** The top bar's Page turning pressed, the bars brought up for it. */
-  const pageTurningPressed = (host: HTMLElement) => {
+  const pageTurningPressed = async (host: HTMLElement) => {
     press('Tab')
     act(() => layoutButton(host, 'Page turning').click())
+    await laidOut()
   }
 
   beforeEach(() => {
@@ -8556,7 +8773,7 @@ describe('pages by default (O853)', () => {
       twoPages: true,
       movedToPages: true,
     })
-    pageTurningPressed(first.host)
+    await pageTurningPressed(first.host)
     expect(inPages(first.host)).toBe(false)
     unmount(first.host)
     const second = await opened()
@@ -8571,11 +8788,13 @@ describe('pages by default (O853)', () => {
       (b) => b.textContent === 'Reset to defaults',
     ) as HTMLElement
     act(() => reset.click())
+    await laidOut()
     expect(inPages(first.host)).toBe(true)
     const scroll = [...settings.querySelectorAll('input')].find((input) =>
       [...(input.labels ?? [])].some((l) => l.textContent?.trim() === 'Scroll'),
     ) as HTMLElement
     act(() => scroll.click())
+    await laidOut()
     expect(inPages(first.host)).toBe(false)
     unmount(first.host)
     const second = await opened()
@@ -8592,7 +8811,7 @@ describe('pages by default (O853)', () => {
     })
     const { host } = await opened()
     expect(inPages(host)).toBe(true)
-    pageTurningPressed(host)
+    await pageTurningPressed(host)
     expect(inPages(host)).toBe(false)
   })
 })
@@ -9034,16 +9253,20 @@ describe('vertical Japanese', () => {
       )
     expect(direction('auto')?.checked).toBe(true)
     act(() => direction('horizontal')?.click())
+    await laidOut()
     expect(text()?.dataset.vertical).toBeUndefined()
     act(() => direction('vertical')?.click())
+    await laidOut()
     expect(text()?.dataset.vertical).toBe('true')
     act(() => direction('horizontal')?.click())
+    await laidOut()
     expect(text()?.dataset.vertical).toBeUndefined()
     act(() =>
       [...(settings?.querySelectorAll<HTMLElement>('button') ?? [])]
         .find((b) => b.textContent === 'Reset to defaults')
         ?.click(),
     )
+    await laidOut()
     expect(direction('auto')?.checked).toBe(true)
     expect(text()?.dataset.vertical).toBe('true')
   })
@@ -10436,6 +10659,7 @@ describe('a book’s images, at their edition’s version', () => {
     expect(pageTurning?.getAttribute('aria-pressed')).toBe('false')
     act(() => pageTurning?.click())
     expect(pageTurning?.getAttribute('aria-pressed')).toBe('true')
+    await laidOut()
     expect(loading()).toEqual(['eager', 'eager'])
   })
 
@@ -10659,6 +10883,7 @@ describe('a book’s links', () => {
     touch(host, { on: host.querySelector('[data-pick="left:1"] a') })
     expect(page()).toBe(2)
     act(() => layoutButton(host, 'Page turning').click())
+    await laidOut()
     vi.mocked(Element.prototype.scrollIntoView).mockClear()
     act(() => backButton(host)?.click())
     // Placed by the row holding block 1, not scrolled a third of the way into
@@ -10682,7 +10907,7 @@ describe('a book’s links', () => {
     host.querySelector<HTMLElement>('.book-text')!.scrollTo = vi.fn()
     touch(host, { on: linkIn(host, 2) })
     expect(scrolledTo().at(-1)).toBe('3')
-    layoutTo(host, 'Compare editions')
+    await layoutTo(host, 'Compare editions')
     act(() => backButton(host)?.click())
     // Placed by the row holding block 0, not by a fraction of a line's
     // height taken into a row's.
@@ -11503,6 +11728,7 @@ describe('fullscreen', () => {
     const { host } = await opened()
 
     press('F')
+    await laidOut()
     expect(host.querySelector<HTMLElement>('.book-text')?.dataset.spread).toBe(
       'true',
     )
