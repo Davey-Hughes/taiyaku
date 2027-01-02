@@ -751,7 +751,8 @@ pub const VISIT_IDLE_HOURS: i64 = 24;
 
 /// [`VISIT_IDLE_HOURS`] for a visitor who saved nothing, and so has nothing to
 /// come back to. Shorter, because one address can make ten visitors every
-/// quarter of an hour, and at a day each those would hold every place there is.
+/// quarter of an hour, and at a day each those would hold its whole share of the
+/// places.
 pub const VISIT_UNUSED_HOURS: i64 = 1;
 
 /// The tables that hold what an account's reader saves, each by `user_id`: a
@@ -774,12 +775,21 @@ const SAVED_BY_A_READER: [&str; 11] = [
 /// number, idle ones not yet swept included.
 pub const VISITORS_AT_MOST: i64 = 500;
 
+/// The fewest visitors one address may have at a time, where a tenth of the
+/// places is fewer: on a small demo a household must still fit.
+const ADDRESS_SHARE_AT_LEAST: i64 = 10;
+
+/// How long ago a visitor must last have been active for a newcomer to take
+/// their place.
+const VISITOR_SPARED_SECS: i64 = 15 * 60;
+
 /// What [`open_visit`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Visit {
     /// The account is there, and the token signs in to it.
     Opened,
-    /// There are as many as there may be already, and nothing was written.
+    /// There is no room, and nobody whose place may be taken. Nothing was
+    /// written.
     Full,
 }
 
@@ -796,8 +806,8 @@ const NEW_ID: &str = "(SELECT highest + 1 FROM visitor_mark
 
 /// Make an account for one visitor to a demo and open its session under
 /// `token`: a `user` who reads every library, downloads and stamps nothing, and
-/// has the locked password, so that session is the only way in to it. Where there
-/// are `at_most` visitors already, whatever number that is, none is made.
+/// has the locked password, so that session is the only way in to it. None is
+/// made past `at_most` but in an idle visitor's place ([`make_room`]).
 ///
 /// **One scope, over the count too**: it holds the write lock from its `BEGIN`,
 /// so two visitors at once cannot both be the last, and a session that cannot
@@ -816,15 +826,9 @@ pub fn open_visit(
 ) -> Result<Visit, String> {
     let failed = |e: rusqlite::Error| format!("making a visitor: {e}");
     let scope = crate::Nested::open(conn, "open_visit").map_err(failed)?;
-    // The sweep comes once an hour, so when there is no room, whoever is past
-    // their time makes some now.
-    let mut swept = Vec::new();
-    if visitors(conn)? >= at_most {
-        swept = delete_idle_visitors(conn)?;
-        if visitors(conn)? >= at_most {
-            return Ok(Visit::Full);
-        }
-    }
+    let Some(deleted) = make_room(conn, ip, at_most)? else {
+        return Ok(Visit::Full);
+    };
     // From the token, so that the name is as unlikely to be taken as the token
     // is; from its digest, so that it gives nothing of the token away.
     let name = format!("visitor-{}", &credential::token_sha256(token)[..16]);
@@ -849,8 +853,97 @@ pub fn open_visit(
     }
     scope.commit().map_err(failed)?;
     // Not before: a scope that ends without its commit brings them back.
-    order.forget(&swept);
+    order.forget(&deleted);
     Ok(Visit::Opened)
+}
+
+/// A visitor as [`make_room`] weighs them.
+struct Standing {
+    id: i64,
+    /// The address they started from, as [`limiter_address`] has it, or `None`
+    /// where it is not known.
+    address: Option<String>,
+    /// Not active for [`VISITOR_SPARED_SECS`].
+    idle: bool,
+}
+
+/// Every visitor, the longest idle first.
+///
+/// **[`SESSION_SLIDE_AFTER_SECS`] is added to the limit**, for
+/// [`delete_idle_visitors`]'s reason.
+fn standing_visitors(conn: &Connection) -> rusqlite::Result<Vec<Standing>> {
+    conn.prepare(
+        "SELECT u.id, s.ip,
+                COALESCE(MAX(s.last_seen) <= datetime('now', ?1), 1) AS idle
+           FROM user u LEFT JOIN session s ON s.user_id = u.id
+          WHERE u.visitor = 1
+          GROUP BY u.id
+          ORDER BY MAX(s.last_seen), u.id",
+    )?
+    .query_map(
+        params![format!(
+            "-{} seconds",
+            VISITOR_SPARED_SECS + SESSION_SLIDE_AFTER_SECS
+        )],
+        |row| {
+            Ok(Standing {
+                id: row.get("id")?,
+                address: row
+                    .get::<_, Option<String>>("ip")?
+                    .as_deref()
+                    .and_then(address_half),
+                idle: row.get("idle")?,
+            })
+        },
+    )?
+    .collect()
+}
+
+/// The address half of a limiter's key for `ip`, or `None` where it is no
+/// address.
+fn address_half(ip: &str) -> Option<String> {
+    ip.parse().ok().map(limiter_address)
+}
+
+/// Make room for a visitor from `ip`, answering whom it deleted, or `None`, on
+/// which the caller must not commit, where nobody's place may be taken.
+///
+/// An address has a share, as it could otherwise fill the demo and keep each
+/// place by a request now and then. **One whose visitors are all active is
+/// refused**, not given another's place, or it could push out everybody else.
+fn make_room(
+    conn: &Connection,
+    ip: Option<&str>,
+    at_most: i64,
+) -> Result<Option<Vec<i64>>, String> {
+    let failed = |e: rusqlite::Error| format!("making room for a visitor: {e}");
+    let address = ip.and_then(address_half);
+    let is_own = |visitor: &Standing| address.is_some() && visitor.address == address;
+    let share = (at_most / 10).max(ADDRESS_SHARE_AT_LEAST);
+    let count = |there: &[Standing]| {
+        let own = there.iter().filter(|visitor| is_own(visitor)).count();
+        [there.len(), own].map(|n| i64::try_from(n).unwrap_or(i64::MAX))
+    };
+
+    let [all, own] = count(&standing_visitors(conn).map_err(failed)?);
+    if all < at_most && own < share {
+        return Ok(Some(Vec::new()));
+    }
+    // The sweep comes only once an hour.
+    let mut deleted = delete_idle_visitors(conn)?;
+    let there = standing_visitors(conn).map_err(failed)?;
+    // Against the numbers before it too: with the cap lowered below them, whoever
+    // the sweep took is the one who goes for the newcomer.
+    let [all_left, own_left] = count(&there);
+    if all_left < at_most.max(all) && own_left < share.max(own) {
+        return Ok(Some(deleted));
+    }
+    let has_own = own_left > 0;
+    let Some(replaced) = there.iter().find(|v| v.idle && (!has_own || is_own(v))) else {
+        return Ok(None);
+    };
+    deleted.extend(delete_visitors(conn, "id = ?1", params![replaced.id]).map_err(failed)?);
+    Ok(Some(deleted))
 }
 
 /// Delete the account `token`'s session belongs to if it is a visitor's, with

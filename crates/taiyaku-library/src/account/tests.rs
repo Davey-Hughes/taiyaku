@@ -3361,6 +3361,289 @@ fn visits_stop_at_the_ceiling() {
     );
 }
 
+/// What a visit from `ip` comes to, its session under `token`, on a demo that
+/// holds `at_most`.
+fn a_visit_from(library: &Library, token: &str, ip: &str, at_most: i64) -> Visit {
+    open_visit(
+        &library.conn(),
+        library.progress_order(),
+        token,
+        None,
+        Some(ip),
+        at_most,
+    )
+    .expect("answers the visit")
+}
+
+/// A visitor from `ip` last seen `ago`, answered by its account's id.
+fn a_visitor_from(library: &Library, token: &str, ip: &str, ago: &str) -> i64 {
+    assert_eq!(
+        a_visit_from(library, token, ip, VISITORS_AT_MOST),
+        Visit::Opened
+    );
+    let conn = library.conn();
+    last_seen(&conn, token, ago);
+    owner(&conn, token)
+}
+
+/// `last_seen` is up to a quarter of an hour behind, so a visitor seen 29 minutes
+/// ago may have read 14 minutes ago.
+#[test]
+fn a_full_demo_replaces_the_longest_idle_visitor() {
+    let library = claimed_library();
+    let idle = a_visitor_from(&library, "idle", "203.0.113.1", "-29 minutes");
+    let longest = a_visitor_from(&library, "longest", "203.0.113.2", "-29 minutes");
+    let active = a_visitor_from(&library, "active", "203.0.113.3", "-1 minutes");
+
+    assert_eq!(a_visit_from(&library, "new", "203.0.113.9", 3), Visit::Full);
+    assert_eq!(visitors(&library.conn()), Ok(3));
+
+    last_seen(&library.conn(), "idle", "-31 minutes");
+    last_seen(&library.conn(), "longest", "-40 minutes");
+    assert_eq!(
+        a_visit_from(&library, "new", "203.0.113.9", 3),
+        Visit::Opened
+    );
+
+    let conn = library.conn();
+    assert_eq!(visitors(&conn), Ok(3));
+    assert!(!exists(&conn, longest), "the longest idle was kept");
+    assert!(exists(&conn, idle), "one idle for less was replaced");
+    assert!(exists(&conn, active), "an active one was replaced");
+}
+
+#[test]
+fn a_newcomer_replaces_a_visitor_from_their_own_address_first() {
+    let library = claimed_library();
+    let other = a_visitor_from(&library, "other", "203.0.113.1", "-50 minutes");
+    let own = a_visitor_from(&library, "own", "203.0.113.9", "-40 minutes");
+
+    assert_eq!(
+        a_visit_from(&library, "new", "203.0.113.9", 2),
+        Visit::Opened
+    );
+
+    assert!(!exists(&library.conn(), own), "their own was kept");
+    assert!(exists(&library.conn(), other), "another's was replaced");
+}
+
+/// An address that keeps its visitors active would otherwise push out everyone
+/// else's, one press at a time.
+#[test]
+fn an_address_whose_visitors_are_all_active_replaces_nobody_elses() {
+    let library = claimed_library();
+    let other = a_visitor_from(&library, "other", "203.0.113.1", "-50 minutes");
+    a_visitor_from(&library, "own", "203.0.113.9", "-1 minutes");
+
+    assert_eq!(a_visit_from(&library, "new", "203.0.113.9", 2), Visit::Full);
+
+    assert!(exists(&library.conn(), other), "another's was replaced");
+    assert_eq!(visitors(&library.conn()), Ok(2));
+}
+
+/// Fills `ip`'s share of a demo that holds `at_most`, which is `share`, and
+/// checks that it ends there while the demo has room.
+#[track_caller]
+fn an_address_holds(at_most: i64, share: i64) {
+    let library = claimed_library();
+    let held = "203.0.113.9";
+    for nth in 0..share {
+        assert_eq!(
+            a_visit_from(&library, &nth.to_string(), held, at_most),
+            Visit::Opened,
+            "visitor {nth} of {share}"
+        );
+    }
+
+    assert_eq!(a_visit_from(&library, "over", held, at_most), Visit::Full);
+    assert_eq!(
+        a_visit_from(&library, "elsewhere", "203.0.113.1", at_most),
+        Visit::Opened
+    );
+
+    let idle = owner(&library.conn(), "3");
+    last_seen(&library.conn(), "3", "-31 minutes");
+    assert_eq!(a_visit_from(&library, "over", held, at_most), Visit::Opened);
+    assert!(!exists(&library.conn(), idle), "the address holds one more");
+    assert_eq!(visitors(&library.conn()), Ok(share + 1));
+}
+
+#[test]
+fn one_address_holds_a_tenth_of_the_places() {
+    an_address_holds(VISITORS_AT_MOST, 50);
+}
+
+#[test]
+fn a_small_demo_lets_one_address_hold_ten() {
+    an_address_holds(40, 10);
+}
+
+/// The replacement and the limit on visits must mean one thing by an address, or
+/// what one of them counts together the other lets through apart.
+#[test]
+fn a_replacement_takes_an_address_as_the_visit_limit_does() {
+    for (theirs, newcomers, same) in [
+        ("2001:db8:0:1::1", "2001:db8:0:1:ffff::2", true),
+        ("2001:db8:0:1::1", "2001:db8:0:2::1", false),
+        ("203.0.113.9", "::ffff:203.0.113.9", true),
+        ("203.0.113.9", "203.0.113.8", false),
+    ] {
+        let library = claimed_library();
+        let own = a_visitor_from(&library, "own", theirs, "-40 minutes");
+        let other = a_visitor_from(&library, "other", "198.51.100.1", "-50 minutes");
+
+        assert_eq!(a_visit_from(&library, "new", newcomers, 2), Visit::Opened);
+
+        let conn = library.conn();
+        let kept = (exists(&conn, own), exists(&conn, other));
+        assert_eq!(kept, (!same, same), "{theirs} and {newcomers}");
+    }
+}
+
+/// A visitor whose address is not known is from nobody's, a newcomer's whose
+/// address is not known either included.
+#[test]
+fn a_visitor_of_no_known_address_is_from_no_address() {
+    let library = claimed_library();
+    let unknown = a_visitor(&library.conn(), "unknown");
+    last_seen(&library.conn(), "unknown", "-40 minutes");
+    let known = a_visitor_from(&library, "known", "203.0.113.1", "-50 minutes");
+    let conn = library.conn();
+
+    let opened = open_visit(&conn, library.progress_order(), "new", None, None, 2);
+
+    assert_eq!(opened, Ok(Visit::Opened));
+    assert!(!exists(&conn, known), "the longest idle of all was kept");
+    assert!(exists(&conn, unknown));
+}
+
+#[test]
+fn a_replacement_spares_ordinary_accounts() {
+    let library = claimed_library();
+    let reader = {
+        let conn = library.conn();
+        let reader = add(&conn, "reader", "pw", "user").expect("adds");
+        open_session(&conn, reader, "reader", None, Some("203.0.113.9")).expect("opens");
+        last_seen(&conn, "reader", "-3 days");
+        reader
+    };
+    a_visitor_from(&library, "active", "203.0.113.1", "-1 minutes");
+
+    assert_eq!(a_visit_from(&library, "new", "203.0.113.9", 1), Visit::Full);
+
+    last_seen(&library.conn(), "active", "-40 minutes");
+    assert_eq!(
+        a_visit_from(&library, "new", "203.0.113.9", 1),
+        Visit::Opened
+    );
+    assert!(exists(&library.conn(), reader), "a reader was replaced");
+}
+
+/// One goes for one who comes, so lowering the cap deletes nobody at once, and
+/// the number never grows.
+#[test]
+fn a_demo_over_a_lowered_cap_replaces_one_for_one() {
+    let library = claimed_library();
+    for (token, ip) in [("a", "203.0.113.1"), ("b", "203.0.113.2")] {
+        a_visitor_from(&library, token, ip, "-40 minutes");
+    }
+    a_visitor_from(&library, "c", "203.0.113.3", "-50 minutes");
+
+    assert_eq!(
+        a_visit_from(&library, "new", "203.0.113.9", 1),
+        Visit::Opened
+    );
+
+    assert_eq!(visitors(&library.conn()), Ok(3));
+}
+
+/// A visitor past their time is the one who goes for the newcomer, though the
+/// demo then still holds more than the cap.
+#[test]
+fn whoever_is_swept_from_a_demo_over_its_cap_is_the_one_replaced() {
+    let library = claimed_library();
+    let past = a_visitor_from(&library, "past", "203.0.113.1", "-3 days");
+    let active = a_visitor_from(&library, "active", "203.0.113.2", "-1 minutes");
+
+    assert_eq!(
+        a_visit_from(&library, "new", "203.0.113.9", 1),
+        Visit::Opened
+    );
+
+    assert!(!exists(&library.conn(), past));
+    assert!(exists(&library.conn(), active));
+    assert_eq!(visitors(&library.conn()), Ok(2));
+
+    let own = a_visitor_from(&library, "own", "203.0.113.8", "-2 hours");
+    last_seen(&library.conn(), "active", "-40 minutes");
+    assert_eq!(
+        a_visit_from(&library, "newer", "203.0.113.8", 1),
+        Visit::Opened
+    );
+    assert!(!exists(&library.conn(), own));
+    assert!(exists(&library.conn(), active), "two went for one");
+}
+
+/// Room that another address's visitors left is none of this one's while it is
+/// over its share.
+#[test]
+fn an_address_over_a_lowered_share_gains_nothing_from_a_sweep() {
+    let library = claimed_library();
+    let held = "203.0.113.9";
+    for nth in 0..12 {
+        a_visitor_from(&library, &nth.to_string(), held, "-1 minutes");
+    }
+    a_visitor_from(&library, "past", "203.0.113.1", "-3 days");
+
+    assert_eq!(a_visit_from(&library, "new", held, 13), Visit::Full);
+
+    last_seen(&library.conn(), "5", "-2 hours");
+    assert_eq!(a_visit_from(&library, "new", held, 13), Visit::Opened);
+    assert_eq!(visitors(&library.conn()), Ok(12));
+}
+
+/// The replaced visitor goes with the newcomer's account or not at all.
+#[test]
+fn a_replaced_visitor_goes_only_as_the_newcomer_comes() {
+    let library = claimed_library();
+    let replaced = a_visitor_from(&library, "replaced", "203.0.113.1", "-40 minutes");
+    {
+        let conn = library.conn();
+        let work = a_work(&conn);
+        saves_a_place(&library, &conn, replaced, work).expect("saves");
+    }
+    library
+        .conn()
+        .execute_batch(
+            "CREATE TRIGGER no_session BEFORE INSERT ON session
+             BEGIN SELECT RAISE(ABORT, 'no session'); END",
+        )
+        .expect("stops every session");
+
+    open_visit(
+        &library.conn(),
+        library.progress_order(),
+        "new",
+        None,
+        Some("203.0.113.9"),
+        1,
+    )
+    .expect_err("the session is refused");
+    assert!(exists(&library.conn(), replaced), "deleted for nobody");
+    assert!(library.progress_order().remembers(replaced));
+
+    library
+        .conn()
+        .execute_batch("DROP TRIGGER no_session")
+        .expect("lets sessions be");
+    assert_eq!(
+        a_visit_from(&library, "new", "203.0.113.9", 1),
+        Visit::Opened
+    );
+    assert!(!exists(&library.conn(), replaced));
+    assert!(!library.progress_order().remembers(replaced));
+}
+
 #[test]
 fn the_sweep_takes_only_idle_visitors() {
     let library = claimed_library();
@@ -3569,16 +3852,19 @@ fn a_deleted_visitors_saves_are_forgotten() {
     assert_eq!(sweep_visitors(&conn, library.progress_order()), Ok(1));
     assert_eq!(known(&everybody), [true, false, false, true, true]);
 
-    // Two are there, and a cap of one: what the full demo's sweep deletes comes
+    // An address at its share, all active: what the sweep for it deletes comes
     // back with the refusal, and so must what is remembered of it.
     last_seen(&conn, "replaced", "-26 hours");
-    let ask = |token: &str, at_most: i64| {
-        open_visit(&conn, library.progress_order(), token, None, None, at_most)
+    let ask = |token: &str, ip: &str| {
+        open_visit(&conn, library.progress_order(), token, None, Some(ip), 12)
     };
-    assert_eq!(ask("next", 1), Ok(Visit::Full));
+    for nth in 0..ADDRESS_SHARE_AT_LEAST {
+        assert_eq!(ask(&nth.to_string(), "203.0.113.9"), Ok(Visit::Opened));
+    }
+    assert_eq!(ask("next", "203.0.113.9"), Ok(Visit::Full));
     assert!(exists(&conn, replaced));
     assert_eq!(known(&everybody), [true, false, false, true, true]);
-    assert_eq!(ask("next", 2), Ok(Visit::Opened));
+    assert_eq!(ask("next", "203.0.113.1"), Ok(Visit::Opened));
     assert!(!exists(&conn, replaced));
     assert_eq!(known(&everybody), [true, false, false, false, true]);
 }

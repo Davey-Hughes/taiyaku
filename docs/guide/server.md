@@ -593,15 +593,21 @@ and the password guards the account. In a browser with a visit open it shows the
 library instead, so sign out of the visit first.
 
 - **At most 10 visits start from one address in 15 minutes**, an IPv6 client's
-  /64 counting as one address, and at most 500 visitors exist at a time. Past
-  either limit the page says "The demo is busy. Try again later."
+  /64 counting as one address, and at most 500 visitors exist at a time, a tenth
+  of them (never fewer than 10) from one address.
+- **When there is no room, a newcomer takes an idle visitor's place**: the longest
+  idle from their own address, or, where the demo is full and their address has no
+  visitor, the longest idle of all. Nobody active in the last 15 minutes is
+  replaced, and since a use is recorded only every 15 minutes, it can take 30 for
+  a place to be free. Where nobody can be replaced, and past the 10 visits, the
+  page says "The demo is busy. Try again later."
 - **`TAIYAKU_DEMO_VISITORS` sets another number than 500**, a whole number above
   0, and `--demo-visitors` wins over it. A number below the visitors already there
-  deletes nobody: new ones are refused until enough have gone. An empty value
-  counts as none. Any other that is not a whole number above 0 stops the start,
-  with or without `--demo`, unless `--demo-visitors` is given; a valid one
-  changes nothing without `--demo`. In the container it goes under the service's
-  `environment:`:
+  deletes nobody by itself: until enough have gone, a new one comes only in an idle
+  one's place. An empty value counts as none. Any other that is not a whole number
+  above 0 stops the start, with or without `--demo`, unless `--demo-visitors` is
+  given; a valid one changes nothing without `--demo`. In the container it goes
+  under the service's `environment:`:
 
   ```yaml
       environment:
@@ -611,7 +617,8 @@ library instead, so sign out of the visit first.
 - **Behind a proxy, the address limit needs two things**: the proxy sends
   `X-Forwarded-For`, and taiyaku is told the proxy's address. [Behind a reverse
   proxy](#behind-a-reverse-proxy) has both steps. If either is missing,
-  every visitor counts as one address, and the eleventh in 15 minutes is refused.
+  every visitor counts as one address: the eleventh in 15 minutes is refused, and
+  all of them share that one address's tenth of the places.
 - **Behind Cloudflare, the proxy must also pass on the address Cloudflare gives**,
   as the Cloudflare line under [Nginx Proxy Manager](#nginx-proxy-manager) does.
   Without it, visitors share Cloudflare's addresses, and so their limits.

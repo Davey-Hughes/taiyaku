@@ -120,7 +120,12 @@ out or a day after its last use. An account whose visitor saved nothing, not a
 place, a read mark, a note, a reading direction or a group or order of the
 libraries, goes an hour after its last use. The server checks at its start, once
 an hour, and when a visitor comes and there is no room, so the deletion can come
-an hour or so late. An ordinary account is never deleted this way.
+an hour or so late.
+
+Where there is no room for somebody new, an account can go sooner, with what was
+saved in it: one that has been idle for 15 to 30 minutes or more. [A demo anyone
+can open](server.md#a-demo-anyone-can-open) says whose. An ordinary account is
+never deleted in any of these ways.
 
 Of a visitor the server keeps the address they started from and the first 512
 bytes of their browser's `User-Agent` until it deletes the account, and, for the

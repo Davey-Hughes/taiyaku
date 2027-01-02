@@ -5741,6 +5741,47 @@ async fn a_full_demo_says_so() {
     assert_eq!(visitors_of(&state), 500);
 }
 
+/// A full demo lets a newcomer in where somebody has left, and whoever's place it
+/// was is signed out.
+#[tokio::test]
+async fn a_full_demo_lets_a_newcomer_in_for_an_idle_visitor() {
+    let tmp = crate::test_support::Fixture::new("demo-replaces");
+    let mut state = Arc::into_inner(demo_server(&tmp, true)).expect("the only one");
+    state.auth.demo_visitors = VisitorCap(1);
+    let state = Arc::new(state);
+    let idle = let_in(&state).await;
+    let press = || from_peer("203.0.113.9", visit_request(None));
+    assert_eq!(
+        answer_to(&state, press()).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "an active visitor was replaced"
+    );
+
+    state
+        .library
+        .conn()
+        .execute(
+            "UPDATE session SET last_seen = datetime('now', '-40 minutes')",
+            [],
+        )
+        .expect("backdates the visit");
+    let response = answer_to(&state, press()).await;
+
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let newcomer = cookie_set_by(&response).expect("the newcomer is signed in");
+    assert_eq!(read_as(&state, &newcomer, "/api/me").await["visitor"], true);
+    assert_eq!(visitors_of(&state), 1);
+    let me = Request::get("/api/me")
+        .header("host", "test")
+        .header("cookie", idle)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        answer_to(&state, me).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
 /// A press at a full demo makes no visitor, so whoever pressed it is let in once
 /// there is room, however often they and the others behind their address tried.
 #[tokio::test]
@@ -5790,7 +5831,8 @@ async fn presses_sent_together_do_not_pass_the_addresss_allowance() {
 }
 
 /// The cap is the server's configuration. One lowered below the visitors there
-/// are deletes nobody, and refuses the next until enough of them have gone.
+/// are deletes nobody, and while they are all active refuses the next until
+/// enough of them have gone.
 #[tokio::test]
 async fn a_demo_holds_as_many_visitors_as_it_is_told() {
     let tmp = crate::test_support::Fixture::new("demo-cap");
