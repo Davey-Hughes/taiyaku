@@ -1,6 +1,6 @@
 import { act } from 'react'
 import { MemoryRouter } from 'react-router'
-import { beforeEach, expect, it, vi } from 'vitest'
+import { beforeEach, expect, it, onTestFinished, vi } from 'vitest'
 import { page } from 'vitest/browser'
 import '../src/index.css'
 import { deferred } from './support/async'
@@ -148,6 +148,88 @@ it('replaces a saved finish after dragging the native scrollbar thumb away', asy
         }),
       ],
     ])
+})
+
+const saved = () => ports.putProgress.mock.calls.map(([, at]) => at)
+const wait = (ms: number) =>
+  act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, ms))
+  })
+
+it.each(['the strip', 'a button'])(
+  'saves the page a thumb drag back from a finish leaves the strip at, held still on the way, with the focus on %s',
+  async (focused) => {
+    ports.getProgressPositions.mockResolvedValue([
+      { ...finish, updated: 'now' },
+    ])
+    const area = await reader()
+    await positionWithoutInput(area, 0)
+    await positionWithoutInput(area, area.scrollHeight)
+    const button = document.body.appendChild(document.createElement('button'))
+    onTestFinished(() => button.remove())
+    const on = focused === 'the strip' ? area : button
+    act(() => on.focus({ preventScroll: true }))
+    expect(document.activeElement).toBe(on)
+    const { top, right, bottom } = area.getBoundingClientRect()
+    const x = right - (area.offsetWidth - area.clientWidth) / 2
+    await mouse.moveTo(x, bottom - 24)
+    await mouse.press()
+    expect(document.activeElement).not.toBe(button)
+    await mouse.moveTo(x, (top + bottom) / 2)
+    await wait(600)
+    expect(saved().at(-1).slot).toBeGreaterThan(0)
+    await mouse.moveTo(x, top + 2)
+    await mouse.release()
+    await expect.poll(() => area.scrollTop).toBe(0)
+    await wait(800)
+    expect(saved().at(-1)).toMatchObject({ edition: 'raw', slot: 0 })
+    const before = saved().length
+    await mouse.moveTo(x - 200, (top + bottom) / 2)
+    await mouse.wheel(1500)
+    await expect.poll(() => area.scrollTop).toBeGreaterThan(1000)
+    await wait(800)
+    expect(saved()).toHaveLength(before)
+  },
+)
+
+it('answers the banner with the page a thumb drag leaves the strip at, held still on the way, after a tile was chosen', async () => {
+  ports.getProgressPositions.mockResolvedValue([
+    { edition: 'raw', slot: 1, updated: 't1', save: 's-own' },
+  ])
+  ports.putProgress.mockResolvedValueOnce({
+    kind: 'conflict',
+    positions: [{ edition: 'raw', slot: 5, updated: 't2', save: 's-other' }],
+  })
+  const area = await reader()
+  const { left, top, right, bottom } = area.getBoundingClientRect()
+  // Brings up the bars.
+  await mouse.moveTo(left + area.clientWidth / 2, (top + bottom) / 2)
+  await mouse.click()
+  await wait(700)
+  const tile = document.querySelectorAll<HTMLButtonElement>(
+    '.reader-strip-rail button',
+  )[3]
+  const box = tile.getBoundingClientRect()
+  await mouse.moveTo(box.left + box.width / 2, box.top + box.height / 2)
+  await mouse.click()
+  const banner = () => document.querySelector('.position-conflict-banner')
+  await expect.poll(banner, { timeout: 3000 }).not.toBeNull()
+  await wait(600)
+  expect(document.activeElement).toBe(tile)
+  const x = right - (area.offsetWidth - area.clientWidth) / 2
+  const y =
+    top + (area.clientHeight * (area.scrollTop + 250)) / area.scrollHeight
+  await mouse.moveTo(x, y)
+  await mouse.press()
+  await mouse.moveTo(x, y - 60)
+  await wait(700)
+  expect(banner()).toBeNull()
+  expect(saved().at(-1).slot).toBeGreaterThan(0)
+  await mouse.moveTo(x, top + 2)
+  await mouse.release()
+  await expect.poll(() => area.scrollTop).toBe(0)
+  await wait(800)
+  expect(saved().at(-1)).toMatchObject({ edition: 'raw', slot: 0 })
 })
 
 it('discards a thumb visit to the ending when the reader leaves before the final image loads', async () => {

@@ -255,7 +255,7 @@ import {
 } from './startup'
 import { useRestOfStrip } from './stripImages'
 import {
-  INPUT_COUNTS_MS,
+  inputTime,
   intersects,
   markStrip,
   pageOnItsWay,
@@ -264,7 +264,7 @@ import {
   type StripMark,
   viewChanged,
 } from './stripMotion'
-import { useStripScroll } from './stripScroll'
+import { pressesScrollbar, useStripScroll, watchHold } from './stripScroll'
 import {
   carrySwap,
   frameOf,
@@ -514,6 +514,12 @@ export interface AppProps
   onDrawn?: () => void
 }
 
+type SaveOpts = {
+  isRetry?: boolean
+  /** Not sent once `seenPlaces` is another number. */
+  seen?: number
+}
+
 type ComicEndView = {
   work: string
   edition: string
@@ -536,7 +542,7 @@ type ComicEndView = {
 }
 
 type EndScrollGesture =
-  | { kind: 'input'; forward: boolean; event: Event; until: number }
+  | { kind: 'input'; forward: boolean; event: Event }
   | { kind: 'scrollbar'; pointerId: number; released: boolean }
 
 type EndScrollInput = {
@@ -559,11 +565,11 @@ function readEndScroll(
   area: HTMLElement,
   input: EndScrollInput,
   goal: KeyboardEvent | undefined,
+  time: ReturnType<typeof inputTime>,
   deferEdgeSave: boolean,
 ) {
   const { gesture } = input
   const scrollbar = gesture.kind === 'scrollbar'
-  const now = performance.now()
   // Input that was in time when a page came is still judged once the strip
   // has settled, however long the pages take, and End till it has got there,
   // in a window turned on the way too.
@@ -572,7 +578,7 @@ function readEndScroll(
     ? sameView
     : (!gesture.event.defaultPrevented || input.corrected) &&
       (gesture.event === goal ||
-        (sameView && (input.mark.resized || now <= gesture.until)))
+        (sameView && (input.mark.resized || time.counts())))
   const atBottom = atStripBottom(area)
   let moved = valid ? readerMoved(area, input.mark) : 0
   if (moved === undefined)
@@ -590,7 +596,7 @@ function readEndScroll(
     moved = 0
   if (valid && moved) {
     input.scrolled = true
-    if (!scrollbar) gesture.until = now + INPUT_COUNTS_MS
+    if (!scrollbar) time.start()
   }
   return {
     keepInput: scrollbar ? !gesture.released : valid,
@@ -883,21 +889,28 @@ function ComicEndProgress({
   write,
   enabled,
   goal,
+  follow,
 }: {
   host: RefObject<HTMLDivElement | null>
   view: ComicEndView | undefined
   attempt: number
   fresh: boolean
   finished: RefObject<string | undefined>
-  write: (work: string, position: StoredProgress) => void
+  write: (work: string, position: StoredProgress, opts?: SaveOpts) => void
   enabled: boolean
   /** End or Home, while the strip is on its way there. */
   goal: RefObject<KeyboardEvent | undefined>
+  /**
+   * Saves the page where the scroll that took a finish back comes to rest.
+   * Answers what the saves of that scroll go out with.
+   */
+  follow: RefObject<(() => SaveOpts | undefined) | undefined>
 }) {
   const previousAttempt = useRef<number | undefined>(undefined)
   const committed = useRef<ComicEndView | undefined>(undefined)
   const candidate = useRef<ReturnType<typeof endCandidate>>(undefined)
   const scrollInput = useRef<EndScrollInput | undefined>(undefined)
+  const time = useConstant(inputTime)
   const check = useConstant(
     () =>
       (fromScroll = false, failed?: EventTarget | null) => {
@@ -919,6 +932,7 @@ function ComicEndProgress({
             area,
             input,
             goal.current,
+            time,
             current.deferEdgeSave,
           )
           if (!scroll.keepInput) scrollInput.current = undefined
@@ -945,6 +959,7 @@ function ComicEndProgress({
                   current.partialPosition(
                     Number(group.dataset.comicScrollSlot),
                   ),
+                  follow.current?.(),
                 )
               }
             }
@@ -1021,7 +1036,7 @@ function ComicEndProgress({
           if (scrollInput.current?.mark.resized) afterScroll()
         })
     }
-    const beginScroll = (gesture: EndScrollGesture) => {
+    const beginScroll = (gesture: EndScrollGesture, lastCounts = false) => {
       if (!committed.current?.scroll) return
       const last = scrollInput.current
       const start =
@@ -1035,7 +1050,7 @@ function ComicEndProgress({
         turned:
           gesture.kind === 'input' &&
           last?.gesture.kind === 'input' &&
-          performance.now() <= last.gesture.until &&
+          lastCounts &&
           (last.turned || last.gesture.forward !== gesture.forward),
         gesture,
       }
@@ -1044,13 +1059,12 @@ function ComicEndProgress({
       if (start) check(true)
       afterScroll()
     }
-    const input = (forward: boolean, event: Event) =>
-      beginScroll({
-        kind: 'input',
-        forward,
-        event,
-        until: performance.now() + INPUT_COUNTS_MS,
-      })
+    const input = (forward: boolean, event: Event) => {
+      const lastCounts = time.counts()
+      // Before anything judges this one.
+      time.start()
+      beginScroll({ kind: 'input', forward, event }, lastCounts)
+    }
     const onScrollEnd = () => {
       if (scrollInput.current?.gesture.kind !== 'input') return
       check(true)
@@ -1076,17 +1090,7 @@ function ComicEndProgress({
       frame = requestAnimationFrame(look)
     }
     const onScrollbarDown = (event: PointerEvent) => {
-      if (
-        !event.isTrusted ||
-        event.button !== 0 ||
-        event.pointerType === 'touch' ||
-        event.target !== area ||
-        area.offsetWidth === area.clientWidth
-      )
-        return
-      const left = area.getBoundingClientRect().left + area.clientLeft
-      if (event.clientX >= left && event.clientX < left + area.clientWidth)
-        return
+      if (!pressesScrollbar(area, event)) return
       beginScroll({
         kind: 'scrollbar',
         pointerId: event.pointerId,
@@ -1156,7 +1160,11 @@ function ComicEndProgress({
       }
     }
     const onError = (event: Event) => check(false, event.target)
-    const onVisibility = () => check()
+    const onVisibility = () => {
+      // Its time is spent by frames, and a hidden page draws none.
+      if (document.visibilityState === 'hidden') time.stop()
+      check()
+    }
     area.addEventListener('load', onLoad, true)
     area.addEventListener('error', onError, true)
     if (scrolling) {
@@ -1195,7 +1203,7 @@ function ComicEndProgress({
       document.removeEventListener('visibilitychange', onVisibility)
       window.removeEventListener('resize', onVisibility)
     }
-  }, [check, enabled, goal, host, scrolling])
+  }, [check, enabled, goal, host, scrolling, time])
   return null
 }
 
@@ -1244,8 +1252,12 @@ function App({
   const placedAt = useRef<{ left: number; top: number } | undefined>(undefined)
   const scrollingNowRef = useRef(false)
   const ignoreScrollForBannerRef = useRef(false)
-  const scrollDismissPendingRef = useRef(false)
+  // Set while the reader's scroll is followed to its rest, to save the page
+  // there: it answered the banner, or took a finish back.
+  const scrollDismissPendingRef = useRef<false | 'answer' | 'taken back'>(false)
   const scrollDismissEndRetryRef = useRef(false)
+  /** How many places of another device were on screen as a save was refused for them. */
+  const seenPlaces = useRef(0)
   const scrollSettleTimerRef = useRef<
     ReturnType<typeof setTimeout> | undefined
   >(undefined)
@@ -2662,8 +2674,9 @@ function App({
   // built value straight to `useRef` is the wrong shape — and a test that
   // watches it not rebuild.
   const writeProgress = useConstant(() =>
-    debounce<[string, StoredProgress, { isRetry?: boolean }?]>(
+    debounce<[string, StoredProgress, SaveOpts?]>(
       (targetWork, position, opts) => {
+        if (opts?.seen !== undefined && opts.seen !== seenPlaces.current) return
         void sendCheckedProgressRef.current(targetWork, position, opts)
       },
       PROGRESS_DEBOUNCE_MS,
@@ -2836,6 +2849,11 @@ function App({
               if (isFinish) finishedEdition.current = undefined
               return
             case 'acceptOnScreen':
+              // The reader only passed it on the way, so where the scroll that
+              // took a finish back rests is not put over it.
+              seenPlaces.current += 1
+              if (scrollDismissPendingRef.current === 'taken back')
+                scrollDismissPendingRef.current = false
               if (
                 conflict.position.end !== undefined &&
                 conflict.position.edition ===
@@ -2991,8 +3009,13 @@ function App({
   const putStripBack = useRef<() => void>(undefined)
   // End or Home, while the strip is on its way there.
   const stripGoal = useRef<KeyboardEvent>(undefined)
+  // Set while there is a strip whose scroll can be followed.
+  const followFinishBack = useRef<() => SaveOpts | undefined>(undefined)
   const programmaticScroll = useConstant(() => (run: () => void) => {
     const area = pageAreaRef.current
+    // The reader's place is now where the strip is put, by a turn say.
+    if (scrollDismissPendingRef.current === 'taken back')
+      scrollDismissPendingRef.current = false
     const beforeLeft = area?.scrollLeft
     const beforeTop = area?.scrollTop
     placingSync.current = true
@@ -3031,7 +3054,7 @@ function App({
     // The app and the browser end the moves they make in a `scrollend` too,
     // which can be heard while the scroll that answered the banner goes on.
     const onScrollEnd = () => {
-      if (!scrollDismissPendingRef.current) settleScroll()
+      if (!scrollDismissPendingRef.current && !hold.held()) settleScroll()
     }
     /**
      * End and Home can stop on the way, to go on as pages come. Where they go
@@ -3047,18 +3070,21 @@ function App({
       clearTimeout(scrollSettleTimerRef.current)
       cancelAnimationFrame(resting)
       scrollSettleTimerRef.current = setTimeout(() => {
-        if (!scrollDismissPendingRef.current) return settleScroll()
+        if (!scrollDismissPendingRef.current && !hold.held())
+          return settleScroll()
         // On a busy page the time can be over before the scroll's next step
         // is heard of, so it has to stand still for some frames as well.
         let still = 0
         const look = () => {
-          if (onItsWay()) settleSoon()
+          if (onItsWay() || hold.held()) settleSoon()
           else if (++still < STOPPED) resting = requestAnimationFrame(look)
           else settleScroll()
         }
         resting = requestAnimationFrame(look)
       }, SCROLL_SETTLE_MS)
     }
+    // Let go, it can still glide on.
+    const hold = watchHold(area, settleSoon)
     let frame = 0
     /**
      * A scroll the reader made is their answer to the banner: they read on.
@@ -3094,21 +3120,33 @@ function App({
       if (banner ? Math.abs(moved) < 1 : moved === 0) return
       if (banner) {
         clearConflictBanner()
-        scrollDismissPendingRef.current = true
+        scrollDismissPendingRef.current = 'answer'
         scrollDismissEndRetryRef.current = banner.fromEnd
       }
       bannerMark.current = markStrip(area)
       settleSoon()
       const position = currentOnScreenPosition(banner?.fromEnd)
       if (position) {
-        writeProgress(
-          work,
-          position,
-          scrollDismissEndRetryRef.current && position.end !== undefined
-            ? { isRetry: true }
-            : undefined,
-        )
+        const end = position.end !== undefined
+        writeProgress(work, position, {
+          isRetry: end && scrollDismissEndRetryRef.current,
+          // A finish made since is kept.
+          seen:
+            !end && scrollDismissPendingRef.current === 'taken back'
+              ? seenPlaces.current
+              : undefined,
+        })
       }
+    }
+    followFinishBack.current = () => {
+      if (conflictBannerRef.current) return
+      scrollDismissPendingRef.current = 'taken back'
+      bannerMark.current = markStrip(area)
+      settleSoon()
+      // Each place on the way puts the save off, and the volume would stay
+      // finished till the scroll is over.
+      setTimeout(writeProgress.flush, PROGRESS_DEBOUNCE_MS)
+      return { seen: seenPlaces.current }
     }
     const onScroll = () => {
       if (placingSync.current) return
@@ -3136,6 +3174,8 @@ function App({
     return () => {
       cancelAnimationFrame(frame)
       cancelAnimationFrame(resting)
+      followFinishBack.current = undefined
+      hold.stop()
       if (scrollSettleTimerRef.current !== undefined) {
         clearTimeout(scrollSettleTimerRef.current)
         scrollSettleTimerRef.current = undefined
@@ -5450,6 +5490,7 @@ function App({
           // that ends the volume.
           enabled={interactive}
           goal={stripGoal}
+          follow={followFinishBack}
         />
       )}
       {at && annotationsPrefs.reveal && notesPlacement === 'below' && (

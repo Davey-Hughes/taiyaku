@@ -7766,7 +7766,8 @@ describe('the last pages on screen write the last slot — O809', () => {
     })
 
     async function openScroll(props?: Opening) {
-      const area = pageArea(await open(props))
+      const host = await open(props)
+      const area = pageArea(host)
       takeOver(area)
       const last = area.querySelector<HTMLImageElement>(
         '[data-comic-end-cell]',
@@ -7800,6 +7801,7 @@ describe('the last pages on screen write the last slot — O809', () => {
       })
       area.scrollTop = 2450
       return {
+        host,
         area,
         artwork() {
           endHeight = step
@@ -7811,8 +7813,8 @@ describe('the last pages on screen write the last slot — O809', () => {
           })
           act(() => last.dispatchEvent(new Event('load')))
         },
-        reflow() {
-          height = 550
+        reflow(view = 50) {
+          height += view
           endTop += 50
         },
         async scroll(top: number) {
@@ -7851,11 +7853,56 @@ describe('the last pages on screen write the last slot — O809', () => {
       )
     }
 
-    function touch(area: HTMLElement, type: string, clientY: number) {
+    /** With no `clientY`, the last finger has gone. */
+    function touch(area: Element, type: string, clientY?: number) {
       const event = new TouchEvent(type, { bubbles: true, cancelable: true })
-      Object.defineProperty(event, 'touches', { value: [{ clientY }] })
+      Object.defineProperty(event, 'touches', {
+        value: clientY === undefined ? [] : [{ clientY, target: area }],
+      })
       native(event, area)
     }
+
+    const pointer = (type: string, buttons = 0) =>
+      act(() =>
+        window.dispatchEvent(new PointerEvent(type, { pointerId: 1, buttons })),
+      )
+
+    /** What the reader can have hold of the strip by. */
+    const holds = [
+      [
+        'a finger',
+        {
+          down: (area: HTMLElement) => touch(area, 'touchstart', 100),
+          move: (area: HTMLElement) => touch(area, 'touchmove', 150),
+          up: (area: HTMLElement) => touch(area, 'touchend'),
+        },
+      ],
+      [
+        'the scrollbar',
+        {
+          down: (area: HTMLElement) => scrollbar(area),
+          move: () => pointer('pointermove', 1),
+          up: () => pointer('pointerup'),
+        },
+      ],
+      [
+        'the scrollbar, whose press takes the focus off a button',
+        {
+          down: (area: HTMLElement) => {
+            const button = document.body.appendChild(
+              document.createElement('button'),
+            )
+            onTestFinished(() => button.remove())
+            act(() => button.focus())
+            scrollbar(area)
+            expect(document.activeElement).toBe(button)
+            act(() => button.blur())
+          },
+          move: () => pointer('pointermove', 1),
+          up: () => pointer('pointerup'),
+        },
+      ],
+    ] as const
 
     const flush = () => act(() => window.dispatchEvent(new Event('pagehide')))
 
@@ -7910,6 +7957,499 @@ describe('the last pages on screen write the last slot — O809', () => {
           at: { sha256: 'raw', nth: 0, page: 4 },
         }),
       )
+    })
+
+    describe('a finish taken back', () => {
+      const saves = () => ports.putProgress.mock.calls.map(([, at]) => at)
+      const other = (slot: number, save = 's-other') => ({
+        edition: 'raw',
+        slot,
+        updated: save,
+        save,
+      })
+
+      /** Finished and saved so, then back by a wheel till the last page is out of view. */
+      async function takenBack() {
+        ports.getProgressPositions.mockResolvedValue([other(4, 's-own')])
+        const reader = await openScroll()
+        reader.artwork()
+        wheel(reader.area, 650)
+        await reader.scroll(3100)
+        flush()
+        expect(saves()).toMatchObject([finished])
+        wheel(reader.area, -2200)
+        await reader.scroll(2450)
+        return {
+          ...reader,
+          /** On to `top` from `start`, 50 pixels in each frame. */
+          async back(start: number, top: number) {
+            for (let at = start; at >= top; at -= 50) await reader.scroll(at)
+          },
+        }
+      }
+
+      it('is saved as the page its scroll comes to rest at, and a later scroll is not', async () => {
+        const reader = await takenBack()
+        await reader.back(2400, 950)
+        await advance(1000)
+        expect(saves().at(-1)).toMatchObject({ edition: 'raw', slot: 1 })
+        expect(saves().at(-1).end).toBeUndefined()
+        const before = saves().length
+        wheel(reader.area, -650)
+        await reader.scroll(300)
+        await advance(1000)
+        expect(saves()).toHaveLength(before)
+      })
+
+      it('is saved no later for the scroll that goes on', async () => {
+        const reader = await takenBack()
+        await reader.back(2400, 1200)
+        expect(saves()).toHaveLength(2)
+        expect(saves()[1].end).toBeUndefined()
+      })
+
+      it('leaves another device’s place to the banner that opens on the way', async () => {
+        const reader = await takenBack()
+        const answer = deferred<unknown>()
+        ports.putProgress.mockReturnValueOnce(answer.promise)
+        await reader.back(2400, 1200)
+        expect(saves()).toHaveLength(2)
+        await act(async () =>
+          answer.resolve({ kind: 'conflict', positions: [other(4)] }),
+        )
+        await reader.back(1150, 650)
+        await advance(1000)
+        expect(
+          document.querySelector('.position-conflict-banner'),
+        ).not.toBeNull()
+        expect(saves()).toHaveLength(2)
+      })
+
+      it('leaves another device’s place that was on screen on the way', async () => {
+        const reader = await takenBack()
+        const answer = deferred<unknown>()
+        ports.putProgress.mockReturnValueOnce(answer.promise)
+        await reader.back(2400, 1200)
+        expect(saves()).toHaveLength(2)
+        await reader.scroll(1150)
+        await act(async () =>
+          answer.resolve({ kind: 'conflict', positions: [other(2)] }),
+        )
+        await reader.back(1100, 650)
+        await advance(1000)
+        expect(document.querySelector('.position-conflict-banner')).toBeNull()
+        expect(saves()).toHaveLength(2)
+      })
+
+      /** At rest on slot 1, the first save not yet answered and the last not yet sent. */
+      async function rested() {
+        const reader = await takenBack()
+        const answer = deferred<unknown>()
+        ports.putProgress.mockReturnValueOnce(answer.promise)
+        await reader.back(2400, 1200)
+        expect(saves()).toHaveLength(2)
+        await reader.scroll(1150)
+        await advance(250)
+        expect(saves()).toHaveLength(2)
+        return {
+          ...reader,
+          refuse: (position: ReturnType<typeof other>) =>
+            act(async () =>
+              answer.resolve({ kind: 'conflict', positions: [position] }),
+            ),
+        }
+      }
+
+      it('leaves another device’s place that was on screen as it came to rest', async () => {
+        const { refuse } = await rested()
+        await refuse(other(2))
+        await advance(1000)
+        expect(document.querySelector('.position-conflict-banner')).toBeNull()
+        expect(saves()).toHaveLength(2)
+      })
+
+      it('leaves another device’s place on screen that the finish itself is refused for', async () => {
+        ports.getProgressPositions.mockResolvedValue([other(4, 's-own')])
+        const reader = await openScroll()
+        reader.artwork()
+        const answer = deferred<unknown>()
+        ports.putProgress.mockReturnValueOnce(answer.promise)
+        wheel(reader.area, 650)
+        await reader.scroll(3100)
+        flush()
+        wheel(reader.area, -2200)
+        await reader.scroll(2450)
+        await act(async () =>
+          answer.resolve({ kind: 'conflict', positions: [other(4)] }),
+        )
+        await reader.scroll(1900)
+        await advance(1000)
+        expect(document.querySelector('.position-conflict-banner')).toBeNull()
+        expect(saves()).toMatchObject([finished])
+      })
+
+      it.each([
+        ['the first save', 0],
+        ['the last save', 1],
+      ])(
+        'leaves another device’s place on screen that %s is refused for first, once both are out',
+        async (_, first) => {
+          const { refuse } = await rested()
+          const last = deferred<unknown>()
+          ports.putProgress.mockReturnValueOnce(last.promise)
+          await advance(1000)
+          expect(saves()).toHaveLength(3)
+          // So the server refuses it as well.
+          expect(saves()[2].knew.raw).not.toContain('s-other')
+          const refusals = [
+            () => refuse(other(2)),
+            () =>
+              act(async () =>
+                last.resolve({ kind: 'conflict', positions: [other(2)] }),
+              ),
+          ]
+          await refusals[first]()
+          await refusals[1 - first]()
+          await advance(1000)
+          expect(document.querySelector('.position-conflict-banner')).toBeNull()
+          expect(saves()).toHaveLength(3)
+        },
+      )
+
+      it('leaves a finish made since it came to rest, though another device’s place was on screen', async () => {
+        const reader = await rested()
+        wheel(reader.area, 1950)
+        await reader.scroll(3100)
+        await reader.refuse(other(5))
+        await advance(1000)
+        expect(saves()).toHaveLength(3)
+        expect(saves()[2]).toMatchObject(finished)
+      })
+
+      it('leaves the answer to a banner since, though another device’s place was on screen', async () => {
+        const reader = await rested()
+        ports.putProgress.mockResolvedValueOnce({
+          kind: 'conflict',
+          positions: [other(4)],
+        })
+        await advance(1000)
+        expect(saves()).toHaveLength(3)
+        const banner = () => document.querySelector('.position-conflict-banner')
+        expect(banner()).not.toBeNull()
+        wheel(reader.area, -350)
+        await reader.scroll(800)
+        expect(banner()).toBeNull()
+        await reader.refuse(other(2, 's-third'))
+        await advance(1000)
+        expect(saves()).toHaveLength(4)
+        expect(saves()[3]).toMatchObject({ edition: 'raw', slot: 1 })
+      })
+
+      it.each(holds)(
+        'is saved as the page a drag comes to rest at though %s is held still on the way',
+        async (_, { down, move, up }) => {
+          const reader = await takenBack()
+          const { area } = reader
+          down(area)
+          move(area)
+          await reader.back(2400, 1900)
+          await advance(600)
+          move(area)
+          await reader.back(1850, 300)
+          up(area)
+          await advance(1000)
+          expect(saves().at(-1)).toMatchObject({ edition: 'raw', slot: 0 })
+          const before = saves().length
+          await reader.scroll(1300)
+          await advance(1000)
+          expect(saves()).toHaveLength(before)
+        },
+      )
+
+      it.each([
+        ['the finger is lifted', 0, (on: Element) => touch(on, 'touchend')],
+        [
+          'the touch is cancelled',
+          0,
+          (on: Element) => touch(on, 'touchcancel'),
+        ],
+        ['the page under the finger goes', 0, (on: Element) => on.remove()],
+        ['the button is let go', 1, () => pointer('pointerup')],
+        ['the press is cancelled', 1, () => pointer('pointercancel')],
+        [
+          'the mouse moves with no button down',
+          1,
+          () => pointer('pointermove'),
+        ],
+        [
+          'the window loses the focus',
+          1,
+          () => act(() => window.dispatchEvent(new Event('blur'))),
+        ],
+        [
+          'the tab is hidden',
+          1,
+          () => {
+            const seen = vi.spyOn(document, 'visibilityState', 'get')
+            onTestFinished(() => seen.mockRestore())
+            for (const state of ['hidden', 'visible'] as const) {
+              seen.mockReturnValue(state)
+              act(() => document.dispatchEvent(new Event('visibilitychange')))
+            }
+          },
+        ],
+      ] as const)(
+        'is followed till %s, where it is held still',
+        async (_, by, release) => {
+          const reader = await takenBack()
+          // Of no page that is read from the strip.
+          const on = reader.area.appendChild(document.createElement('div'))
+          if (by === 0) touch(on, 'touchstart', 100)
+          else scrollbar(reader.area)
+          await reader.back(2400, 1900)
+          await advance(1000)
+          await reader.scroll(1300)
+          await advance(1000)
+          expect(saves().at(-1)).toMatchObject({ edition: 'raw', slot: 2 })
+          const before = saves().length
+          release(on)
+          await advance(250)
+          await reader.scroll(300)
+          await advance(1000)
+          expect(saves()).toHaveLength(before)
+        },
+      )
+
+      it('is at rest no sooner than after any scroll where the finger is lifted', async () => {
+        const reader = await takenBack()
+        touch(reader.area, 'touchstart', 100)
+        await reader.back(2400, 1900)
+        // Just before the frames it is looked at in.
+        await advance(304)
+        touch(reader.area, 'touchend')
+        await advance(90)
+        await reader.back(1850, 300)
+        await advance(1000)
+        expect(saves().at(-1)).toMatchObject({ edition: 'raw', slot: 0 })
+      })
+
+      it('is a finish again where the reader scrolls on to the end before it has come to rest', async () => {
+        const reader = await takenBack()
+        await reader.back(2400, 2000)
+        wheel(reader.area, 1100)
+        await reader.scroll(3100)
+        await advance(1000)
+        expect(saves().at(-1)).toMatchObject(finished)
+      })
+
+      it('is a finish again though another device’s place was on screen on the way', async () => {
+        const reader = await takenBack()
+        const answer = deferred<unknown>()
+        ports.putProgress.mockReturnValueOnce(answer.promise)
+        await reader.back(2400, 1200)
+        expect(saves()).toHaveLength(2)
+        wheel(reader.area, 1900)
+        await reader.scroll(3100)
+        await act(async () =>
+          answer.resolve({ kind: 'conflict', positions: [other(5)] }),
+        )
+        await advance(1000)
+        expect(saves()).toHaveLength(3)
+        expect(saves()[2]).toMatchObject(finished)
+      })
+
+      it('is followed no longer than its scroll where that has ended as a page came', async () => {
+        const reader = await openScroll()
+        reader.artwork()
+        wheel(reader.area, 530)
+        await reader.scroll(2980)
+        flush()
+        wheel(reader.area, -530)
+        reader.reflow(0)
+        reader.area.scrollTop = 2450
+        act(() => {
+          reader.area.dispatchEvent(new Event('scroll'))
+          reader.area.dispatchEvent(new Event('scrollend'))
+        })
+        await advance(1000)
+        expect(saves()).toHaveLength(2)
+        expect(saves()[1]).toMatchObject({ edition: 'raw', slot: 4 })
+        await reader.scroll(300)
+        await advance(1000)
+        expect(saves()).toHaveLength(2)
+      })
+
+      it('leaves the next scroll to answer a banner that was up', async () => {
+        ports.getProgressPositions.mockResolvedValue([other(4, 's-own')])
+        const reader = await openScroll()
+        const { area } = reader
+        reader.artwork()
+        const answer = deferred<unknown>()
+        ports.putProgress.mockReturnValueOnce(answer.promise)
+        press('ArrowRight')
+        flush()
+        takeOver(area)
+        area.scrollTop = 2450
+        wheel(area, 650)
+        await reader.scroll(3100)
+        await act(async () =>
+          answer.resolve({ kind: 'conflict', positions: [other(0)] }),
+        )
+        const banner = () => document.querySelector('.position-conflict-banner')
+        expect(banner()).not.toBeNull()
+        // Of the scroll the banner opened in, so no answer to it.
+        wheel(area, -650)
+        await reader.scroll(2450)
+        act(() => area.dispatchEvent(new Event('scrollend')))
+        expect(banner()).not.toBeNull()
+        await reader.scroll(2000)
+        expect(banner()).toBeNull()
+      })
+
+      const turns = [
+        ['the page of a turn', () => press('ArrowRight')],
+        [
+          'the page chosen in the filmstrip',
+          () => {
+            press('Tab')
+            const tile = document.querySelector<HTMLButtonElement>(
+              'button[data-group="3"]',
+            )
+            act(() => tile?.click())
+          },
+        ],
+      ] as const
+
+      it.each(turns)(
+        'leaves %s since, though another device’s place was on screen',
+        async (_, turn) => {
+          const reader = await takenBack()
+          const answer = deferred<unknown>()
+          ports.putProgress.mockReturnValueOnce(answer.promise)
+          await reader.back(2400, 1200)
+          expect(saves()).toHaveLength(2)
+          turn()
+          await act(async () =>
+            answer.resolve({ kind: 'conflict', positions: [other(3)] }),
+          )
+          await advance(1000)
+          expect(saves()).toHaveLength(3)
+          expect(saves()[2]).toMatchObject({ edition: 'raw', slot: 3 })
+        },
+      )
+
+      it.each(turns)('leaves %s on the way', async (_, turn) => {
+        const reader = await takenBack()
+        await reader.back(2400, 2000)
+        turn()
+        // The first tells the strip that the reader has it again.
+        await reader.scroll(1700)
+        await reader.scroll(650)
+        await advance(1000)
+        expect(saves().at(-1)).toMatchObject({ edition: 'raw', slot: 3 })
+      })
+    })
+
+    describe('a drag held still with the position banner', () => {
+      const banner = () => document.querySelector('.position-conflict-banner')
+
+      /** A turn to slot 3, its save not yet answered. */
+      async function turned() {
+        ports.getProgressPositions.mockResolvedValue([
+          { edition: 'raw', slot: 4, updated: 't1', save: 's-own' },
+        ])
+        const reader = await openScroll()
+        const answer = deferred<unknown>()
+        ports.putProgress.mockReturnValueOnce(answer.promise)
+        press('ArrowRight')
+        flush()
+        takeOver(reader.area)
+        reader.area.scrollTop = 2450
+        return {
+          ...reader,
+          async refuse() {
+            const place = { edition: 'raw', slot: 0, updated: 't2' }
+            await act(async () =>
+              answer.resolve({
+                kind: 'conflict',
+                positions: [{ ...place, save: 's-other' }],
+              }),
+            )
+            expect(banner()).not.toBeNull()
+          },
+        }
+      }
+
+      it.each(holds)(
+        'answers it with the page it comes to rest at, by %s',
+        async (_, { down, move, up }) => {
+          const { area, scroll, refuse } = await turned()
+          await refuse()
+          down(area)
+          move(area)
+          await scroll(2000)
+          expect(banner()).toBeNull()
+          await advance(600)
+          move(area)
+          await scroll(700)
+          up(area)
+          await advance(1000)
+          expect(ports.putProgress.mock.lastCall?.[1]).toMatchObject({
+            edition: 'raw',
+            slot: 1,
+          })
+        },
+      )
+
+      it.each(holds)(
+        'answers none that opened in it, by %s',
+        async (_, { down, move, up }) => {
+          const { area, scroll, refuse } = await turned()
+          down(area)
+          move(area)
+          await scroll(2400)
+          await refuse()
+          await advance(600)
+          act(() => area.dispatchEvent(new Event('scrollend')))
+          move(area)
+          await scroll(2000)
+          expect(banner()).not.toBeNull()
+          up(area)
+          await advance(600)
+          await scroll(1900)
+          expect(banner()).toBeNull()
+        },
+      )
+    })
+
+    it('saves the page that answered the banner of a refused finish where the reader leaves at once', async () => {
+      const place = { edition: 'raw', updated: 't1' }
+      ports.getProgressPositions.mockResolvedValue([
+        { ...place, slot: 4, save: 's-own' },
+      ])
+      const reader = await openScroll()
+      reader.artwork()
+      ports.putProgress.mockResolvedValueOnce({
+        kind: 'conflict',
+        positions: [{ ...place, slot: 0, save: 's-other' }],
+      })
+      wheel(reader.area, 650)
+      await reader.scroll(3100)
+      await advance(1000)
+      const banner = () => document.querySelector('.position-conflict-banner')
+      expect(banner()).not.toBeNull()
+      wheel(reader.area, -650)
+      // The first brings in a page that the next is counted from.
+      await reader.scroll(2700)
+      await reader.scroll(2450)
+      expect(banner()).toBeNull()
+      expect(ports.putProgress).toHaveBeenCalledOnce()
+      unmount(reader.host)
+      expect(ports.putProgress).toHaveBeenCalledTimes(2)
+      expect(ports.putProgress.mock.lastCall?.[1]).toMatchObject({
+        edition: 'raw',
+        slot: 4,
+      })
     })
 
     it('discards a wheel through reflow and accepts the next stable reader scroll', async () => {
@@ -8103,7 +8643,10 @@ describe('the last pages on screen write the last slot — O809', () => {
           reader.area,
         )
         if (when === 'before') blur()
-        now += later
+        for (let past = 0; past < later; past += 16) {
+          now += 16
+          await advance(16)
+        }
         // Something else has moved the strip there.
         await reader.scroll(3100)
         flush()
@@ -8112,30 +8655,37 @@ describe('the last pages on screen write the last slot — O809', () => {
     )
 
     it.each([
-      ['takes its finish back by the rest of a scroll back', 0, 2],
-      ['keeps its finish where the browser moves the strip back', 400, 1],
-    ])('%s, %i ms after which a wheel on came', async (_, later, saves) => {
-      const reader = await openScroll()
-      reader.artwork()
-      let now = performance.now()
-      const clock = vi.spyOn(performance, 'now').mockImplementation(() => now)
-      onTestFinished(() => clock.mockRestore())
-      wheel(reader.area, 650)
-      await reader.scroll(3100)
-      flush()
-      expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(
-        WORK,
-        expect.objectContaining(finished),
-      )
-      wheel(reader.area, -650)
-      await reader.scroll(3000)
-      now += later
-      wheel(reader.area, 20)
-      wheel(reader.area, 20)
-      await reader.scroll(2450)
-      flush()
-      expect(ports.putProgress).toHaveBeenCalledTimes(saves)
-    })
+      ['takes its finish back by the rest of a scroll back', 0, 16, 2],
+      ['takes its finish back by the rest of a scroll back', 400, 400, 2],
+      ['keeps its finish where the browser moves the strip back', 400, 16, 1],
+    ])(
+      '%s, %i ms after which, in frames of %i, a wheel on came',
+      async (_, later, each, saves) => {
+        const reader = await openScroll()
+        reader.artwork()
+        let now = performance.now()
+        const clock = vi.spyOn(performance, 'now').mockImplementation(() => now)
+        onTestFinished(() => clock.mockRestore())
+        wheel(reader.area, 650)
+        await reader.scroll(3100)
+        flush()
+        expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(
+          WORK,
+          expect.objectContaining(finished),
+        )
+        wheel(reader.area, -650)
+        await reader.scroll(3000)
+        for (let past = 0; past < later; past += each) {
+          now += each
+          await advance(16)
+        }
+        wheel(reader.area, 20)
+        wheel(reader.area, 20)
+        await reader.scroll(2450)
+        flush()
+        expect(ports.putProgress).toHaveBeenCalledTimes(saves)
+      },
+    )
 
     it('finishes by the rest of a scroll on that a wheel back follows at once', async () => {
       const reader = await openScroll()
@@ -8158,8 +8708,8 @@ describe('the last pages on screen write the last slot — O809', () => {
       const clock = vi.spyOn(performance, 'now').mockImplementation(() => now)
       onTestFinished(() => clock.mockRestore())
       wheel(reader.area, 650)
-      for (const top of [2460, 2470, 2480]) {
-        now += 200
+      for (let top = 2460; top <= 2480; top += 2) {
+        now += 40
         await reader.scroll(top)
       }
       await reader.scroll(3100)
@@ -8168,6 +8718,21 @@ describe('the last pages on screen write the last slot — O809', () => {
         WORK,
         expect.objectContaining(finished),
       )
+    })
+
+    it('counts a wheel no more once the reader has been away', async () => {
+      const reader = await openScroll()
+      reader.artwork()
+      wheel(reader.area, 650)
+      const seen = vi.spyOn(document, 'visibilityState', 'get')
+      onTestFinished(() => seen.mockRestore())
+      for (const state of ['hidden', 'visible'] as const) {
+        seen.mockReturnValue(state)
+        act(() => document.dispatchEvent(new Event('visibilitychange')))
+      }
+      await reader.scroll(3100)
+      flush()
+      expect(ports.putProgress).not.toHaveBeenCalled()
     })
 
     it('ignores a prevented touch move and observes the next unclaimed swipe', async () => {

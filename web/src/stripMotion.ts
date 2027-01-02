@@ -16,6 +16,36 @@ export interface StripMark {
 /** How long an input counts with nothing moving, before its scroll or in it. */
 export const INPUT_COUNTS_MS = 300
 
+/**
+ * The most of it that one frame spends. The strip cannot be seen to move while
+ * the page is busy, so a long frame says little of what the input scrolled.
+ */
+const FRAME_SPENDS_MS = 50
+
+/** How long the reader's last input still counts, spent as frames are drawn. */
+export function inputTime() {
+  let left = 0
+  let last = 0
+  let frame = 0
+  const spend = () => {
+    const now = performance.now()
+    left -= Math.min(now - last, FRAME_SPENDS_MS)
+    last = now
+    frame = left > 0 ? requestAnimationFrame(spend) : 0
+  }
+  return {
+    counts: () => left > 0,
+    start: () => {
+      left = INPUT_COUNTS_MS
+      last = performance.now()
+      if (!frame) frame = requestAnimationFrame(spend)
+    },
+    stop: () => {
+      left = 0
+    },
+  }
+}
+
 /** Frames in one place after which the strip has stopped, not only paused. */
 export const STOPPED = 3
 

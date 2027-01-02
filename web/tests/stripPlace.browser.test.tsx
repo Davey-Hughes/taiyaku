@@ -955,9 +955,11 @@ describe('what a strip whose pages are still to come saves', () => {
             ],
     })
   }
-  async function fling() {
-    await touch('touchStart', 450)
-    for (let y = 400; y >= 50; y -= 50) await touch('touchMove', y)
+  async function fling(way: 1 | -1 = 1) {
+    const at = (moved: number) => (way > 0 ? 450 - moved : 50 + moved)
+    await touch('touchStart', at(0))
+    for (let moved = 50; moved <= 400; moved += 50)
+      await touch('touchMove', at(moved))
     await touch('touchEnd')
   }
   const press = async (key: string) => {
@@ -968,11 +970,17 @@ describe('what a strip whose pages are still to come saves', () => {
     ['End', () => press('{End}')],
     ['Page Down', () => press('{PageDown}')],
     ['a wheel', () => wheel(600)],
-    ['a fling', fling],
+    ['a fling', () => fling()],
   ]
-  it.each(toTheEnd)(
-    'takes %s for a finish where a page above comes as it scrolls',
-    async (_, move) => {
+  it.each(
+    toTheEnd.flatMap(([input, move]) => [
+      [input, 'at once', 0, move] as const,
+      // Longer than an input counts for with nothing moving.
+      [input, 'after a busy moment', 400, move] as const,
+    ]),
+  )(
+    'takes %s for a finish where a page above comes as it scrolls, its frame drawn %s',
+    async (_, _when, busy, move) => {
       const above = deferred<void>()
       await serveComicArtwork(
         async (slot) => {
@@ -987,11 +995,82 @@ describe('what a strip whose pages are still to come saves', () => {
         height: 500,
       })
       await comes(10, 11)
-      area().addEventListener('scroll', () => above.resolve(), { once: true })
+      area().addEventListener(
+        'scroll',
+        () => {
+          above.resolve()
+          const until = performance.now() + busy
+          while (performance.now() < until);
+        },
+        { once: true },
+      )
       await move()
       await comes(9)
       await expect.poll(() => saved().length, ARTWORK_WITHIN).toBe(1)
       expect(saved()[0].end).toBeDefined()
+    },
+  )
+
+  it('saves the page a fling back from a finish comes to rest at', async () => {
+    await serveComicArtwork(
+      async () => 200,
+      () => [600, 150],
+    )
+    await open({
+      places: [{ edition: 'raw', slot: 3, updated: 'now' }],
+      width: 400,
+      height: 500,
+    })
+    await comes(...Array.from({ length: PAGES }, (_, slot) => slot))
+    await press('{End}')
+    await expect.poll(() => saved().at(-1)?.end, ARTWORK_WITHIN).toBeDefined()
+    await wait(600)
+    await fling(-1)
+    let was = -1
+    await expect
+      .poll(() => {
+        const still = area().scrollTop === was
+        was = area().scrollTop
+        return still
+      })
+      .toBe(true)
+    await wait(1000)
+    expect(onTop()).toBeLessThan(PAGES - 7)
+    expect(saved().at(-1)).toMatchObject({ edition: 'raw', slot: onTop() })
+    expect(saved().at(-1).end).toBeUndefined()
+  })
+
+  it.each([0, 600])(
+    'saves the page a finger back from a finish leaves it at, held still for %i ms on the way',
+    async (hold) => {
+      await serveComicArtwork(
+        async () => 200,
+        () => [600, 150],
+      )
+      await open({
+        places: [{ edition: 'raw', slot: 3, updated: 'now' }],
+        width: 400,
+        height: 500,
+      })
+      await comes(...images().keys())
+      await press('{End}')
+      await expect.poll(() => saved().at(-1)?.end, ARTWORK_WITHIN).toBeDefined()
+      await wait(600)
+      await touch('touchStart', 50)
+      for (let y = 60; y <= 250; y += 10) await touch('touchMove', y)
+      const half = onTop()
+      await wait(hold)
+      for (let y = 260; y <= 450; y += 10) await touch('touchMove', y)
+      await touch('touchEnd')
+      await wait(1500)
+      expect(onTop()).toBeLessThan(half)
+      expect(saved().at(-1)).toMatchObject({ edition: 'raw', slot: onTop() })
+      expect(saved().at(-1).end).toBeUndefined()
+      // And is followed no more once the finger is off.
+      const before = saved().length
+      await wheel(300)
+      await wait(1000)
+      expect(saved()).toHaveLength(before)
     },
   )
 

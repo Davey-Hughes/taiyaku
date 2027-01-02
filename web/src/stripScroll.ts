@@ -21,6 +21,69 @@ function keyScrolls(event: KeyboardEvent): -1 | 0 | 1 {
   return ['ArrowDown', 'PageDown', 'End'].includes(event.key) ? 1 : -1
 }
 
+/** Whether `event` is the press of a mouse or a pen on the scrollbar of `area`. */
+export function pressesScrollbar(
+  area: HTMLElement,
+  event: PointerEvent,
+): boolean {
+  if (
+    !event.isTrusted ||
+    event.button !== 0 ||
+    event.pointerType === 'touch' ||
+    event.target !== area ||
+    area.offsetWidth === area.clientWidth
+  )
+    return false
+  const left = area.getBoundingClientRect().left + area.clientLeft
+  return event.clientX < left || event.clientX >= left + area.clientWidth
+}
+
+/**
+ * Hears whether the reader has hold of the strip, with a finger on it or by its
+ * scrollbar: a scroll held still is not over.
+ */
+export function watchHold(area: HTMLElement, onRelease: () => void) {
+  let on: EventTarget | null = null
+  let byFinger = false
+  const release = () => {
+    if (!on) return
+    on = null
+    onRelease()
+  }
+  const onDown = (event: TouchEvent | PointerEvent) => {
+    const finger = 'touches' in event
+    if (!finger && !pressesScrollbar(area, event)) return
+    on = event.target
+    byFinger = finger
+  }
+  // A move with no button down tells of a release that was not heard. Pointers
+  // say nothing of a finger: its own is cancelled as its scroll begins, and a
+  // mouse at rest is said to move as the strip scrolls under it.
+  const onUp = (event: TouchEvent | PointerEvent) => {
+    const finger = 'touches' in event
+    const still = finger
+      ? [...event.touches].some(({ target }) => area.contains(target as Node))
+      : event.buttons
+    if (finger === byFinger && !still) release()
+  }
+  const heard = new AbortController()
+  // Not captured: the blur of any element would end the hold.
+  const options = { passive: true, signal: heard.signal }
+  for (const type of ['touchstart', 'pointerdown'] as const)
+    area.addEventListener(type, onDown, options)
+  for (const type of ['touchend', 'touchcancel'] as const)
+    window.addEventListener(type, onUp, options)
+  for (const type of ['pointerup', 'pointercancel', 'pointermove'] as const)
+    window.addEventListener(type, onUp, options)
+  window.addEventListener('blur', release, options)
+  document.addEventListener('visibilitychange', release, options)
+  return {
+    // A finger on a page that has gone is not heard of again.
+    held: () => on instanceof Node && on.isConnected,
+    stop: () => heard.abort(),
+  }
+}
+
 /**
  * Lets a scroll of the reader's get where it goes while the strip's pages
  * come (O136): WebKit gives up the rest of it as a page above changes size.

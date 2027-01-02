@@ -1,6 +1,14 @@
 import { act } from 'react'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { useStripScroll } from '../src/stripScroll'
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from 'vitest'
+import { useStripScroll, watchHold } from '../src/stripScroll'
 import { anchoring, fakeStrip } from './support/fakeStrip'
 import { mount, rerender } from './support/mount'
 
@@ -335,5 +343,76 @@ describe('a strip that got shorter and was moved to its new end', () => {
     strip.area.style.overflowAnchor = 'none'
     shorten(strip)
     expect(strip.at.top).toBe(2700)
+  })
+})
+
+describe('a strip the reader has hold of with a finger', () => {
+  function hold() {
+    const area = document.body.appendChild(document.createElement('div'))
+    onTestFinished(() => area.remove())
+    const onRelease = vi.fn()
+    const { held, stop } = watchHold(area, onRelease)
+    onTestFinished(stop)
+    const touch = (type: string, fingers: number, outside = 0) =>
+      area.dispatchEvent(
+        Object.assign(new Event(type, { bubbles: true }), {
+          touches: [
+            ...Array(outside).fill({ clientY: 100, target: document.body }),
+            ...Array(fingers).fill({ clientY: 100, target: area }),
+          ],
+        }),
+      )
+    // A press on a page is no hold.
+    area.dispatchEvent(new PointerEvent('pointerdown', { buttons: 1 }))
+    expect(held()).toBe(false)
+    touch('touchstart', 1)
+    expect(held()).toBe(true)
+    return { area, held, stop, touch, onRelease }
+  }
+  const pointer = (type: string, init: PointerEventInit) =>
+    window.dispatchEvent(new PointerEvent(type, init))
+
+  it('is held till the last finger is lifted', () => {
+    const { held, touch, onRelease } = hold()
+    touch('touchstart', 2)
+    touch('touchend', 1)
+    expect(held()).toBe(true)
+    expect(onRelease).not.toHaveBeenCalled()
+    touch('touchend', 0)
+    expect(held()).toBe(false)
+    expect(onRelease).toHaveBeenCalledOnce()
+  })
+
+  it('is held no longer for a finger that rests outside it', () => {
+    const { held, touch, onRelease } = hold()
+    touch('touchstart', 1, 1)
+    touch('touchend', 1, 1)
+    expect(held()).toBe(true)
+    touch('touchend', 0, 1)
+    expect(held()).toBe(false)
+    expect(onRelease).toHaveBeenCalledOnce()
+  })
+
+  it('is held on where the browser takes the finger’s pointer for its scroll', () => {
+    const { held } = hold()
+    pointer('pointercancel', { pointerType: 'touch' })
+    expect(held()).toBe(true)
+  })
+
+  it('is held on where a mouse moves', () => {
+    const { held } = hold()
+    pointer('pointermove', { pointerType: 'mouse' })
+    expect(held()).toBe(true)
+  })
+
+  it('tells nothing once it is no longer watched, nor of what was not held', () => {
+    const { stop, touch, onRelease } = hold()
+    touch('touchend', 0)
+    touch('touchend', 0)
+    expect(onRelease).toHaveBeenCalledOnce()
+    touch('touchstart', 1)
+    stop()
+    touch('touchend', 0)
+    expect(onRelease).toHaveBeenCalledOnce()
   })
 })
