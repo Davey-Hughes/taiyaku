@@ -114,9 +114,9 @@ export function breaksFor(
 /**
  * One volume's edition's break list replaced, every other list left alone.
  *
- * Mirrors `direction.ts`'s `setOverride`: the same merge shape, where a
- * forgotten spread would silently wipe every other volume's or edition's
- * saved breaks.
+ * A function of its own so a test can pin the merge without mounting
+ * `App.tsx`: a forgotten spread would silently wipe every other volume's or
+ * edition's saved breaks.
  */
 export function withBreaks(
   prefs: RegroupPrefs,

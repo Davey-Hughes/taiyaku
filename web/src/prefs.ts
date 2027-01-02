@@ -4,8 +4,7 @@
  * The design's rule: position and content are server-side because they must
  * survive a different machine; layout and preference are client-side, which is
  * the precedent parity breaks set. A module toggle, an animation duration and a
- * reading-direction override are all preferences about the person, not facts
- * about the work.
+ * page layout are all preferences about the person, not facts about the work.
  *
  * A stored slice is merged over the defaults rather than replacing them, so a
  * module gaining a setting does not strand every reader who saved before it

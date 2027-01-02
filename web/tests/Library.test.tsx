@@ -3224,6 +3224,10 @@ describe('the library screen, the first screen of covers', () => {
 })
 
 describe('the library page’s View panel — spec §2', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
   beforeEach(() => {
     vi.mocked(library.home).mockResolvedValue({
       continuing: [],
@@ -3233,13 +3237,13 @@ describe('the library page’s View panel — spec §2', () => {
     vi.mocked(library.grid).mockResolvedValue({ series: [], unfiled: [] })
   })
 
-  /** Library 1's page with a shell's controls, and a link to library 2's. */
-  const mountWithView = async () => {
+  /** The page at `path` with a shell's controls, and a link to library 2's. */
+  const mountWithView = async (path = '/', status = twoLibraries) => {
     let host!: HTMLElement
     await act(async () => {
       host = mount(
-        <MemoryRouter initialEntries={['/?library=1']}>
-          <StatusContext.Provider value={twoLibraries}>
+        <MemoryRouter initialEntries={[path]}>
+          <StatusContext.Provider value={status}>
             <BrowseControlsContext.Provider
               value={{ change: () => {}, reset: () => {} }}
             >
@@ -3327,6 +3331,39 @@ describe('the library page’s View panel — spec §2', () => {
     ).toEqual(['Reset'])
   })
 
+  it('has Reading direction where it is narrowed to a library, for that library', async () => {
+    const saves: unknown[] = []
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      expect(url).toBe('/api/me/reading-direction')
+      if (init?.method !== 'PUT')
+        return Response.json({ user_id: 1, entries: [] })
+      const { target, direction } = JSON.parse(String(init.body))
+      saves.push({ target, direction })
+      return new Response(null, { status: 204 })
+    })
+    const panel = openView(await mountWithView('/?library=3', grouped()))
+    await land()
+    const select = selectLabelled(panel, 'Reading direction')
+    await flush(() => {
+      select.value = 'ltr'
+      select.dispatchEvent(new Event('change', { bubbles: true }))
+    })
+    expect(saves).toEqual([
+      { target: { kind: 'library', id: 3 }, direction: 'ltr' },
+    ])
+  })
+
+  it.each([
+    ['every library', '/'],
+    ['a group', '/?group=7'],
+    ['a library that is not there', '/?library=9'],
+    ['a value that is no id', '/?library=x'],
+  ])('has no Reading direction for %s', async (_, path) => {
+    const panel = openView(await mountWithView(path, grouped()))
+    expect(panel.textContent).toContain('Cover size')
+    expect(panel.textContent).not.toContain('Reading direction')
+  })
+
   it('choosing Apart in View draws the grid in two sections and keeps the choice', async () => {
     vi.mocked(library.grid).mockResolvedValue({
       series: [series({ id: 1, title: 'Alpha' })],
@@ -3386,7 +3423,7 @@ describe('the library page’s View panel — spec §2', () => {
   it('closes when the page navigates, the page staying', async () => {
     // `click()` sends no pointer press and moves no focus, so only the
     // navigation itself can close the panel here.
-    const host = await mountWithView()
+    const host = await mountWithView('/?library=1')
     const panel = openView(host)
     const button = viewButton(host)
     await act(async () => {

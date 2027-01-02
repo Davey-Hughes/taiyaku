@@ -31,7 +31,7 @@ import { stripShape } from './stripImages'
 export interface GroupViewProps {
   group: Group
   mode: Mode
-  /** The viewed edition's direction, override included — `cellsFor`'s. */
+  /** The direction the pages are drawn in — `cellsFor`'s. */
   reading: Direction
   src: (slot: number) => string
   alt: (slot: number) => string

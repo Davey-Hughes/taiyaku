@@ -231,9 +231,9 @@ export function withSlice<P extends object>(
  * One module's slice changed, given its current value.
  *
  * The shape every preference-writing key press has: read this module's slice
- * out of the map, apply one rule to it, put it back. In `direction.ts`, a
- * hand-written copy that forgot to spread would wipe every other edition's
- * saved override, which `setOverride` exists to prevent.
+ * out of the map, apply one rule to it, put it back. A hand-written
+ * copy that forgot to spread would drop the rest of the slice: in
+ * `regroup.ts`, every other volume's saved breaks.
  */
 export function changeSlice<P extends object>(
   map: Record<string, object>,

@@ -595,6 +595,19 @@ a.account-button {
   background: var(--field);
 }
 
+/* A sentence under a row. No width of its own, so it wraps in the panel its
+ * rows size and does not widen it as it comes. */
+.view-note {
+  width: 0;
+  min-width: 100%;
+  margin: 0;
+  font-size: var(--text-ui);
+}
+
+.view-note[role="alert"] {
+  color: var(--danger);
+}
+
 /* A declared slider (`settingsFields.tsx`), in the View panel and the
  * reader's Settings alike: its name and value on one row, the slider the
  * panel's width under them, so a drag has the most travel. */

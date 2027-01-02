@@ -3,11 +3,11 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use axum::response::Response;
 use serde_json::{Value, json};
-use taiyaku_library::{Library, account, import};
+use taiyaku_library::{Library, account, import, reading_direction::Resolved};
 use tower::ServiceExt as _;
 
 use crate::test_support::{self, Fixture, authenticating_as, body_string};
-use crate::{ServeState, Works, build_router};
+use crate::{ServeState, Works, build_router, works};
 
 const PATH: &str = "/api/me/reading-direction";
 const WRITER: &str = "7e3c4438-6cb3-45be-93fa-7717bbdd405d";
@@ -56,6 +56,26 @@ async fn accept(router: &Router, write: &Value) {
     assert!(body_string(response).await.is_empty());
 }
 
+/// `GET /api/works/{slug}`, asking whether the copy tagged `have` is current.
+async fn open(router: &Router, slug: &str, have: Option<&str>) -> Response {
+    let mut request = Request::builder().uri(format!("/api/works/{slug}"));
+    if let Some(tag) = have {
+        request = request.header(header::IF_NONE_MATCH, tag);
+    }
+    router
+        .clone()
+        .oneshot(request.body(Body::empty()).unwrap())
+        .await
+        .unwrap()
+}
+
+fn direction_of(response: &Response) -> Option<&str> {
+    response
+        .headers()
+        .get("taiyaku-reading-direction")
+        .map(|value| value.to_str().unwrap())
+}
+
 fn edit(target: Value, direction: Value, writer: &str, sequence: i64) -> Value {
     json!({"target": target, "direction": direction, "seed": false, "writer": writer, "sequence": sequence})
 }
@@ -91,6 +111,13 @@ fn contract_router() -> (Router, std::sync::Arc<ServeState>, Fixture) {
         )
         .unwrap();
         import::scanned(&conn, &serial, None).unwrap();
+        let western = taiyaku_core::Sidecar::from_json(
+            r#"{"taiyaku":1,"work":{"title":"Western","reading":"ltr"},
+                 "editions":{"raw":{"label":"Raw","members":[{"path":"western.cbz","sha256":"western","pages":2}]}},
+                 "hub":"raw","alignments":[]}"#,
+        )
+        .unwrap();
+        import::scanned(&conn, &western, None).unwrap();
         conn.execute_batch(
             "UPDATE work SET slug = 'one-shot' WHERE slug = 't';
              UPDATE work SET series_id = 42 WHERE slug = 'serial';
@@ -99,7 +126,8 @@ fn contract_router() -> (Router, std::sync::Arc<ServeState>, Fixture) {
         )
         .unwrap();
     }
-    let (_, state) = test_support::router_over(library, Works::fixed(Vec::new()), &fixture);
+    let served = Works::fixed(works::from_library(&library).unwrap());
+    let (_, state) = test_support::router_over(library, served, &fixture);
     let reader = authenticating_as(build_router(state.clone()), &state.library, 7);
     (reader, state, fixture)
 }
@@ -421,4 +449,119 @@ async fn direction_visibility() {
             {"target":{"kind":"global"},"direction":"ltr","revision":1}
         ]})
     );
+}
+
+fn ltr_for_the_series() -> Value {
+    edit(json!({"kind":"series","id":42}), json!("ltr"), WRITER, 1)
+}
+
+#[tokio::test]
+async fn the_document_carries_the_resolved_direction() {
+    let (reader, _state, _fixture) = contract_router();
+    accept(&reader, &ltr_for_the_series()).await;
+    let volume = open(&reader, "serial", None).await;
+    assert_eq!(volume.status(), StatusCode::OK);
+    assert_eq!(direction_of(&volume), Some("ltr; series=42"));
+    let standalone = open(&reader, "one-shot", None).await;
+    assert_eq!(standalone.status(), StatusCode::OK);
+    assert_eq!(direction_of(&standalone), Some("rtl"));
+}
+
+#[tokio::test]
+async fn a_document_that_says_ltr_is_sent_ltr_over_the_global_choice() {
+    let (reader, _state, _fixture) = contract_router();
+    let global = edit(json!({"kind":"global"}), json!("rtl"), WRITER, 1);
+    accept(&reader, &global).await;
+    let response = open(&reader, "western", None).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(direction_of(&response), Some("ltr"));
+}
+
+#[tokio::test]
+async fn a_304_carries_a_choice_made_since() {
+    let (reader, _state, _fixture) = contract_router();
+    let first = open(&reader, "serial", None).await;
+    assert_eq!(direction_of(&first), Some("rtl; series=42"));
+    let tag = first.headers()[header::ETAG].to_str().unwrap();
+    accept(&reader, &ltr_for_the_series()).await;
+    let again = open(&reader, "serial", Some(tag)).await;
+    assert_eq!(again.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(direction_of(&again), Some("ltr; series=42"));
+}
+
+#[tokio::test]
+async fn a_direction_changes_neither_the_document_nor_its_tag() {
+    let (reader, _state, _fixture) = contract_router();
+    let before = open(&reader, "serial", None).await;
+    accept(&reader, &ltr_for_the_series()).await;
+    let after = open(&reader, "serial", None).await;
+    assert_ne!(direction_of(&before), direction_of(&after));
+    assert_eq!(
+        before.headers()[header::ETAG],
+        after.headers()[header::ETAG]
+    );
+    assert_eq!(body_string(before).await, body_string(after).await);
+}
+
+/// Manga's directory holds Kids', so Kids' account still opens the book that
+/// Manga's choice turned before the revoke.
+#[tokio::test]
+async fn a_revoked_librarys_choice_does_not_reach_the_header() {
+    let nested = test_support::router_over_a_library_nested_in_another();
+    let state = &nested.state;
+    add_reader(&state.library);
+    let slug: String = {
+        let conn = state.library.conn();
+        account::grant_library(&conn, 7, nested.manga).unwrap();
+        account::grant_library(&conn, 7, nested.kids).unwrap();
+        conn.query_row(
+            "SELECT slug FROM work WHERE title LIKE 'Kids Book%'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    let reader = authenticating_as(build_router(state.clone()), &state.library, 7);
+    let manga = json!({"kind":"library","id":nested.manga});
+    accept(&reader, &edit(manga, json!("ltr"), WRITER, 1)).await;
+    let granted = open(&reader, &slug, None).await;
+    assert!(direction_of(&granted).unwrap().starts_with("ltr"));
+    account::revoke_library(&state.library.conn(), 7, nested.manga).unwrap();
+    let revoked = open(&reader, &slug, None).await;
+    assert_eq!(revoked.status(), StatusCode::OK);
+    assert!(direction_of(&revoked).unwrap().starts_with("rtl"));
+}
+
+#[tokio::test]
+async fn a_book_opens_when_the_choices_cannot_be_read() {
+    let (reader, state, _fixture) = contract_router();
+    let first = open(&reader, "serial", None).await;
+    let tag = first.headers()[header::ETAG].to_str().unwrap();
+    state
+        .library
+        .conn()
+        .execute("DROP TABLE reading_direction_global", [])
+        .unwrap();
+    for have in [None, Some(tag)] {
+        let response = open(&reader, "serial", have).await;
+        assert_eq!(response.status(), StatusCode::OK, "{have:?}");
+        assert_eq!(direction_of(&response), None);
+        assert_eq!(response.headers()[header::ETAG], tag);
+        assert!(body_string(response).await.contains("\"Serial\""));
+    }
+}
+
+#[test]
+fn the_header_reads_as_the_contract_says() {
+    let contract = contract();
+    let rows = contract["headers"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    for row in rows {
+        let direction: super::Direction = serde_json::from_value(row["direction"].clone()).unwrap();
+        let resolved = Resolved {
+            direction: direction.into(),
+            series: row.get("series").map(|id| id.as_i64().unwrap()),
+        };
+        assert_eq!(super::header_text(resolved), row["value"], "{row}");
+    }
 }

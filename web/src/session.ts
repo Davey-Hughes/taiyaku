@@ -22,13 +22,13 @@ export interface Alignment {
 /**
  * Every intent but `chrome`, `module`, `correct`, `account` and `library`.
  * Showing or hiding the strip is UI state with no bearing on `ReadingState`, a
- * module's own key (direction's `d`) acts on that module's own preference
- * slice, not on `ReadingState` either, a correction is a write to the sidecar's
- * alignment — it names a `Pending` assertion, not a change to where the reader
- * is looking — the account panel is a screen over the reader rather than
- * anything about which page it is showing, and leaving the reader entirely is
- * `App.tsx`'s `onLeave`, not a change to where it is looking either. None of
- * the five has anything to hand `applyIntent`.
+ * module's own key acts on that module's own preference slice or, direction's
+ * `d`, on `Session.reading`, not on `ReadingState` either, a correction is a
+ * write to the sidecar's alignment — it names a `Pending` assertion, not a
+ * change to where the reader is looking — the account panel is a screen over
+ * the reader rather than anything about which page it is showing, and leaving
+ * the reader entirely is `App.tsx`'s `onLeave`, not a change to where it is
+ * looking either. None of the five has anything to hand `applyIntent`.
  *
  * `App.tsx`'s keydown handler branches on all five before `applyIntent` is
  * ever called, and this excludes them at the type level rather than leaving a
@@ -133,7 +133,7 @@ export function applyIntent(
       // *image* — see `pairing.ts`'s `stepToGroup` for what that fixes and
       // what it costs. The slot fallback is what keeps this function usable
       // without a renderer: `groups` is a property of how the page is being
-      // drawn right now (mode, direction override, hand-inserted breaks),
+      // drawn right now (mode, reading direction, hand-inserted breaks),
       // which nothing below the component tree knows.
       if (groups)
         return {

@@ -17,7 +17,7 @@
  * it, so Tab from the button enters it; Escape, a press or focus outside,
  * and any navigation close it.
  */
-import { useContext } from 'react'
+import { type ReactNode, useContext } from 'react'
 import {
   BrowseControlsContext,
   type BrowsePrefs,
@@ -47,7 +47,14 @@ function sendRowClick(event: React.MouseEvent<HTMLDivElement>) {
   box.click()
 }
 
-export function ViewMenu({ keys }: { keys: readonly (keyof BrowsePrefs)[] }) {
+export function ViewMenu({
+  keys,
+  children,
+}: {
+  keys: readonly (keyof BrowsePrefs)[]
+  /** Rows for what is no browse preference, which Reset leaves alone. */
+  children?: ReactNode
+}) {
   const prefs = useBrowsePrefs()
   const controls = useContext(BrowseControlsContext)
   const { open, toggle, wrap, button, panelId } = usePopover()
@@ -93,6 +100,7 @@ export function ViewMenu({ keys }: { keys: readonly (keyof BrowsePrefs)[] }) {
             }}
           />
         ))}
+        {children}
         <button type="button" className="view-reset" onClick={controls.reset}>
           Reset
         </button>

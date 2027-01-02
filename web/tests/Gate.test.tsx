@@ -17,6 +17,7 @@ import { leaveBookPreload, preloadBook } from '../src/bookPreload'
 import { Gate } from '../src/Gate.tsx'
 import { useGate } from '../src/gate'
 import { PositionSaveSession } from '../src/positionSaves'
+import { saveDirection, unsavedDirection } from '../src/readingDirection'
 import { entryOf, read, readSet } from '../src/reads'
 import { type ScanFeed, useScanFeed } from '../src/scanFeed'
 import { lastLibraryAddress, useKeptScroll } from '../src/scrollKeeper'
@@ -510,6 +511,39 @@ describe('the sign-in gate', () => {
     await settle()
     expect(guarded(host)).toBe('no gate')
   })
+
+  /** A choice is the account's that made it, whoever signs in next. */
+  it.each(['sign-out', '401'] as const)(
+    'drops a reading direction left waiting on a %s',
+    async (how) => {
+      const { revoke } = server(ADMIN)
+      const answer = globalThis.fetch
+      const held = deferred<Response>()
+      const sent: string[] = []
+      vi.stubGlobal('fetch', (input: string, init?: RequestInit) => {
+        if (init?.method !== 'PUT') return answer(input, init)
+        sent.push(String(init.body))
+        return held.promise
+      })
+      const host = await show()
+      void saveDirection({ kind: 'series', id: 42 }, 'ltr')
+      const waited = saveDirection({ kind: 'library', id: 3 }, 'ltr')
+      expect(sent).toHaveLength(1)
+
+      if (how === '401') revoke()
+      await click(host, how === '401' ? 'call' : 'sign-out')
+      expect(form(host), 'the sign-in form').not.toBeNull()
+      await signIn(host)
+      expect(guarded(host)).toBe('7/true')
+      held.resolve(new Response(null, { status: 204 }))
+      await settle()
+
+      expect(sent).toHaveLength(1)
+      expect(await waited).toBe(false)
+      expect(unsavedDirection({ kind: 'series', id: 42 })).toBeUndefined()
+      expect(unsavedDirection({ kind: 'library', id: 3 })).toBeUndefined()
+    },
+  )
 
   it('invalidates an active position save session on signing out', async () => {
     server(ADMIN)

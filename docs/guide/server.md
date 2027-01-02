@@ -304,9 +304,36 @@ inaccessible target. A [demo's visitor](#a-demo-anyone-can-open) can use 32
 writer UUIDs: a 33rd is answered `403`, and the 32 go on working. Fetch GET
 after the queue drains to learn the canonical values and revisions.
 
+`GET /api/works/{slug}` carries the direction the account reads that book in, on
+a `200` and on a `304`:
+
+```
+taiyaku-reading-direction: ltr; series=42
+taiyaku-reading-direction: rtl
+```
+
+`series` is the series the book is in, the target a client writes to when the
+reader turns the book the other way. Without it, the target is the work. The
+server takes the first of these that decides:
+
+1. The series' own choice or, for a book in no series, the book's own.
+2. The choice of the libraries that hold the series, or the book in no series.
+   Only libraries the account was granted count. If two of them disagree,
+   neither counts.
+3. The document's own `work.reading`, where it is `ltr`: a scanned work of PDFs
+   alone, unless each declares right to left, or a sidecar that says so.
+4. The account's global choice.
+5. Right to left.
+
+The document and its `ETag` do not change with a choice. If the choices can't be
+read, the server logs it and answers `200` with the document and no header, even
+where `If-None-Match` matches: after a `304` a browser would keep the header it
+stored, which can be another account's. A client that gets no header, as from an
+older server, uses the document's `work.reading`.
+
 These preferences leave the catalog's reading direction and reading progress
 untouched. See the [shared JSON examples](../contracts/reading-direction.json)
-for the snapshot, writes and rejected inputs.
+for the snapshot, writes, header values and rejected inputs.
 
 ## Account library arrangement
 

@@ -228,7 +228,7 @@ export function emptyBreaksCache(): DerivedBreaksCache {
  * over the chrome and every settings change, none of which move the hub or the
  * edition. `useMemo` would be the obvious tool and is unavailable: every hook
  * in that component has to sit above its `if (!session) return null`, and the
- * hub, the viewed edition and the effective reading direction are all bound
+ * hub, the viewed edition and the reading direction are all bound
  * below it. So the memo is written out, over a cache the caller keeps in a ref.
  *
  * The resolver is compared by identity rather than by name, deliberately: a

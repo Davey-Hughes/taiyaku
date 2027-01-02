@@ -2,8 +2,11 @@ use std::sync::Barrier;
 
 use rusqlite::{Connection, TransactionBehavior};
 
-use super::{Direction, Entry, Target, Write, apply, entries};
-use crate::{Library, schema};
+use super::{
+    Direction::{self, Ltr, Rtl},
+    Entry, Resolved, Target, Write, apply, entries, resolve,
+};
+use crate::{Library, account, schema};
 
 const A: &str = "7e3c4438-6cb3-45be-93fa-7717bbdd405d";
 const B: &str = "22d2fd40-1edc-47c4-ae9b-f980ffc83743";
@@ -323,4 +326,198 @@ fn deletion_is_scoped() {
         1,
     );
     assert_entries(&db, OTHER_READER, &[other_global]);
+}
+
+/// Libraries 3 and 4, each of one directory. Series 42 has a volume in each:
+/// `first` in library 3's and `second` in library 4's. `one-shot`, in no
+/// series, is in library 3's. Reader 7 is granted both.
+fn shelves() -> Library {
+    let db = Library::open_in_memory().expect("open library");
+    insert_readers(&db.conn());
+    db.conn()
+        .execute_batch(
+            "INSERT INTO library (id, name) VALUES (3, 'Third'), (4, 'Fourth');
+             INSERT INTO root (id, path) VALUES (1, '/three'), (2, '/four');
+             INSERT INTO library_root (library_id, root_id) VALUES (3, 1), (4, 2);
+             INSERT INTO series (id, sort_title) VALUES (42, 'Series');
+             INSERT INTO work (id, content_key, slug, series_id, title, reading, hub) VALUES
+               (10, 'a', 'first', 42, 'First', 'rtl', 'raw'),
+               (11, 'b', 'second', 42, 'Second', 'rtl', 'raw'),
+               (12, 'c', 'one-shot', NULL, 'One Shot', 'rtl', 'raw');
+             INSERT INTO edition (id, work_id, key, label) VALUES
+               (1, 10, 'raw', 'Raw'), (2, 11, 'raw', 'Raw'), (3, 12, 'raw', 'Raw');
+             INSERT INTO member (edition_id, ordinal, path, sha256, pages, root_id) VALUES
+               (1, 0, '/three/first.cbz', 'a', 1, 1),
+               (2, 0, '/four/second.cbz', 'b', 1, 2),
+               (3, 0, '/three/one-shot.cbz', 'c', 1, 1);",
+        )
+        .expect("two libraries sharing a series");
+    for library in [3, 4] {
+        account::grant_library(&db.conn(), READER, library).expect("grant");
+    }
+    db
+}
+
+/// Set each choice for `user_id`, in order.
+fn choose(db: &Library, user_id: i64, choices: &[(Target, Option<Direction>)]) {
+    for (sequence, &(target, direction)) in (1..).zip(choices) {
+        let writer = format!("{A}-{target:?}");
+        apply_write(db, user_id, target, direction, false, &writer, sequence);
+    }
+}
+
+/// What reader 7, with the grants it now has, is told of `slug`.
+fn resolved(db: &Library, slug: &str, file_says: Direction) -> Option<Resolved> {
+    let conn = db.conn();
+    let access = account::access_for(&conn, READER).expect("access");
+    resolve(&conn, READER, &access, slug, file_says).expect("resolve")
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "compared with what `resolve` answers"
+)]
+fn told(direction: Direction, series: Option<i64>) -> Option<Resolved> {
+    Some(Resolved { direction, series })
+}
+
+#[test]
+fn the_series_choice_wins_over_its_library() {
+    let db = shelves();
+    choose(
+        &db,
+        READER,
+        &[(SERIES, Some(Rtl)), (Target::Library(3), Some(Ltr))],
+    );
+    assert_eq!(resolved(&db, "first", Rtl), told(Rtl, Some(42)));
+}
+
+#[test]
+fn a_library_choice_reaches_every_work_of_a_series_it_holds() {
+    let db = shelves();
+    choose(&db, READER, &[(Target::Library(3), Some(Ltr))]);
+    assert_eq!(resolved(&db, "first", Rtl), told(Ltr, Some(42)));
+    assert_eq!(resolved(&db, "second", Rtl), told(Ltr, Some(42)));
+}
+
+#[test]
+fn a_library_choice_leaves_a_standalone_it_does_not_hold() {
+    let db = shelves();
+    choose(&db, READER, &[(Target::Library(4), Some(Ltr))]);
+    assert_eq!(resolved(&db, "one-shot", Rtl), told(Rtl, None));
+}
+
+#[test]
+fn a_library_choice_leaves_a_series_it_does_not_hold() {
+    let db = shelves();
+    db.conn()
+        .execute("UPDATE member SET root_id = 1 WHERE root_id = 2", [])
+        .expect("move the series' last file out of library 4");
+    choose(&db, READER, &[(Target::Library(4), Some(Ltr))]);
+    assert_eq!(resolved(&db, "first", Rtl), told(Rtl, Some(42)));
+    assert_eq!(resolved(&db, "second", Rtl), told(Rtl, Some(42)));
+}
+
+#[test]
+fn libraries_that_disagree_do_not_count() {
+    let disagreeing = [
+        (Target::Library(3), Some(Ltr)),
+        (Target::Library(4), Some(Rtl)),
+    ];
+    let db = shelves();
+    choose(&db, READER, &disagreeing);
+    assert_eq!(resolved(&db, "first", Rtl), told(Rtl, Some(42)));
+    choose(&db, READER, &[(Target::Global, Some(Ltr))]);
+    assert_eq!(resolved(&db, "first", Rtl), told(Ltr, Some(42)));
+}
+
+#[test]
+fn a_cleared_library_choice_does_not_disagree() {
+    let db = shelves();
+    choose(
+        &db,
+        READER,
+        &[(Target::Library(3), Some(Ltr)), (Target::Library(4), None)],
+    );
+    assert_eq!(resolved(&db, "first", Rtl), told(Ltr, Some(42)));
+}
+
+/// Library 3's directory is library 4's too, so the account still sees all it
+/// holds: the grant alone tells the two apart.
+#[test]
+fn a_library_the_account_is_not_granted_does_not_count() {
+    let db = shelves();
+    db.conn()
+        .execute(
+            "INSERT INTO library_root (library_id, root_id) VALUES (4, 1)",
+            [],
+        )
+        .expect("share the directory");
+    choose(&db, READER, &[(Target::Library(3), Some(Ltr))]);
+    assert_eq!(resolved(&db, "first", Rtl), told(Ltr, Some(42)));
+    account::revoke_library(&db.conn(), READER, 3).expect("revoke");
+    assert_eq!(resolved(&db, "first", Rtl), told(Rtl, Some(42)));
+}
+
+#[test]
+fn a_file_that_says_ltr_wins_over_the_global_choice() {
+    let db = shelves();
+    choose(&db, READER, &[(Target::Global, Some(Rtl))]);
+    assert_eq!(resolved(&db, "first", Ltr), told(Ltr, Some(42)));
+}
+
+#[test]
+fn a_library_choice_wins_over_what_the_file_says() {
+    let db = shelves();
+    choose(&db, READER, &[(Target::Library(3), Some(Rtl))]);
+    assert_eq!(resolved(&db, "first", Ltr), told(Rtl, Some(42)));
+}
+
+#[test]
+fn a_standalone_has_its_own_choice() {
+    let db = shelves();
+    let one_shot = Target::Work(12);
+    choose(
+        &db,
+        READER,
+        &[(one_shot, Some(Ltr)), (Target::Library(3), Some(Rtl))],
+    );
+    assert_eq!(resolved(&db, "one-shot", Rtl), told(Ltr, None));
+    apply_write(&db, READER, one_shot, None, false, B, 1);
+    assert_eq!(
+        resolved(&db, "one-shot", Ltr),
+        told(Rtl, None),
+        "with its own choice cleared, its library's counts"
+    );
+}
+
+#[test]
+fn a_choice_from_before_a_book_joined_a_series_does_not_count() {
+    let db = shelves();
+    choose(&db, READER, &[(Target::Work(12), Some(Ltr))]);
+    db.conn()
+        .execute("UPDATE work SET series_id = 42 WHERE id = 12", [])
+        .expect("file it in the series");
+    assert_eq!(resolved(&db, "one-shot", Rtl), told(Rtl, Some(42)));
+}
+
+#[test]
+fn another_accounts_choice_does_not_count() {
+    let db = shelves();
+    choose(&db, OTHER_READER, &[(SERIES, Some(Ltr))]);
+    assert_eq!(resolved(&db, "first", Rtl), told(Rtl, Some(42)));
+}
+
+#[test]
+fn nothing_chosen_is_right_to_left() {
+    let db = shelves();
+    assert_eq!(resolved(&db, "first", Rtl), told(Rtl, Some(42)));
+    assert_eq!(resolved(&db, "one-shot", Rtl), told(Rtl, None));
+}
+
+#[test]
+fn a_slug_no_work_has_resolves_to_nothing() {
+    let db = shelves();
+    choose(&db, READER, &[(Target::Global, Some(Ltr))]);
+    assert_eq!(resolved(&db, "absent", Ltr), None);
 }

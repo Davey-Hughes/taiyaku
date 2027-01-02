@@ -1,4 +1,4 @@
-import { Activity, Suspense, act } from 'react'
+import { Activity, Suspense, act, useState } from 'react'
 import {
   MemoryRouter,
   type MemoryRouterProps,
@@ -67,6 +67,12 @@ vi.mock('../src/library', async (importOriginal) => ({
 vi.mock('../src/routeChunks', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/routeChunks')>()),
   preloadReaderForPath: vi.fn(),
+}))
+
+// The View panel's reading direction is read by itself, beside the page's reads.
+vi.mock('../src/readingDirection', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/readingDirection')>()),
+  readingDirections: vi.fn(async () => ({ user_id: 1, entries: [] })),
 }))
 
 vi.mock('../src/metadata', async (importOriginal) => ({
@@ -2813,11 +2819,24 @@ describe('Series, read through the store', () => {
 })
 
 describe('Series, its View panel — spec §2', () => {
+  let saves: unknown[]
+
   beforeEach(() => {
     vi.mocked(library.oneSeries).mockResolvedValue({
       series: card(),
       works: [work()],
     })
+    saves = []
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      expect([init?.method, url]).toEqual(['PUT', '/api/me/reading-direction'])
+      const { target, direction } = JSON.parse(String(init?.body))
+      saves.push({ target, direction })
+      return new Response(null, { status: 204 })
+    })
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
   })
 
   /**
@@ -2834,7 +2853,7 @@ describe('Series, its View panel — spec §2', () => {
       ]
     })
 
-  it('holds Layout, Edition selector, Panel, Cover size, Show full grid titles, Always show aligned and Reset, in sentence case', async () => {
+  it('holds Layout, Edition selector, Panel, Cover size, Show full grid titles, Always show aligned, Reading direction and Reset, in sentence case', async () => {
     let host!: HTMLElement
     await act(async () => {
       host = mount(
@@ -2869,10 +2888,95 @@ describe('Series, its View panel — spec §2', () => {
       ['Show full grid titles', 'checkbox', []],
       ['Reading progress', 'checkbox', []],
       ['Always show aligned', 'checkbox', []],
+      [
+        'Reading direction',
+        'SELECT',
+        ['Automatic', 'Right to left', 'Left to right'],
+      ],
     ])
     expect(
       [...panel.querySelectorAll('button')].map((b) => b.textContent),
     ).toEqual(['Reset'])
+  })
+
+  // The three places the page draws View, and an address narrowed to a library.
+  it.each([
+    ['grid', false, '/series/42'],
+    ['grid', false, '/series/42?library=3'],
+    ['table', false, '/series/42'],
+    ['table', true, '/series/42'],
+  ] as const)(
+    'saves Reading direction for the series: %s, administrator %s, %s',
+    async (layout, admin, at) => {
+      vi.mocked(library.oneSeries).mockResolvedValue({
+        series: card({ id: 42 }),
+        works: [work()],
+      })
+      const host = mount(
+        <BrowseControlsContext.Provider
+          value={{ change: () => {}, reset: () => {} }}
+        >
+          {seriesAt({ layout }, who({ admin }), at)}
+        </BrowseControlsContext.Provider>,
+      )
+      await land()
+      await land()
+      const select = [
+        ...host.querySelectorAll<HTMLLabelElement>('.view-panel label'),
+      ].find((label) => label.textContent?.startsWith('Reading direction'))
+        ?.control as HTMLSelectElement
+      await flush(() => {
+        select.value = 'rtl'
+        select.dispatchEvent(new Event('change', { bubbles: true }))
+      })
+      expect(saves).toEqual([
+        { target: { kind: 'series', id: 42 }, direction: 'rtl' },
+      ])
+    },
+  )
+
+  // Layout moves the menu in or out of the Select row, which mounts it anew.
+  it('says a Reading direction was not saved though Layout changed while its save was out', async () => {
+    const answer = deferred<Response>()
+    vi.stubGlobal('fetch', () => answer.promise)
+    // Declared here: `useComponentExportOnlyModules` refuses one at module scope.
+    function Page() {
+      const [layout, setLayout] = useState<BrowsePrefs['layout']>('grid')
+      return (
+        <BrowseControlsContext.Provider
+          value={{
+            change: (_, raw) => setLayout(raw as BrowsePrefs['layout']),
+            reset: () => {},
+          }}
+        >
+          {seriesAt({ layout }, who(), '/series/7')}
+        </BrowseControlsContext.Provider>
+      )
+    }
+    const host = mount(<Page />)
+    await land()
+    await land()
+    const select = (words: string) =>
+      [...host.querySelectorAll<HTMLLabelElement>('.view-panel label')].find(
+        (label) => label.textContent?.startsWith(words),
+      )?.control as HTMLSelectElement
+    const choose = (words: string, value: string) =>
+      flush(() => {
+        select(words).value = value
+        select(words).dispatchEvent(new Event('change', { bubbles: true }))
+      })
+    await choose('Reading direction', 'rtl')
+    const before = select('Reading direction')
+    await choose('Layout', 'table')
+    await land()
+    expect(before.isConnected).toBe(false)
+    expect(select('Reading direction').value).toBe('rtl')
+    await flush(() => answer.resolve(new Response('no', { status: 500 })))
+    await land()
+    expect(select('Reading direction').value).toBe('')
+    expect(host.querySelector('.view-panel [role="alert"]')?.textContent).toBe(
+      'Reading direction not saved.',
+    )
   })
 
   // `library.css` keeps every ⇄ shown under this attribute; the browser

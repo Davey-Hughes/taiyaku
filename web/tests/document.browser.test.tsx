@@ -857,9 +857,21 @@ it('keeps_the_configuration_libraries_table_on_hydration', async () => {
   }
 })
 
+/** View's reading direction, the one read a series' document does not seed. */
+const DIRECTIONS = '/api/me/reading-direction'
+
+/** A server that refuses every read, and the address of each, in order. */
+const refusedReads = () => {
+  const asked: string[] = []
+  vi.stubGlobal('fetch', async (url: string) => {
+    asked.push(url)
+    return new Response(null, { status: 500 })
+  })
+  return asked
+}
+
 it('updates_v2_display_cookie_when_series_layout_or_edition_selector_changes', async () => {
-  const reads = vi.fn(async () => new Response(null, { status: 500 }))
-  vi.stubGlobal('fetch', reads)
+  const asked = refusedReads()
   const root = await mountDocument(seriesSeed)
   const client = await act(() => hydrateDocument(root, seriesSeed))
   try {
@@ -893,7 +905,8 @@ it('updates_v2_display_cookie_when_series_layout_or_edition_selector_changes', a
       layout: 'table',
       editionSelector: false,
     })
-    expect(reads).not.toHaveBeenCalled()
+    // Layout mounts the View menu anew, and its field reads as it arrives.
+    expect(asked).toEqual([DIRECTIONS, DIRECTIONS])
   } finally {
     await act(() => client.unmount())
   }
@@ -909,8 +922,7 @@ it.each([
       ...seriesSeed,
       presentation: { ...presentation, layout },
     }
-    const reads = vi.fn(async () => new Response(null, { status: 500 }))
-    vi.stubGlobal('fetch', reads)
+    const asked = refusedReads()
     const errors = vi.spyOn(console, 'error')
     onTestFinished(() => errors.mockRestore())
     const root = await mountDocument(seed, { idx: 2 })
@@ -938,7 +950,7 @@ it.each([
       expect(root.querySelector('.page-back')).toBe(back)
       expect(root.querySelector('h1')).toBe(heading)
       expect(root.querySelector(bodySelector)).toBe(body)
-      expect(reads).not.toHaveBeenCalled()
+      expect(asked).toEqual([DIRECTIONS])
       expect(errors).not.toHaveBeenCalled()
     } finally {
       if (client) await act(() => client!.unmount())

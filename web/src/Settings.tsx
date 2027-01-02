@@ -28,7 +28,7 @@ export interface SettingsProps {
    * and a slice without a key that key's default (`module.ts`'s `sliceFor`).
    *
    * Typed `object` rather than `Record<string, unknown>`: each module's own
-   * prefs type (`DirectionPrefs`, …) is a plain interface with no index
+   * prefs type (`LayoutPrefs`, …) is a plain interface with no index
    * signature, which the latter requires and no module should declare just to
    * be handed to this panel. `Settings`'s own `modulePrefs` read narrows with
    * a cast where a key is looked up by name.

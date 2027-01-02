@@ -443,6 +443,7 @@ describe('applyLanded', () => {
     work: WORK,
     resolver: offsetResolver(),
     reading: 'rtl' as const,
+    directionTarget: { kind: 'work' as const, slug: WORK },
     editions: ['raw', 'en'],
     alignments: [],
     state: { authority: 'raw', slot: 3, viewing: 'raw' },

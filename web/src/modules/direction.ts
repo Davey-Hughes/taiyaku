@@ -2,78 +2,54 @@ import type { ReaderModule } from '../module'
 
 export type Direction = 'rtl' | 'ltr'
 
-/** Overrides are per edition, because editions of one work can differ. */
-export interface DirectionPrefs {
-  override: Record<string, Direction>
+/** How the account reads a book, and the series a choice made in it is kept for. */
+export interface SentDirection {
+  direction: Direction
+  /** Absent for a book in no series. */
+  series?: number
 }
 
 /**
- * Which way the pages read.
- *
- * `work.reading` in the sidecar is a fact about the work and is never written
- * back to. An override is a preference about the person reading it, so it lives
- * client-side with the other preferences.
+ * What a `taiyaku-reading-direction` header says; `undefined` for none, or
+ * one this build can't read. A parameter it does not know is passed over, so
+ * a server can add one. `readingDirection.ts` hands this on; it is here so
+ * that `api.ts` can call it and still import none of its own callers.
  */
-export function effectiveDirection(
-  sidecar: Direction,
-  override: Direction | undefined,
-): Direction {
-  return override ?? sidecar
+export function parseDirection(
+  header: string | null,
+): SentDirection | undefined {
+  const [direction, ...parameters] = (header ?? '')
+    .split(';')
+    .map((part) => part.trim())
+  if (direction !== 'rtl' && direction !== 'ltr') return undefined
+  const named = parameters.find((parameter) => /^series(=|$)/.test(parameter))
+  if (named === undefined) return { direction }
+  const series = Number(/^series=([1-9]\d*)$/.exec(named)?.[1])
+  return Number.isSafeInteger(series) ? { direction, series } : undefined
 }
+
+/** The other direction. */
+export const turned = (direction: Direction): Direction =>
+  direction === 'rtl' ? 'ltr' : 'rtl'
 
 /** `directionModule`'s own declared intent string — read here by `App.tsx` rather than duplicated as a literal. */
 export const TOGGLE_INTENT = 'direction:toggle'
 
-export const directionModule: ReaderModule<DirectionPrefs> = {
+/**
+ * `d`, a key and nothing kept in the browser: the account keeps the direction
+ * (`readingDirection.ts`).
+ */
+export const directionModule: ReaderModule<Record<string, never>> = {
   id: 'direction',
   label: 'Reading direction',
-  defaults: { override: {} },
+  defaults: {},
   keys: [
     {
       key: 'd',
       intent: TOGGLE_INTENT,
-      label: 'flip this edition between right-to-left and left-to-right',
+      label: 'flip this series between right-to-left and left-to-right',
     },
   ],
-}
-
-/**
- * Set one edition's override, leaving every other edition's alone.
- *
- * A function of its own so a test can pin it without mounting `App.tsx`:
- * written out there, a one-line regression (forgetting to spread
- * `prefs.override` before writing the one key that changed) would silently
- * wipe every other edition's saved override on the next toggle.
- */
-export function setOverride(
-  prefs: DirectionPrefs,
-  edition: string,
-  direction: Direction,
-): DirectionPrefs {
-  return { ...prefs, override: { ...prefs.override, [edition]: direction } }
-}
-
-/**
- * `d`'s flip: this edition the other way round, leaving every other edition's
- * override alone.
- *
- * **Flipped against the direction currently in *effect*, not against the
- * override.** An edition with no override yet reads the sidecar's own
- * `work.reading`, so flipping from `override[edition]` — `undefined` — would
- * have to guess a starting point, and on a right-to-left work the first press
- * of `d` would set `rtl` and appear to do nothing. `effectiveDirection` is
- * what makes the first press always visible.
- *
- * Kept out of `App.tsx`'s `d` handler, which would put the one rule that
- * decides what a keypress means somewhere no test could reach.
- */
-export function flipped(
-  sidecarReading: Direction,
-  prefs: DirectionPrefs,
-  edition: string,
-): DirectionPrefs {
-  const now = effectiveDirection(sidecarReading, prefs.override[edition])
-  return setOverride(prefs, edition, now === 'rtl' ? 'ltr' : 'rtl')
 }
 
 /**

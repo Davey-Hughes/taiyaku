@@ -1,62 +1,29 @@
 import { describe, expect, it } from 'vitest'
-import {
-  directionModule,
-  effectiveDirection,
-  flipped,
-  setOverride,
-  stepFor,
-  type DirectionPrefs,
-} from '../../src/modules/direction'
-
-describe('effectiveDirection', () => {
-  it('uses the sidecar when there is no override', () => {
-    expect(effectiveDirection('rtl', undefined)).toBe('rtl')
-    expect(effectiveDirection('ltr', undefined)).toBe('ltr')
-  })
-
-  it('lets an override win', () => {
-    expect(effectiveDirection('rtl', 'ltr')).toBe('ltr')
-  })
-
-  it('treats an override equal to the sidecar as a no-op, not an error', () => {
-    expect(effectiveDirection('rtl', 'rtl')).toBe('rtl')
-  })
-})
+import { directionModule, stepFor, turned } from '../../src/modules/direction'
 
 describe('directionModule', () => {
-  it('defaults to no override, so the sidecar governs until asked otherwise', () => {
-    expect(directionModule.defaults.override).toEqual({})
+  it('claims exactly one key, and says what it turns', () => {
+    expect(directionModule.keys?.map(({ key, label }) => [key, label])).toEqual(
+      [['d', 'flip this series between right-to-left and left-to-right']],
+    )
   })
 
-  it('claims exactly one key', () => {
-    expect(directionModule.keys?.map((k) => k.key)).toEqual(['d'])
+  // A preference here would be drawn in the settings panel and kept by the
+  // browser, where the account keeps the direction.
+  it('keeps nothing in the browser', () => {
+    expect(directionModule.defaults).toEqual({})
   })
 })
 
-describe('setOverride', () => {
-  it('sets the override for the given edition', () => {
-    const prefs: DirectionPrefs = { override: {} }
-    expect(setOverride(prefs, 'en-mono', 'ltr')).toEqual({
-      override: { 'en-mono': 'ltr' },
-    })
-  })
-
-  it("leaves another edition's override intact — App.tsx used to inline this merge, untested", () => {
-    const prefs: DirectionPrefs = { override: { 'en-alt': 'rtl' } }
-    expect(setOverride(prefs, 'en-mono', 'ltr')).toEqual({
-      override: { 'en-alt': 'rtl', 'en-mono': 'ltr' },
-    })
-  })
-
-  it('does not mutate the prefs object passed in', () => {
-    const prefs: DirectionPrefs = { override: { 'en-alt': 'rtl' } }
-    setOverride(prefs, 'en-mono', 'ltr')
-    expect(prefs).toEqual({ override: { 'en-alt': 'rtl' } })
+describe('turned', () => {
+  it('is the other direction', () => {
+    expect(turned('rtl')).toBe('ltr')
+    expect(turned('ltr')).toBe('rtl')
   })
 })
 
 describe('stepFor', () => {
-  it('leaves a left-to-right work alone, so nothing changes without an override', () => {
+  it('leaves a left-to-right work alone', () => {
     expect(stepFor(1, 'ltr')).toBe(1)
     expect(stepFor(-1, 'ltr')).toBe(-1)
   })
@@ -72,41 +39,5 @@ describe('stepFor', () => {
     for (const reading of ['ltr', 'rtl'] as const)
       for (const by of [1, -1] as const)
         expect(stepFor(stepFor(by, reading), reading)).toBe(by)
-  })
-})
-
-describe('flipped', () => {
-  /**
-   * **The first press of `d` is always visible.** Flipping from the *override*
-   * — `undefined` for an edition nobody has touched — would have to guess a
-   * starting point, and on a right-to-left work guessing `ltr` makes the first
-   * press set `rtl` and appear to do nothing at all.
-   */
-  it('flips against the direction in effect, not against the override', () => {
-    const fresh = directionModule.defaults
-    expect(flipped('rtl', fresh, 'raw').override.raw).toBe('ltr')
-    expect(flipped('ltr', fresh, 'raw').override.raw).toBe('rtl')
-  })
-
-  it('flips an edition that already has an override', () => {
-    const set = { override: { raw: 'ltr' as const } }
-    expect(flipped('rtl', set, 'raw').override.raw).toBe('rtl')
-  })
-
-  it('is its own inverse, so two presses are where the reader started', () => {
-    const once = flipped('rtl', directionModule.defaults, 'raw')
-    expect(flipped('rtl', once, 'raw').override.raw).toBe('rtl')
-    expect(
-      effectiveDirection('rtl', flipped('rtl', once, 'raw').override.raw),
-    ).toBe('rtl')
-  })
-
-  /** Overrides are per edition, and `setOverride`'s whole reason for existing. */
-  it('leaves every other edition’s override alone', () => {
-    const set = { override: { raw: 'ltr' as const, jp: 'ltr' as const } }
-    expect(flipped('rtl', set, 'raw').override).toEqual({
-      raw: 'rtl',
-      jp: 'ltr',
-    })
   })
 })

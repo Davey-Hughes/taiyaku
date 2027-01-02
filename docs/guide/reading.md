@@ -145,8 +145,11 @@ switch to finish.
 
 A page's **View** button holds the browse preferences that act there — layout,
 edition selector, panel, cover size and reading progress on a series page, the
-continue strip, reading progress and cover size on the library. The
-reader's own chrome has a `Library` button for the way back out.
+continue strip, reading progress and cover size on the library. On one
+library's page and on a series page it also holds
+[Reading direction](#choosing-the-reading-direction), which is your account's
+and not the browser's. The reader's own chrome has a `Library` button for the
+way back out.
 
 A part-read volume or book shows how far you are through it: a thin line at
 the foot of its cover, filled with the accent colour to the share you have
@@ -276,6 +279,43 @@ If the same book appears in both Continue and the grid, its cover controls
 reflect your edits in either panel.
 For automatic series artwork, volumes with no cover are skipped when another
 volume has artwork. An explicitly selected cover volume keeps precedence.
+
+### Choosing the reading direction
+
+A comic opens right to left unless something says otherwise. To change that for
+your account, open **View** on a library's page or on a series page and set
+**Reading direction**:
+
+- **Right to left** or **Left to right** goes for every comic in the library or
+  the series.
+- **Automatic** makes no choice there, so the next rule below decides.
+
+While you read a comic, `d` turns the pages the other way and stays on the page
+you are on. It turns the whole series, not just that volume, and saves the new
+direction as the series' choice. A book that is in no series is turned alone. On
+the web `d` is the only control such a book has, and it has no **Automatic**: only
+the iOS app can clear its choice.
+
+The first of these that applies decides which way a comic opens:
+
+1. The choice for its series or, for a book in no series, its own, set with `d`
+   or in the iOS app.
+2. The choice for the library that holds it. If it is in several of your
+   libraries and their choices differ, none of them counts.
+3. Left to right, if the comic is made of PDFs and any of them does not declare
+   that it reads right to left, or if its sidecar says left to right.
+4. Your account's default, which is set in the iOS app.
+5. Right to left.
+
+The choices are kept on the server, so they hold in every browser you sign in
+with and in the iOS app. The app does not have rule 3, so a PDF may open the
+other way there. **Reset** in **View** leaves them alone, and text books are not
+affected.
+
+If a choice cannot be saved, the menu goes back to what is stored and says
+"Reading direction not saved." If it was a direction for a series, or for a book
+in no series, the books it covers still open that way until you reload the page
+or a later choice is saved, and each says that it was not saved.
 
 ### Scrolling through the pages
 

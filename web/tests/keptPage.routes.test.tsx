@@ -84,6 +84,11 @@ vi.mock('../src/library', async (importOriginal) => ({
   oneSeries: vi.fn(),
   work: vi.fn(),
 }))
+// The View panel's reading direction is read by itself, beside the page's reads.
+vi.mock('../src/readingDirection', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/readingDirection')>()),
+  readingDirections: vi.fn(async () => ({ user_id: 1, entries: [] })),
+}))
 vi.mock('../src/workCuration', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/workCuration')>()),
   fetchWorkCuration: vi.fn(),
@@ -378,14 +383,15 @@ describe('the page under a reader', () => {
         ),
       )
     })
-    // The page's three addresses: its series, and the shell's library status
-    // and version label (`ABOUT`). Unheld, all three go with the oldest.
+    // The page's four addresses: its series, View's reading direction, and the
+    // shell's library status and version label (`ABOUT`). Unheld, all four go
+    // with the oldest.
     expect([
       entryOf(seriesRead(7))?.answer?.series.title,
       entryOf(LIBRARY_STATUS)?.answer !== undefined,
       entryOf(ABOUT)?.answer !== undefined,
       heldCounts().pinned,
-    ]).toEqual(['Seven', true, true, 3])
+    ]).toEqual(['Seven', true, true, 4])
     await back()
     expect(heldCounts().pinned).toBe(0)
   })
@@ -413,7 +419,7 @@ describe('the page under a reader', () => {
     await open(host, '.volumes', '/read/v1')
     const reading = heldCounts().pinned
     await flush(() => signOut())
-    expect([reading, heldCounts().pinned]).toEqual([3, 0])
+    expect([reading, heldCounts().pinned]).toEqual([4, 0])
   })
 })
 

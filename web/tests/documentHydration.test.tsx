@@ -39,6 +39,7 @@ import { waitingLibrary, waitingLibraryScan } from './support/libraries'
 import { topLevel } from './support/arrangement'
 
 const SCANS = '/api/library/scans'
+const DIRECTIONS = '/api/me/reading-direction'
 const STATUS = '/api/library/status'
 const GRID = '/api/library/series?library=7'
 const HOME = '/api/library/home?library=7'
@@ -391,6 +392,15 @@ function mountSeed(seed: DocumentStart): DocumentStart {
   return taken!
 }
 
+/**
+ * What a library's or a series' page asks for beside what its seed holds:
+ * View's reading direction. Anything else is refused, which signs out.
+ */
+const unseeded = (url: string) =>
+  url === DIRECTIONS
+    ? Response.json({ user_id: 1, entries: [] })
+    : new Response(null, { status: 401 })
+
 async function expireSession(root: HTMLElement) {
   await act(async () => {
     await expect(getJson('/api/session-expired')).rejects.toThrow()
@@ -415,7 +425,7 @@ it('hydrates_the_existing_grid_without_repeating_seeded_reads', async () => {
     Promise.resolve(
       url === SCANS
         ? Response.json({ ended: 0, libraries: [] })
-        : new Response(null, { status: 401 }),
+        : unseeded(url),
     ),
   )
   vi.stubGlobal('fetch', requests)
@@ -446,7 +456,7 @@ it('hydrates_the_existing_grid_without_repeating_seeded_reads', async () => {
   expect(root.querySelector('.version-label')?.textContent).toBe('5ee5159')
   expect(requests.mock.calls.length).toBeGreaterThan(0)
   expect(new Set(requests.mock.calls.map(([url]) => url))).toEqual(
-    new Set([SCANS]),
+    new Set([SCANS, DIRECTIONS]),
   )
   expect(errors).not.toHaveBeenCalled()
   await expireSession(root)
@@ -457,6 +467,61 @@ it('hydrates_the_existing_grid_without_repeating_seeded_reads', async () => {
     entryOf(aboutRead),
   ]).toEqual([undefined, undefined, undefined, undefined])
 })
+
+// The seed holds no directions: the server and the browser both draw the
+// control held, and the page behind it waits for nothing.
+it.each([
+  ['library', start, '.grid'],
+  ['series', seriesSeed, '.volumes'],
+] as const)(
+  'hydrates_a_%s_page_with_its_reading_direction_held_until_read',
+  async (_, seed, body) => {
+    const answer = deferred<Response>()
+    vi.stubGlobal('fetch', async (url: string) =>
+      url === DIRECTIONS
+        ? answer.promise
+        : Response.json({ ended: 0, libraries: [] }),
+    )
+    const errors = vi.spyOn(console, 'error')
+    const uncaught: unknown[] = []
+    const hear = (event: ErrorEvent) => uncaught.push(event.error)
+    window.addEventListener('error', hear)
+    onTestFinished(() => window.removeEventListener('error', hear))
+    const root = await documentAt(seed)
+    const select = () =>
+      [...root.querySelectorAll('label')].find((label) =>
+        label.textContent?.startsWith('Reading direction'),
+      )?.control as HTMLSelectElement
+    const drawn = [select(), root.querySelector(body)]
+    expect(drawn).not.toContain(null)
+    expect(select().disabled).toBe(true)
+    const taken = mountSeed(seed)
+    const client = await act(() => hydrateDocument(root, taken))
+    try {
+      await land()
+      expect([select(), root.querySelector(body)]).toEqual(drawn)
+      expect(select().disabled).toBe(true)
+      const chosen = { direction: 'ltr', revision: 1 } as const
+      answer.resolve(
+        Response.json({
+          user_id: 1,
+          entries: [
+            { target: { kind: 'library', id: 7 }, ...chosen },
+            { target: { kind: 'series', id: 1 }, ...chosen },
+          ],
+        }),
+      )
+      await land()
+      expect(select()).toBe(drawn[0])
+      expect(select().disabled).toBe(false)
+      expect(select().value).toBe('ltr')
+      expect(errors).not.toHaveBeenCalled()
+      expect(uncaught).toEqual([])
+    } finally {
+      await act(() => client.unmount())
+    }
+  },
+)
 
 it('hydrates_a_groups_grid_without_fetching_its_seeded_reads', async () => {
   const seed: Extract<DocumentStart, { page: 'library' }> = {
@@ -521,7 +586,7 @@ it('hydrates_a_collapsed_group_as_the_first_page_drew_it, then the store takes o
       Promise.resolve(
         url === SCANS
           ? Response.json({ ended: 0, libraries: [] })
-          : new Response(null, { status: 401 }),
+          : unseeded(url),
       ),
     ),
   )
@@ -887,9 +952,7 @@ async function invalidatesFromScanSeed(empty: boolean) {
             ? start.home
             : undefined
     return Promise.resolve(
-      answer === undefined
-        ? new Response(null, { status: 401 })
-        : Response.json(answer),
+      answer === undefined ? unseeded(url) : Response.json(answer),
     )
   })
   vi.stubGlobal('fetch', requests)
@@ -905,7 +968,7 @@ async function invalidatesFromScanSeed(empty: boolean) {
   expect(root.querySelector('.empty h2')).toBe(heading)
   expect(root.querySelector('.grid')).toBe(grid)
   expect(new Set(requests.mock.calls.map(([url]) => url))).toEqual(
-    new Set([SCANS]),
+    new Set([SCANS, DIRECTIONS]),
   )
   requests.mockClear()
 
@@ -1097,7 +1160,7 @@ it('refreshes_the_seeded_scope_on_a_later_cached_arrival', async () => {
           }),
         )
       default:
-        return Promise.resolve(new Response(null, { status: 401 }))
+        return Promise.resolve(unseeded(url))
     }
   })
   vi.stubGlobal('fetch', requests)
@@ -1180,7 +1243,7 @@ it('restores_a_protected_document_through_the_current_session', async () => {
       case STATUS:
         return Response.json(start.status)
       default:
-        return new Response(null, { status: 401 })
+        return unseeded(url)
     }
   })
   const root = await documentAt(start)
@@ -1237,7 +1300,7 @@ it.each([
       'taiyaku.prefs.browse',
       JSON.stringify(seed.presentation),
     )
-    const requests = vi.fn(async () => new Response(null, { status: 401 }))
+    const requests = vi.fn(async (url: string) => unseeded(url))
     vi.stubGlobal('fetch', requests)
     const errors = vi.spyOn(console, 'error')
     const root = await documentAt(seed, { idx: 2 })
@@ -1255,7 +1318,7 @@ it.each([
       expect(root.querySelector('h1')).toBe(heading)
       expect(root.querySelector(bodySelector)).toBe(body)
       expect(back?.textContent).toBe('Back')
-      expect(requests).not.toHaveBeenCalled()
+      expect(requests.mock.calls.map(([url]) => url)).toEqual([DIRECTIONS])
       expect(errors).not.toHaveBeenCalled()
       await expireSession(root)
       expect(

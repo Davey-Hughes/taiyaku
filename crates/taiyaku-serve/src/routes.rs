@@ -13,7 +13,7 @@ use std::sync::Arc;
 use axum::{
     Router,
     extract::{Path as AxPath, Query, State, rejection::QueryRejection},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -912,18 +912,40 @@ async fn get_sidecar(
     // against.
     let json = sidecar.to_json();
     let tag = sidecar_etag_from_json(&json);
-    if if_none_match_hits(&headers, &tag) {
-        return not_modified(&tag, Some(DOCUMENT_CACHE_CONTROL));
+    let direction =
+        crate::reading_direction::header(&state, &request_extensions, &id, sidecar.work.reading)
+            .await;
+    if let Err(why) = &direction {
+        log_line(
+            &mut std::io::stderr(),
+            "reading a book's direction failed",
+            why,
+        );
     }
-    (
-        [
-            (header::CONTENT_TYPE, "application/json"),
-            (header::ETAG, tag.as_str()),
-            (header::CACHE_CONTROL, DOCUMENT_CACHE_CONTROL),
-        ],
-        json,
-    )
-        .into_response()
+    // Never a `304` where the choices could not be read: the client would keep
+    // the direction stored with its copy, which can be another account's.
+    let mut response = if direction.is_ok() && if_none_match_hits(&headers, &tag) {
+        not_modified(&tag, Some(DOCUMENT_CACHE_CONTROL))
+    } else {
+        (
+            [
+                (header::CONTENT_TYPE, "application/json"),
+                (header::ETAG, tag.as_str()),
+                (header::CACHE_CONTROL, DOCUMENT_CACHE_CONTROL),
+            ],
+            json,
+        )
+            .into_response()
+    };
+    // In a header because the tag must not move with a preference, and on the
+    // `304` too because the choice can have changed where the document did not.
+    if let Ok(Some(direction)) = direction {
+        response.headers_mut().insert(
+            HeaderName::from_static("taiyaku-reading-direction"),
+            direction,
+        );
+    }
+    response
 }
 
 /// [`get_sidecar`]'s answer for a work marked missing.

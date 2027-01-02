@@ -198,6 +198,32 @@ describe('network calls', () => {
     await expect(getSidecar('taiyaku')).resolves.toBe(body)
   })
 
+  it('getSidecarWithEtag gives the direction the header sends, and none without a header it can read', async () => {
+    const direction = async (header?: string) => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue(
+          new Response('{}', {
+            headers:
+              header === undefined
+                ? { etag: '"a"' }
+                : { etag: '"a"', 'taiyaku-reading-direction': header },
+          }),
+        ),
+      )
+      const fetched = await getSidecarWithEtag('taiyaku')
+      expect(fetched).toMatchObject({ json: '{}', etag: '"a"' })
+      return fetched.direction
+    }
+    expect(await direction('ltr; series=42')).toEqual({
+      direction: 'ltr',
+      series: 42,
+    })
+    expect(await direction('rtl')).toEqual({ direction: 'rtl' })
+    expect(await direction('up')).toBeUndefined()
+    expect(await direction()).toBeUndefined()
+  })
+
   /**
    * O179: the sidecar read gives a 404 a type of its own, `WorkNotFound`, and
    * nothing else about the throw moves. The message is compared whole, with

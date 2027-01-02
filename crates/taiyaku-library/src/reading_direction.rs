@@ -1,6 +1,8 @@
 //! Account reading direction choices and per-writer retry state.
 
-use rusqlite::{Connection, Transaction, params, types::Type};
+use rusqlite::{Connection, OptionalExtension as _, Transaction, params, types::Type};
+
+use crate::{account::Access, browse};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
@@ -100,6 +102,103 @@ pub fn has_room_for(
         params![user_id, writer, most],
         |row| row.get(0),
     )
+}
+
+/// Which way one account reads one book.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Resolved {
+    pub direction: Direction,
+    /// The series the book is filed in: what a flip in the reader writes to.
+    pub series: Option<i64>,
+}
+
+/// Which way `user_id` reads the work at `slug`: `None` when no work has this
+/// slug. `file_says` is the document's `work.reading`.
+///
+/// The first of these that says: the series' own choice, or the work's own
+/// where it is in no series; the libraries that hold it; a file that itself
+/// says left to right; the global choice; right to left. A file's right to
+/// left does not count, since it is what every comic archive is read as.
+///
+/// # Errors
+///
+/// Returns an error if a query fails.
+pub fn resolve(
+    conn: &Connection,
+    user_id: i64,
+    access: &Access,
+    slug: &str,
+    file_says: Direction,
+) -> Result<Option<Resolved>, String> {
+    let Some((work, series)) = conn
+        .query_row(
+            "SELECT id, series_id FROM work WHERE slug = ?1",
+            [slug],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?)),
+        )
+        .optional()
+        .map_err(|e| format!("reading the series of work `{slug}`: {e}"))?
+    else {
+        return Ok(None);
+    };
+    let choices = entries(conn, user_id)
+        .map_err(|e| format!("reading the direction choices of user {user_id}: {e}"))?;
+    let chosen_for = |target: Target| {
+        choices
+            .iter()
+            .find(|entry| entry.target == target)
+            .and_then(|entry| entry.direction)
+    };
+    // A work's own choice from before it joined a series stays in the store.
+    let target = series.map_or(Target::Work(work), Target::Series);
+    let direction = if let Some(own) = chosen_for(target) {
+        own
+    } else if let Some(shared) = libraries_say(conn, access, &choices, target)? {
+        shared
+    } else if file_says == Direction::Ltr {
+        Direction::Ltr
+    } else {
+        chosen_for(Target::Global).unwrap_or(Direction::Rtl)
+    };
+    Ok(Some(Resolved { direction, series }))
+}
+
+/// The direction chosen for the libraries that hold `target`, a series or a
+/// work: `None` where none has a choice, or where two disagree. Only a library
+/// `access` was granted counts.
+fn libraries_say(
+    conn: &Connection,
+    access: &Access,
+    choices: &[Entry],
+    target: Target,
+) -> Result<Option<Direction>, String> {
+    let mut said = None;
+    for choice in choices {
+        let (Target::Library(library), Some(direction)) = (choice.target, choice.direction) else {
+            continue;
+        };
+        if said == Some(direction) {
+            continue;
+        }
+        let Some(scope) = browse::library_scope(conn, access, library)? else {
+            continue;
+        };
+        let holds = match target {
+            Target::Series(id) => browse::visible_series_exists(conn, &scope.access(), id),
+            Target::Work(id) => browse::visible_standalone_slug(conn, &scope.access(), id)
+                .map(|slug| slug.is_some()),
+            Target::Global | Target::Library(_) => Ok(false),
+        }
+        .map_err(|e| format!("reading whether library {library} holds {target:?}: {e}"))?;
+        if !holds {
+            continue;
+        }
+        if said.is_some() {
+            return Ok(None);
+        }
+        said = Some(direction);
+    }
+    Ok(said)
 }
 
 /// Apply a validated write in the caller's transaction. A duplicate or losing

@@ -195,8 +195,8 @@ describe('the generic per-module preference map App.tsx builds', () => {
 /**
  * The preferences map, as six rules rather than six hand-written spreads.
  *
- * A hand-written merge would drop every other edition's saved value, which
- * `direction.ts`'s `setOverride` exists to prevent.
+ * A hand-written merge would drop every other volume's saved value, which
+ * `regroup.ts`'s `withBreaks` exists to prevent.
  */
 
 const two = (): ReaderModule<{ on: boolean; size: number }> => ({
@@ -251,7 +251,7 @@ describe('changeSlice', () => {
   /**
    * **The defect this shape exists to prevent.** A rule that returns only the
    * field it changed drops the rest of the slice — which is exactly what
-   * `direction.ts`'s `setOverride` exists to prevent, and what makes the
+   * `regroup.ts`'s `withBreaks` exists to prevent, and what makes the
    * *rule* rather than the merge the thing to get right.
    */
   it('keeps whatever the rule keeps, and nothing more', () => {

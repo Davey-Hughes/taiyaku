@@ -58,13 +58,13 @@ export interface Field {
  * → numeric input, `string` → text. A select or a slider is its module's
  * declaration on a string or a number, which `fieldsOf` reads, not this.
  *
- * Everything else — a nested `Record` such as `direction`'s `override` or
- * `regroup`'s `breaks`, but also `null`, `undefined` and an array, none of
- * which any module actually stores — falls to `'object'` rather than being
- * guessed at as one of the three primitive kinds. Rendering `{}` into a
- * checkbox or a number input would be a broken control, not a degraded one,
- * and `'object'` is what tells `Settings.tsx` to render the reset-only
- * summary instead (see `nestedSummary`).
+ * Everything else — a nested `Record` such as `regroup`'s `breaks`, but also
+ * `null`, `undefined` and an array, none of which any module actually stores —
+ * falls to `'object'` rather than being guessed at as one of the three
+ * primitive kinds. Rendering `{}` into a checkbox or a number input would be a
+ * broken control, not a degraded one, and `'object'` is what tells
+ * `Settings.tsx` to render the reset-only summary instead (see
+ * `nestedSummary`).
  */
 export function fieldKind(value: unknown): FieldKind {
   if (typeof value === 'boolean') return 'boolean'
@@ -140,8 +140,8 @@ export function fieldsOf<P extends object>(
  *   returned unchanged, unconditionally. `Settings.tsx` never renders an
  *   editable control for one of these — see `fieldKind`'s own doc — so
  *   reaching this branch at all would mean a caller bypassed the generated
- *   panel; refusing here is what keeps a per-edition record like
- *   `direction`'s `override` from ever being overwritten with a plain
+ *   panel; refusing here is what keeps a per-volume record like
+ *   `regroup`'s `breaks` from ever being overwritten with a plain
  *   string by a code path that forgot that rule.
  * - A number field's `raw` does not parse to a finite number (`'abc'`, or an
  *   input mid-edit at `''`): returned unchanged rather than writing `NaN`
@@ -170,12 +170,12 @@ export function withFieldValue<P extends object>(
 }
 
 /**
- * How many entries a nested-record field (`direction`'s `override`,
- * `regroup`'s `breaks`) currently holds — the count `Settings.tsx` shows in
- * place of an editable control. `0` for anything that is not itself a plain
- * object, rather than throwing: this is display-only, called on a value
- * `fieldKind` already reported as `'object'`, and a defensive fallback here
- * costs nothing against a value shaped differently than expected.
+ * How many entries a nested-record field (`regroup`'s `breaks`) currently holds
+ * — the count `Settings.tsx` shows in place of an editable control. `0` for
+ * anything that is not itself a plain object, rather than throwing: this is
+ * display-only, called on a value `fieldKind` already reported as `'object'`,
+ * and a defensive fallback here costs nothing against a value shaped
+ * differently than expected.
  */
 export function nestedCount(value: unknown): number {
   if (typeof value !== 'object' || value === null) return 0
@@ -184,7 +184,7 @@ export function nestedCount(value: unknown): number {
 
 /**
  * `nestedCount`'s number, worded for the panel: `'none set'` at zero rather
- * than `'0 set'`, so an edition with no per-edition override reads as a
+ * than `'0 set'`, so a reader with no pairing breaks of their own reads a
  * plain fact rather than a number that looks like it might be a bug.
  */
 export function nestedSummary(count: number): string {

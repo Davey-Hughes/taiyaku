@@ -49,7 +49,7 @@
  * reached `localStorage`, what reached the mocked API, and whether an event's
  * default was prevented — all of which jsdom answers honestly.
  */
-import { act, StrictMode } from 'react'
+import { act, Profiler, StrictMode } from 'react'
 import { MemoryRouter, useLocation } from 'react-router'
 import {
   afterEach,
@@ -75,6 +75,7 @@ import { NOT_LAID, NOT_SAVED, OVERRULED } from '../src/keptNotes'
 import { DELETED_KEPT } from '../src/notesWrite'
 import type { Note, NotesDoc } from '../src/notes'
 import { groups } from '../src/pairing'
+import { forgetDirectionSaves } from '../src/readingDirection'
 import type { Resolver } from '../src/resolver'
 import { forgetPositionSaves } from '../src/positionSaves'
 import { allSlots } from '../src/startup'
@@ -327,6 +328,27 @@ function fakeStorage(): Storage {
   }
 }
 
+const DIRECTION = '/api/me/reading-direction'
+
+/**
+ * The one address a reader reaches past the mocked calls: each `d` saved, and
+ * answered as `answer` says.
+ */
+function directionServer(
+  answer: () => Promise<Response> = async () =>
+    new Response(null, { status: 204 }),
+) {
+  const saves: Array<{ target: unknown; direction: unknown }> = []
+  const fetch = async (input: string, init?: RequestInit) => {
+    if (input !== DIRECTION || init?.method !== 'PUT')
+      throw new Error(`unexpected request: ${init?.method ?? 'GET'} ${input}`)
+    const { target, direction } = JSON.parse(String(init.body))
+    saves.push({ target, direction })
+    return answer()
+  }
+  return { saves, fetch }
+}
+
 /**
  * A resolver whose `dispose` can be asserted on. `App.tsx` frees the outgoing
  * one only once a replacement exists, and never from inside `correction.ts` —
@@ -355,6 +377,9 @@ beforeEach(() => {
     toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'],
   })
   vi.stubGlobal('localStorage', fakeStorage())
+  // The queue outlives a reader, so one test's choice would turn the next's.
+  forgetDirectionSaves()
+  vi.stubGlobal('fetch', directionServer().fetch)
   vi.clearAllMocks()
   // Signed in, for the reason the port's own comment gives.
   ports.logout.mockResolvedValue(undefined)
@@ -3286,15 +3311,392 @@ describe('the note editor', () => {
   })
 })
 
+// ---- the account's reading direction -----------------------------------------
+
+describe('the reading direction the account chose', () => {
+  const series = { kind: 'series', id: 42 }
+  /** The two things a reader is told when its save failed. */
+  const SERIES_UNSAVED =
+    'Reading direction not saved. This series stays as you set it until you reload the page.'
+  const BOOK_UNSAVED =
+    'Reading direction not saved. This book stays as you set it until you reload the page.'
+
+  // One object, since a reader handed another opens its work again.
+  const CARRIED = { carriedEdition: 'raw' }
+
+  const layout = (mode: string) =>
+    localStorage.setItem('taiyaku.prefs.layout', JSON.stringify({ mode }))
+  /** The server says `direction` beside a document that reads right to left. */
+  const said = (direction?: { direction: 'rtl' | 'ltr'; series?: number }) =>
+    ports.getSidecarWithEtag.mockResolvedValue({
+      json: sidecarJson(),
+      etag: 's1',
+      direction,
+    })
+  const serve = (answer?: () => Promise<Response>) => {
+    const server = directionServer(answer)
+    vi.stubGlobal('fetch', server.fetch)
+    return server.saves
+  }
+  /** Holds every save, each answered by its number, from 0. */
+  function heldSaves() {
+    const held: ReturnType<typeof deferred<Response>>[] = []
+    const saves = serve(() => {
+      const next = deferred<Response>()
+      held.push(next)
+      return next.promise
+    })
+    const answer = async (index: number, status: number) => {
+      held[index].resolve(
+        new Response(status === 204 ? null : 'no', { status }),
+      )
+      await settle()
+    }
+    return { saves, answer }
+  }
+  /** The next volume, in a reader of its own as `ReaderSessionHost` draws it. */
+  const nextVolume = (props: Opening = {}) => (
+    <GateContext value={administrator}>
+      <App
+        key="vol-02"
+        work="vol-02"
+        onLeave={noop}
+        handoff={CARRIED}
+        {...props}
+      />
+    </GateContext>
+  )
+  /** Each cell's page, in the order the cells are drawn. */
+  const drawn = (host: HTMLElement) =>
+    pages(host).map((src) => Number(/\/raw\/pages\/(\d+)/.exec(src)?.[1]))
+  const notice = (host: HTMLElement) =>
+    host.querySelector('.position-conflict-banner[role="status"]')
+
+  it('draws the pages by it from the first commit that shows one, and the right arrow reads on', async () => {
+    layout('two')
+    said({ direction: 'ltr', series: 42 })
+    const commits: string[][] = []
+    const host = mount(<div />)
+    rerender(
+      <Profiler
+        id="reader"
+        onRender={() => {
+          // By name: a page has no address until it is ready to show.
+          const names = [...host.querySelectorAll('.page-area img')].map(
+            (img) => img.getAttribute('alt') ?? '',
+          )
+          if (names.length > 0) commits.push(names)
+        }}
+      >
+        <GateContext value={administrator}>
+          <App work={WORK} onLeave={noop} />
+        </GateContext>
+      </Profiler>,
+    )
+    await settle()
+    expect(commits.length).toBeGreaterThan(0)
+    // The document alone would draw the pair as 3, 2.
+    for (const names of commits) expect(names).toEqual(['page 3', 'page 4'])
+    expect(drawn(host)).toEqual([2, 3])
+    press('ArrowRight')
+    await settle()
+    expect(drawn(host)).toEqual([4, 5])
+  })
+
+  it('d saves the opposite of what is drawn to the series, once, and the arrows follow at once', async () => {
+    const saves = serve()
+    said({ direction: 'ltr', series: 42 })
+    const host = await open()
+    press('d')
+    press('ArrowRight')
+    await settle()
+    expect(drawn(host)).toEqual([1])
+    expect(saves).toEqual([{ target: series, direction: 'rtl' }])
+    expect(notice(host)).toBeNull()
+  })
+
+  it('d saves to the book where it is in no series', async () => {
+    const saves = serve()
+    said({ direction: 'rtl' })
+    await open()
+    press('d')
+    await settle()
+    expect(saves).toEqual([
+      { target: { kind: 'work', slug: WORK }, direction: 'ltr' },
+    ])
+  })
+
+  it.each([
+    ['single', 1],
+    ['two', 0],
+    ['scroll', 1],
+  ])('d keeps the place and saves none, in %s', async (mode, before) => {
+    layout(mode)
+    said({ direction: 'rtl', series: 42 })
+    const host = await open()
+    await advance(1000)
+    ports.putProgress.mockClear()
+    const shown = drawn(host).sort()
+    press('d')
+    await advance(1000)
+    expect(drawn(host).sort()).toEqual(shown)
+    expect(ports.putProgress).not.toHaveBeenCalled()
+    // The page before the one the reader stood on, by the arrow `d` made
+    // the way back.
+    press('ArrowLeft')
+    await advance(1000)
+    expect(ports.putProgress).toHaveBeenCalledExactlyOnceWith(
+      WORK,
+      expect.objectContaining({ edition: 'raw', slot: before }),
+    )
+  })
+
+  it('d twice before the first save lands ends as it began, on the page and at the server', async () => {
+    layout('two')
+    const { saves, answer } = heldSaves()
+    said({ direction: 'rtl', series: 42 })
+    const host = await open()
+    press('d')
+    await settle()
+    expect(drawn(host)).toEqual([2, 3])
+    press('d')
+    await settle()
+    expect(drawn(host)).toEqual([3, 2])
+    expect(saves).toHaveLength(1)
+    await answer(0, 204)
+    await answer(1, 204)
+    expect(saves).toEqual([
+      { target: series, direction: 'ltr' },
+      { target: series, direction: 'rtl' },
+    ])
+    expect(drawn(host)).toEqual([3, 2])
+  })
+
+  // Outside `act`, which would run every effect of one press before the next.
+  it('d again straight after d starts from the direction the first set', async () => {
+    const { saves, answer } = heldSaves()
+    said({ direction: 'rtl', series: 42 })
+    const host = await open()
+    await withoutAct(async () => {
+      for (const key of ['d', 'd', 'ArrowRight']) {
+        document.body.dispatchEvent(
+          new KeyboardEvent('keydown', {
+            key,
+            bubbles: true,
+            cancelable: true,
+          }),
+        )
+        await Promise.resolve()
+      }
+    })
+    await settle()
+    await answer(0, 204)
+    expect(saves.map(({ direction }) => direction)).toEqual(['ltr', 'rtl'])
+    expect(drawn(host)).toEqual([1])
+  })
+
+  it('is what the next volume opens in, though the save of a `d` before it is still out', async () => {
+    layout('two')
+    heldSaves()
+    said({ direction: 'rtl', series: 42 })
+    const host = await open()
+    press('d')
+    rerender(nextVolume())
+    await settle()
+    expect(pages(host)).toEqual([
+      expect.stringContaining('/works/vol-02/raw/pages/2'),
+      expect.stringContaining('/works/vol-02/raw/pages/3'),
+    ])
+  })
+
+  it.each([
+    ['tells of it refused', 500, 42, SERIES_UNSAVED],
+    ['says nothing of it stored', 204, 42, undefined],
+    ['says nothing of another series’', 500, 43, undefined],
+  ])(
+    'the next volume follows the save still out: %s',
+    async (_, status, opened, sentence) => {
+      const { answer } = heldSaves()
+      said({ direction: 'rtl', series: 42 })
+      const host = await open()
+      press('d')
+      said({ direction: 'rtl', series: opened })
+      rerender(nextVolume())
+      await settle()
+      expect(notice(host)).toBeNull()
+      await answer(0, status)
+      expect(notice(host)?.querySelector('span')?.textContent).toBe(sentence)
+    },
+  )
+
+  it('the next volume tells of a save refused before it was asked for', async () => {
+    const { answer } = heldSaves()
+    said({ direction: 'rtl', series: 42 })
+    const host = await open()
+    press('d')
+    await answer(0, 500)
+    expect(notice(host)).not.toBeNull()
+    rerender(nextVolume())
+    expect(notice(host)).toBeNull()
+    await settle()
+    expect(notice(host)?.textContent).toContain(SERIES_UNSAVED)
+  })
+
+  it('the next volume goes by its own `d` rather than the save it opened with', async () => {
+    const { answer } = heldSaves()
+    said({ direction: 'rtl', series: 42 })
+    const host = await open()
+    press('d')
+    rerender(nextVolume())
+    await settle()
+    press('d')
+    await answer(0, 500)
+    expect(notice(host)).toBeNull()
+    await answer(1, 204)
+    expect(notice(host)).toBeNull()
+  })
+
+  it.each(['before', 'after'])(
+    'a save refused while the next volume loads is told in it once it is on screen: %s its document',
+    async (when) => {
+      const { answer } = heldSaves()
+      said({ direction: 'rtl', series: 42 })
+      const host = await open()
+      press('d')
+      const document = deferred<unknown>()
+      ports.getSidecarWithEtag.mockReturnValue(document.promise)
+      rerender(nextVolume({ staged: true }))
+      await settle()
+      if (when === 'before') await answer(0, 500)
+      document.resolve({
+        json: sidecarJson(),
+        etag: 's1',
+        direction: { direction: 'rtl', series: 42 },
+      })
+      await settle()
+      if (when === 'after') await answer(0, 500)
+      expect(notice(host)).toBeNull()
+      rerender(nextVolume({ staged: false }))
+      await settle()
+      expect(notice(host)?.textContent).toContain(SERIES_UNSAVED)
+    },
+  )
+
+  it('a book opened after a sign-out is told nothing of the save from before it', async () => {
+    const { answer } = heldSaves()
+    said({ direction: 'rtl', series: 42 })
+    const host = await open()
+    press('d')
+    // What `Gate` does as the account signs out.
+    forgetDirectionSaves()
+    rerender(nextVolume())
+    await settle()
+    await answer(0, 500)
+    expect(notice(host)).toBeNull()
+  })
+
+  it('is not what this browser once kept for the edition', async () => {
+    localStorage.setItem(
+      'taiyaku.prefs.direction',
+      JSON.stringify({ override: { raw: 'ltr' } }),
+    )
+    const host = await open()
+    press('ArrowRight')
+    await settle()
+    expect(drawn(host)).toEqual([1])
+  })
+
+  it('d disarms the way into the next volume, whose arrow it has turned', async () => {
+    offerAdjacentVolumes()
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 5, updated: 'now' },
+    ])
+    const host = await open({ onVolumeTransition: vi.fn() })
+    const pill = () => host.querySelector('.volume-boundary-pill-armed')
+    press('ArrowLeft')
+    expect(pill()).not.toBeNull()
+    press('d')
+    expect(pill()).toBeNull()
+    await settle()
+  })
+
+  it.each([
+    ['series', { direction: 'rtl', series: 42 } as const, SERIES_UNSAVED],
+    ['book', { direction: 'rtl' } as const, BOOK_UNSAVED],
+  ])(
+    'says a save was refused, for a %s, with the pages left turned, until one is stored',
+    async (_, direction, sentence) => {
+      layout('two')
+      const { answer } = heldSaves()
+      said(direction)
+      const host = await open()
+      press('d')
+      await settle()
+      expect(notice(host)).toBeNull()
+      await answer(0, 500)
+      expect(notice(host)?.querySelector('span')?.textContent).toBe(sentence)
+      expect(drawn(host)).toEqual([2, 3])
+
+      press('d')
+      await settle()
+      expect(notice(host)).not.toBeNull()
+      await answer(1, 204)
+      expect(notice(host)).toBeNull()
+      expect(drawn(host)).toEqual([3, 2])
+    },
+  )
+
+  it('says it was not saved after the offer of another device’s place, never beside it', async () => {
+    const { answer } = heldSaves()
+    said({ direction: 'rtl', series: 42 })
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 2, updated: 't1', save: 's-raw-1' },
+    ])
+    ports.putProgress.mockResolvedValueOnce({
+      kind: 'conflict',
+      positions: [
+        { edition: 'raw', slot: 4, updated: 't2', save: 's-other-5' },
+      ],
+    })
+    const host = await open()
+    press('d')
+    await answer(0, 500)
+    expect(notice(host)?.textContent).toContain(SERIES_UNSAVED)
+    press('ArrowRight')
+    await advance(400)
+    const notices = [...host.querySelectorAll('.position-conflict-banner')]
+    expect(notices.map((one) => one.textContent)).toEqual([
+      expect.stringContaining('Continue from page 5'),
+    ])
+    click(
+      host.querySelector<HTMLElement>(
+        '.position-conflict-banner button[aria-label="Close"]',
+      )!,
+    )
+    await settle()
+    expect(notice(host)?.textContent).toContain(SERIES_UNSAVED)
+  })
+
+  it('says nothing of a refused save once a newer choice is on its way', async () => {
+    const { answer } = heldSaves()
+    said({ direction: 'rtl', series: 42 })
+    const host = await open()
+    press('d')
+    press('d')
+    await answer(0, 500)
+    expect(notice(host)).toBeNull()
+    await answer(1, 500)
+    expect(notice(host)?.textContent).toContain(SERIES_UNSAVED)
+  })
+})
+
 // ---- preferences ------------------------------------------------------------
 
 describe('the preference keys', () => {
-  it('d flips this edition, and the arrows follow it', async () => {
+  it('d turns the pages the other way, and the arrows follow it', async () => {
     const host = await open()
     expect(press('d').defaultPrevented).toBe(true)
-    // The override is per edition and it reached storage.
-    expect(prefsFor('direction').override).toEqual({ raw: 'ltr' })
-    // And it reached the arrows: `ArrowRight` under `ltr` now steps forward,
+    // It reached the arrows: `ArrowRight` under `ltr` now steps forward,
     // where a moment ago it stepped back. `readingRef` is assigned during
     // render, and this is the only thing that can tell whether the frozen
     // keydown listener sees the current value.
@@ -3754,7 +4156,7 @@ describe('a swap onto a slot with no counterpart', () => {
   // destination the button above does, reached with a key instead of a click.
   it('an arrow key takes the offered move too', async () => {
     const host = await swapOntoUnpaired()
-    // `sidecarJson`'s work is `rtl` with no override, so the physical
+    // `sidecarJson`'s work is `rtl` and no choice is sent, so the physical
     // `ArrowRight` maps to `by: -1` (`stepFor`, applied in `App.tsx` before
     // `applyIntent` sees it) — the offer *before* the gap, `en` slot 4.
     press('ArrowRight')
@@ -3976,7 +4378,7 @@ describe('a borrowed page where the viewed edition has none', () => {
     // so `nearestPaired` finds slot 4 behind — which pairs to `en` page 5 — and
     // nothing ahead. A `length > 0` could not tell one offer from two, nor this
     // absent `after` from a broken one. The arrow runs the way an RTL work
-    // does, which is `effectiveReading` reaching `Gap` through the same helper
+    // does, which is `session.reading` reaching `Gap` through the same helper
     // the gap arm uses.
     expect(
       [...host.querySelectorAll('button')]
@@ -4579,7 +4981,7 @@ describe('the pointer on the page', () => {
     press('Tab')
     // Stored progress is `raw` slot 2 of six: (2 + 1) / 6.
     expect(progress(host)).toBe('50%')
-    // `WORK`'s sidecar reads `rtl` with no override, so the physical right
+    // `WORK`'s sidecar reads `rtl` and no choice is sent, so the physical right
     // third — `gestures.ts`'s `by: 1` — goes through `stepFor` the same way
     // `ArrowRight` does (`'the reader keys'`'s own test): back to slot 1.
     tap(area, { x: 880, y: 300 })
@@ -4596,8 +4998,8 @@ describe('the pointer on the page', () => {
     measure(area, { w: 900, h: 600 })
     press('Tab')
     expect(progress(host)).toBe('50%')
-    // `d` flips the viewed edition's direction — `WORK`'s own sidecar reads
-    // `rtl` with no override (the case above), so this exercises `ltr`. The
+    // `d` turns the pages — `WORK`'s own sidecar reads `rtl` and no choice
+    // is sent (the case above), so this exercises `ltr`. The
     // tap is physical either way — `readerIntent` is what puts it through
     // `stepFor`, so the same right third now goes forward rather than back.
     press('d')
@@ -6685,6 +7087,26 @@ describe('notes not saved as the page was left — O1074', () => {
     expect(notice(again)?.textContent).toContain(NOT_LAID)
     expect(ports.putNotes).not.toHaveBeenCalled()
     expect(kept()).toBe(1)
+  })
+
+  it('are told of after a reading direction that was not saved, in the one banner', async () => {
+    const refused = directionServer(
+      async () => new Response('', { status: 500 }),
+    )
+    vi.stubGlobal('fetch', refused.fetch)
+    const host = await open()
+    press('n')
+    type(box(host), 'mine')
+    await lose()
+    ports.me.mockRejectedValue(new Error('no answer'))
+    const again = await reopen()
+    press('d')
+    await settle()
+    const banners = again.querySelectorAll('.position-conflict-banner')
+    expect(banners).toHaveLength(1)
+    expect(banners[0].textContent).toContain('Reading direction not saved.')
+    click(notice(again)?.querySelector('button') as Element)
+    expect(notice(again)?.textContent).toContain(NOT_LAID)
   })
 
   it('stay kept as they were where the notes cannot be read', async () => {

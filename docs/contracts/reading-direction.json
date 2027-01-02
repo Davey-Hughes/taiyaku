@@ -12,6 +12,12 @@
     {"target":{"kind":"library","id":3},"direction":"rtl","seed":false,"writer":"8b78db4a-e014-4bcd-a216-f7ecf745b72b","sequence":1},
     {"target":{"kind":"work","slug":"one-shot"},"direction":"ltr","seed":false,"writer":"8b78db4a-e014-4bcd-a216-f7ecf745b72b","sequence":2}
   ],
+  "headers": [
+    {"value": "ltr; series=42", "direction": "ltr", "series": 42},
+    {"value": "rtl; series=42", "direction": "rtl", "series": 42},
+    {"value": "ltr", "direction": "ltr"},
+    {"value": "rtl", "direction": "rtl"}
+  ],
   "invalid": [
     {"target":{"kind":"series","id":42},"seed":false,"writer":"7e3c4438-6cb3-45be-93fa-7717bbdd405d","sequence":9},
     {"target":{"kind":"series","id":42},"direction":"auto","seed":false,"writer":"7e3c4438-6cb3-45be-93fa-7717bbdd405d","sequence":9},

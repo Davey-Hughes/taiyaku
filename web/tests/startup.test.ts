@@ -7,7 +7,7 @@
  * only with `resolver.ts` mocked. The resolver arrives here as `ports.resolve`,
  * which is what lets `fakeResolver` stand in for the wasm one.
  */
-import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { deferred } from './support/async'
 import { bSlots, fakeResolver, whole } from './support/fixtures'
 import {
@@ -18,6 +18,7 @@ import {
   WorkNotFound,
 } from '../src/api'
 import type { VolumeHandoff } from '../src/reading'
+import { forgetDirectionSaves, saveDirection } from '../src/readingDirection'
 import type { Resolver } from '../src/resolver'
 import {
   allSlots,
@@ -818,6 +819,164 @@ describe('openWork', () => {
       process.off('unhandledRejection', record)
     }
     expect(unhandled).toEqual([])
+  })
+})
+
+describe('the direction a work opens in', () => {
+  afterEach(() => {
+    forgetDirectionSaves()
+    vi.unstubAllGlobals()
+  })
+
+  const LTR = { work: { reading: 'ltr' } }
+
+  /** A server that says `direction` beside a document of `reading`. */
+  const saying = (
+    direction: FetchedSidecar['direction'],
+    document: object = {},
+  ) =>
+    scripted({
+      sidecar: async () => ({ json: sidecar(document), direction }),
+    }).ports
+
+  /** Holds the one save made, until the server's answer to it. */
+  function heldSave() {
+    const answer = deferred<Response>()
+    vi.stubGlobal('fetch', () => answer.promise)
+    return {
+      store: () => answer.resolve(new Response(null, { status: 204 })),
+    }
+  }
+
+  it('is what the server sent, not the document’s own', async () => {
+    const { session } = await openWork(
+      saying({ direction: 'ltr', series: 42 }),
+      'gotoubun',
+    )
+    expect(session.reading).toBe('ltr')
+  })
+
+  it.each([
+    ['rtl', {}],
+    ['ltr', LTR],
+  ])(
+    'is the document’s where the server sent none: %s',
+    async (reading, document) => {
+      const { session } = await openWork(
+        saying(undefined, document),
+        'gotoubun',
+      )
+      expect(session.reading).toBe(reading)
+    },
+  )
+
+  it('is chosen for the series, or for the book where it is in none', async () => {
+    const target = async (direction: FetchedSidecar['direction']) =>
+      (await openWork(saying(direction), 'gotoubun')).session.directionTarget
+    expect(await target({ direction: 'rtl', series: 42 })).toEqual({
+      kind: 'series',
+      id: 42,
+    })
+    const book = { kind: 'work', slug: 'gotoubun' }
+    expect(await target({ direction: 'rtl' })).toEqual(book)
+    expect(await target(undefined)).toEqual(book)
+  })
+
+  it('is the one just chosen for the series, though its save is still out', async () => {
+    heldSave()
+    void saveDirection({ kind: 'series', id: 42 }, 'ltr')
+    const reading = async (series: number) =>
+      (await openWork(saying({ direction: 'rtl', series }), 'gotoubun-v02'))
+        .session.reading
+    expect(await reading(42)).toBe('ltr')
+    expect(await reading(43)).toBe('rtl')
+  })
+
+  it('is what the server sent where the choice still out clears the series’ own', async () => {
+    heldSave()
+    void saveDirection({ kind: 'series', id: 42 }, null)
+    const { session } = await openWork(
+      saying({ direction: 'ltr', series: 42 }),
+      'gotoubun',
+    )
+    expect(session.reading).toBe('ltr')
+  })
+
+  // The server may work the header out before it stores a choice whose own
+  // answer comes back first.
+  it('is one stored while the document was on its way', async () => {
+    const save = heldSave()
+    const document = deferred<FetchedSidecar>()
+    const stored = saveDirection({ kind: 'series', id: 42 }, 'ltr')
+    const opening = openWork(
+      scripted({ sidecar: () => document.promise }).ports,
+      'gotoubun-v02',
+    )
+    save.store()
+    expect(await stored).toBe(true)
+    document.resolve({
+      json: sidecar(),
+      direction: { direction: 'rtl', series: 42 },
+    })
+    expect((await opening).session.reading).toBe('ltr')
+  })
+
+  // The outgoing reader may tell of it too, but it is leaving the screen.
+  it('comes with the save that failed while the document was on its way', async () => {
+    const answer = deferred<Response>()
+    vi.stubGlobal('fetch', () => answer.promise)
+    const document = deferred<FetchedSidecar>()
+    const stored = saveDirection({ kind: 'series', id: 42 }, 'ltr')
+    const opening = openWork(
+      scripted({ sidecar: () => document.promise }).ports,
+      'gotoubun-v02',
+    )
+    answer.resolve(new Response('no', { status: 500 }))
+    expect(await stored).toBe(false)
+    document.resolve({
+      json: sidecar(),
+      direction: { direction: 'rtl', series: 42 },
+    })
+    const opened = await opening
+    expect(opened.session.reading).toBe('ltr')
+    expect(await opened.directionSave).toBe(false)
+  })
+
+  /** Two volumes of the series, opened in turn after `choice`'s save failed. */
+  const openedAfterFailing = async (choice: 'ltr' | null) => {
+    vi.stubGlobal('fetch', async () => new Response('no', { status: 500 }))
+    expect(await saveDirection({ kind: 'series', id: 42 }, choice)).toBe(false)
+    const volume = (slug: string) =>
+      openWork(saying({ direction: 'rtl', series: 42 }), slug)
+    return [await volume('gotoubun-v02'), await volume('gotoubun-v03')]
+  }
+
+  it('comes with a save that had failed before, in every volume it turns', async () => {
+    for (const opened of await openedAfterFailing('ltr')) {
+      expect(opened.session.reading).toBe('ltr')
+      expect(await opened.directionSave).toBe(false)
+    }
+  })
+
+  // The pages are drawn as the server sent them, so the sentence would be
+  // untrue of them.
+  it('comes with no save where the choice that failed clears the series’ own', async () => {
+    for (const opened of await openedAfterFailing(null)) {
+      expect(opened.session.reading).toBe('rtl')
+      expect(opened.directionSave).toBeUndefined()
+    }
+  })
+
+  it('is what the server sent where the choice was stored before the document was asked for', async () => {
+    const save = heldSave()
+    const stored = saveDirection({ kind: 'series', id: 42 }, 'ltr')
+    save.store()
+    await stored
+    const { session } = await openWork(
+      saying({ direction: 'rtl', series: 42 }),
+      'gotoubun',
+    )
+    expect(session.reading).toBe('rtl')
   })
 })
 

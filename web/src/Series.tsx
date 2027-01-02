@@ -28,6 +28,7 @@ import { useBack } from './back'
 import { type BrowsePrefs, coverSizeOf, useBrowsePrefs } from './browseModule'
 import type { CoverKey } from './coverSelection'
 import { SelectRow } from './CoverSelect'
+import { DirectionField } from './DirectionField'
 import { useGate } from './gate'
 import {
   firstScreenCovers,
@@ -372,6 +373,11 @@ export function Series() {
     libraryFiltered: params.has('library') || params.has('group'),
     scopedEntry: body && entryOf(body),
   })
+  const viewMenu = loaded && (
+    <ViewMenu keys={SERIES_VIEW}>
+      <DirectionField target={{ kind: 'series', id: loaded.series.id }} />
+    </ViewMenu>
+  )
 
   return (
     <>
@@ -406,10 +412,10 @@ export function Series() {
                     series={loaded.series}
                     state={seriesCover}
                   />
-                  <ViewMenu keys={SERIES_VIEW} />
+                  {viewMenu}
                 </div>
               ) : (
-                <ViewMenu keys={SERIES_VIEW} />
+                viewMenu
               )
             ) : (
               <div className="series-head-actions">
@@ -426,7 +432,7 @@ export function Series() {
                     ) : undefined
                   }
                 >
-                  <ViewMenu keys={SERIES_VIEW} />
+                  {viewMenu}
                 </SelectRow>
               </div>
             )}

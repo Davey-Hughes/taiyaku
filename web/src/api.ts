@@ -5,6 +5,7 @@
  * `<img src>`, so the browser's own cache and decoding handle them, and
  * fetching them into memory first would defeat both.
  */
+import { parseDirection, type SentDirection } from './modules/direction'
 import type { NotesDoc } from './notes'
 import type { KnewMap } from './positionSaves'
 import type { At } from './resolver'
@@ -530,6 +531,12 @@ export interface FetchedSidecar {
   json: string
   /** Absent only from a server older than the correction route. */
   etag?: string
+  /**
+   * The direction the account reads the book in. Absent from an older server,
+   * and where the server could not read the account's choices: the reader then
+   * goes by the document's `work.reading`.
+   */
+  direction?: SentDirection
 }
 
 /**
@@ -557,7 +564,11 @@ export async function getSidecarWithEtag(
       ? new WorkMissing(work, message)
       : new WorkNotFound(work, message)
   }
-  return { json: await res.text(), etag: res.headers.get('etag') ?? undefined }
+  return {
+    json: await res.text(),
+    etag: res.headers.get('etag') ?? undefined,
+    direction: parseDirection(res.headers.get('taiyaku-reading-direction')),
+  }
 }
 
 /** The sidecar, verbatim, as text — `wasmResolver` parses it, not JSON.parse. */

@@ -985,11 +985,13 @@ describe('the speculative book at a committed route', () => {
     const response = deferred<Response>()
     const fetch = vi
       .fn<typeof globalThis.fetch>()
-      .mockImplementation(async (_url, init) =>
-        new Headers(init?.headers).get('if-none-match') === '"book"'
+      .mockImplementation(async (url, init) => {
+        if (url === '/api/me/reading-direction')
+          return Response.json({ user_id: 1, entries: [] })
+        return new Headers(init?.headers).get('if-none-match') === '"book"'
           ? new Response(null, { status: 304, headers: { etag: '"book"' } })
-          : response.promise,
-      )
+          : response.promise
+      })
     vi.stubGlobal('fetch', fetch)
     cache.preloadBook(work)
     const signal = fetch.mock.calls[0][1]?.signal
@@ -1688,7 +1690,7 @@ describe('ebook body warming from an ordinary reader link', () => {
       Response.json(
         String(url) === '/api/auth/me'
           ? ADMIN.who
-          : { proposals: [], counts: {} },
+          : { proposals: [], counts: {}, entries: [] },
       ),
     )
     serveFeed({ ended: 0, libraries: [], jobs: [] })

@@ -60,6 +60,7 @@ import { leaveBookPreload } from './bookPreload'
 import { FORM_QUERY, GateContext } from './gate'
 import { Login } from './Login'
 import { forgetPositionSaves } from './positionSaves'
+import { forgetDirectionSaves } from './readingDirection'
 import { emptyReads } from './reads'
 import { resetScanFeed } from './scanFeed'
 import { forgetScroll } from './scrollKeeper'
@@ -213,8 +214,8 @@ export function Gate({ children, initialAccount }: GateProps) {
 
   // The one sign-out path, a 401's included (`refused`): emptied here, so an
   // answer still in flight for the account signing out is dropped when it
-  // lands, and a book's notes write or an arrangement's save it left queued
-  // never goes under the next account.
+  // lands, and a book's notes write, an arrangement's save or a reading
+  // direction's it left queued never goes under the next account.
   const leave = useCallback((refused: boolean) => {
     cancelBookHover()
     leaveBookPreload()
@@ -224,6 +225,7 @@ export function Gate({ children, initialAccount }: GateProps) {
     forgetBack()
     forgetNotesWrites()
     forgetArrangementSaves()
+    forgetDirectionSaves()
     forgetPositionSaves()
     forgetVisitor()
     // Still `undefined` when the 401 is the page load's own: `ask` then says

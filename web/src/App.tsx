@@ -129,11 +129,9 @@ import {
   type CreditsPrefs,
 } from './modules/credits'
 import {
-  directionModule,
-  effectiveDirection,
-  flipped,
   stepFor,
   TOGGLE_INTENT,
+  turned,
   type Direction,
 } from './modules/direction'
 import { fitModule, hugForCell, type ArtworkHug } from './modules/fit'
@@ -239,6 +237,11 @@ import {
 } from './pairing'
 import { loadPrefs, resetPrefs, savePrefs } from './prefs'
 import { display, navigate, swap, type ReadingState } from './reading'
+import {
+  directionNotSaved,
+  type DirectionTarget,
+  saveDirection,
+} from './readingDirection'
 import { labelOf, readerName, titleLines } from './readerTitle'
 import { ReaderFailed, type LoadFailure } from './ReaderFailed'
 import { ReaderHeading } from './ReaderHeading'
@@ -730,10 +733,6 @@ function groupSlotsAt(
   prefsMap: Record<string, object>,
 ): number[] {
   const slots = allSlots(session.resolver, edition)
-  const direction = effectiveDirection(
-    session.reading,
-    sliceFor(prefsMap, directionModule).override[edition],
-  )
   const creditPages = session.resolver.credits(edition)
   const skipped = sliceFor(prefsMap, creditsModule).skip
     ? skippedFrom(slots, creditPages, slot)
@@ -743,12 +742,12 @@ function groupSlotsAt(
     session.resolver,
     session.editions[0],
     edition,
-    direction,
+    session.reading,
   )
   const grouped = groupedBy(
     slots,
     mode,
-    direction,
+    session.reading,
     breaksFor(sliceFor(prefsMap, regroupModule), session.work, edition),
     derivedBreaks,
     skipped,
@@ -1420,6 +1419,19 @@ function App({
   // `notesNotice`, which only the note panel shows, and which drops all but a
   // refusal as it opens: no panel is open as the notes are read.
   const [keptNotice, setKeptNotice] = useState<string>()
+  // That the direction the pages are drawn by was not saved, and its save.
+  const [directionNotice, setDirectionNotice] = useState<string>()
+  const directionSave = useRef<Promise<boolean>>(undefined)
+  const followDirectionSave = useConstant(
+    () => (target: DirectionTarget, save: Promise<boolean>) => {
+      directionSave.current = save
+      void save.then((stored) => {
+        // A newer choice has an answer of its own to wait for.
+        if (directionSave.current !== save) return
+        setDirectionNotice(stored ? undefined : directionNotSaved(target))
+      })
+    },
+  )
   // Which surface the note panel is showing, every note this editing session
   // has changed, and which of them the panel is showing — one `useState`,
   // because they are one thing: `notes.ts`'s `Draft`, whose transitions hold
@@ -1594,13 +1606,12 @@ function App({
   // choice as it can be drawn, and `mode` the page layout drawn for it.
   //
   // `changeSlice`, not a hand-written spread of the map and of the slice —
-  // `LayoutPrefs` has one field, so writing it out would work and would be
-  // exactly the bug `direction.ts`'s `setOverride` exists to prevent.
+  // `LayoutPrefs` has one field, so writing it out would work, and would drop
+  // the next field the module gains.
   const setMode = (next: Layout) =>
     setPrefsMap((map) =>
       changeSlice(map, layoutModule, (prefs) => ({ ...prefs, mode: next })),
     )
-  const directionPrefs = sliceFor(prefsMap, directionModule)
   const motionPrefs = sliceFor(prefsMap, motionModule)
   const readoutsPrefs = sliceFor(prefsMap, readoutsModule)
   const prefetchPrefs = sliceFor(prefsMap, prefetchModule)
@@ -1699,7 +1710,7 @@ function App({
 
   // The grouping the page area is drawing right now, for the keydown effect —
   // which subscribes once at load and so cannot see `grouped`, computed below
-  // at render from `mode`, the direction override and the reader's own parity
+  // at render from `mode`, the reading direction and the reader's own parity
   // breaks. An arrow steps by group rather than by slot (`pairing.ts`'s
   // `stepToGroup`), and only this component knows what the groups are.
   const groupedRef = useRef<Group[]>(undefined)
@@ -1977,7 +1988,7 @@ function App({
     correctedWheelStart,
   )
   const { disarm } = boundary
-  // biome-ignore lint/correctness/useExhaustiveDependencies: A new position or layout invalidates the old edge.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: A new position, layout or direction invalidates the old edge.
   useLayoutEffect(
     () => disarm(),
     [
@@ -1985,7 +1996,7 @@ function App({
       session?.state.slot,
       session?.state.authority,
       layout,
-      directionPrefs,
+      session?.reading,
       regroupPrefs,
     ],
   )
@@ -2141,6 +2152,12 @@ function App({
         finishedEdition.current =
           saved?.end?.kind === 'comic' ? saved.edition : undefined
         setSession(opened.session)
+        // Chosen in a reader that is gone, or is leaving the screen.
+        if (opened.directionSave !== undefined)
+          followDirectionSave(
+            opened.session.directionTarget,
+            opened.directionSave,
+          )
         setEtag(opened.etag)
       })
       .catch((err: unknown) => {
@@ -2181,7 +2198,15 @@ function App({
       cancelled = true
       letGo()
     }
-  }, [work, account, handoff, clearConflictBanner, sessionRef, writeNotes])
+  }, [
+    work,
+    account,
+    handoff,
+    clearConflictBanner,
+    followDirectionSave,
+    sessionRef,
+    writeNotes,
+  ])
 
   // Depends on `resolver`/`editions` rather than `session` itself, so this
   // subscribes once after load rather than on every keypress — the handler
@@ -2368,17 +2393,14 @@ function App({
       keyboardBars.shown()
       setChromeVisible(true) // the filmstrip is where a counterpart is picked
     }
-    /** `d`: this edition the other way round. */
+    /** `d`: the series, or a book in none, the other way round for this account. */
     function flipDirection() {
       const current = sessionRef.current
       if (!current) return
-      const edition = current.state.viewing
-      const sidecarReading = current.reading
-      setPrefsMap((map) =>
-        changeSlice(map, directionModule, (prefs) =>
-          flipped(sidecarReading, prefs, edition),
-        ),
-      )
+      const target = current.directionTarget
+      const reading = turned(current.reading)
+      setSession((prev) => (prev ? { ...prev, reading } : prev))
+      followDirectionSave(target, saveDirection(target, reading))
     }
     /**
      * `b`: realign the two-page pairing from the pair on screen (`realign`).
@@ -2480,7 +2502,7 @@ function App({
      * A module's own key.
      *
      * A small explicit switch rather than a generic action table: each of
-     * these does something different enough with its key (a per-edition flip,
+     * these does something different enough with its key (a flip of the series,
      * a per-volume break, a rect step, a plain visibility toggle) that a
      * table would need its own per-entry shape anyway. Every case is one call
      * — the guards are `keyPlan`'s and the rules are their modules'.
@@ -2590,12 +2612,12 @@ function App({
         // single rule (`modules/direction.ts`), shared with the filmstrip's
         // layout and the help's labels, so the three cannot disagree about
         // which way is forward.
-        const turned: ReadingIntent =
+        const mirrored: ReadingIntent =
           intent.kind === 'step'
             ? { ...intent, by: stepFor(intent.by, readingRef.current) }
             : intent
         const { state, previous } = applyIntent(
-          turned,
+          mirrored,
           prev.state,
           prev.previous,
           resolver,
@@ -4105,7 +4127,7 @@ function App({
   // `Settings.tsx`'s two callbacks, generic over every registered module
   // rather than a hand-written case per one — unlike the key-dispatch switch
   // above, which stays a small explicit switch because each key does
-  // something behaviourally different (a per-edition flip, a per-volume
+  // something behaviourally different (a flip of the series, a per-volume
   // break, a plain visibility toggle). A settings-panel change is the same
   // shape for every module, always: look the id up in the registry, apply
   // the change to that id's own slice of the map. `registry.get(id)` is the
@@ -4193,18 +4215,7 @@ function App({
   // Remembered (`slotsMemo`): otherwise every render crosses the wasm
   // boundary once per slot of the edition.
   const slots = slotsOnce(slotsMemo.current, resolver, shown.edition)
-  // `shown.edition` — not `state.viewing` directly, though they're always
-  // equal (see `reading.ts`'s `Display`) — because this is the edition the
-  // page area is about to draw, which is what an override keyed by edition
-  // must line up with.
-  const effectiveReading = effectiveDirection(
-    reading,
-    directionPrefs.override[shown.edition],
-  )
-  const readCell = effectiveReading === 'rtl' ? 'second' : 'first'
-  // Same `shown.edition` reasoning as `effectiveReading` above: breaks are
-  // stored per volume and edition, under the edition whose slots `groups` is
-  // about to pair.
+  const readCell = reading === 'rtl' ? 'second' : 'first'
   const creditsPrefs = sliceFor(prefsMap, creditsModule)
   const helpPrefs = sliceFor(prefsMap, helpModule)
   // Read once per resolver and edition, and shared by the skip filter below
@@ -4234,15 +4245,15 @@ function App({
   // rather than `useMemo` because every hook in this component has to sit above
   // the `if (!session) return null` far above, and all four of these are bound
   // below it; `alignedBreaksCached` is that memo written out, with tests.
-  // `effectiveReading` is this edition's, which `groups` does not read; it is
-  // threaded rather than dropped so that a grouping rule which does start
-  // reading it cannot silently get the wrong one here.
+  // `groups` does not read `reading`; it is threaded rather than dropped so
+  // that a grouping rule which does start reading it cannot silently get the
+  // wrong one here.
   const derivedBreaks = alignedBreaksCached(
     alignedBreaksRef.current,
     resolver,
     hub,
     shown.edition,
-    effectiveReading,
+    reading,
   )
   // One grouping, three surfaces: this array is what the page area draws,
   // what `groupedRef` gives the arrow keys, and what `Chrome` hands the
@@ -4253,13 +4264,14 @@ function App({
   // Remembered over everything it is built from, which is why `skippedSlots`
   // is remembered above: a fresh `Set` per render would regroup every time.
   const groupedAs = (as: Mode, own: number[]) =>
-    groupedBy(slots, as, effectiveReading, own, derivedBreaks, skippedSlots)
+    groupedBy(slots, as, reading, own, derivedBreaks, skippedSlots)
   const grouped = remember(
     groupedMemo.current,
     groupedBy,
     slots,
     mode,
-    effectiveReading,
+    reading,
+    // Stored under the edition whose slots are being paired.
     breaksFor(regroupPrefs, work, shown.edition),
     derivedBreaks,
     skippedSlots,
@@ -4277,12 +4289,11 @@ function App({
   skippedRef.current = skippedSlots
   creditsPrefsRef.current = creditsPrefs
   // The reading direction the *arrows* must follow, for the keydown listener —
-  // which subscribes once at load and cannot see `effectiveReading`, computed
-  // above at render from the sidecar and this reader's per-edition override.
+  // which subscribes once at load and cannot see `reading`, the session's.
   // Assigned during render like `creditsPrefsRef` and for the same reason: it
   // is derived state, recomputed every render, so a discarded render writes
   // the same value the retained one will.
-  readingRef.current = effectiveReading
+  readingRef.current = reading
   zoomPrefsRef.current = zoomPrefs
   helpPrefsRef.current = helpPrefs
   // `-1` in a gap: there is no group of the viewed edition the reader is
@@ -4506,7 +4517,7 @@ function App({
     panelMode !== 'review'
   ) {
     const edition = at.edition
-    const cells = cellsFor(finalGroup, effectiveReading)
+    const cells = cellsFor(finalGroup, reading)
     const urls = [pageAt(cells.first)]
     if (!cells.alone) urls.push(pageAt(cells.second))
     comicEndView = {
@@ -4516,7 +4527,7 @@ function App({
         resolver,
         state.slot,
         layout,
-        effectiveReading,
+        reading,
         pageSuffix,
         renderTags,
         finalGroup.slots.join(','),
@@ -4583,7 +4594,7 @@ function App({
       ? hugForCell(readCell)
       : mode !== 'two' || !group
         ? 'centre'
-        : hugForCell(cellOf(group, effectiveReading, slot))
+        : hugForCell(cellOf(group, reading, slot))
 
   /** The hug for the slot the reader is on, which is the one the overlay draws over. */
   const shownHug = at ? hugFor(current, at.slot) : 'centre'
@@ -4594,7 +4605,7 @@ function App({
           cell: companion
             ? readCell
             : mode === 'two'
-              ? cellOf(current, effectiveReading, at.slot)
+              ? cellOf(current, reading, at.slot)
               : 'only',
           half: slots[at.slot].half,
           // Carried so the swap measures the page where it is drawn rather
@@ -5047,7 +5058,7 @@ function App({
     <GroupView
       group={group}
       mode={mode}
-      reading={effectiveReading}
+      reading={reading}
       src={pageAt}
       alt={altAt}
       observeEnd={comicEndView !== undefined && group === finalGroup}
@@ -5102,7 +5113,7 @@ function App({
     from: { edition: string; slot: number },
   ) => (
     <Gap
-      reading={effectiveReading}
+      reading={reading}
       edition={edition}
       from={{
         edition: from.edition,
@@ -5203,7 +5214,7 @@ function App({
         eager={staged}
         offers={gapView(edition, from)}
         viewing={edition}
-        reading={effectiveReading}
+        reading={reading}
         before={toMove(gapMoves?.before)}
         after={toMove(gapMoves?.after)}
         onTake={take}
@@ -5444,7 +5455,7 @@ function App({
           (companion ? (
             <Viewport rect={zoomPrefs.enabled ? view : WHOLE}>
               <Compared
-                reading={effectiveReading}
+                reading={reading}
                 fit={fitPrefs}
                 companion={companionPage(companion)}
               >
@@ -5467,7 +5478,7 @@ function App({
         */}
         {mode !== 'scroll' && panelMode !== 'edit' && !accountOpen && (
           <TurnButtons
-            reading={effectiveReading}
+            reading={reading}
             onStep={(by) =>
               readerIntentRef.current(
                 { kind: 'step', by },
@@ -5503,10 +5514,9 @@ function App({
       <Chrome
         visible={chromeVisible}
         // The strip runs the way the pages do — `stepFor`'s rule, applied to
-        // layout rather than to a keypress. `effectiveReading` is the viewed
-        // edition's, override included, which is the same value the page area
-        // pairs its cells with.
-        reading={effectiveReading}
+        // layout rather than to a keypress. `reading` is the same value the page
+        // area pairs its cells with.
+        reading={reading}
         motion={motionPrefs}
         readouts={readoutsPrefs}
         position={readouts.position}
@@ -5589,7 +5599,14 @@ function App({
           }}
         />
       )}
-      {!staged && !conflictBanner && keptNotice && (
+      {!staged && !conflictBanner && directionNotice && (
+        <KeptNotesNotice
+          said={directionNotice}
+          chromeVisible={chromeVisible}
+          onDismiss={() => setDirectionNotice(undefined)}
+        />
+      )}
+      {!staged && !conflictBanner && !directionNotice && keptNotice && (
         <KeptNotesNotice
           said={keptNotice}
           chromeVisible={chromeVisible}
@@ -5746,7 +5763,7 @@ function App({
         modules={enabledModules(registry.all(), prefsMap).filter(
           (m) => fullscreen.supported || m.id !== fullscreenModule.id,
         )}
-        reading={effectiveReading}
+        reading={reading}
         mayCorrect={mayCorrect}
         putsSeriesUnder={putsSeriesUnder}
         visitor={visitor}

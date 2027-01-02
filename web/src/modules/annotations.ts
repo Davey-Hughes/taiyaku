@@ -81,8 +81,8 @@ export const annotationsModule: ReaderModule<AnnotationsPrefs> = {
 /**
  * `r` — show the annotated regions and what they say, or stop.
  *
- * Here rather than written out in the key handler for the reason `direction`'s
- * `setOverride` is: this is the module's own rule about its own slice, and a
+ * Here rather than written out in the key handler for the reason `regroup`'s
+ * `withBreaks` is: this is the module's own rule about its own slice, and a
  * hand-written spread at the call site is where the field next to it gets
  * dropped. One line, and a test that says which way it goes.
  */

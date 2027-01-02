@@ -18,7 +18,7 @@ const turnStyle: CSSProperties = {
 }
 
 export interface TurnButtonsProps {
-  /** The viewed edition's direction, override included — `App.tsx`'s `effectiveReading`. */
+  /** The direction the pages are drawn in — `startup.ts`'s `Session.reading`. */
   reading: Direction
   /** A *physical* step, as the arrow keys give one: `readerIntent` mirrors it through `stepFor`. */
   onStep: (by: 1 | -1) => void

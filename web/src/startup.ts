@@ -32,16 +32,22 @@ import {
   resumeIndex,
   type VolumeHandoff,
 } from './reading'
+import {
+  directionMark,
+  type DirectionTarget,
+  unsavedDirection,
+  unsavedSave,
+} from './readingDirection'
 import type { Position, Resolver } from './resolver'
 import { initialPrevious, orderedEditions, type Alignment } from './session'
 
 /**
  * Enough of the sidecar to pick a work's first edition, its reading
- * direction and the verdict on a pair — `reading` is what `groups` needs to
- * know which side of a pair is drawn first, and `alignments` is what
- * `verdictFor` reads. Everything else (members, spreads, runs) stays the
- * aligner's business: the reader gets slots from the `Resolver`, below,
- * rather than deriving them here a second time.
+ * direction and the verdict on a pair — `reading` is what `Session.reading`
+ * falls back to, and `alignments` is what `verdictFor` reads. Everything else
+ * (members, spreads, runs) stays the aligner's business: the reader gets
+ * slots from the `Resolver`, below, rather than deriving them here a second
+ * time.
  */
 export interface SidecarShape {
   work: { reading: Direction }
@@ -53,8 +59,14 @@ export interface SidecarShape {
 export interface Session {
   work: string
   resolver: Resolver
-  /** The sidecar's fact about the work. `d` layers a per-edition override on top of this — see `effectiveDirection`. */
+  /**
+   * The direction the pages are drawn in, which the account chose; the
+   * document's own `work.reading` is a fact about the work, and is only what
+   * this falls back to.
+   */
   reading: Direction
+  /** What a direction chosen in the reader is chosen for: the series, or a book in none. */
+  directionTarget: DirectionTarget
   /** Digit keys index into this, in display order — see `orderedEditions`. */
   editions: string[]
   /** Read once at load, for `verdictFor` — see `SidecarShape`. */
@@ -116,6 +128,12 @@ export type EditionKind = 'pages' | 'book' | 'unknown'
 export interface Opened {
   session: Session
   /**
+   * The save of the choice `session.reading` comes from, for the caller to
+   * tell of its failure, whenever that came; absent where the direction is one
+   * the server holds.
+   */
+  directionSave?: Promise<boolean>
+  /**
    * The newest place in any edition, resumed or not. Distinguishes a confirmed
    * fresh opening from a read-only restore.
    */
@@ -156,6 +174,9 @@ export async function openWork(
   /** Asked only for a `startEdition` the work holds. Never rejects. */
   editionKind?: (edition: string) => Promise<EditionKind>,
 ): Promise<Opened> {
+  // Before the document is asked for, so that a choice stored while it is on
+  // its way counts over a header worked out without it.
+  const mark = directionMark()
   const sidecarRead = ports.sidecar(slug)
   const warm = ports.warmWasm?.()
   // Handled now so a failing sidecar does not leave a rejected progress read
@@ -213,6 +234,16 @@ export async function openWork(
       ? resumeIndex(positions, askedKind === undefined ? undefined : asked)
       : -1
   const state = restore(positions[resumeAt], hub, resolver, handoff)
+  const series = fetched.direction?.series
+  const directionTarget: DirectionTarget =
+    series === undefined
+      ? { kind: 'work', slug }
+      : { kind: 'series', id: series }
+  const unsaved = unsavedDirection(directionTarget, mark)
+  // A clear leaves the pages to what the server sent, so a reader told that one
+  // was not saved would be told of a choice these pages do not follow.
+  const directionSave =
+    unsaved === null ? undefined : unsavedSave(directionTarget)
   return {
     progress: positions[0],
     positions,
@@ -221,7 +252,8 @@ export async function openWork(
     session: {
       work: slug,
       resolver,
-      reading: sidecar.work.reading,
+      reading: unsaved ?? fetched.direction?.direction ?? sidecar.work.reading,
+      directionTarget,
       editions,
       alignments: sidecar.alignments,
       state,
@@ -231,6 +263,7 @@ export async function openWork(
       // instead, so the first `Space` lands where the first `2` would.
       previous: initialPrevious(editions, state.authority),
     },
+    ...(directionSave !== undefined ? { directionSave } : {}),
     etag: fetched.etag,
     notesReady,
     ...(askedKind !== undefined ? { askedKind } : {}),

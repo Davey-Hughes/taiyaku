@@ -91,7 +91,7 @@ describe('toggleReveal', () => {
   /**
    * The reason this is a function rather than a spread at the call site: a
    * hand-written one is where the field beside it gets dropped, which is the
-   * defect `direction.ts`'s `setOverride` exists to prevent.
+   * defect `regroup.ts`'s `withBreaks` exists to prevent.
    */
   it('leaves every other preference alone', () => {
     const next = toggleReveal({

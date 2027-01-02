@@ -66,7 +66,7 @@ export function fadeStyle(prefs: MotionPrefs, shown: boolean): CSSProperties {
  * a caller's effect must run before scheduling again.
  *
  * A function of its own, not inline in `Chrome.tsx`'s `useEffect`, so a test
- * can reach it — the same argument `direction.ts`'s `setOverride` doc makes
+ * can reach it — the same argument `regroup.ts`'s `withBreaks` doc makes
  * about `App.tsx`: a reordered dependency or a flipped condition here breaks
  * quietly. Nothing here touches the DOM — only
  * `requestAnimationFrame`/`cancelAnimationFrame`, both stubbable on

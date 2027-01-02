@@ -333,6 +333,7 @@ function arrivalAt(at: LocationValue): Arrival {
  * its series, and the shell's library status and version label. A page
  * mounted hidden runs no effect, so it reads nothing itself until shown; one
  * of these missing would draw a loading state there, or pop in on the reveal.
+ * View's reading direction is left out: its menu is closed on the reveal.
  */
 function builtReads(address: string): Read<unknown>[] {
   const { pathname = '/', search = '' } = parsePath(address)

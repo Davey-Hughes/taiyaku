@@ -7,9 +7,9 @@ export interface KeptNotesNoticeProps {
 }
 
 /**
- * What the comic reader says as it opens of notes this browser had kept
- * unsaved. Drawn where `PositionConflictBanner` is, and in its clothes; the
- * reader shows one of the two at a time.
+ * What the comic reader says of notes this browser had kept unsaved, or of a
+ * reading direction not saved. Drawn where `PositionConflictBanner` is, and in
+ * its clothes; the reader shows one of them at a time.
  */
 export function KeptNotesNotice({
   said,

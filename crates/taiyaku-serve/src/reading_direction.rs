@@ -5,7 +5,7 @@ use std::sync::Arc;
 use axum::{
     Json,
     extract::{FromRequest as _, Request, State},
-    http::StatusCode,
+    http::{Extensions, HeaderValue, StatusCode},
     response::{IntoResponse as _, Response},
 };
 use rusqlite::{Connection, Transaction, TransactionBehavior};
@@ -147,6 +147,63 @@ pub(crate) async fn get(State(state): State<Arc<ServeState>>, request: Request) 
         }
     })
     .await
+}
+
+/// The `taiyaku-reading-direction` header of the document at `slug`: which way
+/// this account reads it, and the series a flip in the reader writes to.
+/// `file_says` is the document's `work.reading`.
+///
+/// `None` without a [`Principal`] and for a work the store does not have.
+///
+/// # Errors
+///
+/// Why the choices cannot be read. The book still opens, without the header, and
+/// the client then reads it as `work.reading` says.
+pub(crate) async fn header(
+    state: &Arc<ServeState>,
+    extensions: &Extensions,
+    slug: &str,
+    file_says: taiyaku_core::Direction,
+) -> Result<Option<HeaderValue>, String> {
+    let Some(principal) = extensions.get::<Principal>().cloned() else {
+        return Ok(None);
+    };
+    let state = Arc::clone(state);
+    let slug = slug.to_owned();
+    tokio::task::spawn_blocking(move || {
+        resolved(&state.library.read(), &principal, &slug, file_says)
+    })
+    .await
+    .map_err(|why| why.to_string())??
+    .map(|resolved| HeaderValue::try_from(header_text(resolved)).map_err(|why| why.to_string()))
+    .transpose()
+}
+
+fn resolved(
+    conn: &Connection,
+    principal: &Principal,
+    slug: &str,
+    file_says: taiyaku_core::Direction,
+) -> Result<Option<store::Resolved>, String> {
+    let file_says = match file_says {
+        taiyaku_core::Direction::RightToLeft => StoreDirection::Rtl,
+        taiyaku_core::Direction::LeftToRight => StoreDirection::Ltr,
+    };
+    // Read the choices and what each library holds from the same snapshot.
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Deferred)
+        .map_err(|e| e.to_string())?;
+    store::resolve(&tx, principal.user_id, &principal.access, slug, file_says)
+}
+
+fn header_text(resolved: store::Resolved) -> String {
+    let direction = match resolved.direction {
+        StoreDirection::Rtl => "rtl",
+        StoreDirection::Ltr => "ltr",
+    };
+    match resolved.series {
+        Some(id) => format!("{direction}; series={id}"),
+        None => direction.to_owned(),
+    }
 }
 
 fn is_writer_uuid(writer: &str) -> bool {

@@ -50,6 +50,7 @@ import { useContinueRow } from './continueRow'
 import { Cover } from './Cover'
 import type { CoverKey } from './coverSelection'
 import { CoverToggle, SelectRow } from './CoverSelect'
+import { DirectionField } from './DirectionField'
 import { type EmptyKind, EmptyState } from './EmptyState'
 import { tabbablesIn } from './focus'
 import { useGate } from './gate'
@@ -863,6 +864,15 @@ export function Library() {
   )
   const coverSelection = useCoverSelection(selectionScope, narrowed, selectable)
   const selection = afterClosingPanels(coverSelection, rowPanel, gridPanel)
+  const viewMenu = (
+    <ViewMenu keys={LIBRARY_VIEW}>
+      {/* An account holds a direction for a library, not for a group or for
+          every library; one it can't see would refuse the save. */}
+      {narrowed !== undefined && 'library' in narrowed && !unsearchable && (
+        <DirectionField target={{ kind: 'library', id: narrowed.library }} />
+      )}
+    </ViewMenu>
+  )
 
   return (
     <>
@@ -886,10 +896,10 @@ export function Library() {
             }
             disabled={searching && hits?.query !== q}
           >
-            <ViewMenu keys={LIBRARY_VIEW} />
+            {viewMenu}
           </SelectRow>
         ) : (
-          <ViewMenu keys={LIBRARY_VIEW} />
+          viewMenu
         )}
       </div>
       {failure !== undefined && <p role="alert">{failure}</p>}

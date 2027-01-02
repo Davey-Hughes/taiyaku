@@ -13,6 +13,7 @@ import * as library from '../src/library'
 import {
   ABOUT,
   LIBRARY_STATUS,
+  READING_DIRECTIONS,
   seriesRead,
   workCurationRead,
 } from '../src/pageReads'
@@ -416,7 +417,7 @@ describe('the series page a tab never drew, under a reader', () => {
     ])
   })
 
-  it('holds exactly the addresses it read for the page while it is hidden, which are the ones the page draws once shown', async () => {
+  it('holds exactly the addresses it read for the page while it is hidden, which are the ones the page draws once shown, with View’s reading direction', async () => {
     const host = await continueBook()
     await press(host, 'drawn')
     const held = heldCounts().pinned
@@ -444,7 +445,12 @@ describe('the series page a tab never drew, under a reader', () => {
       3,
       ['Seven', true, true],
       [OWN],
-      [seriesRead(7).address, LIBRARY_STATUS.address, ABOUT.address].sort(),
+      [
+        seriesRead(7).address,
+        LIBRARY_STATUS.address,
+        ABOUT.address,
+        READING_DIRECTIONS.address,
+      ].sort(),
       0,
     ])
   })

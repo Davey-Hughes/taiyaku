@@ -119,14 +119,13 @@ export function FieldControl({
       </label>
     )
   }
-  // `'object'` — a nested per-key record such as `direction`'s `override` or
-  // `regroup`'s `breaks`, keyed by edition or by volume rather than a single
-  // settable value. There is no safe primitive control to infer for it (see
-  // `fieldKind`'s own doc), so this shows how many entries are set and
-  // leaves clearing them to the section's own Reset button, which already
-  // clears the whole slice back to `defaults` — a per-edition editor would
-  // need to know what "edition" means, which a generated, module-agnostic
-  // panel deliberately does not.
+  // `'object'` — a nested per-key record such as `regroup`'s `breaks`, keyed
+  // by volume and edition rather than a single settable value. There is no
+  // safe primitive control to infer for it (see `fieldKind`'s own doc), so
+  // this shows how many entries are set and leaves clearing them to the
+  // section's own Reset button, which already clears the whole slice back to
+  // `defaults` — a per-edition editor would need to know what "edition" means,
+  // which a generated, module-agnostic panel deliberately does not.
   return (
     <div style={rowStyle}>
       <span>{label}</span>

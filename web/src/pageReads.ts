@@ -48,6 +48,7 @@ import {
   search,
   status,
 } from './library'
+import { readingDirections } from './readingDirection'
 import { invalidate, markStale, type Read, read, readsUnder } from './reads'
 import { listRules } from './rules'
 import { listSplitEditions } from './splitEditions'
@@ -63,6 +64,12 @@ export const LIBRARY_STATUS = read('/api/library/status', () => status())
 /** This account's groups and order of its libraries: what Account → Libraries edits. */
 export const LIBRARY_ARRANGEMENT = read('/api/me/library-arrangement', () =>
   libraryArrangement(),
+)
+
+/** The reading directions this account chose: what the View menus' control draws. */
+export const READING_DIRECTIONS = read(
+  '/api/me/reading-direction',
+  (isResponseCurrent) => readingDirections(isResponseCurrent),
 )
 
 /**
