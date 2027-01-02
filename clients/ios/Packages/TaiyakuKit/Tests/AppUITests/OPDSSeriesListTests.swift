@@ -311,6 +311,23 @@ struct OPDSSeriesListTests {
         #expect(library.pagesAskedFor() == ["/list", "/list", "/list/2"])
     }
 
+    /// The list names the series that has the book, and its books name theirs.
+    @Test("What the books name goes before the title of their list")
+    func booksOfAnotherSeriesInAListWithTheStoredTitle() async throws {
+        let library = try await MovingLibrary()
+        try await library.browseLive()
+        library.serveList([Self.books[0]])
+        try await library.take(Self.books[0], from: try await library.listOfSeries(id: "first", title: "Moon Tide"))
+        let books = (1...2).map {
+            Book($0, "Volume \($0)", series: "Night Ferry", seriesIdentifier: "ferry", identifier: "book-\($0)")
+        }
+        library.serveList(books)
+
+        try await library.take(books[0], from: try await library.listOfSeries(id: "second", title: "Moon Tide"))
+
+        #expect(try library.volumes().keys.sorted() == ["Moon Tide/Volume 1"])
+    }
+
     /// Reading them anew takes a few reads of the database for each download of the source, before the reader opens.
     @Test("What the downloads of a live source know of their series is read anew only when a book moves", arguments: [
         false, true,
