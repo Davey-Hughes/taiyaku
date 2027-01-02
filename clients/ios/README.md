@@ -389,7 +389,7 @@ The app intentionally uses no paid-account entitlements (no iCloud Keychain sync
 3. Select the **Taiyaku** project → **Taiyaku** target → **Signing & Capabilities**:
    - Enable **Automatically manage signing**.
    - Select your **Personal Team** under **Team**.
-   - Change **Bundle Identifier** from `dev.taiyaku.app` to a unique reverse-DNS identifier you control (for example `com.yourname.taiyaku`).
+   - Change **Bundle Identifier** from `app.taiyaku` to a unique reverse-DNS identifier you control (for example `com.yourname.taiyaku`).
 4. Connect your iPhone or iPad via USB (or pair over Wi-Fi), enable **Developer Mode** on the device under **Settings → Privacy & Security → Developer Mode**, and select your device as the run destination.
 5. Press **⌘R** (Run) to build and install. On first launch, trust your developer certificate on the device under **Settings → General → VPN & Device Management**.
 

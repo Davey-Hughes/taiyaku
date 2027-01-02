@@ -1,6 +1,6 @@
 name: Taiyaku
 options:
-  bundleIdPrefix: dev.taiyaku
+  bundleIdPrefix: app.taiyaku
   preGenCommand: ./scripts/render-app-icon.sh
   deploymentTarget:
     iOS: "17.0"
@@ -18,7 +18,7 @@ targets:
           - Info.plist
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: dev.taiyaku.app
+        PRODUCT_BUNDLE_IDENTIFIER: app.taiyaku
         MARKETING_VERSION: "0.1.0"
         CURRENT_PROJECT_VERSION: "1"
         TARGETED_DEVICE_FAMILY: "1,2"
@@ -74,7 +74,7 @@ targets:
         buildPhase: resources
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: dev.taiyaku.app.StoreUITests
+        PRODUCT_BUNDLE_IDENTIFIER: app.taiyaku.StoreUITests
         SWIFT_VERSION: "6.0"
         GENERATE_INFOPLIST_FILE: "YES"
         TEST_TARGET_NAME: Taiyaku
