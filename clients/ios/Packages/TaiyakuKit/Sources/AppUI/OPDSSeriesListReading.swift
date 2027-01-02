@@ -20,13 +20,15 @@ extension AppEnvironment {
     /// `book` is the one of the list that a person has opened or downloaded, and `seriesID` the series that the library
     /// has it in. Of each page the books are saved that the list has in one series with it, as for the first pages.
     ///
+    /// A list of another series than that one is not read on.
+    ///
     /// Returns at once, and tells no failure: the next volume is then offered as far as the list was read. The reader goes
     /// by `dataVersion`, so it offers what comes from here at the reload after the first page that brings something, and
     /// the rest at the one after the last page.
     func readOn(_ list: OPDSSeriesList, of source: Source, intoSeries seriesID: String, after book: OPDSPublication) {
         let revision = sourceRevision(for: source.id)
-        let sharedSeriesID = list.sharedSeriesID(with: book, savedIn: seriesID, sourceID: source.id)
         guard list.nextPage != nil, !hasMoved(source),
+              let sharedSeriesID = try? sharedSeriesID(of: list, with: book, savedIn: seriesID, sourceID: source.id),
               !seriesListReadings.values.contains(where: { $0.seriesID == sharedSeriesID && $0.revision == revision })
         else { return }
         let id = UUID()
@@ -36,6 +38,17 @@ extension AppEnvironment {
         }
         seriesListReadings[id] = SeriesListReading(
             sourceID: source.id, seriesID: sharedSeriesID, revision: revision, task: task
+        )
+    }
+
+    /// The series that the books of `list` go into which it has in one series with `book`. Nil when the list is not for
+    /// them, because the library has `book` in another series. Whoever uses a list asks here first.
+    func sharedSeriesID(
+        of list: OPDSSeriesList, with book: OPDSPublication, savedIn seriesID: String, sourceID: String
+    ) throws -> String? {
+        list.sharedSeriesID(
+            with: book, savedIn: seriesID, titled: try catalogStore.fetchSeries(id: seriesID, sourceID: sourceID)?.title,
+            sourceID: sourceID
         )
     }
 

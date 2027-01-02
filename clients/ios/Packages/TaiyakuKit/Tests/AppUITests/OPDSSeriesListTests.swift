@@ -248,6 +248,69 @@ struct OPDSSeriesListTests {
         #expect(library.environment.series.map(\.coverURL) == [ferry])
     }
 
+    /// The server has the book in another series than before, under the same ID.
+    @Test("The list of another series brings nothing into the one that has the book", arguments: [false, true], [
+        false, true,
+    ])
+    func listOfAnotherSeries(isLive: Bool, isDownload: Bool) async throws {
+        let library = try await MovingLibrary()
+        if isLive { try await library.browseLive() }
+        library.serveList([Self.books[0]])
+        try await library.take(Self.books[0], from: try await library.listOfSeries(id: "ferry", title: "Night Ferry"))
+        library.server.serve(Self.books)
+        try await library.take(Self.books[1], from: nil)
+        library.environment.activeReaderSession = nil
+        try await library.edit(baseURL: library.newServer.url("/opds"))
+        let moved = Book(1, "Chapter 9", identifier: "book-1")
+        library.servePages([[moved, Self.books[1], Self.books[2]], [Book(4, "Volume 4", identifier: "book-4")]].map {
+            $0.map { $0.entry(below: "") }
+        }, on: library.newServer)
+
+        let list = try await library.listOfSeries(cover: library.newServer.url("/covers/moon"))
+        try await library.take(moved, from: list, isDownload: isDownload)
+        await library.environment.seriesListsAreRead()
+
+        #expect(try library.volumes().keys.sorted() == ["Night Ferry/Volume 1", "Volume 2"])
+        let (ferry, alone) = (try library.volume("Night Ferry/Volume 1"), try library.volume("Volume 2"))
+        #expect(ferry.volumeNumber == 1)
+        let host = (isLive ? library.newServer : library.server).host
+        #expect(ferry.editions.first?.remoteURL?.host == host)
+        #expect(ferry.coverURL?.host == host)
+        #expect(alone.editions.first?.remoteURL?.host == library.server.host)
+        #expect(library.environment.series.first { $0.title == "Night Ferry" }?.coverURL == ferry.coverURL)
+        #expect(library.newServer.requests.compactMap { $0.url?.path }.filter { $0.hasPrefix("/list") } == ["/list"])
+        #expect(library.transport.started.count == (isDownload ? 1 : 0))
+        #expect(library.environment.activeReaderSession?.volume.seriesID == (isDownload ? nil : ferry.seriesID))
+        #expect(library.environment.lastErrorMessage == nil)
+    }
+
+    /// The link to a list can have another ID than the books give, and a server can give a series a new one.
+    @Test("A list with another ID for the series fills the one that has the book when the titles agree", arguments: [
+        false, true,
+    ], [false, true])
+    func listWithAnotherIDForTheSeries(isLive: Bool, isNamedByItsBooks: Bool) async throws {
+        let library = try await MovingLibrary()
+        if isLive { try await library.browseLive() }
+        library.serveList([Self.books[0]])
+        try await library.take(Self.books[0], from: try await library.listOfSeries(id: "first", title: "Moon Tide"))
+        let seriesID = try library.volume("Moon Tide/Volume 1").seriesID
+        let books = (1...3).map {
+            Book(
+                $0, "Volume \($0)", series: isNamedByItsBooks ? " moon TIDE " : nil, seriesIdentifier: "second",
+                identifier: "book-\($0)"
+            )
+        }
+        library.servePages([[books[0], books[1]], [books[2]]].map { $0.map { $0.entry(below: "") } })
+
+        let title = isNamedByItsBooks ? "Night Ferry" : " moon TIDE "
+        try await library.take(books[0], from: try await library.listOfSeries(id: "second", title: title))
+        await library.environment.seriesListsAreRead()
+
+        #expect(try library.volumes().mapValues(\.seriesID)
+            == Dictionary(uniqueKeysWithValues: (1...3).map { ("Moon Tide/Volume \($0)", seriesID) }))
+        #expect(library.pagesAskedFor() == ["/list", "/list", "/list/2"])
+    }
+
     /// Reading them anew takes a few reads of the database for each download of the source, before the reader opens.
     @Test("What the downloads of a live source know of their series is read anew only when a book moves", arguments: [
         false, true,

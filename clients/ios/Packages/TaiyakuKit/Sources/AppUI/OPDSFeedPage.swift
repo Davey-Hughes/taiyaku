@@ -22,19 +22,33 @@ struct OPDSSeriesList: Sendable {
     /// The series that the books go into which the list has in one series with `book`. `savedSeriesID` is the one in which
     /// the library has `book`, or gets it. A book that is saved by itself has that from its own entry, where the others do
     /// not belong, so they go into the series of the list.
-    func sharedSeriesID(with book: OPDSPublication, savedIn savedSeriesID: String, sourceID: String) -> String {
-        [savedSeriesID, seriesID(of: book, sourceID: sourceID)].first { $0.hasPrefix("\(sourceID):series:") } ?? savedSeriesID
+    ///
+    /// Nil when the list is of another series than the one that the library has `book` in, which has the title
+    /// `savedTitle`: neither their IDs nor their titles agree. The others would be filed under a series that is not theirs,
+    /// and nothing ever corrects that in a live source. The ID alone does not tell, because a server can give a series
+    /// another one in its lists than in its books.
+    func sharedSeriesID(
+        with book: OPDSPublication, savedIn savedSeriesID: String, titled savedTitle: String?, sourceID: String
+    ) -> String? {
+        let listedSeriesID = seriesID(of: book, sourceID: sourceID)
+        func isOfASeries(_ id: String) -> Bool { id.hasPrefix("\(sourceID):series:") }
+        guard isOfASeries(savedSeriesID), savedSeriesID != listedSeriesID else {
+            return isOfASeries(listedSeriesID) ? listedSeriesID : savedSeriesID
+        }
+        let listedTitle = Self.key(book.series?.name) ?? Self.key(series.title)
+        return listedTitle == Self.key(savedTitle) ? savedSeriesID : nil
     }
 
     /// Whether `book` names this series, or none. The link to the list can have an ID that the book does not give, so the
     /// title counts too.
     func isOfSameSeries(as book: OPDSPublication) -> Bool {
-        guard let named = book.series else { return true }
-        func key(_ text: String?) -> String? {
-            text.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.flatMap { $0.isEmpty ? nil : $0 }
-        }
-        guard let name = key(named.name) else { return true }
-        return name == key(series.title) || key(named.identifier).map { $0 == key(series.id) } ?? false
+        guard let named = book.series, let name = Self.key(named.name) else { return true }
+        return name == Self.key(series.title) || Self.key(named.identifier).map { $0 == Self.key(series.id) } ?? false
+    }
+
+    /// What titles and IDs are compared by. Nil for one that says nothing.
+    private static func key(_ text: String?) -> String? {
+        text.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.flatMap { $0.isEmpty ? nil : $0 }
     }
 }
 

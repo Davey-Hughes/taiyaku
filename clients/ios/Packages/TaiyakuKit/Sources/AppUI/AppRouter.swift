@@ -9962,8 +9962,8 @@ public final class AppEnvironment {
     }
 
     /// Saves a book that a person opens or downloads, and the books of `list` that are in the same series, in one write.
-    /// Without a list it is the book alone. Returns whether Library has anything new to show, and whether a book that was
-    /// saved by itself moved into its series.
+    /// Without a list, or with one of another series than the library has the book in, it is the book alone. Returns
+    /// whether Library has anything new to show, and whether a book that was saved by itself moved into its series.
     ///
     /// `volumeID` and `seriesID` are the IDs that the book has in the library, or gets there. With `isFurtherPage`, `list`
     /// has only the books of a later page, and the book itself, which is saved already, is not saved again.
@@ -9971,9 +9971,13 @@ public final class AppEnvironment {
         _ publication: OPDSPublication, from list: OPDSSeriesList?, source: Source, isLive: Bool, volumeID: String,
         seriesID: String, fileURL: URL?, isFurtherPage: Bool = false
     ) throws -> (isChanged: Bool, movesABook: Bool) {
+        let idFromList = try list.flatMap {
+            try sharedSeriesID(of: $0, with: publication, savedIn: seriesID, sourceID: source.id)
+        }
+        let list = idFromList == nil ? nil : list
         let listedSeriesID = list?.seriesID(of: publication, sourceID: source.id)
         // In a live source a book that is saved by itself follows the others there. Without a list nothing moves.
-        let sharedSeriesID = list?.sharedSeriesID(with: publication, savedIn: seriesID, sourceID: source.id) ?? seriesID
+        let sharedSeriesID = idFromList ?? seriesID
         // The list can have books of other series, and the library can have the book in another one. The cover of the
         // list is not theirs, and its titles need not be like those of their own list.
         let context = list.flatMap { sharedSeriesID == listedSeriesID && $0.isOfSameSeries(as: publication) ? $0.series : nil }
