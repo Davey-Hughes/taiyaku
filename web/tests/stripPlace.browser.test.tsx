@@ -980,7 +980,7 @@ describe('what a strip whose pages are still to come saves', () => {
     ]),
   )(
     'takes %s for a finish where a page above comes as it scrolls, its frame drawn %s',
-    async (_, _when, busy, move) => {
+    async (input, _when, busy, move) => {
       const above = deferred<void>()
       await serveComicArtwork(
         async (slot) => {
@@ -1004,10 +1004,19 @@ describe('what a strip whose pages are still to come saves', () => {
         },
         { once: true },
       )
+      let rested = false
+      area().addEventListener('scrollend', () => {
+        const { scrollTop, scrollHeight, clientHeight } = area()
+        rested ||= scrollHeight - clientHeight - scrollTop < 2
+      })
       await move()
       await comes(9)
       await expect.poll(() => saved().length, ARTWORK_WITHIN).toBe(1)
       expect(saved()[0].end).toBeDefined()
+      // On macOS a fling glides on for over half a second with the strip at its
+      // end, and the end of that glide would stop the next case's finger.
+      if (input === 'a fling')
+        await expect.poll(() => rested, ARTWORK_WITHIN).toBe(true)
     },
   )
 

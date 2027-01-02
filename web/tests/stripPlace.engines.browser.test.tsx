@@ -8,6 +8,7 @@ import { deferred } from './support/async'
 import { fakeResolver, whole } from './support/fixtures'
 import { frames, scrollNeverEnds, sizeFrame } from './support/motion'
 import { mount, unmount } from './support/mount'
+import { ON_MAC } from './support/platform'
 import { ASKED_WITHIN, servedImages } from './support/servedImages'
 
 /**
@@ -416,9 +417,21 @@ describe('a finish by an input of the reader’s', () => {
       })
     },
   }
+  /**
+   * Chromium drops the smooth scroll of a key where every frame takes 200 ms or
+   * more, on a plain page too. On macOS the strip then never moves, so there is
+   * no finish to save; on Linux it still gets to its end.
+   */
+  const dropped = (input: string, stall: string) =>
+    server.browser === 'chromium' &&
+    ON_MAC &&
+    input === 'Page Down' &&
+    stall === 'in every frame'
   it.each(
     Object.keys(inputs).flatMap((input) =>
-      Object.keys(stalls).map((stall) => [input, stall]),
+      Object.keys(stalls)
+        .filter((stall) => !dropped(input, stall))
+        .map((stall) => [input, stall]),
     ) as [keyof typeof inputs, keyof typeof stalls][],
   )('is saved after %s where the page is busy %s', async (input, stall) => {
     await openShort()

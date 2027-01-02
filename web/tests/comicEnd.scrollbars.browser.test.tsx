@@ -221,7 +221,10 @@ it('answers the banner with the page a thumb drag leaves the strip at, held stil
     top + (area.clientHeight * (area.scrollTop + 250)) / area.scrollHeight
   await mouse.moveTo(x, y)
   await mouse.press()
-  await mouse.moveTo(x, y - 60)
+  // In steps, as a hand moves: where macOS shows the bars only when scrolling,
+  // Chromium drops a move sent right after this press.
+  for (let moved = 10; moved <= 60; moved += 10)
+    await mouse.moveTo(x, y - moved)
   await wait(700)
   expect(banner()).toBeNull()
   expect(saved().at(-1).slot).toBeGreaterThan(0)
