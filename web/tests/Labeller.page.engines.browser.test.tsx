@@ -22,8 +22,21 @@ const PAGES = 200
  */
 const OPENS_WITHIN = { timeout: 10_000 }
 
+/**
+ * Firefox gives the window's focus to one test's page at a time, and a press
+ * in another test's page takes it. A field on a page without it sends no
+ * `blur` when it loses the focus, and `blur` is what goes to a typed number.
+ * So a case that fails after its page lost the window's focus is run again.
+ */
+let lostWindowFocus = false
+window.addEventListener('blur', () => {
+  lostWindowFocus = true
+})
+const whereFocusWasLost = { count: 3, condition: () => lostWindowFocus }
+
 /** The labeller open on page 0 of an edition nobody has labelled. */
 async function opened() {
+  lostWindowFocus = false
   // The page last shown is remembered between sittings.
   localStorage.clear()
   let doc: TruthDoc = { taiyaku_truth: 1, editions: {} }
@@ -56,6 +69,7 @@ async function opened() {
   field.getBoundingClientRect()
   field.style.display = ''
   const area = host.querySelector('[data-testid="label-page"]') as HTMLElement
+  lostWindowFocus = false
   return {
     field,
     area,
@@ -75,7 +89,7 @@ const keys = (typed: string) => userEvent.keyboard(typed)
 /** The whole number in the field taken, so the next digit replaces it. */
 const take = (field: HTMLInputElement) => userEvent.tripleClick(field)
 
-describe('the page field', () => {
+describe('the page field', { retry: whereFocusWasLost }, () => {
   it.each([
     ['typed', '13'],
     ['typed full-width', '１３'],
