@@ -216,6 +216,148 @@ struct LiveSwitchTests {
         #expect(try choices() == expected)
     }
 
+    /// How the first read after the switch back goes.
+    enum FirstRead: CaseIterable {
+        case complete, cancelled, failed, missesAList
+    }
+
+    @Test("Back to a copy, a library has its direction again, and its series read in it", arguments: FirstRead.allCases)
+    func directionsOfLibraries(firstRead: FirstRead) async throws {
+        let library = try await OPDSLibrary()
+        let (environment, server) = (library.environment, library.server)
+        server.listLibraries([("manga", ["kept", "left"]), ("zines", ["zine"])])
+        try await library.refresh()
+        try library.read("kept-1", page: 1)
+        for key in ["manga", "zines"] {
+            try environment.directionCoordinator.set(.ltr, for: .localLibrary(key), source: library.source)
+        }
+        let both: [DirectionTarget: ReadingDirection] = [.localLibrary("manga"): .ltr, .localLibrary("zines"): .ltr]
+        #expect(try library.libraryDirections() == both)
+        #expect(DirectionSettingsSnapshot.settingsSummary(environment: environment) == "Custom")
+
+        try await library.edit(browsesLive: true)
+
+        #expect(try library.libraryDirections() == both)
+        let item = try #require(DirectionSettingsSnapshot.build(environment: environment).localSources.first)
+        #expect(item.libraries.isEmpty)
+        #expect(item.override == nil)
+        #expect(DirectionPresentation.localSourceSummary(item) == "Right-to-left")
+        #expect(DirectionSettingsSnapshot.settingsSummary(environment: environment) == "Right-to-left")
+
+        server.listLibraries([("manga", ["kept", "left"])])
+        switch firstRead {
+        case .complete:
+            try await library.switchBack()
+        case .cancelled:
+            let gate = server.hold("/series/left")
+            try await library.edit(browsesLive: false)
+            await gate.reached()
+            environment.cancelRefresh(of: library.source)
+            gate.open()
+        case .failed:
+            let root = server["/opds"]
+            server["/opds"] = .status(500)
+            try await library.edit(browsesLive: false)
+            try await library.waitForTheEndOfTheRead()
+            server["/opds"] = root
+        case .missesAList:
+            let list = server["/series/left"]
+            server["/series/left"] = .status(500)
+            try await library.edit(browsesLive: false)
+            try await library.waitForTheEndOfTheRead()
+            server["/series/left"] = list
+        }
+        if firstRead != .complete {
+            try await library.waitForTheEndOfTheRead()
+            #expect(try library.libraryDirections() == both)
+            try await library.refresh()
+        }
+
+        #expect(library.seriesTitles == ["kept", "left"])
+        #expect(try library.libraryDirections() == [.localLibrary("manga"): .ltr])
+        #expect(try library.direction(of: "left-1").choice == DirectionChoice(override: nil, inherited: .ltr))
+        #expect(try library.direction(of: "kept-1").choice == DirectionChoice(override: .ltr, inherited: .ltr))
+    }
+
+    /// Such a read counts as complete in a source without series.
+    @Test("A read after the switch back that finds nothing leaves the directions of the libraries")
+    func directionsAfterAnEmptyRead() async throws {
+        let library = try await OPDSLibrary()
+        library.server.listLibraries([("manga", ["a"])])
+        try await library.refresh()
+        try library.environment.directionCoordinator.set(.ltr, for: .localLibrary("manga"), source: library.source)
+        try await library.edit(browsesLive: true)
+        let root = library.server["/opds"]
+        library.server["/opds"] = .feed(CatalogServer.navigation([]))
+
+        try await library.switchBack()
+        #expect(library.seriesTitles.isEmpty)
+        #expect(try library.libraryDirections() == [.localLibrary("manga"): .ltr])
+
+        library.server["/opds"] = root
+        try await library.refresh()
+        #expect(try library.direction(of: "a-1").choice == DirectionChoice(override: nil, inherited: .ltr))
+    }
+
+    /// The book that is opened there is not one from before the move, so the read after the switch back recognises none.
+    @Test("The directions of libraries stay when the source moves while it is live, and no book uses them until then")
+    func directionsAfterAMove() async throws {
+        let library = try await MovingLibrary()
+        let books = [Book(1, "First"), Book(2, "Second")]
+        for server in [library.server, library.newServer] {
+            server["/opds"] = .feed(CatalogServer.feed(
+                volumes: books.map { $0.entry(below: "") }, links: [("Libraries", "/libraries")]
+            ))
+            server["/libraries"] = .feed(CatalogServer.navigation([], links: [("Manga", "/libraries/manga")]))
+            server["/libraries/manga"] = .feed(CatalogServer.feed(volumes: books.map { $0.entry(below: "") }))
+        }
+        try await library.refresh()
+        try library.environment.directionCoordinator.set(.ltr, for: .localLibrary("manga"), source: library.source)
+        func choice(_ name: String) throws -> DirectionChoice {
+            library.environment.resolveDirection(for: try library.volume(name)).choice
+        }
+        let (ofTheLibrary, ofTheDevice) = (
+            DirectionChoice(override: nil, inherited: .ltr), DirectionChoice(override: nil, inherited: .rtl)
+        )
+        #expect(try choice("First") == ofTheLibrary)
+
+        try await library.edit(baseURL: library.newServer.url("/opds"), browsesLive: true)
+        #expect(library.environment.series.isEmpty)
+        try await library.open(books[1], from: library.newServer)
+        #expect(library.environment.activeReaderSession?.directionChoice == ofTheDevice)
+        library.environment.activeReaderSession = nil
+        library.environment.reloadFromStore()
+        try library.read("Second", page: 6)
+        try await library.edit(baseURL: library.source.baseURL, browsesLive: false)
+        try await library.refresh()
+
+        #expect(try library.contents() == ["First": Content(), "Second": Content(page: 6)])
+        #expect(try choice("First") == ofTheLibrary)
+        #expect(try choice("Second") == ofTheLibrary)
+    }
+
+    @Test("Edits of a live source and the start of the app leave the directions of its libraries, and its removal takes them")
+    func directionsOfALiveSource() async throws {
+        let library = try await OPDSLibrary()
+        library.server.listLibraries([("manga", ["a"])])
+        try await library.refresh()
+        try library.environment.directionCoordinator.set(.ltr, for: .localLibrary("manga"), source: library.source)
+        let expected: [DirectionTarget: ReadingDirection] = [.localLibrary("manga"): .ltr]
+
+        try await library.edit(browsesLive: true)
+        try await library.edit(browsesLive: true)
+        #expect(try library.libraryDirections() == expected)
+        try await library.edit(address: CatalogServer().url("/opds"), browsesLive: true)
+        #expect(try library.libraryDirections() == expected)
+        let environment = AppEnvironment(
+            database: library.environment.database, userDefaults: library.defaults, urlSession: CatalogServer.session()
+        )
+        #expect(try library.libraryDirections() == expected)
+
+        try environment.deleteSource(#require(environment.source(id: library.source.id)))
+        #expect(try library.libraryDirections().isEmpty)
+    }
+
     @Test("A download that begins after the question keeps its series")
     func downloadAfterTheQuestion() async throws {
         let library = try await OPDSLibrary()
@@ -572,6 +714,19 @@ struct LiveSwitchSheetTests {
     }
 }
 
+private extension CatalogServer {
+    /// Answers with a catalog of these libraries, whose series have one volume each.
+    func listLibraries(_ libraries: [(name: String, series: [String])]) {
+        self["/opds"] = .feed(Self.navigation([], links: [("Libraries", "/libraries")]))
+        self["/libraries"] = .feed(Self.navigation([], links: libraries.map { ($0.name, "/libraries/\($0.name)") }))
+        for (name, series) in libraries {
+            self["/libraries/\(name)"] = .feed(Self.navigation([], links: [("Series", "/libraries/\(name)/series")]))
+            self["/libraries/\(name)/series"] = .feed(Self.navigation(series))
+            for one in series { self["/series/\(one)"] = .feed(Self.volumes(["\(one)-1"])) }
+        }
+    }
+}
+
 private extension OPDSLibrary {
     /// Saves the source as the sheet does.
     @discardableResult
@@ -591,6 +746,17 @@ private extension OPDSLibrary {
         #expect(environment.isRefreshing(source))
         try await eventually("The source is not read") {
             environment.unfinishedFirstReads.isEmpty && !environment.isRefreshing(source)
+        }
+    }
+
+    func waitForTheEndOfTheRead() async throws {
+        try await eventually("The read does not end") { !environment.isRefreshing(source) }
+    }
+
+    /// Those stored for the libraries of the source, whether the library has these or not.
+    func libraryDirections() throws -> [DirectionTarget: ReadingDirection] {
+        try environment.directionStore.choices(in: .local(sourceID: source.id)).filter {
+            if case .localLibrary = $0.key { true } else { false }
         }
     }
 

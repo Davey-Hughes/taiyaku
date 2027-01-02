@@ -742,8 +742,7 @@ public struct CatalogStore: Sendable {
             formerAddresses: formerAddresses, serversBeforeMove: serversBeforeMove,
             serverMoveIsConfirmed: serverMoveIsConfirmed
         )
-        let shouldDropAllOPDSLibraryDirections =
-            serversBeforeMove != nil && isComplete && !serverMoveIsConfirmed && !moved.recognisedExistingBook
+        let shouldDropAllOPDSLibraryDirections = moved.isOnAnotherServer
         let didMoveOrDropDirections =
             !moved.seriesToDropDirections.isEmpty || !moved.seriesIDs.isEmpty || shouldDropAllOPDSLibraryDirections
         if didMoveOrDropDirections || !libraries.isEmpty {
@@ -1096,6 +1095,7 @@ public struct CatalogStore: Sendable {
                 }
             moved.recognisedExistingBook = recognisedListedBook || recognisedMoved
             if isComplete && !serverMoveIsConfirmed && !moved.recognisedExistingBook {
+                moved.isOnAnotherServer = !volumesBeforeMove.isEmpty
                 // Two servers can have different series of one title, or count theirs from 1.
                 // Drop choices only for series that the library already had before the move.
                 moved.seriesToDropDirections = Set(
@@ -1361,7 +1361,8 @@ public struct CatalogStore: Sendable {
     /// direction chosen for a series goes with its last volume. The series whose lists had a volume that goes are to be
     /// read again.
     /// Without `crawledLibraryIDs` and `crawledSeriesIDs` nothing else goes but the series that this leaves empty, because
-    /// a crawl that did not read everything cannot tell of the others.
+    /// a crawl that did not read everything cannot tell of the others. With them, the directions of libraries that are not
+    /// stored go too, as a source has them that was browsed live, unless the crawl found no series: it shows nothing then.
     /// Call it on the main actor, where nothing can start a download or open a volume between reading
     /// `openVolumeIDs` and the deletion.
     public func finishCompleteCrawl(
@@ -1427,7 +1428,7 @@ public struct CatalogStore: Sendable {
                         arguments: [sourceID, encodedCrawledSeries, encodedCrawledLibraries]
                     )
                 }
-                let deletedRemoteKeys = try String.fetchAll(
+                var goneRemoteKeys = try String.fetchAll(
                     db,
                     sql: """
                     DELETE FROM opds_libraries
@@ -1440,9 +1441,12 @@ public struct CatalogStore: Sendable {
                     """,
                     arguments: [sourceID, encodedCrawledLibraries]
                 )
-                if !deletedRemoteKeys.isEmpty {
+                if crawledSeriesIDs?.isEmpty == false {
+                    goneRemoteKeys += try db.keysOfMissingOPDSLibrariesWithDirection(sourceID: sourceID)
+                }
+                if !goneRemoteKeys.isEmpty {
                     let protectedTargets = try db.directionTargetsOfDownloadsWithoutVolume(sourceID: sourceID)
-                    for remoteKey in deletedRemoteKeys where !protectedTargets.contains(.localLibrary(remoteKey)) {
+                    for remoteKey in goneRemoteKeys where !protectedTargets.contains(.localLibrary(remoteKey)) {
                         try db.deleteDirection(ofOPDSLibrary: remoteKey, sourceID: sourceID)
                     }
                 }

@@ -796,6 +796,22 @@ extension Database {
         )
     }
 
+    /// The keys of the libraries that have a direction and are not in the database.
+    func keysOfMissingOPDSLibrariesWithDirection(sourceID: String) throws -> Set<String> {
+        let targetKeys = try String.fetchAll(
+            self,
+            sql: "SELECT targetKey FROM direction_clean_choices WHERE scopeKey = ?",
+            arguments: [DirectionStore.encodeScopeKey(.local(sourceID: sourceID))]
+        )
+        let keys = targetKeys.compactMap { targetKey -> String? in
+            guard case .localLibrary(let key) = try? DirectionStore.decodeTargetKey(targetKey) else { return nil }
+            return key
+        }
+        return try Set(keys).subtracting(String.fetchAll(
+            self, sql: "SELECT remoteKey FROM opds_libraries WHERE sourceID = ?", arguments: [sourceID]
+        ))
+    }
+
     func deleteAllOPDSLibraryDirections(
         sourceID: String,
         protectedTargets: Set<DirectionTarget> = []

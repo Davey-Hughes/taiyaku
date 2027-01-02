@@ -27,7 +27,10 @@ extension CatalogStore {
 
     /// Stores a source as live and removes, in the same write, its unused series, its libraries and its entries.
     /// A series that stays gets its direction from `directions`, by series ID, unless it has one of its own. Look them up
-    /// before the call, which takes the directions of the libraries along.
+    /// before the call, because afterwards no series is in a library.
+    ///
+    /// The directions of the libraries stay stored, for the day when the source is a copy again. The libraries get the same
+    /// keys then. Until a complete crawl has ended, nothing tells which of them the server still has.
     public func storeAsLive(
         _ source: Source, openVolumeIDs: Set<String>, directions: [String: ReadingDirection]
     ) throws {
@@ -38,8 +41,6 @@ extension CatalogStore {
             try Self.upsertSource(source, db: db)
             try Self.removeUnusedSeries(sourceID: source.id, openVolumeIDs: open, db: db)
 
-            let protectedTargets = try db.directionTargetsOfDownloadsWithoutVolume(sourceID: source.id)
-            try db.deleteAllOPDSLibraryDirections(sourceID: source.id, protectedTargets: protectedTargets)
             // Takes the places of the series in them along.
             try db.execute(sql: "DELETE FROM opds_libraries WHERE sourceID = ?", arguments: [source.id])
             try db.deleteOPDSEntries(sourceID: source.id)

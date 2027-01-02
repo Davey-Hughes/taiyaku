@@ -167,9 +167,11 @@ struct LiveSourceStoreTests {
         #expect(try choices(in: Self.otherID) == [.localSeries("z"): .rtl, .localLibrary("manga"): .rtl])
     }
 
-    @Test func makingASourceLiveTakesItsLibrariesAndEntries() async throws {
+    @Test func makingASourceLiveTakesItsLibrariesAndEntriesAndKeepsTheDirectionsOfTheLibraries() async throws {
         try addSeries("a")
         try read("a-1", page: 1)
+        try addSeries("gone")
+        try choose(.ltr, .localSeries("gone"))
         try addLibrary("manga", with: Self.seriesID("a"))
         try addEntry("a")
         try choose(.rtl, .localLibrary("manga"))
@@ -178,18 +180,18 @@ struct LiveSourceStoreTests {
 
         #expect(try catalog.fetchOPDSLibraries(sourceID: Self.sourceID).isEmpty)
         #expect(try await catalog.opdsEntries(sourceID: Self.sourceID).isEmpty)
-        #expect(try choices().isEmpty)
+        #expect(try choices() == [.localLibrary("manga"): .rtl])
         #expect(try browsesLive() == true)
         #expect(try seriesIDs() == [Self.seriesID("a")])
     }
 
     @Test func aDownloadWithoutAVolumeKeepsTheDirectionsItOpensIn() throws {
         try addSeries("gone")
+        try addSeries("other")
         try addLibrary("manga", with: Self.seriesID("gone"))
-        try addLibrary("comics", with: Self.seriesID("gone"))
         try choose(.rtl, .localSeries("gone"))
+        try choose(.rtl, .localSeries("other"))
         try choose(.rtl, .localLibrary("manga"))
-        try choose(.rtl, .localLibrary("comics"))
         try downloads.enqueue(
             sourceID: Self.sourceID, volumeID: "elsewhere", editionKey: "default",
             directionContext: DirectionContext(target: .localSeries("gone"), libraries: [.localLibrary("manga")])
@@ -199,6 +201,38 @@ struct LiveSourceStoreTests {
 
         #expect(try seriesIDs() == [])
         #expect(try choices() == [.localSeries("gone"): .rtl, .localLibrary("manga"): .rtl])
+    }
+
+    @Test(arguments: [false, true])
+    func aCompleteReadTakesTheDirectionsOfLibrariesThatItDidNotFind(findsASeries: Bool) throws {
+        try catalog.storeAsLive(Self.source(Self.sourceID), openVolumeIDs: [], directions: [:])
+        try catalog.upsertSources([Self.source(Self.sourceID)])
+        try choose(.ltr, .localSource)
+        for key in ["found", "gone", "noted"] {
+            try choose(.rtl, .localLibrary(key))
+        }
+        try choose(.rtl, .localLibrary("gone"), in: Self.otherID)
+        try downloads.enqueue(
+            sourceID: Self.sourceID, volumeID: "elsewhere", editionKey: "default",
+            directionContext: DirectionContext(target: nil, libraries: [.localLibrary("noted")])
+        )
+        if findsASeries {
+            try addSeries("a")
+            try addLibrary("found", with: Self.seriesID("a"))
+        }
+        let all = try choices()
+
+        try catalog.finishCompleteCrawl(sourceID: Self.sourceID, goneVolumeIDs: [], openVolumeIDs: [])
+        #expect(try choices() == all)
+        try catalog.finishCompleteCrawl(
+            sourceID: Self.sourceID, goneVolumeIDs: [], openVolumeIDs: [],
+            crawledLibraryIDs: Set(catalog.fetchOPDSLibraries(sourceID: Self.sourceID).map(\.id)),
+            crawledSeriesIDs: seriesIDs()
+        )
+
+        #expect(try choices() == (findsASeries
+            ? [.localSource: .ltr, .localLibrary("found"): .rtl, .localLibrary("noted"): .rtl] : all))
+        #expect(try choices(in: Self.otherID) == [.localLibrary("gone"): .rtl])
     }
 
     /// The second is the last step of the write, so that no step before it can be in a write of its own.
