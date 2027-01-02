@@ -369,7 +369,7 @@ struct LiveSwitchTests {
         #expect(try library.libraryDirections().isEmpty)
     }
 
-    @Test("A download that has only begun keeps its series")
+    @Test("A queued download that only the store has yet keeps its series")
     func downloadThatHasBegun() async throws {
         let library = try await OPDSLibrary()
         library.serveSeries(["a", "b", "c"])
@@ -653,8 +653,8 @@ struct LiveSwitchTests {
 
 /// What the sheet of a source decides about its switch.
 struct LiveSwitchSheetTests {
-    private static func source(_ kind: SourceKind, isLive: Bool = false) -> Source {
-        Source(id: "s", kind: kind, name: "Shelf", baseURL: URL(string: "https://books.example"), browsesLive: isLive)
+    private static func source(_ kind: SourceKind) -> Source {
+        Source(id: "s", kind: kind, name: "Shelf", baseURL: URL(string: "https://books.example"))
     }
 
     @Test("The switch is there for every OPDS source and no other", arguments: [SourceKind.taiyaku, .opds, .local])
@@ -670,7 +670,7 @@ struct LiveSwitchSheetTests {
         func choice(_ kind: SourceKind, _ existing: Source?) -> LiveBrowsingChoice {
             LiveBrowsingChoice(kind: kind, existing: existing, isOn: isOn, isOnAtFirst: isOnAtFirst)
         }
-        let edit = choice(.opds, Self.source(.opds, isLive: isOnAtFirst))
+        let edit = choice(.opds, Self.source(.opds))
         #expect(edit.valueToSave == (isOn == isOnAtFirst ? nil : isOn))
         // A draft of a new source can have the switch on from the start.
         #expect(choice(.opds, nil).valueToSave == isOn)

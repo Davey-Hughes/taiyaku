@@ -5,8 +5,8 @@ import GRDB
 /// reader.
 ///
 /// Downloads and places are read inside each write, because one can begin after a caller looked. Only the app knows what
-/// is open, so that comes in as `openVolumeIDs`: call these on the main actor, where nothing can open a volume between
-/// reading the set and the call. With an `await` between them, a series that was just opened could go.
+/// is open, so that comes in as `openVolumeIDs`: call both functions on the main actor, where nothing can open a volume
+/// between reading the set and the call. With an `await` between them, a series that was just opened could go.
 extension CatalogStore {
     /// Removes the series of the source that have no volume in use.
     public func removeUnusedSeries(sourceID: String, openVolumeIDs: Set<String>) throws {
