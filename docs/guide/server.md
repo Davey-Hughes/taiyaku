@@ -632,15 +632,22 @@ library instead, so sign out of the visit first. On a demo, an ordinary account
 - **`TAIYAKU_DEMO_VISITORS` sets another number than 500**, a whole number above
   0, and `--demo-visitors` wins over it. A number below the visitors already there
   deletes nobody by itself: until enough have gone, a new one comes only in an idle
-  one's place. An empty value counts as none. Any other that is not a whole number
-  above 0 stops the start, with or without `--demo`, unless `--demo-visitors` is
-  given; a valid one changes nothing without `--demo`. In the container it goes
-  under the service's `environment:`:
+  one's place. An empty variable counts as none. Any other value that is not a
+  whole number above 0 stops the start, with or without `--demo`, unless
+  `--demo-visitors` is given; a valid one changes nothing without `--demo`. In the
+  container it goes under the service's `environment:`:
 
   ```yaml
       environment:
         TAIYAKU_DEMO_VISITORS: "200"
   ```
+
+- **`TAIYAKU_DEMO_PRIVACY_URL` links your privacy policy** under **Start
+  reading**, to be read before an account is made, and `--demo-privacy-url` wins
+  over it. Without either there is no link. It takes a web address that starts
+  with `http://` or `https://`. An empty variable counts as none, and any other
+  value stops the start, with or without `--demo`, unless `--demo-privacy-url` is
+  given; a valid one changes nothing without `--demo`.
 
 - **Behind a proxy, the address limit needs two things**: the proxy sends
   `X-Forwarded-For`, and taiyaku is told the proxy's address. [Behind a reverse

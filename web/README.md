@@ -76,7 +76,8 @@ around `AppRoutes`. It asks `/api/me` once per page load, draws nothing until
 the answer arrives, and renders `Login.tsx` instead of the routes when the
 answer is a 401 — spec C1 §5. Beside it, it asks `/api/demo`, whose answer says
 whether a signed-out page offers a visit or the name and password form, and is
-the form where that takes over a second more. It is also the single registration of `api.ts`'s
+the form where that takes over a second more. The answer also names the privacy
+policy the visit's page links to, where the server was given one. It is also the single registration of `api.ts`'s
 `whenSignedOut`, which is a module-level slot, so a 401 arriving from *any*
 later call — including the writes whose own `.catch` swallows the rejection —
 lands on the same screen. Signing out unmounts everything below it rather than

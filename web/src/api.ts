@@ -63,7 +63,7 @@ export function whenSignedOut(handler: () => void): void {
  *
  * Foreground calls go through this rather than calling `fetch` directly,
  * except `login` (its doc says why), `logout`, and the two a signed-out page
- * makes to a demo, `demoOpen` and `startVisit`. `pageUrl` and `thumbUrl`
+ * makes to a demo, `askDemo` and `startVisit`. `pageUrl` and `thumbUrl`
  * do not fetch: they return URLs for an `<img src>`, so the browser fetches
  * them and a 401 there shows as a broken image rather than reaching any code
  * here — which is why `Gate.tsx` asks `me()` on load instead of waiting to be
@@ -251,18 +251,30 @@ export async function login(name: string, password: string): Promise<void> {
   if (!res.ok) throw new Error(`signing in: ${res.status} ${await res.text()}`)
 }
 
+/** What a server says of itself as a demo. */
+export interface DemoAnswer {
+  /** It lets anybody in as a visitor. */
+  open: boolean
+  /** Its privacy policy, where whoever runs it has given one. */
+  privacyUrl?: string
+}
+
 /**
- * Whether the server lets anybody in as a demo's visitor, or `undefined` where
- * it did not say: the request failed, or was answered with an error or with
- * something other than the route's own answer. A server without the route has
- * said no.
+ * Whether the server lets anybody in as a demo's visitor, and the policy it
+ * names, or `undefined` where it did not say: the request failed, or was
+ * answered with an error or with something other than the route's own answer. A
+ * server without the route has said no.
  */
-export async function demoOpen(): Promise<boolean | undefined> {
+export async function askDemo(): Promise<DemoAnswer | undefined> {
   try {
     const res = await fetch('/api/demo')
-    if (res.status === 404) return false
+    if (res.status === 404) return { open: false }
     if (!res.ok) return undefined
-    return ((await res.json()) as { open?: unknown }).open === true
+    const { open, privacy_url } = (await res.json()) as {
+      open?: unknown
+      privacy_url?: string
+    }
+    return { open: open === true, privacyUrl: privacy_url }
   } catch {
     return undefined
   }

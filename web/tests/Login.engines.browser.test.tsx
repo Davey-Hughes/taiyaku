@@ -1,12 +1,13 @@
 import { act, useState } from 'react'
 import { MemoryRouter } from 'react-router'
-import { afterEach, describe, expect, it, vi } from 'vitest'
-import { userEvent } from 'vitest/browser'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import { page, userEvent } from 'vitest/browser'
 import '../src/index.css'
 import { Login } from '../src/Login'
 import { deferred } from './support/async'
 import { focused } from './support/focused'
-import { mount } from './support/mount'
+import { mount, rerender } from './support/mount'
+import { coarseRulesOn } from './support/pointer'
 
 /**
  * Firefox gives one test's page the window's focus at a time, and makes no
@@ -15,6 +16,87 @@ import { mount } from './support/mount'
  */
 const NO_WINDOW_FOCUS = 'the window lost focus while the keys were sent'
 const pressAgain = { count: 3, condition: new RegExp(NO_WINDOW_FOCUS) }
+
+/** The address can come once the page is drawn and a finger is on its way. */
+it('adds the policy’s link under Start reading, and moves nothing', () => {
+  const page = (privacyUrl?: string) => (
+    <MemoryRouter>
+      <Login onSignedIn={() => 'signed in'} demo privacyUrl={privacyUrl} />
+    </MemoryRouter>
+  )
+  const host = mount(page())
+  const places = () =>
+    [...host.querySelectorAll('h1, p, button')].map((one) =>
+      one.getBoundingClientRect().toJSON(),
+    )
+  const before = places()
+  rerender(page('https://demo.example/privacy'))
+  expect(places()).toEqual(before)
+
+  const link = host.querySelector('a')?.getBoundingClientRect()
+  const button = host.querySelector('button')?.getBoundingClientRect()
+  expect(link?.top).toBeGreaterThan(button?.bottom ?? Infinity)
+  expect(link?.bottom).toBeLessThanOrEqual(window.innerHeight)
+})
+
+it('gives the policy’s link 44 px to a finger, and leaves Start reading its own', () => {
+  onTestFinished(coarseRulesOn())
+  const host = mount(
+    <MemoryRouter>
+      <Login
+        onSignedIn={() => 'signed in'}
+        demo
+        privacyUrl="https://demo.example/privacy"
+      />
+    </MemoryRouter>,
+  )
+  const link = host.querySelector('a')!
+  const { left, width, top, height } = link.getBoundingClientRect()
+  const at = (fromMiddle: number) =>
+    document.elementFromPoint(left + width / 2, top + height / 2 + fromMiddle)
+  expect(at(-21)).toBe(link)
+  expect(at(21)).toBe(link)
+  const button = host.querySelector('button')!
+  const { bottom } = button.getBoundingClientRect()
+  expect(document.elementFromPoint(left + width / 2, bottom - 1)).toBe(button)
+})
+
+/** Lower than the panel, as a phone on its side is with the browser's bars. */
+it.each([
+  ['a visit', '/', 'a'],
+  ['the name and password', '/?sign-in', 'button'],
+])(
+  'scrolls to the last control and back to the top in a low window, asking for %s',
+  async (_, address, last) => {
+    const was = [window.innerWidth, window.innerHeight] as const
+    onTestFinished(() => page.viewport(...was))
+    await page.viewport(568, 180)
+    const host = mount(
+      <MemoryRouter initialEntries={[address]}>
+        <Login
+          onSignedIn={() => 'signed in'}
+          demo
+          privacyUrl="https://demo.example/privacy"
+        />
+      </MemoryRouter>,
+    )
+    const control = host.querySelector<HTMLElement>(last)!
+    const box = () => control.getBoundingClientRect()
+    expect(box().bottom).toBeGreaterThan(window.innerHeight)
+    control.focus()
+    // Polled: WebKit scrolls to what takes the focus only some time later. An
+    // engine may stop at a whole pixel, short of the control's fraction of one.
+    await expect.poll(() => box().bottom).toBeLessThan(window.innerHeight + 1)
+    expect(box().top).toBeGreaterThan(-1)
+
+    // A script and a taken focus scroll a clipped page too; a person does not.
+    const main = host.querySelector('main')!
+    expect(getComputedStyle(main).overflowY).toBe('auto')
+    main.scrollTop = 0
+    const title = host.querySelector('h1')!.getBoundingClientRect()
+    expect(title.top).toBeGreaterThanOrEqual(0)
+  },
+)
 
 /**
  * In every engine: whether a click focuses a button, whether one that is held

@@ -53,7 +53,14 @@ import {
   type ReactNode,
 } from 'react'
 import { useLocation, useNavigate } from 'react-router'
-import { Unauthenticated, demoOpen, me, whenSignedOut, type Me } from './api'
+import {
+  Unauthenticated,
+  askDemo,
+  me,
+  whenSignedOut,
+  type DemoAnswer,
+  type Me,
+} from './api'
 import { forgetBack } from './back'
 import { cancelBookHover } from './bookHover'
 import { leaveBookPreload } from './bookPreload'
@@ -71,13 +78,21 @@ import { forgetNotesWrites } from './notesTurns'
 /** Nobody is signed in, and whether the server lets a demo's visitors in. */
 interface SignedOut {
   demo: boolean
+  /** The privacy policy the demo's page links to, where the server named one. */
+  privacyUrl?: string
   /**
    * That may be wrong, so the server is asked while the page is on screen: a
    * session was refused, and the demo may have ended with it, or this page has
-   * not heard which kind of server it is.
+   * not heard which kind of server it is, or which policy it names.
    */
   asks?: boolean
 }
+
+/** The signed-out page that `answer` calls for. */
+const pageFor = (answer: DemoAnswer | undefined): SignedOut => ({
+  demo: answer?.open === true,
+  privacyUrl: answer?.privacyUrl,
+})
 
 /** Somebody is, and whether they came in through a demo's page. */
 interface SignedIn {
@@ -86,11 +101,11 @@ interface SignedIn {
 }
 
 /**
- * Whether to draw a demo's page as the page loads. Asked twice where the first
- * got no answer: the name and password form is no use to a visitor, and says
- * nothing of reloading.
+ * What the server says of itself as a demo, as the page loads. Asked twice where
+ * the first got no answer: the name and password form is no use to a visitor,
+ * and says nothing of reloading.
  */
-const offersVisits = async () => (await demoOpen()) ?? (await demoOpen())
+const offersVisits = async () => (await askDemo()) ?? (await askDemo())
 
 /**
  * How long a signed-out page waits to be drawn, or may still turn from the form
@@ -100,7 +115,7 @@ const offersVisits = async () => (await demoOpen()) ?? (await demoOpen())
 const DEMO_WAIT_MS = 1000
 
 /** `answer`, or `undefined` where it takes longer than `DEMO_WAIT_MS`. */
-const soon = (answer: Promise<boolean | undefined>) =>
+const soon = (answer: Promise<DemoAnswer | undefined>) =>
   Promise.race([
     answer,
     new Promise<undefined>((resolve) => {
@@ -153,10 +168,10 @@ export function Gate({ children, initialAccount }: GateProps) {
   // the original may still be in flight under StrictMode's double mount.
   const asked = useRef(0)
 
-  // Whether the server lets visitors in, as it last said: for whoever signs out
-  // of a page that loaded signed in. A ref, since nothing on such a page is
-  // drawn from it.
-  const visits = useRef<boolean>(undefined)
+  // What the server last said of itself as a demo: for whoever signs out of a
+  // page that loaded signed in. A ref, since nothing on such a page is drawn
+  // from it.
+  const visits = useRef<DemoAnswer>(undefined)
 
   /**
    * Read the account. `loading` is the page load's ask, which also finds out
@@ -171,8 +186,8 @@ export function Gate({ children, initialAccount }: GateProps) {
     const id = asked.current
     const reading = me()
     const visiting = loading ? offersVisits() : undefined
-    void visiting?.then((open) => {
-      visits.current = open
+    void visiting?.then((answer) => {
+      visits.current = answer
     })
     return reading
       .then((account) => {
@@ -208,7 +223,7 @@ export function Gate({ children, initialAccount }: GateProps) {
         //
         // No later ask can overtake this one: nothing is drawn until it
         // answers, so there is no page to sign in from.
-        void soon(visiting).then((open) => setWho({ demo: open === true }))
+        void soon(visiting).then((answer) => setWho(pageFor(answer)))
       })
   }, [])
 
@@ -231,11 +246,12 @@ export function Gate({ children, initialAccount }: GateProps) {
     // Still `undefined` when the 401 is the page load's own: `ask` then says
     // which page to draw, and one drawn here first could be the wrong one. A
     // visitor's account is itself the answer that this was a demo.
-    const open = visits.current
+    const heard = visits.current
     setWho((held) => {
       if (held === undefined || 'demo' in held) return held
-      const demo = open === true || held.account.visitor === true
-      return { demo, asks: demo ? refused : open === undefined }
+      const page = pageFor(heard)
+      const demo = page.demo || held.account.visitor === true
+      return { ...page, demo, asks: heard === undefined || (demo && refused) }
     })
   }, [])
   const signOut = useCallback(() => leave(false), [leave])
@@ -260,14 +276,14 @@ export function Gate({ children, initialAccount }: GateProps) {
   useEffect(() => {
     if (who === undefined || !('demo' in who) || !who.asks) return
     let wanted = true
-    const answer = who.demo ? demoOpen() : soon(demoOpen())
-    void answer.then((open) => {
-      if (!wanted || open === undefined) return
-      visits.current = open
+    const asking = who.demo ? askDemo() : soon(askDemo())
+    void asking.then((answer) => {
+      if (!wanted || answer === undefined) return
+      visits.current = answer
       // `wanted` falls only once an account just read is drawn, and an answer
       // can land before that.
       setWho((held) =>
-        held !== undefined && 'demo' in held ? { demo: open } : held,
+        held !== undefined && 'demo' in held ? pageFor(answer) : held,
       )
     })
     return () => {
@@ -294,7 +310,13 @@ export function Gate({ children, initialAccount }: GateProps) {
   // one round trip, which is a form that has not gone away yet rather than a
   // blank page that has.
   if ('demo' in who)
-    return <Login onSignedIn={() => ask(false)} demo={who.demo} />
+    return (
+      <Login
+        onSignedIn={() => ask(false)}
+        demo={who.demo}
+        privacyUrl={who.privacyUrl}
+      />
+    )
   const { account, fromDemo } = who
   const guarded = (
     <GateContext value={{ who: account, signOut }}>{children}</GateContext>

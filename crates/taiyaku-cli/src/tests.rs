@@ -2835,7 +2835,7 @@ fn serve_refuses_an_unknown_flag() {
     assert_eq!(
         err,
         "serve has no flag `--bogus`; its flags are --addr, --allow-web-setup, --cache, \
-             --cache-max, --db, --demo, --demo-visitors, --dictionaries, --dirs, --insecure-cookies, --log-requests, \
+             --cache-max, --db, --demo, --demo-privacy-url, --demo-visitors, --dictionaries, --dirs, --insecure-cookies, --log-requests, \
              --pdf-memory, --refresh-stump, \
              --secure-cookies, --stump-key, --stump-url, --trusted-proxy, --web"
     );
@@ -3654,6 +3654,113 @@ fn serve_options_refuses_a_visitor_cap_that_is_no_number_of_visitors() {
     assert_eq!(
         refusal(&["--demo-visitors"], &[]),
         "--demo-visitors needs a whole number, and nothing followed it"
+    );
+}
+
+/// The privacy policy's address reaches `ServeOptions` as it was written, from
+/// `--demo-privacy-url`, or else from `TAIYAKU_DEMO_PRIVACY_URL`, which is not
+/// read at all beside the flag, or else there is none.
+#[test]
+fn serve_options_carries_the_privacy_url_from_the_flag_or_the_variable() {
+    let address = |args: &[&str], pairs: &[(&str, &str)]| {
+        let auth = super::serve_options(&argv(args), &an_environment(pairs))
+            .expect("options")
+            .auth;
+        assert_eq!(auth.demo, args.contains(&"--demo"), "{args:?} {pairs:?}");
+        auth.demo_privacy_url.map(|url| url.as_str().to_owned())
+    };
+    let set = |value| [("TAIYAKU_DEMO_PRIVACY_URL", value)];
+    let some = |url: &str| Some(url.to_owned());
+
+    assert_eq!(address(&["--demo"], &[]), None, "none by default");
+    assert_eq!(
+        address(&["--demo"], &set("")),
+        None,
+        "set and empty is unset"
+    );
+    for url in [
+        "https://demo.example/privacy#visitors",
+        "http://192.0.2.1:8080/a?b=c",
+        "HTTPS://demo.example",
+        "Http://demo.example",
+        "https://xn--mnchen-3ya.example/datenschutz#für-gäste",
+        "https://demo.example:65535/",
+        "https://demo.example:/",
+        "https://someone@demo.example:8443/",
+        "https://[2001:db8::1]/",
+        "https://[2001:db8::1]:8443/",
+    ] {
+        assert_eq!(address(&["--demo"], &set(url)), some(url));
+        assert_eq!(
+            address(&["--demo-privacy-url", url], &set("https://other.example")),
+            some(url),
+            "the flag wins"
+        );
+        assert_eq!(
+            address(&["--demo-privacy-url", url], &set("privacy")),
+            some(url),
+            "the variable beside the flag is not read"
+        );
+    }
+}
+
+/// Refused from the flag or the variable alike: what a browser would run as a
+/// script or look for on this server, and an address whose port or blanks leave
+/// a link that opens nothing. The refusal gives the rules likeliest to be
+/// broken, since an address can start with https and break another.
+#[test]
+fn serve_options_refuses_a_privacy_url_that_is_no_web_address() {
+    let refusal = |args: &[&str], pairs: &[(&str, &str)]| {
+        super::serve_options(&argv(args), &an_environment(pairs))
+            .err()
+            .unwrap_or_else(|| panic!("serve {args:?} with {pairs:?} should have refused"))
+    };
+
+    for value in [
+        "privacy",
+        "/privacy",
+        "demo.example/privacy",
+        "//demo.example/privacy",
+        "https:/demo.example",
+        "https://",
+        "https:///privacy",
+        "https://:443/privacy",
+        "javascript:alert(1)",
+        "javascript://demo.example/%0aalert(1)",
+        "ftp://demo.example/privacy",
+        "mailto:someone@demo.example",
+        " https://demo.example",
+        "https://demo.example/a b",
+        "https://demo.example/#a b",
+        "https://demo.example:99999/",
+        "https://demo.example:65536",
+        "https://demo.example:abc/",
+        "https://demo.example:+80/",
+        "https://someone@demo.example:99999/",
+        "https://[2001:db8::1]:99999/",
+        "https://münchen.example/",
+    ] {
+        let told = format!(
+            "`{value}` is not a web address: give one that starts with http:// or https://, \
+             has no blanks, spells its host in plain letters (`xn--` for others) and gives \
+             any port as a number up to 65535"
+        );
+        assert_eq!(
+            refusal(&[], &[("TAIYAKU_DEMO_PRIVACY_URL", value)]),
+            format!("TAIYAKU_DEMO_PRIVACY_URL {told}")
+        );
+        assert_eq!(
+            refusal(
+                &["--demo-privacy-url", value],
+                &[("TAIYAKU_DEMO_PRIVACY_URL", "https://demo.example")]
+            ),
+            format!("--demo-privacy-url {told}"),
+            "a good variable does not stand in for a bad flag"
+        );
+    }
+    assert_eq!(
+        refusal(&["--demo-privacy-url"], &[]),
+        "--demo-privacy-url needs a web address, and nothing followed it"
     );
 }
 

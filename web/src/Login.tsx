@@ -44,13 +44,15 @@ const overlayStyle: CSSProperties = {
   position: 'fixed',
   inset: 0,
   display: 'flex',
-  alignItems: 'center',
-  justifyContent: 'center',
   background: 'var(--bg)',
   zIndex: 30,
+  overflow: 'auto',
 }
 
+// Centred by its margins: centred by the overlay, a panel higher than the
+// window would have its top where no scrolling reaches.
 const panelStyle: CSSProperties = {
+  margin: 'auto',
   width: 'min(360px, 90vw)',
   padding: '32px 28px',
   borderTop: '1px solid var(--line)',
@@ -97,6 +99,17 @@ const copyStyle: CSSProperties = {
   margin: '16px 0 0',
 }
 
+// Under the panel and out of its flow. The address can come after the page is
+// drawn (`Gate.tsx`), and the panel is centred, so a line added inside it would
+// move the button from under a finger. `styles/shell.css` grows its target.
+const privacyStyle: CSSProperties = {
+  position: 'absolute',
+  top: 'calc(100% + 10px)',
+  left: 28,
+  color: 'var(--muted)',
+  fontSize: 'var(--text-ui)',
+}
+
 /** What the demo's page says where an accepted visit left no session. */
 const NOT_KEPT =
   'This browser did not keep the sign-in. Allow cookies for this site and try again.'
@@ -119,13 +132,15 @@ export interface LoginProps {
    * the name and password form only at `/?sign-in`.
    */
   demo?: boolean
+  /** The policy a visitor can read before an account is made, where there is one. */
+  privacyUrl?: string
 }
 
-export function Login({ onSignedIn, demo = false }: LoginProps) {
+export function Login({ onSignedIn, demo = false, privacyUrl }: LoginProps) {
   return (
     <main className="login" style={overlayStyle}>
       {demo ? (
-        <DemoPage onSignedIn={onSignedIn} />
+        <DemoPage onSignedIn={onSignedIn} privacyUrl={privacyUrl} />
       ) : (
         <AccountForm onSignedIn={onSignedIn} />
       )}
@@ -134,10 +149,13 @@ export function Login({ onSignedIn, demo = false }: LoginProps) {
 }
 
 /** A visit, or the form for whoever runs the demo, as the address asks. */
-function DemoPage({ onSignedIn }: { onSignedIn: () => unknown }) {
+function DemoPage({
+  onSignedIn,
+  privacyUrl,
+}: Pick<LoginProps, 'onSignedIn' | 'privacyUrl'>) {
   const [params] = useSearchParams()
   if (params.has(FORM_QUERY)) return <AccountForm onSignedIn={onSignedIn} />
-  return <Visit onSignedIn={onSignedIn} />
+  return <Visit onSignedIn={onSignedIn} privacyUrl={privacyUrl} />
 }
 
 /**
@@ -152,7 +170,10 @@ const refuseHeldKey = (event: KeyboardEvent) => {
 }
 
 /** What a demo server offers whoever opens it: an account made at a press. */
-function Visit({ onSignedIn }: { onSignedIn: () => unknown }) {
+function Visit({
+  onSignedIn,
+  privacyUrl,
+}: Pick<LoginProps, 'onSignedIn' | 'privacyUrl'>) {
   useDocumentTitle('Demo')
   const copyId = useId()
   const [failure, setFailure] = useState<string | null>(null)
@@ -194,7 +215,7 @@ function Visit({ onSignedIn }: { onSignedIn: () => unknown }) {
   }
 
   return (
-    <div style={panelStyle}>
+    <div style={{ ...panelStyle, position: 'relative' }}>
       <h1 style={headingStyle}>
         <Wordmark />
       </h1>
@@ -218,6 +239,17 @@ function Visit({ onSignedIn }: { onSignedIn: () => unknown }) {
       >
         {busy ? 'Starting…' : 'Start reading'}
       </HeldButton>
+      {privacyUrl === undefined ? null : (
+        <a
+          className="privacy"
+          style={privacyStyle}
+          href={privacyUrl}
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          Privacy policy
+        </a>
+      )}
     </div>
   )
 }

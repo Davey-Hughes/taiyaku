@@ -774,6 +774,7 @@ fn every_forwarded_line_is_read_not_just_the_first() {
         allow_web_setup: false,
         demo: false,
         demo_visitors: crate::session::VisitorCap::default(),
+        demo_privacy_url: None,
         trusted_proxies: vec!["10.0.0.0/8".parse().expect("cidr")],
         verifies: crate::session::VerifyLimit::default(),
     };

@@ -304,6 +304,25 @@ describe('Login, on a server that lets visitors in', () => {
     expect(host.firstElementChild?.matches('main.login')).toBe(true)
   })
 
+  it('links to the privacy policy it is given, after Start reading, which keeps the focus', () => {
+    const host = mount(
+      <MemoryRouter>
+        <Login
+          onSignedIn={signedIn}
+          demo
+          privacyUrl="https://demo.example/privacy"
+        />
+      </MemoryRouter>,
+    )
+    const [button, link, ...others] = host.querySelectorAll('button, a')
+    expect(others).toEqual([])
+    expect(document.activeElement).toBe(button)
+    expect(link.textContent).toBe('Privacy policy')
+    expect(link.getAttribute('href')).toBe('https://demo.example/privacy')
+    expect(link.getAttribute('target')).toBe('_blank')
+    expect(link.getAttribute('rel')).toBe('noopener noreferrer')
+  })
+
   it('asks for one visit, holds Start reading until the answer, and then reports success upward', async () => {
     const answer = deferred<Response>()
     const fetchMock = vi.fn(() => answer.promise)

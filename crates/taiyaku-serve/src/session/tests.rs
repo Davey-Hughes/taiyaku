@@ -1847,6 +1847,7 @@ fn a_forwarded_host_is_honoured_only_from_a_trusted_peer() {
         allow_web_setup: false,
         demo: false,
         demo_visitors: VisitorCap::default(),
+        demo_privacy_url: None,
         trusted_proxies: vec!["10.0.0.0/8".parse().expect("cidr")],
         verifies: VerifyLimit::default(),
     };
@@ -5589,6 +5590,25 @@ async fn without_the_flag_nobody_is_let_in() {
         .expect("counts the accounts");
     assert_eq!(accounts, 1, "the fixture account alone");
     assert_eq!(is_open(&state).await, r#"{"open":false}"#);
+}
+
+/// The start page links to the policy this names. A server that is no demo names
+/// none, whatever it was given: nobody is offered a visit there.
+#[tokio::test]
+async fn a_demo_given_a_privacy_url_names_it() {
+    let tmp = crate::test_support::Fixture::new("demo-privacy-url");
+    let mut state = crate::test_support::state(&tmp);
+    state.auth.demo = true;
+    state.auth.demo_privacy_url = PrivacyUrl::parse("https://demo.example/privacy#visitors");
+    let state = Arc::new(state);
+    assert_eq!(
+        is_open(&state).await,
+        r#"{"open":true,"privacy_url":"https://demo.example/privacy#visitors"}"#
+    );
+
+    let mut closed = Arc::into_inner(state).expect("the only one");
+    closed.auth.demo = false;
+    assert_eq!(is_open(&Arc::new(closed)).await, r#"{"open":false}"#);
 }
 
 #[tokio::test]

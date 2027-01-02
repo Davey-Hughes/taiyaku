@@ -682,6 +682,49 @@ describe('the sign-in gate of a demo server', () => {
     },
   )
 
+  const POLICY = 'https://demo.example/privacy'
+  const withPolicy = () =>
+    Promise.resolve(Response.json({ open: true, privacy_url: POLICY }))
+  const policy = (host: HTMLElement) =>
+    host.querySelector('a')?.getAttribute('href')
+
+  it.each([
+    ['with the link to the policy it names', withPolicy, POLICY],
+    ['with no link where it names none', demo, undefined],
+  ])(
+    'draws the demo’s page %s, at a first load and after a visit',
+    async (_, answer, href) => {
+      const { calls } = demoServer(answer)
+      const host = await showAt()
+      expect(start(host)).toBeDefined()
+      expect(policy(host)).toBe(href)
+
+      await act(async () => {
+        start(host)?.click()
+      })
+      await settle()
+      await click(host, 'sign-out')
+      expect(start(host)).toBeDefined()
+      expect(policy(host)).toBe(href)
+      expect(asked(calls)).toHaveLength(1)
+    },
+  )
+
+  it('offers another visit at once to a visitor named by its page, and the policy’s link once the server has named it', async () => {
+    const answer = deferred<Response>()
+    const { calls } = demoServer(() => answer.promise, VISITOR)
+    const host = await showAt('/', VISITOR)
+    await click(host, 'sign-out')
+    expect(start(host)).toBeDefined()
+    expect(policy(host)).toBeUndefined()
+
+    answer.resolve(await withPolicy())
+    await settle()
+    expect(start(host)).toBeDefined()
+    expect(policy(host)).toBe(POLICY)
+    expect(asked(calls)).toHaveLength(1)
+  })
+
   it('asks whether this is a demo beside the account, so that the form waits for no second round trip', async () => {
     const account = deferred<void>()
     const { calls } = demoServer(() =>

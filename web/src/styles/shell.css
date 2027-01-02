@@ -1429,14 +1429,16 @@ a.account-button {
      press on a pseudo-element is a press on its element. Each grows only
      up and down, into the margin over the column's wordmark and the
      navigation's padding over its first link, or into the bar's room, so
-     it covers no other control. */
+     it covers no other control. The policy's link on a demo's page does the
+     same: at 44, the ring focus draws would cross the line above it. */
   .sidebar-column > .wordmark-home,
   .phone-bar .home {
     position: relative;
   }
 
   .sidebar-column > .wordmark-home::after,
-  .phone-bar .home::after {
+  .phone-bar .home::after,
+  .login .privacy::after {
     content: "";
     position: absolute;
     inset-block-start: 50%;

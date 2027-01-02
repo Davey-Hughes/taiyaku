@@ -215,8 +215,8 @@ over when available. The current volume stays in view while the new one
 loads, and Back still leads out of the reader after the swap. See
 [Moving between volumes](guide/reading.md#moving-between-volumes).
 
-Six crates, 8155 tests, plus 9,479 in `web/`'s TypeScript — 3,374 in the `node`
-project and 6,105 in the `jsdom` one — and 4,787 cases run across 111 files
+Six crates, 8158 tests, plus 9,483 in `web/`'s TypeScript — 3,374 in the `node`
+project and 6,109 in the `jsdom` one — and 4,799 cases run across 111 files
 (139 engine runs) in the **browser** project (counted once per engine that runs
 each case, with 63 skipped cases excluded), no dependencies beyond
 `image`, `zip`, `sha2`, `rayon`, `base64` and `serde`, and `compress-tools` in `taiyaku-read` behind its optional `rar-libarchive` feature, linking the system libarchive and taken from the owner's fork by commit (O382), with `pkg-config` at build time for libarchive's version, and `blake2s_simd` behind the same feature (since O383, for a RAR5's BLAKE2sp hashes), and `imagesize` in `taiyaku-read` too (since content matching PR 4a, for a page's height from its image header), and `hayro` in `taiyaku-read` behind its optional `pdf-hayro` feature (since PDF reading PR 1, pinned at 0.10.0, to draw a PDF's pages), with `hayro-jbig2` and `hayro-jpeg2000` behind the same feature (pinned at 0.5.0 and 0.6.0, for an image's coded size), and `rlimit` behind it too (since O862, for a PDF helper's memory and core-dump limits), plus `axum`, `tokio`,
@@ -306,7 +306,7 @@ unmeasured when the browser is absent. That adds `@vitest/browser`,
 `@vitest/browser-playwright` and `playwright` to `web/`'s dev dependencies;
 the runtime list above is unchanged. That list did not grow for L1: zoom is a CSS transform and
 a page of arithmetic, and its corpus experiment fingerprints with `image` and
-`rayon` exactly as `align` already did. Twenty-six of the 8155 are standing checks in
+`rayon` exactly as `align` already did. Twenty-six of the 8158 are standing checks in
 the corpus run (`corpus::`) — seventeen in `crates/taiyaku-cli` (ten in `src/corpus.rs`,
 three in `src/corpus/tests.rs` and four in `src/score_corpus.rs`; the three in
 `corpus/tests.rs` and two of `score_corpus.rs`'s, which run on fixtures, need
@@ -494,7 +494,7 @@ taiyaku align  <a-member>... -- <b-member>...   [--ltr] [--cache DIR] [--stats] 
 taiyaku verify <a-member>... -- <b-member>...   [--out FILE] [--sidecar FILE [--cache DIR] [--ltr]]
 taiyaku topology <hub>... -- <spoke>... -- <spoke>...
 taiyaku lookup <taiyaku.json> <from> <to> <page>...
-taiyaku serve  <taiyaku.json>...                [--addr HOST:PORT] [--db PATH] [--stump-url URL] [--stump-key KEY] [--log-requests FILE] [--refresh-stump] [--cache DIR] [--trusted-proxy CIDR]... [--secure-cookies] [--insecure-cookies] [--allow-web-setup] [--demo] [--demo-visitors N] [--web DIR] [--dirs DIR]...
+taiyaku serve  <taiyaku.json>...                [--addr HOST:PORT] [--db PATH] [--stump-url URL] [--stump-key KEY] [--log-requests FILE] [--refresh-stump] [--cache DIR] [--trusted-proxy CIDR]... [--secure-cookies] [--insecure-cookies] [--allow-web-setup] [--demo] [--demo-privacy-url URL] [--demo-visitors N] [--web DIR] [--dirs DIR]...
 taiyaku inventory <root>                        [--min-pages N] [--pattern SPEC]
 taiyaku duplicates <copy>... -- <copy>...       [--against <member>...] [--cache DIR] [--ltr]
 taiyaku credits <member>...                     --sidecar FILE [--against EDITION] [--cache DIR] [--write]

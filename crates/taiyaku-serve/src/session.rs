@@ -45,6 +45,9 @@ pub struct AuthConfig {
     pub demo: bool,
     /// How many visitors that lets in at a time.
     pub demo_visitors: VisitorCap,
+    /// The privacy policy its start page links to, or none: whoever runs a demo
+    /// answers for what it keeps, so only they can name one.
+    pub demo_privacy_url: Option<PrivacyUrl>,
     /// The peers whose `X-Forwarded-For` is believed (§6).
     ///
     /// **A list of ranges rather than a boolean**, because a boolean
@@ -66,6 +69,44 @@ pub struct VisitorCap(pub i64);
 impl Default for VisitorCap {
     fn default() -> Self {
         Self(taiyaku_library::account::VISITORS_AT_MOST)
+    }
+}
+
+/// The address of a demo's privacy policy, which a browser opens as a page
+/// elsewhere: an `http` or `https` address with a host and no impossible port. A
+/// type of its own so that no other reaches the page, where a `javascript:` one
+/// would be a script.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivacyUrl(String);
+
+impl PrivacyUrl {
+    /// `text`, kept as it was written, or `None` where it is no such address.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        // By hand, since `Uri` drops a fragment without reading it.
+        if text.contains(|c: char| c.is_whitespace() || c.is_control()) {
+            return None;
+        }
+        let uri: Uri = text.parse().ok()?;
+        // `Uri` gives these two in lower case, however they were written.
+        let web = matches!(uri.scheme_str(), Some("http" | "https"));
+        let authority = uri.authority()?;
+        let host = authority.host();
+        // `Uri` lets anything follow the host, where a browser wants a port.
+        let port = authority
+            .as_str()
+            .rsplit('@')
+            .next()?
+            .strip_prefix(host)?
+            .trim_start_matches(':');
+        let port = port.bytes().all(|b| b.is_ascii_digit())
+            && (port.is_empty() || port.parse::<u16>().is_ok());
+        (web && !host.is_empty() && port).then(|| Self(text.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
@@ -1095,16 +1136,19 @@ pub(crate) async fn claim(
 }
 
 /// `GET /api/demo` — whether anybody may read here through a temporary account,
-/// for the sign-in page to ask before anybody is signed in.
+/// and the privacy policy to read first where there is one, for the sign-in page
+/// to ask before anybody is signed in.
 ///
 /// **Never stored**, or a page would go on offering a visit, or none, after the
 /// server was started again with the flag changed.
 pub(crate) async fn demo(State(state): State<Arc<ServeState>>) -> Response {
-    (
-        [(header::CACHE_CONTROL, "no-store")],
-        axum::Json(serde_json::json!({ "open": state.auth.demo })),
-    )
-        .into_response()
+    let mut answer = serde_json::json!({ "open": state.auth.demo });
+    if state.auth.demo
+        && let Some(url) = &state.auth.demo_privacy_url
+    {
+        answer["privacy_url"] = url.as_str().into();
+    }
+    ([(header::CACHE_CONTROL, "no-store")], axum::Json(answer)).into_response()
 }
 
 /// The most bytes of a visitor's `User-Agent` that are kept. The header is

@@ -224,7 +224,7 @@ fn print_usage() {
         "       taiyaku serve  <taiyaku.json>... [--addr HOST:PORT] [--db PATH] [--dictionaries DIR] \
          [--stump-url URL] [--stump-key KEY] [--log-requests FILE] [--refresh-stump] \
          [--cache DIR] [--cache-max SIZE] [--pdf-memory SIZE] [--trusted-proxy CIDR]... [--secure-cookies] \
-         [--insecure-cookies] [--allow-web-setup] [--demo] [--demo-visitors N] [--web DIR] [--dirs DIR]..."
+         [--insecure-cookies] [--allow-web-setup] [--demo] [--demo-privacy-url URL] [--demo-visitors N] [--web DIR] [--dirs DIR]..."
     );
     println!("       taiyaku library import <taiyaku.json> [--db PATH]");
     println!(
@@ -1344,6 +1344,7 @@ fn serve(args: &[String]) -> Result<(), String> {
             "--cache-max",
             "--db",
             "--demo",
+            "--demo-privacy-url",
             "--demo-visitors",
             "--dictionaries",
             "--dirs",
@@ -1492,8 +1493,13 @@ fn serve_options(
         option_value(args, "--demo-visitors", "a whole number")?,
         environment,
     )?;
+    let demo_privacy_url = demo_privacy_url(
+        option_value(args, "--demo-privacy-url", "a web address")?,
+        environment,
+    )?;
     let auth = taiyaku_serve::session::AuthConfig {
         demo_visitors,
+        demo_privacy_url,
         ..serve_auth(args, environment("TAIYAKU_TRUSTED_PROXY").as_deref())?
     };
     // Refused rather than ignored: ignoring `TAIYAKU_FOLDERS` would empty the
@@ -1626,6 +1632,31 @@ fn demo_visitors(
         .map(taiyaku_serve::session::VisitorCap)
         .ok_or_else(|| {
             format!("{source} `{value}` is not a number of visitors: give a whole number above 0")
+        })
+}
+
+/// The privacy policy a demo's start page links to: `flag`, the value given to
+/// `serve --demo-privacy-url`, or else `TAIYAKU_DEMO_PRIVACY_URL`, or else none.
+/// Read, refused and accepted without `--demo` as [`demo_visitors`] is.
+fn demo_privacy_url(
+    flag: Option<&str>,
+    environment: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<taiyaku_serve::session::PrivacyUrl>, String> {
+    let (source, value) = match flag {
+        Some(value) => ("--demo-privacy-url", value.to_owned()),
+        None => match environment("TAIYAKU_DEMO_PRIVACY_URL").filter(|value| !value.is_empty()) {
+            Some(value) => ("TAIYAKU_DEMO_PRIVACY_URL", value),
+            None => return Ok(None),
+        },
+    };
+    taiyaku_serve::session::PrivacyUrl::parse(&value)
+        .map(Some)
+        .ok_or_else(|| {
+            format!(
+                "{source} `{value}` is not a web address: give one that starts with http:// or \
+                 https://, has no blanks, spells its host in plain letters (`xn--` for others) \
+                 and gives any port as a number up to 65535"
+            )
         })
 }
 
@@ -1774,6 +1805,7 @@ fn serve_auth(
     let secure = flag_present(args, "--secure-cookies");
     Ok(taiyaku_serve::session::AuthConfig {
         demo_visitors: taiyaku_serve::session::VisitorCap::default(),
+        demo_privacy_url: None,
         secure_cookies: (secure || !trusted_proxies.is_empty()) && !insecure,
         allow_web_setup: flag_present(args, "--allow-web-setup"),
         demo: flag_present(args, "--demo"),
