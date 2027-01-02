@@ -8452,6 +8452,67 @@ describe('the last pages on screen write the last slot — O809', () => {
       })
     })
 
+    it.each([
+      [
+        'a scroll that keeps the last page in view',
+        3050,
+        async ({ area, scroll }) => {
+          wheel(area, 50)
+          await scroll(3100)
+        },
+      ],
+      [
+        'a scroll back and on to the end',
+        3100,
+        async ({ area, scroll }) => {
+          wheel(area, -650)
+          // The first brings in a page that the next is counted from.
+          await scroll(2700)
+          await scroll(2450)
+          wheel(area, 650)
+          await scroll(2700)
+          await scroll(3100)
+        },
+      ],
+    ] as [
+      string,
+      number,
+      (reader: Awaited<ReturnType<typeof openScroll>>) => Promise<void>,
+    ][])(
+      'sends a refused finish again where the reader leaves at once after %s',
+      async (_way, end, answer) => {
+        const place = { edition: 'raw', updated: 't1' }
+        ports.getProgressPositions.mockResolvedValue([
+          { ...place, slot: 4, save: 's-own' },
+        ])
+        const reader = await openScroll()
+        reader.artwork()
+        const final = reader.area.querySelector('[data-comic-scroll-final]')!
+        vi.spyOn(final, 'getBoundingClientRect').mockImplementation(
+          () => new DOMRect(100, 3000 - reader.area.scrollTop, 400, 600),
+        )
+        ports.putProgress.mockResolvedValueOnce({
+          kind: 'conflict',
+          positions: [{ ...place, slot: 0, save: 's-other' }],
+        })
+        wheel(reader.area, 650)
+        await reader.scroll(end)
+        await advance(1000)
+        const banner = () => document.querySelector('.position-conflict-banner')
+        expect(banner()).not.toBeNull()
+        await answer(reader)
+        expect(banner()).toBeNull()
+        expect(ports.putProgress).toHaveBeenCalledOnce()
+        unmount(reader.host)
+        expect(ports.putProgress).toHaveBeenCalledTimes(2)
+        // A save that lists places is refused where it leaves out the stored one.
+        expect(ports.putProgress.mock.lastCall?.[1]).toMatchObject({
+          ...finished,
+          knew: { raw: expect.arrayContaining(['s-other']) },
+        })
+      },
+    )
+
     it('discards a wheel through reflow and accepts the next stable reader scroll', async () => {
       const reader = await openScroll()
       reader.artwork()
@@ -10201,6 +10262,29 @@ describe('checked position saves and conflict banner', () => {
     })
     await settle()
     expect(ports.putProgress).toHaveBeenCalledTimes(1)
+  })
+
+  it('sends no save again whose 409 comes once the reader has left for another volume', async () => {
+    ports.getProgressPositions.mockResolvedValue([
+      { edition: 'raw', slot: 2, updated: 't1', save: 's-raw-1' },
+    ])
+    const answer = deferred<{ kind: 'conflict'; positions: unknown[] }>()
+    ports.putProgress.mockImplementationOnce(() => answer.promise)
+    await open()
+    press('ArrowRight')
+    await advance(400)
+    expect(ports.putProgress).toHaveBeenCalledOnce()
+    rerender(
+      <GateContext value={administrator}>
+        <App key="two" work="two" onLeave={noop} />
+      </GateContext>,
+    )
+    await settle()
+    // A reader still open sends the save again at this answer.
+    answer.resolve({ kind: 'conflict', positions: [] })
+    await settle()
+    await advance(400)
+    expect(ports.putProgress).toHaveBeenCalledOnce()
   })
 
   it('closing flush after an unanswered save includes the unanswered save id in knew', async () => {

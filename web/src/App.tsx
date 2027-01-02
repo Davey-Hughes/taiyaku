@@ -2811,7 +2811,6 @@ function App({
         const saveSession = saveSessionRef.current
         if (!saveSession?.active) return
         if (conflictBannerRef.current && !opts.bypassBanner) return
-        if (opts.isRetry && !drawn.current) return
         const isFinish = position.end !== undefined
         const prepared = saveSession.beginSave(position.edition, {
           isFinish,
