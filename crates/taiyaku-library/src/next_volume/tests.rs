@@ -1154,4 +1154,10 @@ fn home_offers_the_next_issue() {
         })
         .collect();
     assert_eq!(titles, [("Batgirl Annual #1", None), ("Batgirl #2", None)]);
+    let annual = of(&conn, "Batgirl Annual #1");
+    assert_eq!(
+        home.continuing_times,
+        [(annual, "2026-08-02T11:00:00Z".into())].into(),
+        "only the started annual has a time"
+    );
 }

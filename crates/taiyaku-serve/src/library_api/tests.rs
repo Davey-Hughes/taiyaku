@@ -469,7 +469,137 @@ async fn home_carries_a_work_the_reader_has_started() {
     let continuing = body["continuing"].as_array().expect("continuing");
     assert_eq!(continuing.len(), 1, "the started work is being continued");
     assert_eq!(continuing[0]["title"], "Scanned");
+    assert_eq!(continuing[0]["lastReadAt"], "2026-08-19T00:00:00Z");
+    let slug = continuing[0]["slug"].as_str().expect("started work's slug");
+    assert!(card_on(&body, "added", slug).get("lastReadAt").is_none());
     assert_eq!(body["read"].as_array().expect("read").len(), 0);
+}
+
+#[tokio::test]
+async fn home_times_belong_to_the_reader_across_editions() {
+    let (router, state, _fixture) = test_support::router_over_a_scanned_work_in_a_series();
+    {
+        let conn = state.library.conn();
+        conn.execute_batch(
+            "INSERT INTO user (id, name, password_hash, role) VALUES (2, 'second', '!', 'user');
+             INSERT INTO progress (user_id, work_id, edition, slot, updated)
+             SELECT 1, id, 'raw', 0, '2026-08-19T03:00:00+04:00' FROM work
+             UNION ALL
+             SELECT 1, id, 'en', 0, '2026-08-19T02:00:00+02:00' FROM work
+             UNION ALL
+             SELECT 2, id, 'raw', 1, '2026-08-20T00:00:00Z' FROM work;
+             DELETE FROM edition WHERE key = 'en';",
+        )
+        .expect("saves both readers' places and retires en");
+    }
+    let home = get_json(&router, "/api/library/home").await;
+    let continuing = home["continuing"].as_array().expect("continuing");
+    assert_eq!(continuing.len(), 1);
+    assert_eq!(continuing[0]["opens"], "raw");
+    assert_eq!(continuing[0]["lastReadAt"], "2026-08-19T00:00:00Z");
+    let slug = continuing[0]["slug"].as_str().expect("started work's slug");
+
+    state
+        .library
+        .conn()
+        .execute(
+            "UPDATE progress SET updated = '2026-08-19T00:00:00Z'
+             WHERE user_id = 1 AND edition = 'raw'",
+            [],
+        )
+        .expect("ties the two saves in UTC");
+    let home = get_json(&router, "/api/library/home").await;
+    assert_eq!(
+        card_on(&home, "continuing", slug)["lastReadAt"],
+        "2026-08-19T00:00:00Z"
+    );
+
+    state
+        .library
+        .conn()
+        .execute(
+            "UPDATE progress SET updated = '2026-08-18T23:00:00Z'
+             WHERE user_id = 1 AND edition = 'raw'",
+            [],
+        )
+        .expect("dates the visible save before both imported saves");
+    let mut imported_times = Vec::new();
+    for time in ["2026-08-19t01:00:00Z", "2026-08-19  02:00:00+02:00"] {
+        state
+            .library
+            .conn()
+            .execute(
+                "UPDATE progress SET updated = ?1 WHERE user_id = 1 AND edition = 'en'",
+                [time],
+            )
+            .expect("records the newer import's time");
+        let home = get_json(&router, "/api/library/home").await;
+        imported_times.push(card_on(&home, "continuing", slug)["lastReadAt"].clone());
+    }
+    assert_eq!(
+        imported_times,
+        ["2026-08-19T01:00:00Z", "2026-08-19T00:00:00Z"],
+        "latest saved times with lowercase t and repeated spaces"
+    );
+
+    state
+        .library
+        .conn()
+        .execute_batch(
+            "UPDATE progress SET updated = '2024-02-29 03:04' WHERE user_id = 1 AND edition = 'raw';
+             UPDATE progress SET updated = 'now' WHERE user_id = 1 AND edition = 'en';",
+        )
+        .expect("saves a dated visible place and an undated retired place");
+    let home = get_json(&router, "/api/library/home").await;
+    assert_eq!(
+        card_on(&home, "continuing", slug)["lastReadAt"],
+        "2024-02-29T03:04:00Z",
+        "only dated saves can supply a reading time"
+    );
+}
+
+#[tokio::test]
+async fn home_omits_times_that_do_not_name_a_saved_date_and_time() {
+    let (router, state, _fixture) = test_support::router_over_a_scanned_work_in_a_series();
+    for time in [
+        "now",
+        "2026-08-19",
+        "12:34:56",
+        "2461271.5",
+        "2026-02-29T12:00:00Z",
+        "2026-08-19T24:00:00Z",
+        "2026-08-19T00:00:00Z\0junk",
+        "2026-08-19T00:00:00Z junk",
+        "2026-08-19_T00:00:00Z",
+        "2026-08-19tt02:00:00+02:00",
+        "2026-08-19TT02:00:00+02:00",
+        "2026-08-19tT02:00:00+02:00",
+        "2026-08-19Tt02:00:00+02:00",
+        "2026-08-19 T02:00:00+02:00",
+        "2026-08-19t 02:00:00+02:00",
+        "2026-08-1902:00:00+02:00",
+        "unreadable",
+    ] {
+        state
+            .library
+            .conn()
+            .execute(
+                "INSERT INTO progress (user_id, work_id, edition, slot, updated)
+                 SELECT 1, id, 'raw', 0, ?1 FROM work WHERE true
+                 ON CONFLICT (user_id, work_id, edition) DO UPDATE SET updated = excluded.updated",
+                [time],
+            )
+            .expect("records a position with an invalid time");
+        let home = get_json(&router, "/api/library/home").await;
+        let continuing = home["continuing"].as_array().expect("continuing");
+        assert_eq!(continuing.len(), 1);
+        assert_eq!(continuing[0]["title"], "Scanned");
+        assert!(
+            continuing[0].get("lastReadAt").is_none(),
+            "{time:?} is not a saved date and time: {}",
+            continuing[0]["lastReadAt"]
+        );
+    }
 }
 
 /// Saves `slot` of `edition` on work `slug` through `router`, as a reader's
@@ -1647,15 +1777,26 @@ async fn a_reader_cannot_mark_explicit_hidden_targets_and_a_series_skips_hidden_
 
 /// A next volume is listed on Continue as the ordinary card, so the client
 /// draws and opens it as any other: its keys are a continuing card's, at the
-/// top and on each edition, but for the place a started card alone carries
-/// (O132). It opens the hub, `en`, though volume 1 was read in `raw`, and is
-/// unread.
+/// top and on each edition, but for the place (O132) and time that only a
+/// started card carries. It opens the hub, `en`, though volume 1 was read in
+/// `raw`, and is unread.
 #[tokio::test]
 async fn a_next_volume_card_has_a_continuing_cards_keys() {
     let (router, state, _fixture, [v01, v02]) = two_volumes_of_two_editions();
     put_position(&router, &v01, "raw", 0).await;
+    state
+        .library
+        .conn()
+        .execute(
+            "UPDATE progress SET updated = '2026-08-19T00:00:00Z'
+             WHERE user_id = 1 AND edition = 'raw' AND work_id = (SELECT id FROM work WHERE slug = ?1)",
+            [&v01],
+        )
+        .expect("dates the reader's first position");
     let started = get_json(&router, "/api/library/home").await;
     let continuing = card_on(&started, "continuing", &v01);
+    assert_eq!(continuing["lastReadAt"], "2026-08-19T00:00:00Z");
+    assert!(card_on(&started, "added", &v01).get("lastReadAt").is_none());
     assert_eq!(
         (&continuing["opens"], &continuing["unread"]),
         (&serde_json::json!("raw"), &serde_json::json!(false)),
@@ -1696,13 +1837,15 @@ async fn a_next_volume_card_has_a_continuing_cards_keys() {
         "volume 1 is finished"
     );
     let next = card_on(&home, "continuing", &v02);
+    assert!(next.get("lastReadAt").is_none());
+    assert!(card_on(&home, "read", &v01).get("lastReadAt").is_none());
     assert_eq!(
         continuing["place"],
         serde_json::json!({"page": 1, "percent": 33}),
         "the fixture: the started card's place"
     );
     let mut started = keys_of(continuing);
-    started.retain(|key| key != "place");
+    started.retain(|key| key != "place" && key != "lastReadAt");
     assert_eq!(keys_of(next), started, "the card's keys");
     let editions = |card: &serde_json::Value| -> Vec<Vec<String>> {
         card["editions"]

@@ -1621,6 +1621,10 @@ fn a_newest_position_the_grant_hides_keeps_the_work_continuing() {
         [work],
         "the newest position is on an edition the grant hides"
     );
+    assert_eq!(
+        home.continuing_times.get(&work).map(String::as_str),
+        Some("2026-08-02T09:00:00Z")
+    );
     assert!(
         home.read.is_empty(),
         "raw's end is not the newest position: {:?}",
@@ -5413,6 +5417,13 @@ fn continue_merges_next_volumes_by_time_before_its_cap() {
         want,
         "Beta 2 by 14:30, Alpha 2 by 07:30, and Ongoing 1 and 2 past the cap"
     );
+    let mut retained = ongoing[2..].to_vec();
+    retained.sort_unstable();
+    assert_eq!(
+        home.continuing_times.keys().copied().collect::<Vec<_>>(),
+        retained,
+        "only the 18 retained started works have times"
+    );
 }
 
 /// The cards' dates are the ones the list is merged by, on the fixture of
@@ -5776,6 +5787,11 @@ fn an_entry_grown_past_a_finished_reader_comes_back_first() {
             card_ids(&after.continuing),
             want,
             "c003 first seen at {c003}, Other read at 10:00"
+        );
+        assert_eq!(
+            after.continuing_times.get(&s.entry).map(String::as_str),
+            Some("2026-08-02T09:00:00Z"),
+            "the arrival at {c003} does not change when the entry was read"
         );
         assert_eq!(
             card_ids(&after.read),
@@ -6193,6 +6209,46 @@ fn home_costs_the_same_number_of_statements_however_many_works_it_lists() {
         "home cost {small_cost} statements over {small_lists:?} cards and \
          {large_cost} over {large_lists:?}: its cost must not grow with the \
          positions, finished works, next items or grown works it reads",
+    );
+}
+
+#[test]
+fn only_home_aggregates_display_times_in_its_position_query() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+
+    thread_local! {
+        static POSITION_QUERIES: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    fn trace_positions(event: TraceEvent<'_>) {
+        if let TraceEvent::Stmt(_, sql) = event
+            && sql.contains("MAX(datetime(p.updated)) OVER")
+        {
+            POSITION_QUERIES.with_borrow_mut(|queries| {
+                queries.push(sql.contains("date(substr(p.updated, 1, 10)"));
+            });
+        }
+    }
+
+    let shelf = read_shelves(&["Alpha", "Beta"]);
+    let mut conn = shelf.library.conn();
+    conn.trace_v2(TraceEventCodes::SQLITE_TRACE_STMT, Some(trace_positions))
+        .expect("traces the position query");
+    let home = home(&conn, &Access::Every, 1, None).expect("reads home");
+    let home_queries = POSITION_QUERIES.take();
+    let series = series(&conn, &Access::Every, 1, None).expect("lists series");
+    let series_queries = POSITION_QUERIES.take();
+    let hits = search(&conn, &Access::Every, 1, "Alpha", None).expect("searches");
+    let search_queries = POSITION_QUERIES.take();
+    conn.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+        .expect("clears the trace");
+
+    assert!(!home.continuing_times.is_empty());
+    assert!(!series.is_empty() && !hits.series.is_empty());
+    assert_eq!(home_queries, [true], "Home queries the display time once");
+    assert_eq!(
+        [series_queries, search_queries],
+        [vec![false], vec![false]],
+        "series and search each query positions without display times"
     );
 }
 

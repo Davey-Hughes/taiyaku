@@ -350,6 +350,9 @@ pub(crate) fn home_body(
                 .filter(|c| !c.at.is_empty())
                 .map(|c| format!("{}Z", c.at.replacen(' ', "T", 1)))
         );
+        if let Some(time) = home.continuing_times.get(&card.id) {
+            body["lastReadAt"] = serde_json::json!(time);
+        }
         body
     });
     Ok(serde_json::json!({

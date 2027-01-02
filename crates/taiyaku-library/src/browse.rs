@@ -375,6 +375,9 @@ pub struct Home {
     pub continuing: Vec<WorkCard>,
     /// By work id, one for each card of `continuing`.
     pub continued: HashMap<i64, Continued>,
+    /// The reader's latest saved progress time, in UTC to the second, for
+    /// each started work in `continuing` with a readable time.
+    pub continuing_times: BTreeMap<i64, String>,
     pub added: Vec<WorkCard>,
     /// Works whose newest position has current evidence of the end visible
     /// under the account's grant. Newest read first.
@@ -2240,11 +2243,12 @@ pub fn home(
         return Ok(Home {
             continuing: Vec::new(),
             continued: HashMap::new(),
+            continuing_times: BTreeMap::new(),
             added: Vec::new(),
             read: Vec::new(),
         });
     };
-    let newest = crate::finished::newest_positions(conn, user_id)?;
+    let newest = crate::finished::newest_positions_for_home(conn, user_id)?;
     let done = crate::finished::finished(conn, access, &newest)?;
     let nexts = crate::next_volume::next_volumes(conn, access, &newest, &done)?;
     // Once for every part-read work rather than per list, so Home's cost does
@@ -2307,9 +2311,19 @@ pub fn home(
         Some(known),
     )?;
 
+    // A grown work may move up by its arrival, which does not date its reading.
+    let continuing_times = continuing
+        .iter()
+        .filter(|card| !card.unread)
+        .filter_map(|card| {
+            let time = newest.get(&card.id)?.saved_at.as_deref()?;
+            Some((card.id, format!("{}Z", time.replace(' ', "T"))))
+        })
+        .collect();
     Ok(Home {
         continuing,
         continued,
+        continuing_times,
         read,
         added: added.into_iter().take(cap).collect(),
     })

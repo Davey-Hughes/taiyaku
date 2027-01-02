@@ -1397,6 +1397,37 @@ async fn api_json(router: &Router, url: &str, cookie: &str) -> Value {
 }
 
 #[tokio::test]
+async fn embedded_home_carries_the_same_reading_time_as_the_api() {
+    let k = kids_group("document-home-reading-time").await;
+    k.nested
+        .state
+        .library
+        .conn()
+        .execute(
+            "INSERT INTO progress (user_id, work_id, edition, slot, updated)
+             SELECT 1, id, 'raw', 0, '2026-08-19T00:00:00Z'
+               FROM work WHERE slug = 'kids-book-v01'",
+            [],
+        )
+        .expect("records a saved place in the group");
+    let api = api_json(
+        &k.router,
+        &format!("/api/library/home?group={GROUP}"),
+        &k.cookie,
+    )
+    .await;
+    k.renderer.wait_until_ready().await;
+    let start = seed(request(&k.router, get(&format!("/?group={GROUP}"), &k.cookie)).await).await;
+    assert_eq!(start["home"]["continuing"][0]["slug"], "kids-book-v01");
+    assert_eq!(
+        start["home"]["continuing"][0]["lastReadAt"],
+        "2026-08-19T00:00:00Z"
+    );
+    assert_eq!(start["home"], api);
+    k.renderer.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_group_address_gets_the_groups_first_page() {
     let url = &format!("/?group={GROUP}");
     assert_eq!(

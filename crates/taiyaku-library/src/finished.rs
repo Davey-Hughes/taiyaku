@@ -284,10 +284,12 @@ pub(crate) struct Newest {
     /// The slot the position was saved on, in the whole edition's numbering:
     /// where it stands when its anchor finds no page (`state::resolve_position`).
     slot: i64,
-    /// When the reader last read the work, in any edition: the greatest
-    /// `datetime(updated)` over its positions, so a document's `…T…Z` and
-    /// SQLite's `… …` compare as times.
+    /// Time for shelf order: the greatest `datetime(updated)` over the
+    /// reader's positions in any edition.
     pub read_at: String,
+    /// Latest saved date and time across the reader's editions, as UTC seconds
+    /// in SQLite format. Used for display rather than shelf order.
+    pub saved_at: Option<String>,
 }
 
 impl Newest {
@@ -301,11 +303,13 @@ impl Newest {
 fn newest_from_row(
     row: &rusqlite::Row<'_>,
     read_at: String,
+    saved_at: Option<String>,
     at_start: usize,
 ) -> rusqlite::Result<Newest> {
     Ok(Newest {
         edition: row.get(1)?,
         read_at,
+        saved_at,
         // An incomplete legacy anchor cannot prove an end.
         at: at_from_columns(AtColumns {
             sha256: row.get(at_start)?,
@@ -324,8 +328,7 @@ fn newest_from_row(
 ///
 /// **`opens_by_work`'s `ORDER BY`** ([`NEWEST_FIRST`]): the card's edition
 /// and its finished state must name one row, in a tie and across mixed time
-/// formats alike. Only `read_at` reads the times as times. One statement,
-/// however many positions the reader holds (O85).
+/// formats alike. One statement, however many positions the reader holds (O85).
 ///
 /// # Errors
 ///
@@ -334,11 +337,49 @@ pub(crate) fn newest_positions(
     conn: &Connection,
     user_id: i64,
 ) -> Result<HashMap<i64, Newest>, String> {
+    query_newest_positions(conn, user_id, "NULL")
+}
+
+/// The same positions and ranking, also reading valid saved times for Home.
+///
+/// # Errors
+///
+/// Returns an error if the query fails.
+pub(crate) fn newest_positions_for_home(
+    conn: &Connection,
+    user_id: i64,
+) -> Result<HashMap<i64, Newest>, String> {
+    // A saved time needs both a date and a clock time. SQLite also accepts
+    // relative values, rolls invalid dates forward and ignores bytes after NUL.
+    let clock = "CASE WHEN substr(p.updated, 11, 1) IN ('T', 't')
+                      THEN substr(p.updated, 12)
+                      ELSE ltrim(substr(p.updated, 11), ' ' || char(9, 10, 11, 12, 13))
+                 END";
+    let saved_at = format!(
+        "MAX(CASE
+            WHEN instr(p.updated, char(0)) = 0
+             AND p.updated GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]*'
+             AND substr(p.updated, 11) <> {clock}
+             AND {clock} GLOB '[0-2][0-9]:[0-5][0-9]*'
+             AND substr({clock}, 1, 2) < '24'
+             AND date(substr(p.updated, 1, 10), '+0 days') = substr(p.updated, 1, 10)
+            THEN datetime(substr(p.updated, 1, 10) || ' ' || {clock})
+        END) OVER (PARTITION BY p.work_id)"
+    );
+    query_newest_positions(conn, user_id, &saved_at)
+}
+
+fn query_newest_positions(
+    conn: &Connection,
+    user_id: i64,
+    saved_at: &str,
+) -> Result<HashMap<i64, Newest>, String> {
     let mut stmt = prepare(
         conn,
         &format!(
             "SELECT p.work_id, p.edition,
                 MAX(datetime(p.updated)) OVER (PARTITION BY p.work_id),
+                {saved_at},
                 p.at_sha256, p.at_nth, p.at_page, p.at_half, p.end_observation, p.slot
            FROM progress p
           WHERE p.user_id = ?
@@ -356,7 +397,7 @@ pub(crate) fn newest_positions(
             };
             // If datetime cannot read any time, use the earliest of times.
             let read_at = row.get::<_, Option<String>>(2)?.unwrap_or_default();
-            entry.insert(newest_from_row(row, read_at, 3)?);
+            entry.insert(newest_from_row(row, read_at, row.get(3)?, 4)?);
         }
         Ok(out)
     };
@@ -402,7 +443,7 @@ pub(crate) fn newest_positions_for(
             let std::collections::hash_map::Entry::Vacant(entry) = out.entry(row.get(0)?) else {
                 continue;
             };
-            entry.insert(newest_from_row(row, String::new(), 2)?);
+            entry.insert(newest_from_row(row, String::new(), None, 2)?);
         }
         Ok(out)
     };

@@ -363,6 +363,20 @@ group's libraries in the group's place, and carries the same `items` as
 `arrangement`, without the revision. OPDS and Configuration → Libraries keep
 listing libraries by name.
 
+`GET /api/library/home` and the Home data embedded in the page can include
+`lastReadAt` on a started work in `continuing`. It is the reader's latest
+saved progress time across the work's editions, in UTC to the second
+(for example `2026-08-19T00:00:00Z`). The time can come from an edition outside
+the view or one since retired. Imported progress counts when its saved time
+includes a valid calendar date and time of day. The separator can be `T`,
+`t` or SQLite whitespace, including more than one space. The legacy format
+without a recorded time is dated at import.
+
+The key is absent when no valid date and time was saved, on unread suggestions,
+and on the `added` and `read` lists. Older servers also omit it. The server
+keeps its order and limit of 20 Continue cards. New pages can move a work up
+without changing its reading time.
+
 `?group=G` narrows `GET /api/library/home`, `/api/library/series`,
 `/api/library/series/{id}`, `/api/library/search` and
 `POST /api/library/marks` as `?library=N` does, to the libraries of the
