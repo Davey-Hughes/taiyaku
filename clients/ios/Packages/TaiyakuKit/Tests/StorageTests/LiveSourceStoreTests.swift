@@ -116,8 +116,8 @@ struct LiveSourceStoreTests {
         case .open: open = ["a-2"]
         }
 
-        #expect(try catalog.unusedSeriesCount(sourceID: Self.sourceID, openVolumeIDs: open) == 0)
-        #expect(try catalog.removeUnusedSeries(sourceID: Self.sourceID, openVolumeIDs: open) == 0)
+        try catalog.removeUnusedSeries(sourceID: Self.sourceID, openVolumeIDs: open)
+        #expect(try volumeIDs() == ["a-1", "a-2", "a-3"])
         try catalog.storeAsLive(Self.source(Self.sourceID), openVolumeIDs: open, directions: [:])
 
         #expect(try volumeIDs() == ["a-1", "a-2", "a-3"])
@@ -138,8 +138,7 @@ struct LiveSourceStoreTests {
         try addEntry("b")
         try choose(.rtl, .localLibrary("manga"))
 
-        #expect(try catalog.unusedSeriesCount(sourceID: Self.sourceID, openVolumeIDs: []) == 3)
-        #expect(try catalog.removeUnusedSeries(sourceID: Self.sourceID, openVolumeIDs: []) == 3)
+        try catalog.removeUnusedSeries(sourceID: Self.sourceID, openVolumeIDs: [])
 
         #expect(try seriesIDs() == [Self.seriesID("used")])
         #expect(try volumeIDs() == ["used-1", "used-2", "used-3"])

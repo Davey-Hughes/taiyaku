@@ -12,54 +12,26 @@ import UIKit
 /// The sheet of a source that is switched to live browsing, worked by the words on it.
 @MainActor
 @Suite(.serialized, .timeLimit(.minutes(1)))
-struct LiveSwitchQuestionTests {
-    @Test("Save asks before series leave Library. Cancel goes back to the sheet and stores nothing, Browse Live saves")
-    func question() async throws {
+struct LiveSwitchSheetScreenTests {
+    @Test("Save switches at once, without a question or a request, and closes the sheet")
+    func savesAtOnce() async throws {
         let stage = try await SheetStage(series: ["a", "b", "c"], read: "a")
         defer { stage.screen.close() }
         let requests = stage.library.server.requests.count
 
         try await stage.turnTheSwitch()
-        try await stage.screen.pressBarButton("Save")
-        try await stage.screen.waitForQuestion()
-        #expect(stage.screen.alert?.title == "Browse “Komga” live?")
-        #expect(
-            stage.screen.alert?.message
-                == "2 series that you haven't read or downloaded leave Library. Your places and downloads stay."
-        )
-        #expect(stage.screen.alert?.actions.compactMap(\.title).sorted() == ["Browse Live", "Cancel"])
-        #expect(stage.stored?.browsesLive == false)
-
-        try await stage.screen.answer("Cancel")
-        await stage.screen.expectToShow("Server URL")
-        #expect(stage.screen.element("Browse Live")?.accessibilityValue == "1")
-        try await stage.staysOpen()
         #expect(stage.stored?.browsesLive == false)
         #expect(stage.library.seriesTitles == ["a", "b", "c"])
-
         try await stage.screen.pressBarButton("Save")
-        try await stage.screen.waitForQuestion()
-        try await stage.screen.answer("Browse Live")
+
+        // An alert would be in front of the page, and so would the sheet.
         await stage.screen.expectToShow(SheetStage.below)
         #expect(stage.stored?.browsesLive == true)
         #expect(stage.library.seriesTitles == ["a"])
         #expect(stage.library.server.requests.count == requests)
     }
 
-    @Test("A source with nothing to lose is switched without a question")
-    func nothingToLose() async throws {
-        let stage = try await SheetStage(series: ["a"], read: "a")
-        defer { stage.screen.close() }
-
-        try await stage.turnTheSwitch()
-        try await stage.screen.pressBarButton("Save")
-
-        await stage.screen.expectToShow(SheetStage.below)
-        #expect(stage.stored?.browsesLive == true)
-        #expect(stage.library.seriesTitles == ["a"])
-    }
-
-    @Test("With an empty name field the question has the name that is stored")
+    @Test("With an empty name field the switch is saved too, and the source is named after its server")
     func emptyName() async throws {
         let stage = try await SheetStage(series: ["a"])
         defer { stage.screen.close() }
@@ -68,8 +40,9 @@ struct LiveSwitchQuestionTests {
         try await stage.clear("Server Name")
         try await stage.screen.pressBarButton("Save")
 
-        try await stage.screen.waitForQuestion()
-        #expect(stage.screen.alert?.title == "Browse “Komga” live?")
+        await stage.screen.expectToShow(SheetStage.below)
+        #expect(stage.stored?.browsesLive == true)
+        #expect(stage.stored?.name == stage.library.source.baseURL?.host)
     }
 }
 
@@ -205,14 +178,6 @@ private final class SheetStage {
         try #require(fields(in: screen.front.view).first { $0.text == text }).text = ""
         // This tells the form of the change.
         try await screen.type("", into: label)
-    }
-
-    /// For longer than a save takes that goes on below the sheet.
-    func staysOpen() async throws {
-        for _ in 0..<20 {
-            try await Task.sleep(for: .milliseconds(10))
-            #expect(screen.element(Self.below) == nil)
-        }
     }
 }
 

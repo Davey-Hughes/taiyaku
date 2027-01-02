@@ -307,32 +307,12 @@ struct LiveBrowsingChoice: Equatable {
     /// What the save says about live browsing. Nil for a kind that cannot be browsed live, and for an edit that leaves the
     /// switch alone: the source can have been switched elsewhere while the sheet was open, and then stays as it is.
     let valueToSave: Bool?
-    /// Whether the save switches a source that is there already to live browsing, at which series can leave Library.
-    let turnsLive: Bool
 
-    /// `existing` is the source as it is stored now, and `isOnAtFirst` what the switch said when the sheet was opened.
+    /// `existing` is the source that is edited, and nil for a new one. `isOnAtFirst` is what the switch said when the
+    /// sheet was opened.
     init(kind: SourceKind, existing: Source?, isOn: Bool, isOnAtFirst: Bool) {
         showsSwitch = kind == .opds
         valueToSave = showsSwitch && (existing == nil || isOn != isOnAtFirst) ? isOn : nil
-        turnsLive = valueToSave == true && existing?.browsesLive == false
-    }
-}
-
-/// What is asked before a switch to live browsing lets series leave Library.
-struct LiveSwitchQuestion: Equatable {
-    let title: String
-    let message: String
-
-    /// Nil when no series would leave, so there is nothing to ask. With an empty name field the question has the name
-    /// that the person knows the source by.
-    init?(typedName: String, storedName: String, seriesLeaving: Int) {
-        guard seriesLeaving > 0 else { return nil }
-        let typedName = typedName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let name = typedName.isEmpty ? storedName : typedName
-        title = "Browse “\(name)” live?"
-        let leave = seriesLeaving == 1 ? "leaves" : "leave"
-        message = "\(seriesLeaving) series that you haven't read or downloaded \(leave) Library. "
-            + "Your places and downloads stay."
     }
 }
 
@@ -2182,7 +2162,7 @@ public final class AppEnvironment {
 
         // Nothing is open in the reader yet. What fails here is tried again at the next start.
         for source in (try? catStore.fetchSources()) ?? [] where source.browsesLive {
-            _ = try? catStore.removeUnusedSeries(sourceID: source.id, openVolumeIDs: [])
+            try? catStore.removeUnusedSeries(sourceID: source.id, openVolumeIDs: [])
         }
         reloadFromStore()
         // Reading resolves both forms, so nothing has to wait for this.
@@ -3070,12 +3050,6 @@ public final class AppEnvironment {
             }
         }
         return try await edit.value
-    }
-
-    /// How many series would leave Library if the source were browsed live now. 0 for one that is live.
-    func seriesLeaving(whenLive source: Source) -> Int {
-        guard !source.browsesLive else { return 0 }
-        return (try? catalogStore.unusedSeriesCount(sourceID: source.id, openVolumeIDs: volumeIDsInReader)) ?? 0
     }
 
     /// Saves a source, then starts its refresh as one that a person asked for, but for one that is browsed live. The

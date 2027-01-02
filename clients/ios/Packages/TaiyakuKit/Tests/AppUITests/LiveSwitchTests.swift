@@ -24,16 +24,15 @@ struct LiveSwitchTests {
         try await library.refresh()
         try library.read("a-1", page: 4)
         if isLiveAtFirst { try await library.edit(browsesLive: true) }
+        let opened = try #require(environment.source(id: library.source.id))
         let isLiveNow = isLiveAtFirst != isSwitchedMeanwhile
         if isSwitchedMeanwhile {
             if isLiveNow { try await library.edit(browsesLive: true) } else { try await library.switchBack() }
         }
-        let stored = try #require(environment.source(id: library.source.id))
-        let choice = LiveBrowsingChoice(kind: .opds, existing: stored, isOn: isLiveAtFirst, isOnAtFirst: isLiveAtFirst)
+        let choice = LiveBrowsingChoice(kind: .opds, existing: opened, isOn: isLiveAtFirst, isOnAtFirst: isLiveAtFirst)
 
-        #expect(!choice.turnsLive)
         let edited = try await environment.saveSource(
-            existingID: stored.id, kind: .opds, name: "Another", baseURL: stored.baseURL, sourceCredentials: nil,
+            existingID: opened.id, kind: .opds, name: "Another", baseURL: opened.baseURL, sourceCredentials: nil,
             replaceCredentials: false, browsesLive: choice.valueToSave
         )
 
@@ -52,7 +51,6 @@ struct LiveSwitchTests {
         try await library.refresh()
         try library.read("a-1", page: 4)
         let requests = library.server.requests.count
-        #expect(library.environment.seriesLeaving(whenLive: library.source) == 2)
         #expect(library.environment.savedSeriesCount(ofSourceID: library.source.id) == 3)
 
         let source = try await library.edit(browsesLive: true)
@@ -66,14 +64,6 @@ struct LiveSwitchTests {
         #expect(library.server.requests.count == requests)
         #expect(!library.environment.isRefreshing)
         #expect(!library.environment.isRefreshing(source))
-    }
-
-    @Test("No series would leave a source that is live already")
-    func leavingALiveSource() async throws {
-        let library = try await OPDSLibrary()
-        let source = try await library.edit(browsesLive: true)
-        try library.addUnusedSeries("b")
-        #expect(library.environment.seriesLeaving(whenLive: source) == 0)
     }
 
     @Test("A read that is under way at the switch stores nothing", arguments: [false, true])
@@ -379,13 +369,12 @@ struct LiveSwitchTests {
         #expect(try library.libraryDirections().isEmpty)
     }
 
-    @Test("A download that begins after the question keeps its series")
-    func downloadAfterTheQuestion() async throws {
+    @Test("A download that has only begun keeps its series")
+    func downloadThatHasBegun() async throws {
         let library = try await OPDSLibrary()
         library.serveSeries(["a", "b", "c"])
         try await library.refresh()
         try library.read("a-1", page: 4)
-        #expect(library.environment.seriesLeaving(whenLive: library.source) == 2)
         try library.environment.downloadStore.enqueue(
             sourceID: library.source.id, volumeID: library.volumeID("b-1"), editionKey: "default"
         )
@@ -403,13 +392,11 @@ struct LiveSwitchTests {
         try await library.refresh()
         _ = try library.startDownload("First")
         library.transport.holdsResumeData = true
-        #expect(environment.seriesLeaving(whenLive: library.source) == 2)
         let address = library.newServer.url("/opds")
         let edit = RefreshUnderWay { try await library.edit(baseURL: address, browsesLive: true) }
         try await eventually("The edit does not wait") { library.transport.isHoldingResumeData }
 
         environment.openReader(volume: try library.volume("Second"))
-        #expect(environment.seriesLeaving(whenLive: library.source) == 1)
         library.transport.holdsResumeData = false
         try await edit.end().get()
 
@@ -664,7 +651,7 @@ struct LiveSwitchTests {
     }
 }
 
-/// What the sheet of a source decides about its switch and asks before series leave Library.
+/// What the sheet of a source decides about its switch.
 struct LiveSwitchSheetTests {
     private static func source(_ kind: SourceKind, isLive: Bool = false) -> Source {
         Source(id: "s", kind: kind, name: "Shelf", baseURL: URL(string: "https://books.example"), browsesLive: isLive)
@@ -678,60 +665,16 @@ struct LiveSwitchSheetTests {
         }
     }
 
-    /// The stored source can have been switched elsewhere since the sheet was opened.
     @Test("An edit saves what the switch says only when the person has changed it", arguments: [false, true], [false, true])
     func savedValue(isOnAtFirst: Bool, isOn: Bool) {
         func choice(_ kind: SourceKind, _ existing: Source?) -> LiveBrowsingChoice {
             LiveBrowsingChoice(kind: kind, existing: existing, isOn: isOn, isOnAtFirst: isOnAtFirst)
         }
-        for isLiveNow in [false, true] {
-            let edit = choice(.opds, Self.source(.opds, isLive: isLiveNow))
-            #expect(edit.valueToSave == (isOn == isOnAtFirst ? nil : isOn))
-            #expect(edit.turnsLive == (isOn && !isOnAtFirst && !isLiveNow))
-        }
+        let edit = choice(.opds, Self.source(.opds, isLive: isOnAtFirst))
+        #expect(edit.valueToSave == (isOn == isOnAtFirst ? nil : isOn))
         // A draft of a new source can have the switch on from the start.
         #expect(choice(.opds, nil).valueToSave == isOn)
         #expect(choice(.taiyaku, nil).valueToSave == nil)
-    }
-
-    @Test("Only a source that is not live yet can turn live")
-    func turningLive() {
-        func turnsLive(_ kind: SourceKind, _ existing: Source?, isOn: Bool = true) -> Bool {
-            LiveBrowsingChoice(kind: kind, existing: existing, isOn: isOn, isOnAtFirst: false).turnsLive
-        }
-        #expect(turnsLive(.opds, Self.source(.opds)))
-        #expect(!turnsLive(.opds, Self.source(.opds), isOn: false))
-        #expect(!turnsLive(.opds, Self.source(.opds, isLive: true)))
-        #expect(!turnsLive(.opds, nil))
-        #expect(!turnsLive(.taiyaku, Self.source(.taiyaku)))
-    }
-
-    @Test("The question counts the series")
-    func question() {
-        func question(_ count: Int) -> LiveSwitchQuestion? {
-            LiveSwitchQuestion(typedName: "Shelf", storedName: "Shelf", seriesLeaving: count)
-        }
-        #expect(question(0) == nil)
-        let one = question(1)
-        #expect(one?.title == "Browse “Shelf” live?")
-        #expect(
-            one?.message
-                == "1 series that you haven't read or downloaded leaves Library. Your places and downloads stay."
-        )
-        let many = question(412)
-        #expect(many?.title == "Browse “Shelf” live?")
-        #expect(
-            many?.message
-                == "412 series that you haven't read or downloaded leave Library. Your places and downloads stay."
-        )
-    }
-
-    @Test("The question has the name in the field, and the stored one when the field is empty", arguments: [
-        ("Attic", "Attic"), ("  Attic ", "Attic"), ("", "Shelf"), (" \n", "Shelf"),
-    ])
-    func nameInTheQuestion(typed: String, asked: String) {
-        let question = LiveSwitchQuestion(typedName: typed, storedName: "Shelf", seriesLeaving: 1)
-        #expect(question?.title == "Browse “\(asked)” live?")
     }
 }
 
